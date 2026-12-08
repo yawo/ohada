@@ -35,12 +35,13 @@ policies:
     verified: true
   - id: AMOUNT_OVER_THRESHOLD
     country: ANY
-    condition: "montant TTC > threshold_xof"
-    threshold_xof: null       # À DÉFINIR AVEC LE CLIENT (CLAUDE.md section 5.4)
+    condition: "montant TTC > tenants.hitl_amount_threshold_xof"
+    threshold_source: tenant_setting   # configurable par cabinet comptable (decision utilisateur, 2026-12-08)
+    default_threshold_xof: 1000000     # defaut PROVISOIRE a valider avec un cabinet pilote; 0 = desactive
     action: PENDING_HITL
     reason_code: AMOUNT_OVER_THRESHOLD
     severity: BLOCKING
-    verified: false
+    verified: true            # le mecanisme est decide; seule la valeur par defaut reste a valider
   - id: UNVERIFIED_TAX_RULE
     country: ANY
     condition: "la regle fiscale applicable est marquee [À VÉRIFIER] dans specs/tax_rules_*.yaml"
@@ -48,3 +49,4 @@ policies:
     reason_code: UNVERIFIED_TAX_RULE
     severity: BLOCKING
     verified: true
+
