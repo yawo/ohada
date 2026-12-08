@@ -46,6 +46,7 @@ CREATE TRIGGER trg_ro_audit BEFORE UPDATE OR DELETE ON audit_log FOR EACH ROW EX
 CREATE TRIGGER trg_ro_exemptions BEFORE UPDATE OR DELETE ON exemption_traces FOR EACH ROW EXECUTE FUNCTION forbid_change();
 CREATE TRIGGER trg_ro_reasons BEFORE UPDATE OR DELETE ON hitl_reasons FOR EACH ROW EXECUTE FUNCTION forbid_change();
 
--- pgvector (prod) : embeddings du plan comptable pour le Top-5. Dimension a fixer selon le modele d'embedding retenu [À DÉCIDER].
+-- pgvector (prod) : embeddings du plan comptable pour le Top-5. Modele: BAAI/bge-m3, dimension 1024 (specs/runtime.yaml).
 -- CREATE EXTENSION IF NOT EXISTS vector;
--- CREATE TABLE account_embeddings (account_code TEXT PRIMARY KEY REFERENCES accounts(code), embedding vector(768) NOT NULL);
+-- CREATE TABLE account_embeddings (account_code TEXT PRIMARY KEY REFERENCES accounts(code), embedding vector(1024) NOT NULL);
+
