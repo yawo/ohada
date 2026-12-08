@@ -10,7 +10,23 @@ CREATE TABLE tenants (
   name          TEXT NOT NULL,
   country_code  TEXT NOT NULL CHECK (country_code IN ('CI', 'TG')),
   currency      TEXT NOT NULL DEFAULT 'XOF' CHECK (currency = 'XOF'),
+  -- Reglages HITL par tenant (cabinet comptable), modifiables par l'utilisateur. Entiers uniquement.
+  -- Seuil de montant TTC (XOF) au-dessus duquel une ecriture passe en HITL. 0 = desactive.
+  -- Valeur par defaut PROVISOIRE (1 000 000 XOF) a faire valider par un cabinet pilote.
+  hitl_amount_threshold_xof  BIGINT  NOT NULL DEFAULT 1000000 CHECK (hitl_amount_threshold_xof >= 0),
+  -- Seuil de confiance en points de base (0.85 = 8500), CLAUDE.md section 5.4.
+  hitl_confidence_threshold_bp INTEGER NOT NULL DEFAULT 8500 CHECK (hitl_confidence_threshold_bp BETWEEN 0 AND 10000),
   created_at    TEXT NOT NULL
+);
+
+-- Codes journaux, configurables par tenant. Valeurs par defaut: specs/journal_codes.yaml (source secondaire, a valider).
+CREATE TABLE journal_codes (
+  tenant_id   TEXT NOT NULL REFERENCES tenants(id),
+  code        TEXT NOT NULL,
+  label       TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('PURCHASES', 'SALES', 'BANK', 'CASH', 'MOBILE_MONEY', 'MISC', 'OPENING')),
+  is_active   INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  PRIMARY KEY (tenant_id, code)
 );
 
 -- Plan comptable : charge depuis specs/syscohada_accounts.json (guide d'application SYSCOHADA).
@@ -45,6 +61,8 @@ CREATE TABLE source_documents (
   doc_type       TEXT CHECK (doc_type IN ('PURCHASE_INVOICE', 'SALES_INVOICE', 'BANK_STATEMENT', 'MOBILE_MONEY_STATEMENT')),
   triage_status  TEXT NOT NULL DEFAULT 'RECEIVED' CHECK (triage_status IN ('RECEIVED', 'ACCEPTED', 'IGNORED')),
   complexity     TEXT CHECK (complexity IN ('SIMPLE', 'COMPLEX')),
+  -- Pour un releve Mobile Money: operateur (Moov Money CI inclus). Pour un releve bancaire classique: NULL.
+  mm_operator    TEXT CHECK (mm_operator IN ('WAVE', 'ORANGE_MONEY', 'MTN_MOMO', 'MIXX_BY_YAS', 'FLOOZ', 'MOOV_MONEY', 'OTHER')),
   UNIQUE (tenant_id, sha256)
 );
 
@@ -61,7 +79,7 @@ CREATE TABLE extractions (
 CREATE TABLE journal_entries (
   id                   TEXT PRIMARY KEY,
   tenant_id            TEXT NOT NULL REFERENCES tenants(id),
-  journal_code         TEXT NOT NULL,                 -- code journal (achats, ventes, banque, OD...) [À VÉRIFIER : liste]
+  journal_code         TEXT NOT NULL,                 -- reference journal_codes(tenant_id, code), voir specs/journal_codes.yaml
   entry_date           TEXT NOT NULL,                 -- YYYY-MM-DD
   description          TEXT NOT NULL,
   status               TEXT NOT NULL DEFAULT 'DRAFT'
@@ -73,7 +91,8 @@ CREATE TABLE journal_entries (
   tax_context_json     TEXT,                          -- ids de regles appliquees, date d'effet, source (specs/tax_rules_*.yaml)
   created_at           TEXT NOT NULL,
   posted_at            TEXT,
-  CHECK ((status = 'POSTED') = (posted_at IS NOT NULL))
+  CHECK ((status = 'POSTED') = (posted_at IS NOT NULL)),
+  FOREIGN KEY (tenant_id, journal_code) REFERENCES journal_codes(tenant_id, code)
 );
 CREATE INDEX idx_entries_tenant_date ON journal_entries (tenant_id, entry_date);
 CREATE INDEX idx_entries_status ON journal_entries (tenant_id, status);
@@ -134,7 +153,7 @@ CREATE TABLE hitl_reasons (
                  'MISSING_E_INVOICE',         -- CI : ni FNE ni RNE, fournisseur non dispense
                  'SUPPLIER_UNKNOWN_NO_TAX_ID',-- TG : fournisseur inconnu sans NIF
                  'TAX_ATTESTATION_EXPIRED',   -- TG : attestation de regularite fiscale perimee
-                 'AMOUNT_OVER_THRESHOLD',     -- seuil a definir avec le client
+                 'AMOUNT_OVER_THRESHOLD',     -- TTC > tenants.hitl_amount_threshold_xof
                  'UNVERIFIED_TAX_RULE',       -- la regle applicable est marquee [À VÉRIFIER]
                  'ACCOUNT_NOT_IN_CANDIDATES', -- compte propose hors Top-5
                  'PROPOSAL_UNBALANCED',
@@ -166,3 +185,4 @@ CREATE TABLE audit_log (
   detail_json TEXT,
   at          TEXT NOT NULL
 );
+
