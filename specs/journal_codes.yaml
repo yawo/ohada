@@ -1,0 +1,15 @@
+# Codes journaux par defaut, copies dans journal_codes a la creation d'un tenant. Modifiables par le cabinet.
+# SOURCE: SECONDAIRE. Le guide d'application SYSCOHADA (ohada.com) ne fixe pas de liste de codes, a verifier.
+#   Liste reprise de https://comptia.procurahq.ai/glossaire/journal (editeur de logiciel, 6 journaux standards HA, VE, BQ, CA, OD, AN).
+#   Autres editeurs utilisent d'autres codes (ex. VTE/ACH/BNQ sur https://www.synkriaops.com/help/comptabilite/gerer-les-journaux/,
+#   VT/AC/BQ/CA/MM/PA/OD sur https://tresogo.com/comptabilite): les codes ne sont pas normalises.
+verified: false
+journals:
+  - { code: HA, label: "Journal des achats",              kind: PURCHASES }
+  - { code: VE, label: "Journal des ventes",              kind: SALES }
+  - { code: BQ, label: "Journal de banque",               kind: BANK }
+  - { code: CA, label: "Journal de caisse",               kind: CASH }
+  - { code: OD, label: "Journal des operations diverses", kind: MISC }
+  - { code: AN, label: "Journal des a-nouveaux",          kind: OPENING }
+  # Ajout propose (non cite par la source ci-dessus): journal Mobile Money, compte 55 (CLAUDE.md section 3.4).
+  - { code: MM, label: "Journal Mobile Money",            kind: MOBILE_MONEY, proposed: true }
