@@ -1,0 +1,23 @@
+# Decisions d'infrastructure (utilisateur, 2026-12-08).
+database:
+  local: "SQLite + sqlite-vec"
+  prod:  "PostgreSQL + pgvector"
+embeddings:
+  model: "BAAI/bge-m3"
+  dimension: 1024
+  max_tokens: 8192
+  license: MIT
+  rationale: "Multilingue (100+ langues dont le francais), 1024 dimensions, meme modele en local (ONNX, ex. crate fastembed) et en prod."
+  sources:
+    - https://huggingface.co/BAAI/bge-m3
+    - https://huggingface.co/api/models/BAAI/bge-m3
+    - https://docs.rs/fastembed/latest/fastembed/struct.Bgem3Embedding.html
+  note: "Changer de modele impose de re-calculer tous les embeddings et de modifier la dimension dans les deux fichiers migrations/*/0002_*."
+queue:
+  abstraction: "trait JobQueue (crates/core-accounting/src/ports.rs)"
+  local: "tokio (canaux mpsc en memoire, pas de persistance)"
+  prod:  "redis"
+  note: "Le code metier ne depend que du trait; Redis n'est branche qu'en prod."
+mobile_money:
+  operators: [WAVE, ORANGE_MONEY, MTN_MOMO, MIXX_BY_YAS, FLOOZ, MOOV_MONEY]
+  statement_sources: [MOBILE_MONEY_STATEMENT, BANK_STATEMENT]   # releve Mobile Money ET releve bancaire classique
