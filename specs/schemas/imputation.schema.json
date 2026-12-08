@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "imputation.schema.json",
+  "title": "ImputationDecision v1",
+  "description": "Sortie de l'agent d'imputation (Jev Choice + Score). Le compte DOIT être l'un des 5 candidats fournis. Le code vérifie l'appartenance côté Rust (le schéma seul ne peut pas porter la liste dynamique). Aucun taux ni code de taxe ici: ils viennent du moteur fiscal (specs/tax_rules_*.yaml).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "decisions", "overall_confidence_bp", "tax_risk_flags", "needs_human_review"],
+  "properties": {
+    "schema_version": { "const": "1" },
+    "decisions": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["line_ref", "selected_account", "candidate_rank", "confidence_bp", "rationale"],
+        "properties": {
+          "line_ref": { "type": "string" },
+          "selected_account": { "type": ["string", "null"], "pattern": "^[1-9][0-9]{1,7}$", "description": "Code parmi les candidats, ou null si aucun ne convient (alors needs_human_review = true)." },
+          "candidate_rank": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 },
+          "confidence_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+          "rationale": { "type": "string", "maxLength": 400 },
+          "product_category_hint": { "type": ["string", "null"], "description": "Catégorie de produit/opération observée, utile au moteur fiscal pour chercher un taux réduit. Pas un taux." }
+        }
+      }
+    },
+    "overall_confidence_bp": { "type": "integer", "minimum": 0, "maximum": 10000 },
+    "tax_risk_flags": {
+      "type": "array", "uniqueItems": true,
+      "items": { "enum": ["E_INVOICE_MISSING_OR_UNCERTAIN", "SUPPLIER_TAX_ID_MISSING", "ATTESTATION_EXPIRED_OR_UNCERTAIN", "WITHHOLDING_POSSIBLE", "REDUCED_VAT_POSSIBLE", "MOBILE_MONEY_FEE_SPLIT_UNCERTAIN", "AMOUNTS_INCONSISTENT", "NONE"] },
+      "description": "Signaux pour le moteur de règles. Le modèle ne calcule ni ne décide aucune retenue ni aucune TVA."
+    },
+    "needs_human_review": { "type": "boolean" },
+    "review_reason": { "type": ["string", "null"], "maxLength": 400 }
+  }
+}
