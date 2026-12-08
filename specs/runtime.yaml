@@ -21,3 +21,10 @@ queue:
 mobile_money:
   operators: [WAVE, ORANGE_MONEY, MTN_MOMO, MIXX_BY_YAS, FLOOZ, MOOV_MONEY]
   statement_sources: [MOBILE_MONEY_STATEMENT, BANK_STATEMENT]   # releve Mobile Money ET releve bancaire classique
+
+  # Decision utilisateur 2026-12-08: toutes les options, configurables par tenant (table financial_accounts, migrations/0003_money_routing.sql).
+  journal_routing:
+    mobile_money: "journal dedie (MM) | un journal par operateur (ex. MM-WAVE, kind MOBILE_MONEY) | journal de banque (BQ)"
+    bank_statement: "journal de banque (BQ)"
+    ledger_account: "52x pour banque, 55x pour mobile money (CLAUDE.md section 3.4), quel que soit le journal choisi"
+  reconciliation: "meme modele pour les deux: statement_lines (montant signe XOF entier) rapprochees des ecritures; frais MM = ligne a part (631/6317)"
