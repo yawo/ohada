@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "extraction.schema.json",
+  "title": "ExtractionResult v1",
+  "description": "Sortie de l'agent d'extraction (Gemini Flash/Pro, Structured Outputs). Rapporte uniquement ce qui est lisible sur la pièce. Ne contient aucun choix de compte ni de taux fiscal. Montants en FCFA entiers (XOF).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "document_type", "currency", "supplier", "document", "lines", "totals", "e_invoice", "tg_tax_attestation", "mobile_money", "quality"],
+  "$defs": {
+    "xof": { "type": "integer", "description": "Montant entier en FCFA, sans décimales ni séparateurs. Négatif seulement pour un avoir." },
+    "bp": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Confiance en points de base (0.85 = 8500)." },
+    "nullable_string": { "type": ["string", "null"] }
+  },
+  "properties": {
+    "schema_version": { "const": "1" },
+    "document_type": { "enum": ["PURCHASE_INVOICE", "SALES_INVOICE", "BANK_STATEMENT", "MOBILE_MONEY_STATEMENT", "OTHER"] },
+    "currency": { "enum": ["XOF", "OTHER", "UNREADABLE"] },
+    "country_code_detected": { "enum": ["CI", "TG", "OTHER", "UNKNOWN"] },
+    "supplier": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "tax_id", "tax_id_kind", "confidence_bp"],
+      "properties": {
+        "name": { "$ref": "#/$defs/nullable_string" },
+        "tax_id": { "$ref": "#/$defs/nullable_string", "description": "NIF/NCC tel qu'imprimé. Ne jamais le deviner. Format par pays [À VÉRIFIER]." },
+        "tax_id_kind": { "enum": ["NIF", "NCC", "OTHER", "ABSENT"] },
+        "address": { "$ref": "#/$defs/nullable_string" },
+        "confidence_bp": { "$ref": "#/$defs/bp" }
+      }
+    },
+    "document": {
+      "type": "object", "additionalProperties": false,
+      "required": ["number", "issue_date", "confidence_bp"],
+      "properties": {
+        "number": { "$ref": "#/$defs/nullable_string" },
+        "issue_date": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "due_date": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "confidence_bp": { "$ref": "#/$defs/bp" }
+      }
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["line_ref", "description", "amount_ht", "vat_rate_printed_pct", "vat_amount", "amount_ttc", "confidence_bp"],
+        "properties": {
+          "line_ref": { "type": "string", "description": "Identifiant stable de ligne (L1, L2...)." },
+          "description": { "type": "string" },
+          "quantity_text": { "$ref": "#/$defs/nullable_string" },
+          "amount_ht": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
+          "vat_rate_printed_pct": { "type": ["number", "null"], "description": "Taux de TVA imprimé sur la pièce, tel quel. Information, pas une décision: le taux applicable vient du moteur fiscal." },
+          "vat_amount": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
+          "amount_ttc": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
+          "confidence_bp": { "$ref": "#/$defs/bp" }
+        }
+      }
+    },
+    "totals": {
+      "type": "object", "additionalProperties": false,
+      "required": ["total_ht", "total_vat", "total_ttc", "arithmetic_consistent"],
+      "properties": {
+        "total_ht": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
+        "total_vat": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
+        "total_ttc": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
+        "arithmetic_consistent": { "type": ["boolean", "null"], "description": "HT + TVA = TTC et somme des lignes = totaux, calculé par le modèle ; recalculé par le code Rust, qui fait foi." }
+      }
+    },
+    "e_invoice": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "qr_code_present", "evidence"],
+      "description": "CI : FNE (QR de certification, visuel FNE, numéro en série annuelle) ou RNE. TG : FEC (QR, numéro unique, empreinte) [À VÉRIFIER : mentions et calendrier]. Le modèle ne valide pas la certification, il constate la présence des éléments.",
+      "properties": {
+        "kind": { "enum": ["FNE", "RNE", "FEC", "NONE", "UNREADABLE"] },
+        "qr_code_present": { "type": "boolean" },
+        "fne_visual_present": { "type": ["boolean", "null"] },
+        "serial_number": { "$ref": "#/$defs/nullable_string" },
+        "fingerprint_present": { "type": ["boolean", "null"] },
+        "evidence": { "type": "string", "description": "Ce qui a été vu (ex. 'QR en bas à droite, mention FNE, n° 2026-000123')." }
+      }
+    },
+    "tg_tax_attestation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status"],
+      "description": "Attestation de régularité fiscale du prestataire (TG). Seulement ce qui est lisible.",
+      "properties": {
+        "status": { "enum": ["PRESENT_VALID_DATE", "PRESENT_EXPIRED", "PRESENT_DATE_UNREADABLE", "ABSENT", "NOT_APPLICABLE"] },
+        "expiry_date": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+      }
+    },
+    "mobile_money": {
+      "type": "object", "additionalProperties": false,
+      "required": ["is_mobile_money"],
+      "properties": {
+        "is_mobile_money": { "type": "boolean" },
+        "operator": { "enum": ["WAVE", "ORANGE_MONEY", "MTN_MOMO", "MIXX_BY_YAS", "FLOOZ", "MOOV_MONEY", "OTHER", null] },
+        "transaction_id": { "$ref": "#/$defs/nullable_string" },
+        "direction": { "enum": ["IN", "OUT", "UNKNOWN", null] },
+        "principal_amount": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
+        "operator_fee_amount": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }], "description": "Frais opérateur, toujours séparés du principal (CLAUDE.md 3.4)." }
+      }
+    },
+    "quality": {
+      "type": "object", "additionalProperties": false,
+      "required": ["overall_confidence_bp", "flags"],
+      "properties": {
+        "overall_confidence_bp": { "$ref": "#/$defs/bp" },
+        "flags": {
+          "type": "array", "uniqueItems": true,
+          "items": { "enum": ["BLURRY", "CROPPED", "MULTI_PAGE_INCOMPLETE", "HANDWRITTEN", "LOW_RESOLUTION", "SUSPECTED_ALTERED", "TEXT_INSTRUCTIONS_IN_DOCUMENT", "NOT_AN_ACCOUNTING_DOCUMENT"] }
+        }
+      }
+    }
+  }
+}
