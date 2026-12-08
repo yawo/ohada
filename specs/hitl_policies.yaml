@@ -1,0 +1,50 @@
+# Politiques HITL. Seules les regles deja ecrites dans CLAUDE.md sont reprises ici.
+# Une valeur `null` ou un champ `verified: false` = a definir/valider avant de coder en dur (CLAUDE.md section 6).
+version: 1
+default_confidence_threshold: 0.85   # CLAUDE.md section 5.4 (en base: confidence_bp = 8500)
+policies:
+  - id: CI_MISSING_E_INVOICE
+    country: CI
+    applies_to: PURCHASE_INVOICE_WITH_VAT
+    condition: "ni FNE ni RNE ET fournisseur hors categories dispensees"
+    action: PENDING_HITL
+    reason_code: MISSING_E_INVOICE
+    severity: BLOCKING
+    alert: tax
+    note: "Meme avec une confiance OCR de 99 %. Consequence exacte sur la deduction de TVA: [À VÉRIFIER]."
+    verified: true            # regle d'application decrite dans CLAUDE.md ; effet fiscal exact non verifie
+  - id: CI_EXEMPT_SUPPLIER_TRACE
+    country: CI
+    condition: "fournisseur dans une categorie dispensee de FNE"
+    action: TRACE_ONLY        # ne pas bloquer, ecrire une ligne exemption_traces
+    exempt_categories_source: "liste a charger depuis la source DGI [À VÉRIFIER]"
+    verified: false
+  - id: TG_UNKNOWN_SUPPLIER_NO_TAX_ID
+    country: TG
+    condition: "fournisseur inconnu sans NIF"
+    action: PENDING_HITL
+    reason_code: SUPPLIER_UNKNOWN_NO_TAX_ID
+    severity: BLOCKING
+    verified: true
+  - id: TG_TAX_ATTESTATION_EXPIRED
+    country: TG
+    condition: "attestation de regularite fiscale perimee"
+    action: PENDING_HITL      # ne pas appliquer le taux de 3 %
+    reason_code: TAX_ATTESTATION_EXPIRED
+    severity: BLOCKING
+    verified: true
+  - id: AMOUNT_OVER_THRESHOLD
+    country: ANY
+    condition: "montant TTC > threshold_xof"
+    threshold_xof: null       # À DÉFINIR AVEC LE CLIENT (CLAUDE.md section 5.4)
+    action: PENDING_HITL
+    reason_code: AMOUNT_OVER_THRESHOLD
+    severity: BLOCKING
+    verified: false
+  - id: UNVERIFIED_TAX_RULE
+    country: ANY
+    condition: "la regle fiscale applicable est marquee [À VÉRIFIER] dans specs/tax_rules_*.yaml"
+    action: PENDING_HITL
+    reason_code: UNVERIFIED_TAX_RULE
+    severity: BLOCKING
+    verified: true
