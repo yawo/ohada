@@ -13,3 +13,6 @@ journals:
   - { code: AN, label: "Journal des a-nouveaux",          kind: OPENING }
   # Ajout propose (non cite par la source ci-dessus): journal Mobile Money, compte 55 (CLAUDE.md section 3.4).
   - { code: MM, label: "Journal Mobile Money",            kind: MOBILE_MONEY, proposed: true }
+
+# Mobile money: au choix du cabinet, via financial_accounts.journal_code (migrations/0003_money_routing.sql):
+#   journal MM unique, un journal par operateur (ajouter ex. { code: MM-WAVE, kind: MOBILE_MONEY } dans journal_codes), ou journal BQ.
