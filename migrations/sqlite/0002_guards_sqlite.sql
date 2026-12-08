@@ -38,5 +38,6 @@ CREATE TRIGGER trg_ro_reasons_u BEFORE UPDATE ON hitl_reasons BEGIN SELECT RAISE
 CREATE TRIGGER trg_ro_reasons_d BEFORE DELETE ON hitl_reasons BEGIN SELECT RAISE(ABORT, 'append-only'); END;
 
 -- Recherche vectorielle locale (dev) : extension sqlite-vec, chargee par l'application, isolee du schema portable.
--- Dimension a fixer selon le modele d'embedding retenu (la meme qu'en prod pgvector) [À DÉCIDER].
--- CREATE VIRTUAL TABLE account_embeddings USING vec0(account_code TEXT PRIMARY KEY, embedding float[768]);
+-- Modele: BAAI/bge-m3, dimension 1024, identique a la prod pgvector (specs/runtime.yaml).
+-- CREATE VIRTUAL TABLE account_embeddings USING vec0(account_code TEXT PRIMARY KEY, embedding float[1024]);
+
