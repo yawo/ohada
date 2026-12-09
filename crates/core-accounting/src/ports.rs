@@ -1,6 +1,5 @@
 //! Ports d'infrastructure: file de traitement et reglages HITL par tenant.
 //! Aucune dependance: les implementations (Tokio en local, Redis en prod) vivent dans d'autres crates.
-//! Non compile (pas de toolchain disponible): lancer `cargo test` dans crates/core-accounting.
 
 use crate::model::{HitlReason, HitlReasonCode, Severity, Xof};
 
@@ -15,7 +14,10 @@ pub struct TenantHitlSettings {
 impl Default for TenantHitlSettings {
     fn default() -> Self {
         // Defauts provisoires, voir migrations/0001_ledger.sql.
-        Self { amount_threshold_xof: 1_000_000, confidence_threshold_bp: 8_500 }
+        Self {
+            amount_threshold_xof: 1_000_000,
+            confidence_threshold_bp: 8_500,
+        }
     }
 }
 
@@ -48,7 +50,8 @@ pub struct QueueError(pub String);
 
 /// File de traitement. Local: Tokio seul. Prod: Redis.
 pub trait JobQueue {
-    fn enqueue(&self, job: Job) -> impl std::future::Future<Output = Result<(), QueueError>> + Send;
+    fn enqueue(&self, job: Job)
+        -> impl std::future::Future<Output = Result<(), QueueError>> + Send;
     fn dequeue(&self) -> impl std::future::Future<Output = Result<Option<Job>, QueueError>> + Send;
 }
 
@@ -61,7 +64,10 @@ mod tests {
         let s = TenantHitlSettings::default();
         assert!(s.amount_reason(Xof(1_000_000)).is_none());
         assert!(s.amount_reason(Xof(1_000_001)).is_some());
-        let off = TenantHitlSettings { amount_threshold_xof: 0, ..s };
+        let off = TenantHitlSettings {
+            amount_threshold_xof: 0,
+            ..s
+        };
         assert!(off.amount_reason(Xof(i64::MAX)).is_none());
     }
 }
