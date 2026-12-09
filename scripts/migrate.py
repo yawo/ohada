@@ -14,11 +14,13 @@ MIGRATIONS = {
         ROOT / "migrations/0001_ledger.sql",
         ROOT / "migrations/sqlite/0002_guards_sqlite.sql",
         ROOT / "migrations/0003_money_routing.sql",
+        ROOT / "migrations/sqlite/0004_tenant_isolation.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
         ROOT / "migrations/pg/0002_guards_pg.sql",
         ROOT / "migrations/0003_money_routing.sql",
+        ROOT / "migrations/pg/0004_tenant_isolation.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
@@ -55,16 +57,32 @@ def apply_sqlite(database_url):
                 continue
             sql = migration.read_text(encoding="utf-8")
             quoted_version = version.replace("'", "''")
+            rebuilds_tables = version == "0004_tenant_isolation.sql"
             try:
-                connection.executescript(
+                if rebuilds_tables:
+                    connection.execute("PRAGMA foreign_keys = OFF")
+                migration_sql = (
                     "BEGIN;\n"
                     + sql
                     + f"\nINSERT INTO {MIGRATION_TABLE} (version) "
-                    + f"VALUES ('{quoted_version}');\nCOMMIT;"
+                    + f"VALUES ('{quoted_version}');\n"
                 )
+                if not rebuilds_tables:
+                    migration_sql += "COMMIT;"
+                connection.executescript(migration_sql)
+                if rebuilds_tables:
+                    violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise sqlite3.IntegrityError(
+                            f"foreign-key violations after {version}: {violations}"
+                        )
+                    connection.commit()
             except sqlite3.Error:
                 connection.rollback()
                 raise
+            finally:
+                if rebuilds_tables:
+                    connection.execute("PRAGMA foreign_keys = ON")
             print(f"Applied SQLite migration {version}")
     finally:
         connection.close()
@@ -166,12 +184,28 @@ def check_schema(database_url):
         for migration in MIGRATIONS["sqlite"]:
             sql = migration.read_text(encoding="utf-8")
             version = migration.name.replace("'", "''")
-            sqlite_connection.executescript(
+            rebuilds_tables = migration.name == "0004_tenant_isolation.sql"
+            if rebuilds_tables:
+                sqlite_connection.execute("PRAGMA foreign_keys = OFF")
+            migration_sql = (
                 "BEGIN;\n"
                 + sql
                 + f"\nINSERT INTO {MIGRATION_TABLE} (version) "
-                + f"VALUES ('{version}');\nCOMMIT;"
+                + f"VALUES ('{version}');\n"
             )
+            if not rebuilds_tables:
+                migration_sql += "COMMIT;"
+            sqlite_connection.executescript(migration_sql)
+            if rebuilds_tables:
+                violations = sqlite_connection.execute(
+                    "PRAGMA foreign_key_check"
+                ).fetchall()
+                if violations:
+                    raise RuntimeError(
+                        f"SQLite foreign-key violations after {migration.name}: {violations}"
+                    )
+                sqlite_connection.commit()
+                sqlite_connection.execute("PRAGMA foreign_keys = ON")
         apply_pg(database_url)
 
         sqlite_columns = sqlite_schema(sqlite_connection)
