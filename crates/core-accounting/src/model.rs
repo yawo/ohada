@@ -16,6 +16,8 @@ pub enum AccountingError {
     InvalidAccountCode(String),
     #[error("compte inconnu du plan comptable: {0}")]
     UnknownAccount(String),
+    #[error("compte non imputable: {0}")]
+    NonPostableAccount(String),
     #[error("moins de 2 lignes")]
     TooFewLines,
     #[error("ecriture desequilibree: debit {debit} != credit {credit}")]
@@ -94,6 +96,10 @@ impl From<AccountCode> for String {
 /// Fourni par l'appelant, charge depuis specs/syscohada_accounts.json.
 pub trait AccountCatalog {
     fn contains(&self, code: &AccountCode) -> bool;
+
+    fn is_postable(&self, _code: &AccountCode) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +218,11 @@ impl JournalEntryDraft {
             }
             if !catalog.contains(&l.account) {
                 return Err(AccountingError::UnknownAccount(
+                    l.account.as_str().to_owned(),
+                ));
+            }
+            if !catalog.is_postable(&l.account) {
+                return Err(AccountingError::NonPostableAccount(
                     l.account.as_str().to_owned(),
                 ));
             }
