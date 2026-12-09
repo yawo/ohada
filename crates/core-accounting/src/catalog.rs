@@ -104,8 +104,8 @@ impl JsonAccountCatalog {
             if !codes.insert(code.clone()) {
                 return Err(CatalogError::DuplicateCode(item.code));
             }
-            if item.source.url.as_deref().is_none_or(str::is_empty)
-                && item.source.page.as_deref().is_none_or(str::is_empty)
+            if item.source.url.as_deref().map_or(true, str::is_empty)
+                && item.source.page.as_deref().map_or(true, str::is_empty)
             {
                 return Err(CatalogError::MissingSource(item.code));
             }
@@ -177,9 +177,9 @@ mod tests {
 
     #[test]
     fn rejects_inconsistent_class() {
-        let json = catalog(&format!(
-            r#"{{"code":"4431","label":"test","class":5,"normal_balance":"CREDIT","system":"NORMAL","is_postable":true,"source":{{"url":"https://example.org/source","page":null}}}}"#
-        ));
+        let json = catalog(
+            r#"{"code":"4431","label":"test","class":5,"normal_balance":"CREDIT","system":"NORMAL","is_postable":true,"source":{"url":"https://example.org/source","page":null}}"#,
+        );
         assert!(matches!(
             JsonAccountCatalog::from_json(&json),
             Err(CatalogError::ClassMismatch { .. })
