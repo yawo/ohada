@@ -160,7 +160,40 @@ class StatementLinesGuardTest(unittest.TestCase):
             """INSERT INTO audit_log
                (id, tenant_id, actor, action, entity, entity_id, at)
                VALUES ('audit-unmatch', 't1', 'tester', 'UNMATCH_STATEMENT_LINE',
-                       'statement_lines', 'transition', 'now')"""
+                       'statement_lines', 'transition',
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 second'))"""
+        )
+        self.db.execute(
+            """UPDATE statement_lines
+               SET match_status = 'UNMATCHED', matched_entry_id = NULL
+               WHERE id = 'transition'"""
+        )
+        self.db.execute(
+            "UPDATE statement_lines SET match_status = 'SUGGESTED' WHERE id = 'transition'"
+        )
+        self.db.execute(
+            """INSERT INTO audit_log
+               (id, tenant_id, actor, action, entity, entity_id, at)
+               VALUES ('audit-unmatch-stale', 't1', 'tester', 'UNMATCH_STATEMENT_LINE',
+                       'statement_lines', 'transition',
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 second'))"""
+        )
+        self.db.execute(
+            """UPDATE statement_lines
+               SET match_status = 'MATCHED', matched_entry_id = 'posted1'
+               WHERE id = 'transition'"""
+        )
+        self._rejected(
+            """UPDATE statement_lines
+               SET match_status = 'UNMATCHED', matched_entry_id = NULL
+               WHERE id = 'transition'"""
+        )
+        self.db.execute(
+            """INSERT INTO audit_log
+               (id, tenant_id, actor, action, entity, entity_id, at)
+               VALUES ('audit-unmatch-2', 't1', 'tester', 'UNMATCH_STATEMENT_LINE',
+                       'statement_lines', 'transition',
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 second'))"""
         )
         self.db.execute(
             """UPDATE statement_lines

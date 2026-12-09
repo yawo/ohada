@@ -8,6 +8,46 @@ CREATE UNIQUE INDEX idx_stmt_dedup_key
   ON statement_lines (financial_account_id, dedup_key)
   WHERE bank_ref IS NULL;
 
+CREATE TABLE statement_line_match_events (
+  match_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  statement_line_id TEXT NOT NULL REFERENCES statement_lines(id),
+  matched_entry_id TEXT NOT NULL REFERENCES journal_entries(id),
+  matched_at       TEXT NOT NULL
+);
+INSERT INTO statement_line_match_events (statement_line_id, matched_entry_id, matched_at)
+SELECT id, matched_entry_id, created_at
+FROM statement_lines
+WHERE match_status = 'MATCHED';
+
+CREATE TRIGGER trg_statement_line_match_events_update
+BEFORE UPDATE ON statement_line_match_events
+BEGIN
+  SELECT RAISE(ABORT, 'append-only');
+END;
+
+CREATE TRIGGER trg_statement_line_match_events_delete
+BEFORE DELETE ON statement_line_match_events
+BEGIN
+  SELECT RAISE(ABORT, 'append-only');
+END;
+
+CREATE TABLE statement_line_unmatch_audits (
+  statement_line_id TEXT NOT NULL REFERENCES statement_lines(id),
+  audit_log_id      TEXT NOT NULL UNIQUE REFERENCES audit_log(id)
+);
+
+CREATE TRIGGER trg_statement_line_unmatch_audits_update
+BEFORE UPDATE ON statement_line_unmatch_audits
+BEGIN
+  SELECT RAISE(ABORT, 'append-only');
+END;
+
+CREATE TRIGGER trg_statement_line_unmatch_audits_delete
+BEFORE DELETE ON statement_line_unmatch_audits
+BEGIN
+  SELECT RAISE(ABORT, 'append-only');
+END;
+
 CREATE TRIGGER trg_statement_lines_insert
 BEFORE INSERT ON statement_lines
 BEGIN
@@ -65,7 +105,56 @@ BEGIN
           AND action = 'UNMATCH_STATEMENT_LINE'
           AND entity = 'statement_lines'
           AND entity_id = OLD.id
+          AND julianday(at) > (
+            SELECT julianday(matched_at)
+            FROM statement_line_match_events
+            WHERE statement_line_id = OLD.id
+            ORDER BY match_id DESC
+            LIMIT 1
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM statement_line_unmatch_audits
+            WHERE audit_log_id = audit_log.id
+          )
       );
+  INSERT INTO statement_line_unmatch_audits (statement_line_id, audit_log_id)
+    SELECT OLD.id, audit_log.id
+    FROM audit_log
+    WHERE OLD.match_status = 'MATCHED'
+      AND NEW.match_status = 'UNMATCHED'
+      AND tenant_id = NEW.tenant_id
+      AND action = 'UNMATCH_STATEMENT_LINE'
+      AND entity = 'statement_lines'
+      AND entity_id = OLD.id
+      AND julianday(at) > (
+        SELECT julianday(matched_at)
+        FROM statement_line_match_events
+        WHERE statement_line_id = OLD.id
+        ORDER BY match_id DESC
+        LIMIT 1
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM statement_line_unmatch_audits
+        WHERE audit_log_id = audit_log.id
+      )
+    ORDER BY at DESC, id DESC
+    LIMIT 1;
+END;
+
+CREATE TRIGGER trg_statement_line_match_insert
+AFTER INSERT ON statement_lines
+WHEN NEW.match_status = 'MATCHED'
+BEGIN
+  INSERT INTO statement_line_match_events (statement_line_id, matched_entry_id, matched_at)
+  VALUES (NEW.id, NEW.matched_entry_id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+END;
+
+CREATE TRIGGER trg_statement_line_match_update
+AFTER UPDATE OF match_status ON statement_lines
+WHEN OLD.match_status <> 'MATCHED' AND NEW.match_status = 'MATCHED'
+BEGIN
+  INSERT INTO statement_line_match_events (statement_line_id, matched_entry_id, matched_at)
+  VALUES (NEW.id, NEW.matched_entry_id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 END;
 
 CREATE TRIGGER trg_statement_lines_delete

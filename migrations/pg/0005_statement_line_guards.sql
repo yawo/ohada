@@ -8,7 +8,32 @@ CREATE UNIQUE INDEX idx_stmt_dedup_key
   ON statement_lines (financial_account_id, dedup_key)
   WHERE bank_ref IS NULL;
 
+CREATE TABLE statement_line_match_events (
+  match_id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  statement_line_id TEXT NOT NULL REFERENCES statement_lines(id),
+  matched_entry_id  TEXT NOT NULL REFERENCES journal_entries(id),
+  matched_at        TEXT NOT NULL
+);
+INSERT INTO statement_line_match_events (statement_line_id, matched_entry_id, matched_at)
+SELECT id, matched_entry_id, created_at
+FROM statement_lines
+WHERE match_status = 'MATCHED';
+
+CREATE TRIGGER trg_statement_line_match_events
+BEFORE UPDATE OR DELETE ON statement_line_match_events
+FOR EACH ROW EXECUTE FUNCTION forbid_change();
+
+CREATE TABLE statement_line_unmatch_audits (
+  statement_line_id TEXT NOT NULL REFERENCES statement_lines(id),
+  audit_log_id      TEXT NOT NULL UNIQUE REFERENCES audit_log(id)
+);
+
+CREATE TRIGGER trg_statement_line_unmatch_audits
+BEFORE UPDATE OR DELETE ON statement_line_unmatch_audits
+FOR EACH ROW EXECUTE FUNCTION forbid_change();
+
 CREATE FUNCTION guard_statement_lines() RETURNS trigger AS $$
+DECLARE unmatch_audit_id TEXT;
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'suppression d''une ligne de releve interdite';
@@ -60,19 +85,59 @@ BEGIN
 
   IF TG_OP = 'UPDATE'
     AND OLD.match_status = 'MATCHED'
-    AND NEW.match_status = 'UNMATCHED'
-    AND NOT EXISTS (
-      SELECT 1 FROM audit_log
-      WHERE tenant_id = NEW.tenant_id
-        AND action = 'UNMATCH_STATEMENT_LINE'
-        AND entity = 'statement_lines'
-        AND entity_id = OLD.id
-    ) THEN
-    RAISE EXCEPTION 'retour de rapprochement sans trace d''audit';
+    AND NEW.match_status = 'UNMATCHED' THEN
+    SELECT audit_log.id INTO unmatch_audit_id
+    FROM audit_log
+    WHERE tenant_id = NEW.tenant_id
+      AND action = 'UNMATCH_STATEMENT_LINE'
+      AND entity = 'statement_lines'
+      AND entity_id = OLD.id
+      AND at::timestamptz > (
+        SELECT matched_at::timestamptz
+        FROM statement_line_match_events
+        WHERE statement_line_id = OLD.id
+        ORDER BY match_id DESC
+        LIMIT 1
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM statement_line_unmatch_audits
+        WHERE audit_log_id = audit_log.id
+      )
+    ORDER BY at DESC, id DESC
+    LIMIT 1;
+
+    IF unmatch_audit_id IS NULL THEN
+      RAISE EXCEPTION 'retour de rapprochement sans trace d''audit disponible';
+    END IF;
+
+    INSERT INTO statement_line_unmatch_audits (statement_line_id, audit_log_id)
+    VALUES (OLD.id, unmatch_audit_id);
   END IF;
 
   RETURN NEW;
 END $$ LANGUAGE plpgsql;
+
+CREATE FUNCTION record_statement_line_match() RETURNS trigger AS $$
+BEGIN
+  IF NEW.match_status = 'MATCHED'
+    AND (TG_OP = 'INSERT' OR OLD.match_status <> 'MATCHED') THEN
+    INSERT INTO statement_line_match_events (statement_line_id, matched_entry_id, matched_at)
+    VALUES (
+      NEW.id,
+      NEW.matched_entry_id,
+      to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+    );
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_statement_line_match_insert
+AFTER INSERT ON statement_lines
+FOR EACH ROW EXECUTE FUNCTION record_statement_line_match();
+
+CREATE TRIGGER trg_statement_line_match_update
+AFTER UPDATE OF match_status ON statement_lines
+FOR EACH ROW EXECUTE FUNCTION record_statement_line_match();
 
 CREATE TRIGGER trg_statement_lines_guard
 BEFORE INSERT OR UPDATE OR DELETE ON statement_lines

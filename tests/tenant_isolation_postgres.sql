@@ -198,7 +198,30 @@ $q$);
 INSERT INTO audit_log
   (id, tenant_id, actor, action, entity, entity_id, at)
   VALUES ('statement-unmatch-audit', 't1', 'tester', 'UNMATCH_STATEMENT_LINE',
-          'statement_lines', 'transition-line', 'now');
+          'statement_lines', 'transition-line',
+          to_char(clock_timestamp() + interval '1 second', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
+UPDATE statement_lines
+SET match_status = 'UNMATCHED', matched_entry_id = NULL
+WHERE id = 'transition-line';
+UPDATE statement_lines SET match_status = 'SUGGESTED' WHERE id = 'transition-line';
+INSERT INTO audit_log
+  (id, tenant_id, actor, action, entity, entity_id, at)
+  VALUES ('statement-unmatch-audit-stale', 't1', 'tester', 'UNMATCH_STATEMENT_LINE',
+          'statement_lines', 'transition-line',
+          to_char(clock_timestamp() - interval '1 second', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
+UPDATE statement_lines
+SET match_status = 'MATCHED', matched_entry_id = 'entry1'
+WHERE id = 'transition-line';
+SELECT pg_temp.assert_rejected($q$
+  UPDATE statement_lines
+  SET match_status = 'UNMATCHED', matched_entry_id = NULL
+  WHERE id = 'transition-line'
+$q$);
+INSERT INTO audit_log
+  (id, tenant_id, actor, action, entity, entity_id, at)
+  VALUES ('statement-unmatch-audit-2', 't1', 'tester', 'UNMATCH_STATEMENT_LINE',
+          'statement_lines', 'transition-line',
+          to_char(clock_timestamp() + interval '1 second', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
 UPDATE statement_lines
 SET match_status = 'UNMATCHED', matched_entry_id = NULL
 WHERE id = 'transition-line';
