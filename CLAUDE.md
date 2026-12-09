@@ -11,8 +11,9 @@ Le système ingère des pièces justificatives (WhatsApp, Email, Upload, relevé
 ## 2. Stack Technique & Contraintes Rust
 - **Langage :** Rust (Edition 2021/2024). Aucun `unwrap()` ou `expect()` dans le code de production ; utiliser `thiserror` pour les erreurs métier et `anyhow` dans `api-server`.
 - **Base de données :** `SQLx` avec requêtes vérifiées.
-  - *Dev local :* SQLite (`sqlite:dev.db`).
+  - *Dev local :* SQLite (`sqlite:dev.db`) + `sqlite-vec`.
   - *Prod / Cloud Run :* PostgreSQL 17 + `pgvector`.
+  - *Embeddings :* BAAI/bge-m3, dimension 1024 (`specs/runtime.yaml`); changer de modèle impose de recalculer les embeddings et d'adapter les migrations.
   - **Règle SQL critique :** Écrire du SQL standard compatible SQLite et Postgres. Stocker tous les montants financiers en entiers signés **`BIGINT` / `i64`** représentant l'unité exacte en FCFA (XOF, sans décimales). Ne **jamais** utiliser `f32` ou `f64` pour des montants financiers.
 - **Web & Async :** `axum`, `tokio`, `serde` / `serde_json`.
 
@@ -23,7 +24,7 @@ Toute écriture comptable (`JournalEntry`) doit respecter ces règles absolues a
 1. **Équilibre strict :** somme des débits == somme des crédits, et au moins 2 lignes (`JournalLine`).
 2. **Validité des comptes :** tout `AccountCode` doit exister dans `specs/syscohada_accounts.json` et respecter les classes OHADA (1 à 9).
 3. **Immutabilité (Intangibilité) :** une écriture validée (`status = POSTED`) ne peut jamais être modifiée ou supprimée (`UPDATE`/`DELETE` interdits). Toute correction passe par une écriture de contre-passation (extourne).
-4. **Mobile Money :** les frais d'opérateurs (Wave, Orange Money, MTN MoMo, Mixx by Yas, Flooz) sont isolés en charges de services bancaires et assimilés (`631*`, le guide d'application indique 6317 pour les frais d'instruments de monnaie électronique) et non mélangés au principal. Le principal passe par le compte **55** (Instruments de monnaie électronique), pas 54. À rapprocher du solde de l'émetteur en fin de période. Voir la synthèse : https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture
+4. **Mobile Money :** les frais d'opérateurs (Wave, Orange Money, MTN MoMo, Mixx by Yas, Flooz, Moov Money pris en charge par le runtime; applicabilité par pays à vérifier) sont isolés en charges de services bancaires et assimilés (`631*`, le guide d'application indique 6317 pour les frais d'instruments de monnaie électronique) et non mélangés au principal. Le principal passe par le compte **55** (Instruments de monnaie électronique), pas 54. À rapprocher du solde de l'émetteur en fin de période. Voir la synthèse : https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture
 5. Les numéros de comptes viennent du guide d'application SYSCOHADA, pas d'une relecture du texte de l'Acte uniforme `[À VÉRIFIER]`.
 
 ---
@@ -62,12 +63,13 @@ Ne jamais laisser un LLM générative choisir librement un numéro de compte san
    - Router vers **Gemini Flash** (documents simples/reçus Mobile Money) ou **Gemini Pro** (factures complexes/multi-pages).
    - Utiliser **Structured Outputs** (JSON Schema strict) pour extraire : fournisseur, NIF/NCC `[À VÉRIFIER]`, date, lignes HT, TVA, TTC, présence QR Code FNE/FEC, statut de l'attestation de régularité fiscale (TG).
 3. **Imputation & Décision HITL (Vector Store + Jev) :**
-   - Récupérer les Top-5 comptes candidats via recherche vectorielle sur `specs/syscohada_accounts.json` et l'historique fournisseur.
+   - Récupérer les Top-5 comptes candidats via recherche vectorielle sur `specs/syscohada_accounts.json` et l'historique fournisseur (BAAI/bge-m3, dimension 1024, défini dans `specs/runtime.yaml`).
    - **Jev (`Choice`)** sélectionne le compte exact parmi les 5 candidats.
    - **Jev (`Score`)** évalue la confiance globale et le risque fiscal.
 4. **Règle de bascule HITL (Human-in-the-Loop) :**
-   - Si `confidence_score < 0.85` OU si une règle bloquante de `specs/hitl_policies.yaml` est déclenchée (ex : absence FNE hors dispense en CI, fournisseur inconnu sans NIF au TG, montant > seuil à définir avec le client), enregistrer l'écriture en brouillon (`status = PENDING_HITL`) et notifier l'interface humaine.
+   - Si `confidence_score < 0.85` OU si une règle bloquante de `specs/hitl_policies.yaml` est déclenchée (ex : absence FNE hors dispense en CI, fournisseur inconnu sans NIF au TG, montant TTC supérieur au seuil réglable par tenant, défaut provisoire de 1 000 000 XOF et `0` pour désactiver), enregistrer l'écriture en brouillon (`status = PENDING_HITL`) et notifier l'interface humaine.
    - Sinon, valider automatiquement (`status = POSTED`).
+5. **Routage des journaux :** à la création d'un tenant, initialiser les journaux HA, VE, BQ, CA, OD, AN et MM depuis `specs/journal_codes.yaml`; le cabinet peut ensuite les modifier. Les relevés bancaires sont routés vers BQ. Le journal des comptes Mobile Money est choisi par compte financier : MM, un journal dédié par opérateur, ou BQ. Les comptes de trésorerie restent 52x pour la banque et 55x pour Mobile Money, quel que soit le journal.
 
 ---
 
