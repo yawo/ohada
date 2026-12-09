@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "accounts.schema.json",
+  "title": "SYSCOHADA Account Catalog v1",
+  "description": "Catalog entries require a source citation. The catalog-level verified flag distinguishes validated data from provisional examples.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["$schema", "schema_version", "verified", "verification_note", "accounts"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "const": 1 },
+    "verified": { "type": "boolean" },
+    "verification_note": { "type": "string", "minLength": 1 },
+    "accounts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/account" }
+    },
+    "not_seeded_references": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reference", "reason"],
+        "properties": {
+          "reference": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "label", "class", "normal_balance", "system", "is_postable", "source"],
+      "properties": {
+        "code": { "type": "string", "pattern": "^[1-9][0-9]{0,7}$" },
+        "label": { "type": "string", "minLength": 1 },
+        "class": { "type": "integer", "minimum": 1, "maximum": 9 },
+        "normal_balance": { "enum": ["DEBIT", "CREDIT"] },
+        "system": { "enum": ["NORMAL", "SMT"] },
+        "is_postable": { "type": "boolean" },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string", "format": "uri" },
+            "page": { "type": "string" }
+          },
+          "anyOf": [
+            { "required": ["url"] },
+            { "required": ["page"] }
+          ]
+        }
+      }
+    }
+  }
+}
