@@ -24,6 +24,9 @@ class TenantIsolationMigrationTest(unittest.TestCase):
         self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.db.commit()
         self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.executescript(
+            (ROOT / "migrations/sqlite/0005_statement_line_guards.sql").read_text()
+        )
 
         self.db.executemany(
             "INSERT INTO tenants (id, name, country_code, created_at) VALUES (?, ?, 'CI', 'now')",
@@ -60,6 +63,16 @@ class TenantIsolationMigrationTest(unittest.TestCase):
         )
         self._entry("entry1", "t1", document_id="doc1", extraction_id="ex1")
         self._entry("entry2", "t2", document_id="doc2", extraction_id="ex2")
+        self._entry("draft1", "t1", document_id="doc1", extraction_id="ex1")
+        self.db.executemany(
+            """INSERT INTO journal_lines
+               (id, tenant_id, entry_id, line_no, account_code, debit, credit)
+               VALUES (?, 't1', 'entry1', ?, ?, ?, ?)""",
+            [("entry1-d", 1, "101", 100, 0), ("entry1-c", 2, "201", 0, 100)],
+        )
+        self.db.execute(
+            "UPDATE journal_entries SET status = 'POSTED', posted_at = 'now' WHERE id = 'entry1'"
+        )
         self.db.executemany(
             """INSERT INTO journal_lines
                (id, tenant_id, entry_id, line_no, account_code, debit, credit)
@@ -134,7 +147,7 @@ class TenantIsolationMigrationTest(unittest.TestCase):
         self.db.execute(
             """INSERT INTO journal_lines
                (id, tenant_id, entry_id, line_no, account_code, debit, credit, third_party_id)
-               VALUES ('valid-party-line', 't1', 'entry1', 1, '101', 10, 0, 'party1')"""
+               VALUES ('valid-party-line', 't1', 'draft1', 1, '101', 10, 0, 'party1')"""
         )
         self._rejected(
             """INSERT INTO imputation_runs
@@ -144,7 +157,7 @@ class TenantIsolationMigrationTest(unittest.TestCase):
         self.db.execute(
             """INSERT INTO imputation_runs
                (id, tenant_id, entry_id, line_ref, candidates_json, model, prompt_version, output_json, created_at)
-               VALUES ('valid-run', 't1', 'entry1', 'line', '[]', 'test', '1', '{}', 'now')"""
+               VALUES ('valid-run', 't1', 'draft1', 'line', '[]', 'test', '1', '{}', 'now')"""
         )
         self._rejected(
             """INSERT INTO exemption_traces (id, tenant_id, entry_id, exemption, created_at)
@@ -152,7 +165,7 @@ class TenantIsolationMigrationTest(unittest.TestCase):
         )
         self.db.execute(
             """INSERT INTO exemption_traces (id, tenant_id, entry_id, exemption, created_at)
-               VALUES ('valid-exemption', 't1', 'entry1', 'test', 'now')"""
+               VALUES ('valid-exemption', 't1', 'draft1', 'test', 'now')"""
         )
 
     def test_hitl_relationships_are_tenant_scoped(self):

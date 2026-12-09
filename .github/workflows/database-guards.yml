@@ -31,6 +31,8 @@ jobs:
           sudo apt-get install -y postgresql-client
       - name: Test SQLite guards
         run: python3 -m unittest discover -s tests -p 'test_guards_sqlite.py'
+      - name: Test SQLite statement-line guards
+        run: python3 -m unittest discover -s tests -p 'test_statement_lines_sqlite.py'
       - name: Test PostgreSQL 17 guards
         env:
           PGPASSWORD: postgres
@@ -39,5 +41,6 @@ jobs:
           psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/pg/0002_guards_pg.sql
           psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/0003_money_routing.sql
           psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/pg/0004_tenant_isolation.sql
+          psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/pg/0005_statement_line_guards.sql
           psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f tests/guards_postgres.sql
           psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f tests/tenant_isolation_postgres.sql
