@@ -1,0 +1,37 @@
+name: Database guards
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  guards:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: ohada
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ohada"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+      - name: Test SQLite guards
+        run: python3 -m unittest discover -s tests -p 'test_guards_sqlite.py'
+      - name: Test PostgreSQL 17 guards
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/0001_ledger.sql
+          psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/pg/0002_guards_pg.sql
+          psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f tests/guards_postgres.sql
