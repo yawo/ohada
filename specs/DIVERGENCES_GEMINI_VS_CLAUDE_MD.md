@@ -17,6 +17,6 @@
 | Appel API FNE à la vente | "appeler l'API FNE de la DGI" | Non couvert par CLAUDE.md, non vérifié. Non codé |
 
 ## Points ouverts (décision ou validation nécessaire)
-- `specs/syscohada_accounts.json`, `specs/tax_rules_ci.yaml`, `specs/tax_rules_tg.yaml` : non créés ici (ne pas inventer de données fiscales).
+- Le plan comptable (`specs/syscohada_accounts.json`) et les règles fiscales CI/TG (`specs/tax_rules_ci.yaml`, `specs/tax_rules_tg.yaml`) sont définis dans leurs fichiers de spécification. Les éléments marqués `verified: false` restent en attente de validation par un expert-comptable ou l'administration; ne pas les coder en dur avant validation.
 - Seuil de montant pour le HITL : réglage par tenant, défaut provisoire de 1 000 000 XOF (0 désactive), à valider avec un cabinet pilote.
 - Liste des codes journaux : source secondaire, à valider; les valeurs configurées sont seedées depuis `specs/journal_codes.yaml`.
