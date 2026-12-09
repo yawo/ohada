@@ -1,0 +1,80 @@
+version: 1
+country: TG
+rules:
+  - id: TG_VAT_STANDARD
+    country: TG
+    kind: VAT
+    rate_bp: 1800
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Le taux unique de 18 % est cite dans CLAUDE.md section 4."
+    scope: "TVA au taux unique"
+  - id: TG_VAT_TURNOVER_THRESHOLD
+    country: TG
+    kind: VAT
+    rate_bp: null
+    amount_xof: 100000000
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Le seuil provient d'une source secondaire et reste a verifier."
+    scope: "Seuil de chiffre d'affaires; professions liberales sans seuil selon la source secondaire."
+  - id: TG_FEC_REQUIREMENTS
+    country: TG
+    kind: E_INVOICE
+    rate_bp: null
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Mentions obligatoires et calendrier de mise en oeuvre progressive de la FEC a verifier."
+    scope: "FEC: QR code, numero unique, empreinte; calendrier par categorie non confirme."
+  - id: TG_WITHHOLDING_ART99_3
+    country: TG
+    kind: WITHHOLDING
+    rate_bp: 300
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "La base de calcul des retenues, notamment les honoraires hors taxe, reste a verifier."
+    scope: "Art. 99 LPF, prestataire resident avec attestation de regularite fiscale en cours de validite."
+  - id: TG_WITHHOLDING_ART99_5
+    country: TG
+    kind: WITHHOLDING
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "La base de calcul des retenues, notamment les honoraires hors taxe, reste a verifier."
+    scope: "Art. 99 LPF, prestataire resident avec NIF seulement et sans attestation valable."
+  - id: TG_WITHHOLDING_ART99_20
+    country: TG
+    kind: WITHHOLDING
+    rate_bp: 2000
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "La base de calcul des retenues, notamment les honoraires hors taxe, reste a verifier."
+    scope: "Art. 99 LPF, prestataire resident sans attestation valable ni NIF."
+  - id: TG_WITHHOLDING_ART98_NON_RESIDENT
+    country: TG
+    kind: WITHHOLDING
+    rate_bp: 2000
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "La base de calcul des retenues reste a verifier; les conventions fiscales peuvent modifier l'application."
+    scope: "Art. 98 LPF, prestataire non-resident, sous reserve des conventions fiscales."

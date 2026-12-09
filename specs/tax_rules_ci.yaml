@@ -1,0 +1,102 @@
+version: 1
+country: CI
+rules:
+  - id: CI_VAT_STANDARD
+    country: CI
+    kind: VAT
+    rate_bp: 1800
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "CLAUDE.md section 4 donne le taux normal et indique qu'il est confirme dans le guide d'application."
+    scope: "TVA au taux normal"
+  - id: CI_VAT_REDUCED_9
+    country: CI
+    kind: VAT
+    rate_bp: 900
+    amount_xof: null
+    effective_from: "2026-01-17"
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "La liste DGI des produits eligibles au taux reduit de 9 % reste a verifier; ne pas appliquer sans validation."
+    scope: "Produits de la liste de l'ordonnance 2026-03; liste complete a confirmer par la DGI."
+  - id: CI_FNE_VAT_DEDUCTION
+    country: CI
+    kind: E_INVOICE
+    rate_bp: null
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "La consequence exacte de l'absence de FNE/RNE sur la deduction de TVA est a verifier."
+    scope: "Facture soumise a TVA sans FNE/RNE et fournisseur non dispense."
+  - id: CI_AIRSI_SALES_5
+    country: CI
+    kind: AIRSI
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Taux general cite comme provenant de la DGI dans CLAUDE.md section 4."
+    scope: "Prix de vente ou valeur CAF."
+  - id: CI_AIRSI_REDUCED_2_5
+    country: CI
+    kind: AIRSI
+    rate_bp: 250
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Les produits eligibles aux taux reduits AIRSI restent a confirmer par la DGI."
+    scope: "Certains produits de grande consommation; liste a confirmer."
+  - id: CI_AIRSI_REDUCED_1_5
+    country: CI
+    kind: AIRSI
+    rate_bp: 150
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Les produits eligibles aux taux reduits AIRSI restent a confirmer par la DGI."
+    scope: "Certains produits de grande consommation; liste a confirmer."
+  - id: CI_AIRSI_REDUCED_0_2
+    country: CI
+    kind: AIRSI
+    rate_bp: 20
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Les produits eligibles aux taux reduits AIRSI restent a confirmer par la DGI."
+    scope: "Certains produits de grande consommation; liste a confirmer."
+  - id: CI_AIRSI_SERVICE_WITHHOLDING_2
+    country: CI
+    kind: AIRSI
+    rate_bp: 200
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Les cas d'application de l'AIRSI aux achats/prestations restent a verifier."
+    scope: "Paiement par une entreprise au regime reel a un prestataire de services relevant de la taxe de l'entreprenant."
+  - id: CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5
+    country: CI
+    kind: AIRSI
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Les cas d'application de l'AIRSI aux achats/prestations restent a verifier."
+    scope: "Sommes payees par l'Etat et organismes publics a ces entreprises."
