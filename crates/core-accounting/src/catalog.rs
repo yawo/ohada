@@ -140,6 +140,13 @@ impl AccountCatalog for JsonAccountCatalog {
     fn contains(&self, code: &AccountCode) -> bool {
         self.codes.contains(code)
     }
+
+    fn is_postable(&self, code: &AccountCode) -> bool {
+        self.accounts
+            .iter()
+            .find(|account| &account.code == code)
+            .is_some_and(|account| account.is_postable)
+    }
 }
 
 #[cfg(test)]
