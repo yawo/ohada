@@ -1,9 +1,9 @@
 //! Deterministic entry validation, HITL decisions, and persistence-ready artifacts.
 
 use crate::{
-    route, AccountCatalog, AccountCode, AccountingError, BalancedEntry, ConfidenceBp,
-    CountryCode, EntryStatus, HitlReason, HitlReasonCode, JournalEntryDraft, JournalKind,
-    LineRole, Routing, Severity, TenantHitlSettings, Xof,
+    route, AccountCatalog, AccountCode, AccountingError, BalancedEntry, CountryCode, EntryStatus,
+    HitlReason, HitlReasonCode, JournalEntryDraft, JournalKind, LineRole, Routing, Severity,
+    TenantHitlSettings, Xof,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -65,6 +65,8 @@ pub struct EntryPolicyContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HitlReasonRecord {
     pub id: String,
+    pub task_id: String,
+    pub tenant_id: String,
     pub reason: HitlReason,
 }
 
@@ -81,6 +83,7 @@ pub struct HitlTaskPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExemptionTracePlan {
     pub id: String,
+    pub tenant_id: String,
     pub entry_id: String,
     pub exemption: String,
     pub basis: Option<String>,
@@ -111,11 +114,15 @@ pub enum EntryGenerationError {
     InvalidSettings,
     #[error("invalid date, expected a real calendar date in YYYY-MM-DD format: {0}")]
     InvalidDate(String),
+    #[error("entry date and decision date do not match")]
+    EntryDateMismatch,
     #[error("decision amount cannot be negative")]
     NegativeDecisionAmount,
     #[error("journal route does not match the entry or financial account")]
     InvalidJournalRoute,
-    #[error("financial account ledger account must be a postable bank 52x or mobile money 55x account")]
+    #[error(
+        "financial account ledger account must be a postable bank 52x or mobile money 55x account"
+    )]
     InvalidFinancialAccount,
     #[error("Mobile Money entries require a principal line on the configured 55x account")]
     MissingMobileMoneyPrincipal,
@@ -206,6 +213,10 @@ pub fn generate_entry(
     ids: &mut dyn EntryIdGenerator,
 ) -> Result<EntryGeneration, EntryGenerationError> {
     validate_date(&context.entry_date)?;
+    validate_date(&draft.entry_date)?;
+    if draft.entry_date != context.entry_date {
+        return Err(EntryGenerationError::EntryDateMismatch);
+    }
     if let Some(expiration) = context.tax_attestation_expires_on.as_deref() {
         validate_date(expiration)?;
     }
@@ -227,10 +238,7 @@ pub fn generate_entry(
     let mut reasons = Vec::new();
     let mut exemption_traces = Vec::new();
 
-    if context.country == CountryCode::Ci
-        && context.entry_kind == EntryKind::PurchaseInvoice
-        && context.purchase_invoice_with_vat
-    {
+    if context.country == CountryCode::Ci && context.entry_kind == EntryKind::PurchaseInvoice {
         if let Some(exemption) = &context.ci_exemption {
             let policy = policy_book
                 .policies
@@ -248,17 +256,14 @@ pub fn generate_entry(
             }
             exemption_traces.push(ExemptionTracePlan {
                 id: generated_id(ids)?,
+                tenant_id: draft.tenant_id.clone(),
                 entry_id: draft.id.clone(),
                 exemption: exemption.exemption.clone(),
                 basis: exemption.basis.clone(),
                 created_at: context.created_at.clone(),
             });
-        } else if !context.electronic_invoice_present {
-            reasons.push(policy_book.hitl_reason(
-                "CI_MISSING_E_INVOICE",
-                context.country,
-                None,
-            )?);
+        } else if context.purchase_invoice_with_vat && !context.electronic_invoice_present {
+            reasons.push(policy_book.hitl_reason("CI_MISSING_E_INVOICE", context.country, None)?);
         }
     }
 
@@ -298,30 +303,29 @@ pub fn generate_entry(
         )?);
     }
 
-    let confidence = draft
-        .confidence
-        .unwrap_or(ConfidenceBp::new(0)?);
-    if draft.confidence.is_none() {
-        reasons.push(HitlReason {
-            code: HitlReasonCode::LowConfidence,
-            severity: Severity::Blocking,
-            policy_id: None,
-            detail: Some("confidence score unavailable".into()),
-        });
-    }
-    let routing = route(
-        confidence,
-        settings.confidence_threshold_bp,
-        reasons,
-    );
+    let routing = match draft.confidence {
+        Some(confidence) => route(confidence, settings.confidence_threshold_bp, reasons),
+        None => {
+            reasons.push(HitlReason {
+                code: HitlReasonCode::LowConfidence,
+                severity: Severity::Blocking,
+                policy_id: None,
+                detail: Some("confidence score unavailable".into()),
+            });
+            Routing::Hitl(reasons)
+        }
+    };
     let (target_status, hitl_task) = match routing {
         Routing::AutoPost => (EntryStatus::Posted, None),
         Routing::Hitl(reasons) => {
+            let task_id = generated_id(ids)?;
             let reason_records = reasons
                 .into_iter()
                 .map(|reason| {
                     Ok(HitlReasonRecord {
                         id: generated_id(ids)?,
+                        task_id: task_id.clone(),
+                        tenant_id: draft.tenant_id.clone(),
                         reason,
                     })
                 })
@@ -329,7 +333,7 @@ pub fn generate_entry(
             (
                 EntryStatus::PendingHitl,
                 Some(HitlTaskPlan {
-                    id: generated_id(ids)?,
+                    id: task_id,
                     tenant_id: draft.tenant_id.clone(),
                     entry_id: draft.id.clone(),
                     document_id: draft.document_id.clone(),
@@ -363,59 +367,66 @@ fn validate_journal_route(
     route: JournalRoute,
     catalog: &dyn AccountCatalog,
 ) -> Result<(), EntryGenerationError> {
-    let code = match (entry_kind, route) {
-        (
-            EntryKind::PurchaseInvoice,
-            JournalRoute::Invoice {
-                code,
-                kind: JournalKind::Purchases,
-            },
-        ) => code,
-        (
-            EntryKind::SalesInvoice,
-            JournalRoute::Invoice {
-                code,
-                kind: JournalKind::Sales,
-            },
-        ) => code,
-        (
-            EntryKind::BankStatement,
-            JournalRoute::FinancialAccount {
-                kind: FinancialAccountKind::Bank,
-                journal_code,
-                journal_kind: JournalKind::Bank,
-                ledger_account,
-            },
-        ) if ledger_account.as_str().starts_with("52") => {
-            if !catalog.is_postable(&ledger_account)
-                || !draft.lines.iter().any(|line| {
-                    line.role == LineRole::Principal && line.account == ledger_account
-                })
-            {
-                return Err(EntryGenerationError::MissingFinancialAccountPrincipal);
+    let code =
+        match (entry_kind, route) {
+            (
+                EntryKind::PurchaseInvoice,
+                JournalRoute::Invoice {
+                    code,
+                    kind: JournalKind::Purchases,
+                },
+            ) => code,
+            (
+                EntryKind::SalesInvoice,
+                JournalRoute::Invoice {
+                    code,
+                    kind: JournalKind::Sales,
+                },
+            ) => code,
+            (
+                EntryKind::BankStatement,
+                JournalRoute::FinancialAccount {
+                    kind: FinancialAccountKind::Bank,
+                    journal_code,
+                    journal_kind: JournalKind::Bank,
+                    ledger_account,
+                },
+            ) if ledger_account.as_str().starts_with("52") => {
+                if !catalog.is_postable(&ledger_account)
+                    || !draft.lines.iter().any(|line| {
+                        line.role == LineRole::Principal && line.account == ledger_account
+                    })
+                    || draft.lines.iter().any(|line| {
+                        line.role == LineRole::Principal && line.account != ledger_account
+                    })
+                {
+                    return Err(EntryGenerationError::MissingFinancialAccountPrincipal);
+                }
+                journal_code
             }
-            journal_code
-        }
-        (
-            EntryKind::MobileMoneyStatement,
-            JournalRoute::FinancialAccount {
-                kind: FinancialAccountKind::MobileMoney,
-                journal_code,
-                journal_kind: journal_kind @ (JournalKind::Bank | JournalKind::MobileMoney),
-                ledger_account,
-            },
-        ) if ledger_account.as_str().starts_with("55") => {
-            if !catalog.is_postable(&ledger_account)
-                || !draft.lines.iter().any(|line| {
-                    line.role == LineRole::Principal && line.account == ledger_account
-                })
-            {
-                return Err(EntryGenerationError::MissingMobileMoneyPrincipal);
+            (
+                EntryKind::MobileMoneyStatement,
+                JournalRoute::FinancialAccount {
+                    kind: FinancialAccountKind::MobileMoney,
+                    journal_code,
+                    journal_kind: JournalKind::Bank | JournalKind::MobileMoney,
+                    ledger_account,
+                },
+            ) if ledger_account.as_str().starts_with("55") => {
+                if !catalog.is_postable(&ledger_account)
+                    || !draft.lines.iter().any(|line| {
+                        line.role == LineRole::Principal && line.account == ledger_account
+                    })
+                    || draft.lines.iter().any(|line| {
+                        line.role == LineRole::Principal && line.account != ledger_account
+                    })
+                {
+                    return Err(EntryGenerationError::MissingMobileMoneyPrincipal);
+                }
+                journal_code
             }
-            journal_code
-        }
-        _ => return Err(EntryGenerationError::InvalidJournalRoute),
-    };
+            _ => return Err(EntryGenerationError::InvalidJournalRoute),
+        };
     if code.trim().is_empty() {
         return Err(EntryGenerationError::InvalidJournalRoute);
     }
@@ -429,7 +440,11 @@ fn validate_mobile_money_lines(
     catalog: &dyn AccountCatalog,
 ) -> Result<(), EntryGenerationError> {
     if entry_kind != EntryKind::MobileMoneyStatement {
-        if draft.lines.iter().any(|line| line.role == LineRole::MobileMoneyFee) {
+        if draft
+            .lines
+            .iter()
+            .any(|line| line.role == LineRole::MobileMoneyFee)
+        {
             return Err(EntryGenerationError::InvalidMobileMoneyFee);
         }
         return Ok(());
@@ -475,4 +490,413 @@ fn validate_date(date: &str) -> Result<(), EntryGenerationError> {
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConfidenceBp;
+
+    struct AllAccounts;
+
+    impl AccountCatalog for AllAccounts {
+        fn contains(&self, _: &AccountCode) -> bool {
+            true
+        }
+    }
+
+    struct NonPostableFeeAccount;
+
+    impl AccountCatalog for NonPostableFeeAccount {
+        fn contains(&self, _: &AccountCode) -> bool {
+            true
+        }
+
+        fn is_postable(&self, account: &AccountCode) -> bool {
+            account.as_str() != "6317"
+        }
+    }
+
+    #[derive(Default)]
+    struct TestIds(u32);
+
+    impl EntryIdGenerator for TestIds {
+        fn next_id(&mut self) -> String {
+            self.0 += 1;
+            format!("generated-{}", self.0)
+        }
+    }
+
+    fn line(
+        line_no: u32,
+        account: &str,
+        side: crate::Side,
+        amount: i64,
+        role: LineRole,
+    ) -> Result<crate::JournalLine, AccountingError> {
+        Ok(crate::JournalLine {
+            line_no,
+            account: AccountCode::new(account)?,
+            side,
+            amount: Xof(amount),
+            role,
+            third_party_id: None,
+            label: None,
+            tax_rule_id: None,
+        })
+    }
+
+    fn draft(confidence: Option<u16>) -> Result<JournalEntryDraft, AccountingError> {
+        Ok(JournalEntryDraft {
+            id: "entry-1".into(),
+            tenant_id: "tenant-1".into(),
+            journal_code: "OD".into(),
+            entry_date: "2026-12-09".into(),
+            description: "Test entry".into(),
+            document_id: Some("document-1".into()),
+            reverses_entry_id: None,
+            confidence: confidence.map(ConfidenceBp::new).transpose()?,
+            lines: vec![
+                line(1, "6317", crate::Side::Debit, 1_000, LineRole::Other)?,
+                line(2, "55", crate::Side::Credit, 1_000, LineRole::Other)?,
+            ],
+        })
+    }
+
+    fn context(country: CountryCode, entry_kind: EntryKind) -> EntryPolicyContext {
+        EntryPolicyContext {
+            country,
+            entry_kind,
+            entry_date: "2026-12-09".into(),
+            created_at: "2026-12-09T12:00:00Z".into(),
+            decision_amount_xof: Xof(1_000),
+            purchase_invoice_with_vat: true,
+            electronic_invoice_present: false,
+            supplier_known: true,
+            supplier_has_tax_id: true,
+            ci_exemption: None,
+            tax_attestation_expires_on: None,
+            unverified_tax_rule_ids: Vec::new(),
+        }
+    }
+
+    fn generate(
+        draft: JournalEntryDraft,
+        context: &EntryPolicyContext,
+        settings: TenantHitlSettings,
+        ids: &mut TestIds,
+    ) -> Result<EntryGeneration, EntryGenerationError> {
+        generate_entry(
+            draft,
+            JournalRoute::Invoice {
+                code: "HA".into(),
+                kind: JournalKind::Purchases,
+            },
+            context,
+            settings,
+            &AllAccounts,
+            ids,
+        )
+    }
+
+    fn has_policy(generation: &EntryGeneration, policy_id: &str) -> bool {
+        generation.hitl_task.as_ref().is_some_and(|task| {
+            task.reasons
+                .iter()
+                .any(|reason| reason.reason.policy_id.as_deref() == Some(policy_id))
+        })
+    }
+
+    #[test]
+    fn ci_purchase_without_e_invoice_routes_to_hitl() -> Result<(), EntryGenerationError> {
+        let context = context(CountryCode::Ci, EntryKind::PurchaseInvoice);
+        let generation = generate(
+            draft(Some(9_900))?,
+            &context,
+            TenantHitlSettings::default(),
+            &mut TestIds::default(),
+        )?;
+
+        assert_eq!(generation.target_status, EntryStatus::PendingHitl);
+        assert!(has_policy(&generation, "CI_MISSING_E_INVOICE"));
+        assert_eq!(
+            generation.hitl_task.as_ref().map(|task| task.reasons.len()),
+            Some(1)
+        );
+        if let Some(task) = generation.hitl_task.as_ref() {
+            assert!(task
+                .reasons
+                .iter()
+                .all(|reason| reason.task_id == task.id && reason.tenant_id == task.tenant_id));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ci_exempt_supplier_is_traced_without_blocking() -> Result<(), EntryGenerationError> {
+        let mut context = context(CountryCode::Ci, EntryKind::PurchaseInvoice);
+        context.ci_exemption = Some(ExemptionEvidence {
+            exemption: "BANK".into(),
+            basis: Some("supplier category".into()),
+        });
+        let generation = generate(
+            draft(Some(9_900))?,
+            &context,
+            TenantHitlSettings::default(),
+            &mut TestIds::default(),
+        )?;
+
+        assert_eq!(generation.target_status, EntryStatus::Posted);
+        assert!(generation.hitl_task.is_none());
+        assert_eq!(generation.exemption_traces.len(), 1);
+        assert_eq!(generation.exemption_traces[0].exemption, "BANK");
+        assert_eq!(generation.exemption_traces[0].tenant_id, "tenant-1");
+        Ok(())
+    }
+
+    #[test]
+    fn tg_unknown_supplier_without_tax_id_routes_to_hitl() -> Result<(), EntryGenerationError> {
+        let mut context = context(CountryCode::Tg, EntryKind::PurchaseInvoice);
+        context.supplier_known = false;
+        context.supplier_has_tax_id = false;
+        let generation = generate(
+            draft(Some(9_900))?,
+            &context,
+            TenantHitlSettings::default(),
+            &mut TestIds::default(),
+        )?;
+
+        assert!(has_policy(&generation, "TG_UNKNOWN_SUPPLIER_NO_TAX_ID"));
+        Ok(())
+    }
+
+    #[test]
+    fn tg_attestation_is_valid_on_its_expiration_date() -> Result<(), EntryGenerationError> {
+        let mut context = context(CountryCode::Tg, EntryKind::PurchaseInvoice);
+        context.tax_attestation_expires_on = Some(context.entry_date.clone());
+        let generation = generate(
+            draft(Some(9_900))?,
+            &context,
+            TenantHitlSettings::default(),
+            &mut TestIds::default(),
+        )?;
+        assert!(!has_policy(&generation, "TG_TAX_ATTESTATION_EXPIRED"));
+        assert_eq!(generation.target_status, EntryStatus::Posted);
+
+        context.tax_attestation_expires_on = Some("2026-12-08".into());
+        let expired = generate(
+            draft(Some(9_900))?,
+            &context,
+            TenantHitlSettings::default(),
+            &mut TestIds::default(),
+        )?;
+        assert!(has_policy(&expired, "TG_TAX_ATTESTATION_EXPIRED"));
+        Ok(())
+    }
+
+    #[test]
+    fn amount_threshold_is_strict_and_zero_disables_it() -> Result<(), EntryGenerationError> {
+        let mut context = context(CountryCode::Ci, EntryKind::SalesInvoice);
+        context.purchase_invoice_with_vat = false;
+        context.decision_amount_xof = Xof(1_000_000);
+        let mut draft = draft(Some(9_900))?;
+        draft.journal_code = "VE".into();
+        let route = JournalRoute::Invoice {
+            code: "VE".into(),
+            kind: JournalKind::Sales,
+        };
+        let at_threshold = generate_entry(
+            draft.clone(),
+            route.clone(),
+            &context,
+            TenantHitlSettings::default(),
+            &AllAccounts,
+            &mut TestIds::default(),
+        )?;
+        assert_eq!(at_threshold.target_status, EntryStatus::Posted);
+
+        context.decision_amount_xof = Xof(1_000_001);
+        let over_threshold = generate_entry(
+            draft.clone(),
+            route.clone(),
+            &context,
+            TenantHitlSettings::default(),
+            &AllAccounts,
+            &mut TestIds::default(),
+        )?;
+        assert!(has_policy(&over_threshold, "AMOUNT_OVER_THRESHOLD"));
+
+        let disabled = generate_entry(
+            draft,
+            route,
+            &context,
+            TenantHitlSettings {
+                amount_threshold_xof: 0,
+                ..TenantHitlSettings::default()
+            },
+            &AllAccounts,
+            &mut TestIds::default(),
+        )?;
+        assert_eq!(disabled.target_status, EntryStatus::Posted);
+        Ok(())
+    }
+
+    #[test]
+    fn confidence_threshold_is_strict() -> Result<(), EntryGenerationError> {
+        let mut context = context(CountryCode::Tg, EntryKind::PurchaseInvoice);
+        context.purchase_invoice_with_vat = false;
+
+        let at_threshold = generate(
+            draft(Some(8_500))?,
+            &context,
+            TenantHitlSettings::default(),
+            &mut TestIds::default(),
+        )?;
+        assert_eq!(at_threshold.target_status, EntryStatus::Posted);
+
+        let below_threshold = generate(
+            draft(Some(8_499))?,
+            &context,
+            TenantHitlSettings::default(),
+            &mut TestIds::default(),
+        )?;
+        assert_eq!(below_threshold.target_status, EntryStatus::PendingHitl);
+        assert!(below_threshold.hitl_task.as_ref().is_some_and(|task| task
+            .reasons
+            .iter()
+            .any(|reason| { reason.reason.code == HitlReasonCode::LowConfidence })));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_confidence_is_always_sent_to_hitl() -> Result<(), EntryGenerationError> {
+        let mut context = context(CountryCode::Tg, EntryKind::PurchaseInvoice);
+        context.purchase_invoice_with_vat = false;
+        let generation = generate(
+            draft(None)?,
+            &context,
+            TenantHitlSettings {
+                confidence_threshold_bp: 0,
+                ..TenantHitlSettings::default()
+            },
+            &mut TestIds::default(),
+        )?;
+
+        assert_eq!(generation.target_status, EntryStatus::PendingHitl);
+        assert_eq!(
+            generation.hitl_task.as_ref().map(|task| task.reasons.len()),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unverified_tax_rule_always_routes_to_hitl() -> Result<(), EntryGenerationError> {
+        let mut context = context(CountryCode::Tg, EntryKind::PurchaseInvoice);
+        context.purchase_invoice_with_vat = false;
+        context
+            .unverified_tax_rule_ids
+            .push("TG_VAT_TURNOVER_THRESHOLD".into());
+        let generation = generate(
+            draft(Some(9_900))?,
+            &context,
+            TenantHitlSettings::default(),
+            &mut TestIds::default(),
+        )?;
+
+        assert!(has_policy(&generation, "UNVERIFIED_TAX_RULE"));
+        let detail = generation
+            .hitl_task
+            .as_ref()
+            .and_then(|task| task.reasons.first())
+            .and_then(|reason| reason.reason.detail.as_deref());
+        assert_eq!(detail, Some("TG_VAT_TURNOVER_THRESHOLD"));
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_money_fees_use_a_separate_6317_line_and_financial_journal(
+    ) -> Result<(), EntryGenerationError> {
+        let mut entry = draft(Some(9_900))?;
+        entry.lines = vec![
+            line(1, "55", crate::Side::Debit, 950, LineRole::Principal)?,
+            line(2, "6317", crate::Side::Debit, 50, LineRole::MobileMoneyFee)?,
+            line(3, "4431", crate::Side::Credit, 1_000, LineRole::Other)?,
+        ];
+        let mut context = context(CountryCode::Ci, EntryKind::MobileMoneyStatement);
+        context.purchase_invoice_with_vat = false;
+        let generation = generate_entry(
+            entry,
+            JournalRoute::FinancialAccount {
+                kind: FinancialAccountKind::MobileMoney,
+                journal_code: "BQ".into(),
+                journal_kind: JournalKind::Bank,
+                ledger_account: AccountCode::new("55")?,
+            },
+            &context,
+            TenantHitlSettings::default(),
+            &AllAccounts,
+            &mut TestIds::default(),
+        )?;
+
+        assert_eq!(generation.entry.draft().journal_code, "BQ");
+        assert_eq!(generation.target_status, EntryStatus::Posted);
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_money_fee_cannot_be_merged_into_another_account() -> Result<(), EntryGenerationError>
+    {
+        let mut entry = draft(Some(9_900))?;
+        entry.lines = vec![
+            line(1, "55", crate::Side::Debit, 950, LineRole::Principal)?,
+            line(2, "631", crate::Side::Debit, 50, LineRole::MobileMoneyFee)?,
+            line(3, "4431", crate::Side::Credit, 1_000, LineRole::Other)?,
+        ];
+        let mut context = context(CountryCode::Ci, EntryKind::MobileMoneyStatement);
+        context.purchase_invoice_with_vat = false;
+        let result = generate_entry(
+            entry,
+            JournalRoute::FinancialAccount {
+                kind: FinancialAccountKind::MobileMoney,
+                journal_code: "MM".into(),
+                journal_kind: JournalKind::MobileMoney,
+                ledger_account: AccountCode::new("55")?,
+            },
+            &context,
+            TenantHitlSettings::default(),
+            &AllAccounts,
+            &mut TestIds::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(EntryGenerationError::InvalidMobileMoneyFee)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn non_postable_catalog_accounts_are_rejected() -> Result<(), EntryGenerationError> {
+        let mut context = context(CountryCode::Tg, EntryKind::PurchaseInvoice);
+        context.purchase_invoice_with_vat = false;
+        let result = generate_entry(
+            draft(Some(9_900))?,
+            JournalRoute::Invoice {
+                code: "HA".into(),
+                kind: JournalKind::Purchases,
+            },
+            &context,
+            TenantHitlSettings::default(),
+            &NonPostableFeeAccount,
+            &mut TestIds::default(),
+        );
+
+        assert!(matches!(
+            result,
+            Err(EntryGenerationError::Accounting(
+                AccountingError::NonPostableAccount(account)
+            )) if account == "6317"
+        ));
+        Ok(())
+    }
 }
