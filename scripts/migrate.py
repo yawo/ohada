@@ -16,6 +16,7 @@ MIGRATIONS = {
         ROOT / "migrations/0003_money_routing.sql",
         ROOT / "migrations/sqlite/0004_tenant_isolation.sql",
         ROOT / "migrations/sqlite/0005_statement_line_guards.sql",
+        ROOT / "migrations/sqlite/0006_account_embeddings_sqlite.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -23,9 +24,27 @@ MIGRATIONS = {
         ROOT / "migrations/0003_money_routing.sql",
         ROOT / "migrations/pg/0004_tenant_isolation.sql",
         ROOT / "migrations/pg/0005_statement_line_guards.sql",
+        ROOT / "migrations/pg/0006_account_embeddings_pg.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
+SQLITE_VEC_MIGRATION = "0006_account_embeddings_sqlite.sql"
+
+
+def load_sqlite_vec(connection):
+    try:
+        import sqlite_vec
+    except ImportError as error:
+        raise RuntimeError(
+            "SQLite account_embeddings migration requires sqlite-vec; "
+            "install the sqlite-vec Python package before migrating"
+        ) from error
+    try:
+        sqlite_vec.load(connection)
+    except (AttributeError, sqlite3.Error) as error:
+        raise RuntimeError(
+            f"Failed to load sqlite-vec for {SQLITE_VEC_MIGRATION}: {error}"
+        ) from error
 
 
 def sqlite_path(database_url):
@@ -57,6 +76,8 @@ def apply_sqlite(database_url):
             version = migration.name
             if version in applied:
                 continue
+            if version == SQLITE_VEC_MIGRATION:
+                load_sqlite_vec(connection)
             sql = migration.read_text(encoding="utf-8")
             quoted_version = version.replace("'", "''")
             rebuilds_tables = version == "0004_tenant_isolation.sql"
@@ -142,15 +163,25 @@ def apply_pg(database_url):
 
 
 def sqlite_schema(connection):
-    tables = connection.execute(
-        "SELECT name FROM sqlite_master "
-        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
-        f"AND name <> '{MIGRATION_TABLE}' ORDER BY name"
-    ).fetchall()
+    table_list = [
+        row
+        for row in connection.execute("PRAGMA table_list")
+        if row[0] == "main"
+    ]
+    virtual_tables = [row[1] for row in table_list if row[2] == "virtual"]
+    tables = sorted(
+        (row[1],)
+        for row in table_list
+        if row[2] in ("table", "virtual")
+        and not row[1].startswith("sqlite_")
+        and row[1] != MIGRATION_TABLE
+        and not any(row[1].startswith(f"{name}_") for name in virtual_tables)
+    )
     return [
         (table[0], row[1])
         for table in tables
         for row in connection.execute(f'PRAGMA table_xinfo("{table[0]}")')
+        if row[6] != 1
     ]
 
 
@@ -184,6 +215,8 @@ def check_schema(database_url):
             f"CREATE TABLE {MIGRATION_TABLE} (version TEXT PRIMARY KEY)"
         )
         for migration in MIGRATIONS["sqlite"]:
+            if migration.name == SQLITE_VEC_MIGRATION:
+                load_sqlite_vec(sqlite_connection)
             sql = migration.read_text(encoding="utf-8")
             version = migration.name.replace("'", "''")
             rebuilds_tables = migration.name == "0004_tenant_isolation.sql"

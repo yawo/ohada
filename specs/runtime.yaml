@@ -12,7 +12,7 @@ embeddings:
     - https://huggingface.co/BAAI/bge-m3
     - https://huggingface.co/api/models/BAAI/bge-m3
     - https://docs.rs/fastembed/latest/fastembed/struct.Bgem3Embedding.html
-  note: "Changer de modele impose de re-calculer tous les embeddings et de modifier la dimension dans les deux fichiers migrations/*/0002_*."
+  note: "Pour changer de modele, suspendre la recherche et les écritures d'embeddings, recalculer tous les vecteurs du catalogue canonique avec le nouveau modèle/version, puis remplacer les vecteurs en une seule bascule. Ne jamais mélanger des versions de modèles dans la recherche. Si la dimension change, modifier les migrations PostgreSQL et SQLite dédiées aux embeddings, reconstruire l'index, et vérifier que chaque vecteur a la nouvelle dimension avant la bascule."
 queue:
   abstraction: "trait JobQueue (crates/core-accounting/src/ports.rs)"
   local: "tokio (canaux mpsc en memoire, pas de persistance)"
