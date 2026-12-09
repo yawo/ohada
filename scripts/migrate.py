@@ -17,6 +17,8 @@ MIGRATIONS = {
         ROOT / "migrations/sqlite/0004_tenant_isolation.sql",
         ROOT / "migrations/sqlite/0005_statement_line_guards.sql",
         ROOT / "migrations/sqlite/0006_account_embeddings_sqlite.sql",
+        ROOT / "migrations/0007_reconciliation.sql",
+        ROOT / "migrations/sqlite/0007_reconciliation_guards.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -25,6 +27,8 @@ MIGRATIONS = {
         ROOT / "migrations/pg/0004_tenant_isolation.sql",
         ROOT / "migrations/pg/0005_statement_line_guards.sql",
         ROOT / "migrations/pg/0006_account_embeddings_pg.sql",
+        ROOT / "migrations/0007_reconciliation.sql",
+        ROOT / "migrations/pg/0007_reconciliation_guards.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
