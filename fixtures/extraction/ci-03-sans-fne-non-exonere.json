@@ -1,0 +1,61 @@
+{
+  "schema_version": "1",
+  "document_type": "PURCHASE_INVOICE",
+  "currency": "XOF",
+  "country_code_detected": "CI",
+  "supplier": {
+    "name": "Fournisseur Fictif CI-03",
+    "tax_id": "FC0000003X",
+    "tax_id_kind": "NIF",
+    "address": "Tél fictif +2250000000001, rue Fictive 1, Abidjan, Côte d'Ivoire",
+    "confidence_bp": 9800
+  },
+  "document": {
+    "number": "FACT-FICTIVE-CI-003",
+    "issue_date": "2026-03-12",
+    "due_date": null,
+    "confidence_bp": 9800
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Marchandises fictives",
+      "quantity_text": "1",
+      "amount_ht": 120000,
+      "vat_rate_printed_pct": 18,
+      "vat_amount": 21600,
+      "amount_ttc": 141600,
+      "confidence_bp": 9800
+    }
+  ],
+  "totals": {
+    "total_ht": 120000,
+    "total_vat": 21600,
+    "total_ttc": 141600,
+    "arithmetic_consistent": true
+  },
+  "e_invoice": {
+    "kind": "NONE",
+    "qr_code_present": false,
+    "fne_visual_present": false,
+    "serial_number": null,
+    "fingerprint_present": null,
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE. Aucun QR, aucune mention FNE : fournisseur non exonéré, TVA 18 % imprimée."
+  },
+  "tg_tax_attestation": {
+    "status": "NOT_APPLICABLE",
+    "expiry_date": null
+  },
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount": null,
+    "operator_fee_amount": null
+  },
+  "quality": {
+    "overall_confidence_bp": 9800,
+    "flags": []
+  }
+}

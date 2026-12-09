@@ -1,0 +1,71 @@
+{
+  "schema_version": "1",
+  "document_type": "PURCHASE_INVOICE",
+  "currency": "XOF",
+  "country_code_detected": "CI",
+  "supplier": {
+    "name": "Fournisseur Fictif CI-01",
+    "tax_id": "FC0000001X",
+    "tax_id_kind": "NIF",
+    "address": "Tél fictif +2250000000001, rue Fictive 1, Abidjan, Côte d'Ivoire",
+    "confidence_bp": 9800
+  },
+  "document": {
+    "number": "FACT-FICTIVE-CI-001",
+    "issue_date": "2026-03-10",
+    "due_date": null,
+    "confidence_bp": 9800
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Fournitures de bureau fictives",
+      "quantity_text": "1",
+      "amount_ht": 100000,
+      "vat_rate_printed_pct": 18,
+      "vat_amount": 18000,
+      "amount_ttc": 118000,
+      "confidence_bp": 9800
+    },
+    {
+      "line_ref": "L2",
+      "description": "Prestations fictives",
+      "quantity_text": "1",
+      "amount_ht": 50000,
+      "vat_rate_printed_pct": 18,
+      "vat_amount": 9000,
+      "amount_ttc": 59000,
+      "confidence_bp": 9800
+    }
+  ],
+  "totals": {
+    "total_ht": 150000,
+    "total_vat": 27000,
+    "total_ttc": 177000,
+    "arithmetic_consistent": true
+  },
+  "e_invoice": {
+    "kind": "FNE",
+    "qr_code_present": true,
+    "fne_visual_present": true,
+    "serial_number": "2026-000001",
+    "fingerprint_present": null,
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE. QR FNE en bas à droite, visuel FNE présent, n° de série 2026-000001."
+  },
+  "tg_tax_attestation": {
+    "status": "NOT_APPLICABLE",
+    "expiry_date": null
+  },
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount": null,
+    "operator_fee_amount": null
+  },
+  "quality": {
+    "overall_confidence_bp": 9800,
+    "flags": []
+  }
+}

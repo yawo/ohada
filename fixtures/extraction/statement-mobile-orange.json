@@ -1,0 +1,54 @@
+{
+  "schema_version": "1",
+  "document_type": "MOBILE_MONEY_STATEMENT",
+  "currency": "XOF",
+  "financial_account": {
+    "kind": "MOBILE_MONEY",
+    "account_name": "Portefeuille Orange Money fictif — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "account_ref": "ORANGE-FICTIF-001",
+    "operator": "ORANGE_MONEY"
+  },
+  "period": {
+    "start_date": "2026-03-01",
+    "end_date": "2026-03-31"
+  },
+  "opening_balance_xof": 100000,
+  "closing_balance_xof": 119500,
+  "lines": [
+    {
+      "line_no": 1,
+      "value_date": "2026-03-06",
+      "label": "Transfert entrant fictif",
+      "amount_xof": 50000,
+      "balance_after_xof": 150000,
+      "bank_ref": "TX-FICTIVE-ORANGE-001",
+      "is_fee": false,
+      "counterparty": "Expéditeur fictif",
+      "confidence_bp": 9700
+    },
+    {
+      "line_no": 2,
+      "value_date": "2026-03-15",
+      "label": "Transfert sortant fictif",
+      "amount_xof": -30000,
+      "balance_after_xof": 120000,
+      "bank_ref": "TX-FICTIVE-ORANGE-002",
+      "is_fee": false,
+      "counterparty": "Destinataire fictif",
+      "confidence_bp": 9700
+    },
+    {
+      "line_no": 3,
+      "value_date": "2026-03-15",
+      "label": "Frais de transfert Orange Money fictifs",
+      "amount_xof": -500,
+      "balance_after_xof": 119500,
+      "bank_ref": "TX-FICTIVE-ORANGE-002-FEE",
+      "is_fee": true,
+      "counterparty": null,
+      "confidence_bp": 9700
+    }
+  ],
+  "flags": [],
+  "overall_confidence_bp": 9700
+}

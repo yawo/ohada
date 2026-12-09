@@ -1,0 +1,63 @@
+{
+  "schema_version": "1",
+  "document_type": "PURCHASE_INVOICE",
+  "currency": "XOF",
+  "country_code_detected": "CI",
+  "supplier": {
+    "name": "Fournisseur Fictif CI-05",
+    "tax_id": "FC0000005X",
+    "tax_id_kind": "NIF",
+    "address": "Tél fictif +2250000000001, rue Fictive 1, Abidjan, Côte d'Ivoire",
+    "confidence_bp": 6000
+  },
+  "document": {
+    "number": "FACT-FICTIVE-CI-005",
+    "issue_date": "2026-03-14",
+    "due_date": null,
+    "confidence_bp": 6000
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Montant illisible (document flou)",
+      "quantity_text": null,
+      "amount_ht": null,
+      "vat_rate_printed_pct": null,
+      "vat_amount": null,
+      "amount_ttc": null,
+      "confidence_bp": 5000
+    }
+  ],
+  "totals": {
+    "total_ht": null,
+    "total_vat": null,
+    "total_ttc": null,
+    "arithmetic_consistent": null
+  },
+  "e_invoice": {
+    "kind": "UNREADABLE",
+    "qr_code_present": false,
+    "fne_visual_present": null,
+    "serial_number": null,
+    "fingerprint_present": null,
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE. Montant total illisible, document flou."
+  },
+  "tg_tax_attestation": {
+    "status": "NOT_APPLICABLE",
+    "expiry_date": null
+  },
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount": null,
+    "operator_fee_amount": null
+  },
+  "quality": {
+    "overall_confidence_bp": 6000,
+    "flags": [
+      "BLURRY"
+    ]
+  }
+}

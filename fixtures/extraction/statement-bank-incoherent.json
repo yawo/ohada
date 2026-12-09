@@ -1,0 +1,43 @@
+{
+  "schema_version": "1",
+  "document_type": "BANK_STATEMENT",
+  "currency": "XOF",
+  "financial_account": {
+    "kind": "BANK",
+    "account_name": "Compte bancaire fictif CI — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "account_ref": "COMPTE-FICTIF-CI-002",
+    "operator": null
+  },
+  "period": {
+    "start_date": "2026-01-01",
+    "end_date": "2026-01-31"
+  },
+  "opening_balance_xof": 100000,
+  "closing_balance_xof": 135000,
+  "lines": [
+    {
+      "line_no": 1,
+      "value_date": "2026-01-10",
+      "label": "Virement client fictif",
+      "amount_xof": 50000,
+      "balance_after_xof": 150000,
+      "bank_ref": "REF-FICTIVE-CI-003",
+      "is_fee": false,
+      "counterparty": "Client fictif",
+      "confidence_bp": 9700
+    },
+    {
+      "line_no": 2,
+      "value_date": "2026-01-20",
+      "label": "Paiement fournisseur fictif",
+      "amount_xof": -20000,
+      "balance_after_xof": 130000,
+      "bank_ref": "REF-FICTIVE-CI-004",
+      "is_fee": false,
+      "counterparty": "Fournisseur fictif",
+      "confidence_bp": 9700
+    }
+  ],
+  "flags": [],
+  "overall_confidence_bp": 9700
+}

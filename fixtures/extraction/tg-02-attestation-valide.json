@@ -1,0 +1,61 @@
+{
+  "schema_version": "1",
+  "document_type": "PURCHASE_INVOICE",
+  "currency": "XOF",
+  "country_code_detected": "TG",
+  "supplier": {
+    "name": "Fournisseur Fictif TG-02",
+    "tax_id": "FC0000007X",
+    "tax_id_kind": "NIF",
+    "address": "Tél fictif +2280000000001, rue Fictive 1, Lomé, Togo",
+    "confidence_bp": 9800
+  },
+  "document": {
+    "number": "FACT-FICTIVE-TG-002",
+    "issue_date": "2026-06-15",
+    "due_date": null,
+    "confidence_bp": 9800
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Fournitures fictives",
+      "quantity_text": "1",
+      "amount_ht": 60000,
+      "vat_rate_printed_pct": 18,
+      "vat_amount": 10800,
+      "amount_ttc": 70800,
+      "confidence_bp": 9800
+    }
+  ],
+  "totals": {
+    "total_ht": 60000,
+    "total_vat": 10800,
+    "total_ttc": 70800,
+    "arithmetic_consistent": true
+  },
+  "e_invoice": {
+    "kind": "FEC",
+    "qr_code_present": true,
+    "fne_visual_present": null,
+    "serial_number": "FEC-2026-000002",
+    "fingerprint_present": true,
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE. QR FEC présent, empreinte présente, n° FEC-2026-000002."
+  },
+  "tg_tax_attestation": {
+    "status": "PRESENT_VALID_DATE",
+    "expiry_date": "2026-12-31"
+  },
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount": null,
+    "operator_fee_amount": null
+  },
+  "quality": {
+    "overall_confidence_bp": 9800,
+    "flags": []
+  }
+}
