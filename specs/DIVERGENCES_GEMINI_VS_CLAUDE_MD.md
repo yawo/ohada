@@ -15,7 +15,7 @@
 | Appel API FNE à la vente | "appeler l'API FNE de la DGI" | Non couvert par CLAUDE.md, non vérifié. Non codé |
 
 ## Points ouverts (décision ou validation nécessaire)
-- `specs/syscohada_accounts.json`, `specs/tax_rules_ci.yaml`, `specs/tax_rules_tg.yaml` : non créés ici (ne pas inventer de données fiscales).
+- `specs/syscohada_accounts.json` : exemples minimaux explicitement non vérifiés ; à valider par un expert-comptable avant production. Les références `52x` restent exclues car elles ne désignent pas un compte précis. `specs/tax_rules_ci.yaml` et `specs/tax_rules_tg.yaml` ne sont pas créés ici (ne pas inventer de données fiscales).
 - Seuil de montant pour le HITL : à définir avec le client (`AMOUNT_OVER_THRESHOLD`, `threshold_xof: null`).
 - Liste des codes journaux : à valider.
 - Dimension des embeddings pgvector : dépend du modèle choisi.

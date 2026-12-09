@@ -1,0 +1,80 @@
+{
+  "$schema": "./schemas/accounts.schema.json",
+  "schema_version": 1,
+  "verified": false,
+  "verification_note": "Provisional examples only; not approved for production. The SYSCOHADA application-guide citation supplied in CLAUDE.md could not be independently accessed to confirm account details. An expert-comptable must validate the catalog and page references before production.",
+  "not_seeded_references": [
+    {
+      "reference": "52x",
+      "reason": "Wildcard reference for bank accounts, not a concrete account code; no account number or exact source page was supplied, so none is fabricated or seeded."
+    }
+  ],
+  "accounts": [
+    {
+      "code": "4431",
+      "label": "TVA facturée",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+      }
+    },
+    {
+      "code": "4452",
+      "label": "TVA récupérable sur achats",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+      }
+    },
+    {
+      "code": "447",
+      "label": "État, impôts retenus à la source",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+      }
+    },
+    {
+      "code": "55",
+      "label": "Instruments de monnaie électronique",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+      }
+    },
+    {
+      "code": "631",
+      "label": "Frais de services bancaires et assimilés",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+      }
+    },
+    {
+      "code": "6317",
+      "label": "Frais d'instruments de monnaie électronique",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+      }
+    }
+  ]
+}
