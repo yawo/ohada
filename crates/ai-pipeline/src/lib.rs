@@ -1,0 +1,965 @@
+use core_accounting::{validate_statement_balance, Xof};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use thiserror::Error;
+
+const EXTRACTION_SCHEMA: &str = include_str!("../../../specs/schemas/extraction.schema.json");
+const STATEMENT_SCHEMA: &str =
+    include_str!("../../../specs/schemas/statement_extraction.schema.json");
+const EXTRACTION_PROMPT: &str = include_str!("../../../prompts/extraction_system.md");
+const UNREADABLE_CONFIDENCE_CAP_BP: u16 = 7_000;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PipelineError {
+    #[error("missing provider credential in environment variable {0}")]
+    MissingCredential(&'static str),
+    #[error("Jev triage request failed")]
+    JevClient,
+    #[error("Gemini extraction request failed")]
+    GeminiClient,
+    #[error("persistence operation failed")]
+    Persistence,
+    #[error("valid triage response must include document type and complexity")]
+    InvalidTriageResponse,
+    #[error("invalid JSON returned by Gemini")]
+    InvalidJson,
+    #[error("extraction schema validation failed at {0}")]
+    SchemaValidation(String),
+    #[error("extraction document type does not match triage")]
+    DocumentTypeMismatch,
+    #[error("financial amount is not a signed 64-bit integer")]
+    InvalidAmount,
+    #[error("financial amount arithmetic overflow")]
+    AmountOverflow,
+    #[error("invoice arithmetic is invalid")]
+    ArithmeticOverflow,
+    #[error("statement balances are inconsistent")]
+    StatementBalanceMismatch,
+    #[error("serialization of extraction result failed")]
+    Serialization,
+}
+
+pub struct ProviderApiKeys {
+    jev: String,
+    gemini: String,
+}
+
+impl ProviderApiKeys {
+    pub fn from_env() -> Result<Self, PipelineError> {
+        let jev = std::env::var("JEV_API_KEY")
+            .map_err(|_| PipelineError::MissingCredential("JEV_API_KEY"))?;
+        let gemini = std::env::var("GEMINI_API_KEY")
+            .map_err(|_| PipelineError::MissingCredential("GEMINI_API_KEY"))?;
+        Ok(Self { jev, gemini })
+    }
+
+    pub fn jev(&self) -> &str {
+        &self.jev
+    }
+
+    pub fn gemini(&self) -> &str {
+        &self.gemini
+    }
+}
+
+impl fmt::Debug for ProviderApiKeys {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderApiKeys")
+            .field("jev", &"[REDACTED]")
+            .field("gemini", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentType {
+    PurchaseInvoice,
+    SalesInvoice,
+    BankStatement,
+    MobileMoneyStatement,
+}
+
+impl DocumentType {
+    fn as_database_value(self) -> &'static str {
+        match self {
+            Self::PurchaseInvoice => "PURCHASE_INVOICE",
+            Self::SalesInvoice => "SALES_INVOICE",
+            Self::BankStatement => "BANK_STATEMENT",
+            Self::MobileMoneyStatement => "MOBILE_MONEY_STATEMENT",
+        }
+    }
+
+    fn as_schema_value(self) -> &'static str {
+        self.as_database_value()
+    }
+
+    fn is_statement(self) -> bool {
+        matches!(self, Self::BankStatement | Self::MobileMoneyStatement)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentComplexity {
+    Simple,
+    Complex,
+}
+
+impl DocumentComplexity {
+    fn as_database_value(self) -> &'static str {
+        match self {
+            Self::Simple => "SIMPLE",
+            Self::Complex => "COMPLEX",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentChannel {
+    Whatsapp,
+    Email,
+    Upload,
+    BankStatement,
+    MobileMoneyStatement,
+}
+
+impl DocumentChannel {
+    fn as_database_value(self) -> &'static str {
+        match self {
+            Self::Whatsapp => "WHATSAPP",
+            Self::Email => "EMAIL",
+            Self::Upload => "UPLOAD",
+            Self::BankStatement => "BANK_STATEMENT",
+            Self::MobileMoneyStatement => "MOBILE_MONEY_STATEMENT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountryCode {
+    Ci,
+    Tg,
+}
+
+impl CountryCode {
+    fn as_prompt_value(self) -> &'static str {
+        match self {
+            Self::Ci => "CI",
+            Self::Tg => "TG",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentInput {
+    pub id: String,
+    pub extraction_id: String,
+    pub tenant_id: String,
+    pub country_code: CountryCode,
+    pub channel: DocumentChannel,
+    pub storage_uri: String,
+    pub sha256: String,
+    pub mime_type: String,
+    pub received_at: String,
+    pub processed_at: String,
+    pub today: String,
+    pub pages: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JevTriage {
+    pub is_accounting_document: bool,
+    pub document_type: Option<DocumentType>,
+    pub complexity: Option<DocumentComplexity>,
+}
+
+pub trait JevClient {
+    fn triage(&self, document: &DocumentInput) -> Result<JevTriage, PipelineError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiModel {
+    Flash,
+    Pro,
+}
+
+impl GeminiModel {
+    fn as_database_value(self) -> &'static str {
+        match self {
+            Self::Flash => "GEMINI_FLASH",
+            Self::Pro => "GEMINI_PRO",
+        }
+    }
+}
+
+pub struct GeminiRequest<'a> {
+    pub model: GeminiModel,
+    pub system_prompt: &'static str,
+    pub user_prompt: String,
+    pub schema_json: &'static str,
+    pub mime_type: &'a str,
+    pub pages: &'a [Vec<u8>],
+}
+
+pub trait GeminiClient {
+    fn extract(&self, request: GeminiRequest<'_>) -> Result<String, PipelineError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceDocumentRecord {
+    pub id: String,
+    pub tenant_id: String,
+    pub channel: String,
+    pub storage_uri: String,
+    pub sha256: String,
+    pub mime_type: String,
+    pub received_at: String,
+    pub document_type: Option<String>,
+    pub triage_status: &'static str,
+    pub complexity: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractionRecord {
+    pub id: String,
+    pub tenant_id: String,
+    pub document_id: String,
+    pub model: String,
+    pub schema_version: String,
+    pub payload_json: String,
+    pub confidence_bp: u16,
+    pub created_at: String,
+}
+
+pub trait PipelineRepository {
+    fn insert_source_document(&self, document: &SourceDocumentRecord) -> Result<(), PipelineError>;
+
+    fn insert_extraction(&self, extraction: &ExtractionRecord) -> Result<(), PipelineError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineOutcome {
+    Ignored {
+        document_id: String,
+    },
+    Extracted {
+        document_id: String,
+        extraction_id: String,
+        model: GeminiModel,
+        confidence_bp: u16,
+    },
+}
+
+pub struct DocumentTriage<J> {
+    client: J,
+}
+
+impl<J: JevClient> DocumentTriage<J> {
+    pub fn new(client: J) -> Self {
+        Self { client }
+    }
+
+    pub fn triage(&self, document: &DocumentInput) -> Result<JevTriage, PipelineError> {
+        let triage = self.client.triage(document)?;
+        if triage.is_accounting_document
+            && (triage.document_type.is_none() || triage.complexity.is_none())
+        {
+            return Err(PipelineError::InvalidTriageResponse);
+        }
+        Ok(triage)
+    }
+}
+
+pub struct OcrExtractor<G> {
+    client: G,
+}
+
+impl<G: GeminiClient> OcrExtractor<G> {
+    pub fn new(client: G) -> Self {
+        Self { client }
+    }
+
+    pub fn extract(
+        &self,
+        document: &DocumentInput,
+        document_type: DocumentType,
+        complexity: DocumentComplexity,
+    ) -> Result<(GeminiModel, Value, u16), PipelineError> {
+        let model = route_model(document_type, complexity, document.pages.len());
+        let schema_json = if document_type.is_statement() {
+            STATEMENT_SCHEMA
+        } else {
+            EXTRACTION_SCHEMA
+        };
+        let user_prompt = format!(
+            "Pays du tenant: {}.\nDate du jour: {}.\nType de document attendu: {}.",
+            document.country_code.as_prompt_value(),
+            document.today,
+            document_type.as_schema_value()
+        );
+        let raw_json = self.client.extract(GeminiRequest {
+            model,
+            system_prompt: EXTRACTION_PROMPT,
+            user_prompt,
+            schema_json,
+            mime_type: &document.mime_type,
+            pages: &document.pages,
+        })?;
+        let mut payload: Value =
+            serde_json::from_str(&raw_json).map_err(|_| PipelineError::InvalidJson)?;
+        validate_schema(schema_json, &payload)?;
+        validate_document_type(&payload, document_type)?;
+        validate_amounts(&payload, document_type)?;
+
+        let confidence_bp = if document_type.is_statement() {
+            validate_statement(&mut payload)?
+        } else {
+            validate_invoice(&mut payload)?
+        };
+        Ok((model, payload, confidence_bp))
+    }
+}
+
+pub struct AiPipeline<J, G, R> {
+    triage: DocumentTriage<J>,
+    extractor: OcrExtractor<G>,
+    repository: R,
+}
+
+impl<J: JevClient, G: GeminiClient, R: PipelineRepository> AiPipeline<J, G, R> {
+    pub fn new(jev: J, gemini: G, repository: R) -> Self {
+        Self {
+            triage: DocumentTriage::new(jev),
+            extractor: OcrExtractor::new(gemini),
+            repository,
+        }
+    }
+
+    pub fn process(&self, document: DocumentInput) -> Result<PipelineOutcome, PipelineError> {
+        let triage = self.triage.triage(&document)?;
+        let accepted = triage.is_accounting_document;
+        let source = SourceDocumentRecord {
+            id: document.id.clone(),
+            tenant_id: document.tenant_id.clone(),
+            channel: document.channel.as_database_value().to_owned(),
+            storage_uri: document.storage_uri.clone(),
+            sha256: document.sha256.clone(),
+            mime_type: document.mime_type.clone(),
+            received_at: document.received_at.clone(),
+            document_type: if accepted {
+                triage.document_type.map(DocumentType::as_database_value)
+            } else {
+                None
+            }
+            .map(str::to_owned),
+            triage_status: if accepted { "ACCEPTED" } else { "IGNORED" },
+            complexity: if accepted {
+                triage.complexity.map(DocumentComplexity::as_database_value)
+            } else {
+                None
+            }
+            .map(str::to_owned),
+        };
+        self.repository.insert_source_document(&source)?;
+
+        if !accepted {
+            return Ok(PipelineOutcome::Ignored {
+                document_id: document.id,
+            });
+        }
+
+        let document_type = triage
+            .document_type
+            .ok_or(PipelineError::InvalidTriageResponse)?;
+        let complexity = triage
+            .complexity
+            .ok_or(PipelineError::InvalidTriageResponse)?;
+        let (model, payload, confidence_bp) =
+            self.extractor
+                .extract(&document, document_type, complexity)?;
+        let payload_json =
+            serde_json::to_string(&payload).map_err(|_| PipelineError::Serialization)?;
+        let extraction = ExtractionRecord {
+            id: document.extraction_id.clone(),
+            tenant_id: document.tenant_id.clone(),
+            document_id: document.id.clone(),
+            model: model.as_database_value().to_owned(),
+            schema_version: "1".to_owned(),
+            payload_json,
+            confidence_bp,
+            created_at: document.processed_at.clone(),
+        };
+        self.repository.insert_extraction(&extraction)?;
+
+        Ok(PipelineOutcome::Extracted {
+            document_id: document.id,
+            extraction_id: extraction.id,
+            model,
+            confidence_bp,
+        })
+    }
+}
+
+fn route_model(
+    document_type: DocumentType,
+    complexity: DocumentComplexity,
+    page_count: usize,
+) -> GeminiModel {
+    if page_count > 1
+        || complexity == DocumentComplexity::Complex
+        || document_type == DocumentType::BankStatement
+    {
+        GeminiModel::Pro
+    } else {
+        GeminiModel::Flash
+    }
+}
+
+fn validate_schema(schema_json: &str, payload: &Value) -> Result<(), PipelineError> {
+    let schema: Value =
+        serde_json::from_str(schema_json).map_err(|_| PipelineError::Serialization)?;
+    let validator = jsonschema::validator_for(&schema).map_err(|_| PipelineError::Serialization)?;
+    let errors = validator
+        .iter_errors(payload)
+        .map(|error| error.instance_path().to_string())
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(PipelineError::SchemaValidation(errors.join(", ")))
+    }
+}
+
+fn validate_document_type(payload: &Value, expected: DocumentType) -> Result<(), PipelineError> {
+    if payload["document_type"].as_str() == Some(expected.as_schema_value()) {
+        Ok(())
+    } else {
+        Err(PipelineError::DocumentTypeMismatch)
+    }
+}
+
+fn validate_amounts(payload: &Value, document_type: DocumentType) -> Result<(), PipelineError> {
+    let fields = if document_type.is_statement() {
+        &[
+            "opening_balance_xof",
+            "closing_balance_xof",
+            "amount_xof",
+            "balance_after_xof",
+        ][..]
+    } else {
+        &[
+            "amount_ht",
+            "vat_amount",
+            "amount_ttc",
+            "total_ht",
+            "total_vat",
+            "total_ttc",
+            "principal_amount",
+            "operator_fee_amount",
+        ][..]
+    };
+    validate_integer_fields(payload, fields)
+}
+
+fn validate_integer_fields(value: &Value, fields: &[&str]) -> Result<(), PipelineError> {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if fields.contains(&key.as_str()) && !child.is_null() && child.as_i64().is_none() {
+                    return Err(PipelineError::InvalidAmount);
+                }
+                validate_integer_fields(child, fields)?;
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                validate_integer_fields(child, fields)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_invoice(payload: &mut Value) -> Result<u16, PipelineError> {
+    let lines = payload["lines"]
+        .as_array()
+        .ok_or(PipelineError::SchemaValidation("lines".to_owned()))?;
+    let mut line_sums = [0i64; 3];
+    let mut complete = true;
+    let mut consistent = true;
+    let mut unreadable_amount = false;
+    for line in lines {
+        let amounts = [
+            nullable_i64(&line["amount_ht"])?,
+            nullable_i64(&line["vat_amount"])?,
+            nullable_i64(&line["amount_ttc"])?,
+        ];
+        if amounts.iter().any(Option::is_none) {
+            unreadable_amount = true;
+            complete = false;
+        } else {
+            let ht = amounts[0].ok_or(PipelineError::InvalidAmount)?;
+            let vat = amounts[1].ok_or(PipelineError::InvalidAmount)?;
+            let ttc = amounts[2].ok_or(PipelineError::InvalidAmount)?;
+            consistent &= ht.checked_add(vat).ok_or(PipelineError::AmountOverflow)? == ttc;
+            for (sum, amount) in line_sums.iter_mut().zip(amounts.into_iter().flatten()) {
+                *sum = sum
+                    .checked_add(amount)
+                    .ok_or(PipelineError::AmountOverflow)?;
+            }
+        }
+    }
+    let totals = &payload["totals"];
+    let totals_amounts = [
+        nullable_i64(&totals["total_ht"])?,
+        nullable_i64(&totals["total_vat"])?,
+        nullable_i64(&totals["total_ttc"])?,
+    ];
+    if totals_amounts.iter().any(Option::is_none) {
+        unreadable_amount = true;
+        complete = false;
+    } else {
+        let totals_values = [
+            totals_amounts[0].ok_or(PipelineError::InvalidAmount)?,
+            totals_amounts[1].ok_or(PipelineError::InvalidAmount)?,
+            totals_amounts[2].ok_or(PipelineError::InvalidAmount)?,
+        ];
+        consistent &= totals_values[0]
+            .checked_add(totals_values[1])
+            .ok_or(PipelineError::AmountOverflow)?
+            == totals_values[2];
+        if lines.iter().all(|line| {
+            line["amount_ht"].as_i64().is_some()
+                && line["vat_amount"].as_i64().is_some()
+                && line["amount_ttc"].as_i64().is_some()
+        }) {
+            consistent &= line_sums == totals_values;
+        } else {
+            complete = false;
+        }
+    }
+    payload["totals"]["arithmetic_consistent"] = if complete {
+        Value::Bool(consistent)
+    } else {
+        Value::Null
+    };
+    if unreadable_amount {
+        cap_confidence(&mut payload["quality"]["overall_confidence_bp"])?;
+        for line in payload["lines"]
+            .as_array_mut()
+            .ok_or(PipelineError::SchemaValidation("lines".to_owned()))?
+        {
+            if line["amount_ht"].is_null()
+                || line["vat_amount"].is_null()
+                || line["amount_ttc"].is_null()
+            {
+                cap_confidence(&mut line["confidence_bp"])?;
+            }
+        }
+    }
+    confidence(&payload["quality"]["overall_confidence_bp"])
+}
+
+fn validate_statement(payload: &mut Value) -> Result<u16, PipelineError> {
+    let opening = nullable_i64(&payload["opening_balance_xof"])?;
+    let closing = nullable_i64(&payload["closing_balance_xof"])?;
+    let lines = payload["lines"]
+        .as_array()
+        .ok_or(PipelineError::SchemaValidation("lines".to_owned()))?;
+    let amounts = lines
+        .iter()
+        .map(|line| {
+            line["amount_xof"]
+                .as_i64()
+                .ok_or(PipelineError::InvalidAmount)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if let (Some(opening), Some(closing)) = (opening, closing) {
+        validate_statement_balance(
+            Xof(opening),
+            &amounts.iter().copied().map(Xof).collect::<Vec<_>>(),
+            Xof(closing),
+        )
+        .map_err(|_| PipelineError::StatementBalanceMismatch)?;
+    }
+
+    let mut balance = opening;
+    for line in lines {
+        let amount = line["amount_xof"]
+            .as_i64()
+            .ok_or(PipelineError::InvalidAmount)?;
+        let after = nullable_i64(&line["balance_after_xof"])?;
+        if let Some(after) = after {
+            if let Some(previous) = balance {
+                let expected = previous
+                    .checked_add(amount)
+                    .ok_or(PipelineError::AmountOverflow)?;
+                if expected != after {
+                    return Err(PipelineError::StatementBalanceMismatch);
+                }
+            }
+            balance = Some(after);
+        } else if let Some(previous) = balance {
+            balance = Some(
+                previous
+                    .checked_add(amount)
+                    .ok_or(PipelineError::AmountOverflow)?,
+            );
+        }
+    }
+    if let (Some(balance), Some(closing)) = (balance, closing) {
+        if balance != closing {
+            return Err(PipelineError::StatementBalanceMismatch);
+        }
+    }
+
+    let unreadable = payload["flags"].as_array().is_some_and(|flags| {
+        flags
+            .iter()
+            .any(|flag| flag.as_str() == Some("UNREADABLE_AMOUNT"))
+    }) || opening.is_none()
+        || closing.is_none();
+    if unreadable {
+        cap_confidence(&mut payload["overall_confidence_bp"])?;
+    }
+    confidence(&payload["overall_confidence_bp"])
+}
+
+fn nullable_i64(value: &Value) -> Result<Option<i64>, PipelineError> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        value.as_i64().map(Some).ok_or(PipelineError::InvalidAmount)
+    }
+}
+
+fn confidence(value: &Value) -> Result<u16, PipelineError> {
+    let confidence = value
+        .as_u64()
+        .filter(|value| *value <= 10_000)
+        .ok_or(PipelineError::SchemaValidation("confidence_bp".to_owned()))?;
+    u16::try_from(confidence).map_err(|_| PipelineError::InvalidAmount)
+}
+
+fn cap_confidence(value: &mut Value) -> Result<(), PipelineError> {
+    let current = confidence(value)?;
+    *value = Value::from(current.min(UNREADABLE_CONFIDENCE_CAP_BP));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    const INVOICE: &str = r#"{
+      "schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+      "supplier":{"name":"Fournisseur","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000},
+      "document":{"number":"F-1","issue_date":"2026-01-01","confidence_bp":9000},
+      "lines":[{"line_ref":"L1","description":"Service","amount_ht":1000,"vat_rate_printed_pct":18,
+        "vat_amount":180,"amount_ttc":1180,"confidence_bp":9500}],
+      "totals":{"total_ht":1000,"total_vat":180,"total_ttc":1180,"arithmetic_consistent":false},
+      "e_invoice":{"kind":"NONE","qr_code_present":false,"evidence":""},
+      "tg_tax_attestation":{"status":"NOT_APPLICABLE"},
+      "mobile_money":{"is_mobile_money":false},
+      "quality":{"overall_confidence_bp":9500,"flags":[]}
+    }"#;
+
+    const STATEMENT: &str = r#"{
+      "schema_version":"1","document_type":"BANK_STATEMENT","currency":"XOF",
+      "financial_account":{"kind":"BANK","account_name":null,"account_ref":null,"operator":null},
+      "period":{"start_date":"2026-01-01","end_date":"2026-01-31"},
+      "opening_balance_xof":1000,"closing_balance_xof":1180,
+      "lines":[{"line_no":1,"value_date":"2026-01-02","label":"Virement","amount_xof":180,
+        "balance_after_xof":1180,"bank_ref":null,"is_fee":false,"counterparty":null,"confidence_bp":9000}],
+      "flags":[],"overall_confidence_bp":9500
+    }"#;
+
+    struct MockJev(JevTriage);
+
+    impl JevClient for MockJev {
+        fn triage(&self, _document: &DocumentInput) -> Result<JevTriage, PipelineError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct MockGemini {
+        response: String,
+        last_model: Rc<RefCell<Option<GeminiModel>>>,
+        last_prompt: Rc<RefCell<Option<&'static str>>>,
+    }
+
+    impl GeminiClient for MockGemini {
+        fn extract(&self, request: GeminiRequest<'_>) -> Result<String, PipelineError> {
+            *self.last_model.borrow_mut() = Some(request.model);
+            *self.last_prompt.borrow_mut() = Some(request.system_prompt);
+            Ok(self.response.clone())
+        }
+    }
+
+    #[derive(Default, Clone)]
+    struct MockRepository {
+        records: Rc<RefCell<Vec<String>>>,
+        source: Rc<RefCell<Option<SourceDocumentRecord>>>,
+        extraction: Rc<RefCell<Option<ExtractionRecord>>>,
+    }
+
+    impl PipelineRepository for MockRepository {
+        fn insert_source_document(
+            &self,
+            document: &SourceDocumentRecord,
+        ) -> Result<(), PipelineError> {
+            self.records.borrow_mut().push("source".to_owned());
+            *self.source.borrow_mut() = Some(document.clone());
+            Ok(())
+        }
+
+        fn insert_extraction(&self, extraction: &ExtractionRecord) -> Result<(), PipelineError> {
+            self.records.borrow_mut().push("extraction".to_owned());
+            *self.extraction.borrow_mut() = Some(extraction.clone());
+            Ok(())
+        }
+    }
+
+    fn input() -> DocumentInput {
+        DocumentInput {
+            id: "document-1".to_owned(),
+            extraction_id: "extraction-1".to_owned(),
+            tenant_id: "tenant-1".to_owned(),
+            country_code: CountryCode::Ci,
+            channel: DocumentChannel::Upload,
+            storage_uri: "s3://documents/1".to_owned(),
+            sha256: "hash".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            received_at: "2026-01-01T00:00:00Z".to_owned(),
+            processed_at: "2026-01-01T00:01:00Z".to_owned(),
+            today: "2026-01-01".to_owned(),
+            pages: vec![vec![1, 2, 3]],
+        }
+    }
+
+    fn accepted(document_type: DocumentType, complexity: DocumentComplexity) -> JevTriage {
+        JevTriage {
+            is_accounting_document: true,
+            document_type: Some(document_type),
+            complexity: Some(complexity),
+        }
+    }
+
+    fn mock_gemini(response: &str) -> MockGemini {
+        MockGemini {
+            response: response.to_owned(),
+            last_model: Rc::new(RefCell::new(None)),
+            last_prompt: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    #[test]
+    fn triage_accepts_all_four_document_types() {
+        for document_type in [
+            DocumentType::PurchaseInvoice,
+            DocumentType::SalesInvoice,
+            DocumentType::BankStatement,
+            DocumentType::MobileMoneyStatement,
+        ] {
+            let triage =
+                DocumentTriage::new(MockJev(accepted(document_type, DocumentComplexity::Simple)));
+            assert_eq!(
+                triage.triage(&input()).map(|result| result.document_type),
+                Ok(Some(document_type))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_triage_is_persisted_as_ignored_without_extraction() {
+        let repository = MockRepository::default();
+        let observer = repository.clone();
+        let pipeline = AiPipeline::new(
+            MockJev(JevTriage {
+                is_accounting_document: false,
+                document_type: None,
+                complexity: None,
+            }),
+            mock_gemini(INVOICE),
+            repository,
+        );
+        let result = pipeline.process(input());
+        assert_eq!(
+            result,
+            Ok(PipelineOutcome::Ignored {
+                document_id: "document-1".to_owned()
+            })
+        );
+        assert_eq!(observer.records.borrow().as_slice(), ["source"]);
+        assert_eq!(
+            observer
+                .source
+                .borrow()
+                .as_ref()
+                .map(|record| record.triage_status),
+            Some("IGNORED")
+        );
+        assert!(observer.extraction.borrow().is_none());
+    }
+
+    #[test]
+    fn invoice_extraction_recalculates_arithmetic_and_persists_in_order() {
+        let repository = MockRepository::default();
+        let repository_observer = repository.clone();
+        let gemini = mock_gemini(INVOICE);
+        let model_observer = gemini.last_model.clone();
+        let prompt_observer = gemini.last_prompt.clone();
+        let pipeline = AiPipeline::new(
+            MockJev(accepted(
+                DocumentType::PurchaseInvoice,
+                DocumentComplexity::Simple,
+            )),
+            gemini,
+            repository,
+        );
+        let outcome = pipeline.process(input());
+        assert!(matches!(
+            outcome,
+            Ok(PipelineOutcome::Extracted {
+                model: GeminiModel::Flash,
+                confidence_bp: 9500,
+                ..
+            })
+        ));
+        assert_eq!(*model_observer.borrow(), Some(GeminiModel::Flash));
+        assert_eq!(*prompt_observer.borrow(), Some(EXTRACTION_PROMPT));
+        assert_eq!(
+            repository_observer.records.borrow().as_slice(),
+            ["source", "extraction"]
+        );
+        let extraction = repository_observer.extraction.borrow();
+        let extraction = extraction.as_ref().expect("extraction is persisted");
+        assert_eq!(extraction.tenant_id, "tenant-1");
+        assert_eq!(extraction.document_id, "document-1");
+        let persisted: Value = serde_json::from_str(&extraction.payload_json).unwrap();
+        assert_eq!(
+            persisted["totals"]["arithmetic_consistent"],
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn bank_statement_uses_pro_and_validates_balances() {
+        let document = input();
+        let gemini = mock_gemini(STATEMENT);
+        let model_observer = gemini.last_model.clone();
+        let extractor = OcrExtractor::new(gemini);
+        assert!(extractor
+            .extract(
+                &document,
+                DocumentType::BankStatement,
+                DocumentComplexity::Simple
+            )
+            .is_ok());
+        assert_eq!(*model_observer.borrow(), Some(GeminiModel::Pro));
+    }
+
+    #[test]
+    fn schema_rejects_unknown_properties() {
+        let mut payload: Value = serde_json::from_str(INVOICE).unwrap();
+        payload["unknown"] = Value::Bool(true);
+        assert!(matches!(
+            validate_schema(EXTRACTION_SCHEMA, &payload),
+            Err(PipelineError::SchemaValidation(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_invoice_amount_is_null_and_confidence_is_capped() {
+        let mut payload: Value = serde_json::from_str(INVOICE).unwrap();
+        payload["lines"][0]["amount_ht"] = Value::Null;
+        payload["totals"]["total_ht"] = Value::Null;
+        let confidence = validate_invoice(&mut payload).unwrap();
+        assert_eq!(confidence, UNREADABLE_CONFIDENCE_CAP_BP);
+        assert_eq!(payload["totals"]["arithmetic_consistent"], Value::Null);
+        assert_eq!(
+            payload["lines"][0]["confidence_bp"],
+            Value::from(UNREADABLE_CONFIDENCE_CAP_BP)
+        );
+    }
+
+    #[test]
+    fn statement_injection_flag_is_retained_in_persisted_extraction() {
+        let mut payload: Value = serde_json::from_str(STATEMENT).unwrap();
+        payload["flags"] =
+            serde_json::json!(["TEXT_INSTRUCTIONS_IN_DOCUMENT", "UNREADABLE_AMOUNT"]);
+        let repository = MockRepository::default();
+        let observer = repository.clone();
+        let pipeline = AiPipeline::new(
+            MockJev(accepted(
+                DocumentType::BankStatement,
+                DocumentComplexity::Simple,
+            )),
+            mock_gemini(&serde_json::to_string(&payload).unwrap()),
+            repository,
+        );
+        let result = pipeline.process(input());
+        assert!(matches!(
+            result,
+            Ok(PipelineOutcome::Extracted {
+                confidence_bp: UNREADABLE_CONFIDENCE_CAP_BP,
+                ..
+            })
+        ));
+        let extraction = observer.extraction.borrow();
+        let persisted: Value =
+            serde_json::from_str(&extraction.as_ref().unwrap().payload_json).unwrap();
+        assert!(persisted["flags"].as_array().is_some_and(|flags| {
+            flags.contains(&Value::from("TEXT_INSTRUCTIONS_IN_DOCUMENT"))
+        }));
+    }
+
+    #[test]
+    fn statement_balance_mismatch_is_rejected() {
+        let mut payload: Value = serde_json::from_str(STATEMENT).unwrap();
+        payload["closing_balance_xof"] = Value::from(1200);
+        let extractor = OcrExtractor::new(mock_gemini(&serde_json::to_string(&payload).unwrap()));
+        assert_eq!(
+            extractor.extract(
+                &input(),
+                DocumentType::BankStatement,
+                DocumentComplexity::Simple
+            ),
+            Err(PipelineError::StatementBalanceMismatch)
+        );
+    }
+
+    #[test]
+    fn tenant_id_is_copied_to_both_persistence_records() {
+        let repository = MockRepository::default();
+        let observer = repository.clone();
+        let pipeline = AiPipeline::new(
+            MockJev(accepted(
+                DocumentType::PurchaseInvoice,
+                DocumentComplexity::Simple,
+            )),
+            mock_gemini(INVOICE),
+            repository,
+        );
+        assert!(pipeline.process(input()).is_ok());
+        assert_eq!(
+            observer
+                .source
+                .borrow()
+                .as_ref()
+                .map(|record| record.tenant_id.as_str()),
+            Some("tenant-1")
+        );
+        assert_eq!(
+            observer
+                .extraction
+                .borrow()
+                .as_ref()
+                .map(|record| record.tenant_id.as_str()),
+            Some("tenant-1")
+        );
+    }
+}

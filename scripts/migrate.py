@@ -19,6 +19,7 @@ MIGRATIONS = {
         ROOT / "migrations/sqlite/0006_account_embeddings_sqlite.sql",
         ROOT / "migrations/0007_reconciliation.sql",
         ROOT / "migrations/sqlite/0007_reconciliation_guards.sql",
+        ROOT / "migrations/0008_extraction_confidence.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -29,6 +30,7 @@ MIGRATIONS = {
         ROOT / "migrations/pg/0006_account_embeddings_pg.sql",
         ROOT / "migrations/0007_reconciliation.sql",
         ROOT / "migrations/pg/0007_reconciliation_guards.sql",
+        ROOT / "migrations/0008_extraction_confidence.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
