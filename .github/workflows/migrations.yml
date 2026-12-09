@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17
+        image: pgvector/pgvector:pg17
         env:
           POSTGRES_USER: postgres
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -32,5 +32,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install sqlite-vec
+        run: python -m pip install sqlite-vec==0.1.9
       - name: Apply migrations and compare schemas
         run: make check-migrations
+      - name: Test SQLite account embeddings
+        run: python3 -m unittest discover -s tests -p 'test_account_embeddings_sqlite.py'
+      - name: Test PostgreSQL account embeddings
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/account_embeddings_postgres.sql
