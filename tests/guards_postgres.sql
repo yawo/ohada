@@ -71,6 +71,7 @@ INSERT INTO journal_lines (id, entry_id, line_no, account_code, debit, credit) V
 SELECT pg_temp.assert_rejected($q$
   UPDATE journal_entries SET status = 'POSTED', posted_at = 'now' WHERE id = 'wrong-reversal'
 $q$);
+DELETE FROM journal_lines WHERE entry_id = 'wrong-reversal';
 DELETE FROM journal_entries WHERE id = 'wrong-reversal';
 
 INSERT INTO journal_entries (id, tenant_id, journal_code, entry_date, description, reverses_entry_id, created_at)

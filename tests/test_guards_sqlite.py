@@ -102,6 +102,7 @@ class GuardMigrationTest(unittest.TestCase):
         self._rejected(
             "UPDATE journal_entries SET status = 'POSTED', posted_at = 'now' WHERE id = 'wrong_reversal'"
         )
+        self.db.execute("DELETE FROM journal_lines WHERE entry_id = 'wrong_reversal'")
         self.db.execute("DELETE FROM journal_entries WHERE id = 'wrong_reversal'")
         self._entry("correct_reversal", reversal="target")
         self._lines("correct_reversal", "201", "101", 100)
