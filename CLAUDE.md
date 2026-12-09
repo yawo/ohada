@@ -69,7 +69,7 @@ Ne jamais laisser un LLM générative choisir librement un numéro de compte san
 4. **Règle de bascule HITL (Human-in-the-Loop) :**
    - Si `confidence_score < 0.85` OU si une règle bloquante de `specs/hitl_policies.yaml` est déclenchée (ex : absence FNE hors dispense en CI, fournisseur inconnu sans NIF au TG, montant TTC supérieur au seuil réglable par tenant, défaut provisoire de 1 000 000 XOF et `0` pour désactiver), enregistrer l'écriture en brouillon (`status = PENDING_HITL`) et notifier l'interface humaine.
    - Sinon, valider automatiquement (`status = POSTED`).
-5. **Routage des journaux :** à la création d'un tenant, initialiser les journaux HA, VE, BQ, CA, OD, AN et MM depuis `specs/journal_codes.yaml`; le cabinet peut ensuite les modifier. Les relevés bancaires sont routés vers BQ. Le journal des comptes Mobile Money est choisi par compte financier : MM, un journal dédié par opérateur, ou BQ. Les comptes de trésorerie restent 52x pour la banque et 55x pour Mobile Money, quel que soit le journal.
+5. **Routage des journaux :** `seed_default_journals(tenant)` lit `specs/journal_codes.yaml` et fournit les lignes tenant-scoped HA, VE, BQ, CA, OD, AN et MM, modifiables par le cabinet, à insérer lors de la création d'un tenant. Ce dépôt fournit le seed domaine; l'insertion en base doit être intégrée au flux de création du tenant. Les relevés bancaires sont routés vers BQ. Le journal des comptes Mobile Money est choisi par compte financier : MM, un journal dédié par opérateur, ou BQ. Les comptes de trésorerie restent 52x pour la banque et 55x pour Mobile Money, quel que soit le journal.
 
 ---
 
