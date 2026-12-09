@@ -202,7 +202,7 @@ async fn list_tasks(
                 "created_at": row.try_get::<String, _>("created_at")?,
                 "entry_date": row.try_get::<String, _>("entry_date")?,
                 "description": row.try_get::<String, _>("description")?,
-                "confidence_bp": row.try_get::<Option<i64>, _>("confidence_bp")?,
+                "confidence_bp": row.try_get::<Option<i32>, _>("confidence_bp")?,
             }))
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
@@ -249,7 +249,7 @@ async fn task_detail(
         .iter()
         .map(|line| {
             Ok(json!({
-                "line_no": line.try_get::<i64, _>("line_no")?,
+                "line_no": line.try_get::<i32, _>("line_no")?,
                 "account_code": line.try_get::<String, _>("account_code")?,
                 "debit": line.try_get::<i64, _>("debit")?,
                 "credit": line.try_get::<i64, _>("credit")?,
@@ -298,7 +298,7 @@ async fn task_detail(
                 "line_ref": run.try_get::<String, _>("line_ref")?,
                 "candidates": serde_json::from_str::<Value>(&candidates).unwrap_or(Value::Null),
                 "selected_code": run.try_get::<Option<String>, _>("selected_code")?,
-                "confidence_bp": run.try_get::<Option<i64>, _>("confidence_bp")?,
+                "confidence_bp": run.try_get::<Option<i32>, _>("confidence_bp")?,
                 "model": run.try_get::<String, _>("model")?,
                 "prompt_version": run.try_get::<String, _>("prompt_version")?,
                 "decision": serde_json::from_str::<Value>(&output).unwrap_or(Value::Null),
@@ -321,7 +321,7 @@ async fn task_detail(
             "status": row.try_get::<String, _>("entry_status")?,
             "entry_date": row.try_get::<String, _>("entry_date")?,
             "description": row.try_get::<String, _>("description")?,
-            "confidence_bp": row.try_get::<Option<i64>, _>("confidence_bp")?,
+            "confidence_bp": row.try_get::<Option<i32>, _>("confidence_bp")?,
             "tax_context": row.try_get::<Option<String>, _>("tax_context_json")?
                 .and_then(|value| serde_json::from_str::<Value>(&value).ok()),
         },
@@ -624,7 +624,7 @@ async fn validate_accounts(
     lines: &[CorrectionLine],
 ) -> Result<(), ApiError> {
     for line in lines {
-        let postable: Option<i64> =
+        let postable: Option<i32> =
             sqlx::query_scalar("SELECT is_postable FROM accounts WHERE code = $1")
                 .bind(&line.account_code)
                 .fetch_optional(&mut **tx)
@@ -714,7 +714,7 @@ async fn insert_lines(
         .bind(Uuid::new_v4().to_string())
         .bind(tenant_id)
         .bind(entry_id)
-        .bind(i64::try_from(index + 1).map_err(|_| bad_request("too many journal lines"))?)
+        .bind(i32::try_from(index + 1).map_err(|_| bad_request("too many journal lines"))?)
         .bind(&line.account_code)
         .bind(line.debit)
         .bind(line.credit)
@@ -761,7 +761,7 @@ async fn create_posted_correction(
     let description: String = original.try_get("description")?;
     let document_id: Option<String> = original.try_get("document_id")?;
     let extraction_id: Option<String> = original.try_get("extraction_id")?;
-    let confidence_bp: Option<i64> = original.try_get("confidence_bp")?;
+    let confidence_bp: Option<i32> = original.try_get("confidence_bp")?;
     let tax_context_json: Option<String> = original.try_get("tax_context_json")?;
     let previous_lines = load_lines(tx, tenant_id, original_id).await?;
     let reversal_description = format!("Extourne {original_id}");
