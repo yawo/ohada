@@ -1,0 +1,43 @@
+{
+  "schema_version": "1",
+  "document_type": "BANK_STATEMENT",
+  "currency": "XOF",
+  "financial_account": {
+    "kind": "BANK",
+    "account_name": "Compte bancaire fictif TG — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "account_ref": "COMPTE-FICTIF-TG-001",
+    "operator": null
+  },
+  "period": {
+    "start_date": "2026-02-01",
+    "end_date": "2026-02-28"
+  },
+  "opening_balance_xof": 50000,
+  "closing_balance_xof": 60000,
+  "lines": [
+    {
+      "line_no": 1,
+      "value_date": "2026-02-10",
+      "label": "Virement client fictif",
+      "amount_xof": 20000,
+      "balance_after_xof": 70000,
+      "bank_ref": "REF-FICTIVE-TG-001",
+      "is_fee": false,
+      "counterparty": "Client fictif",
+      "confidence_bp": 9700
+    },
+    {
+      "line_no": 2,
+      "value_date": "2026-02-20",
+      "label": "Paiement fournisseur fictif",
+      "amount_xof": -10000,
+      "balance_after_xof": 60000,
+      "bank_ref": "REF-FICTIVE-TG-002",
+      "is_fee": false,
+      "counterparty": "Fournisseur fictif",
+      "confidence_bp": 9700
+    }
+  ],
+  "flags": [],
+  "overall_confidence_bp": 9700
+}

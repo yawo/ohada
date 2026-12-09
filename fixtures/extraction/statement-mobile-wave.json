@@ -1,0 +1,54 @@
+{
+  "schema_version": "1",
+  "document_type": "MOBILE_MONEY_STATEMENT",
+  "currency": "XOF",
+  "financial_account": {
+    "kind": "MOBILE_MONEY",
+    "account_name": "Portefeuille Wave fictif — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "account_ref": "WAVE-FICTIF-001",
+    "operator": "WAVE"
+  },
+  "period": {
+    "start_date": "2026-03-01",
+    "end_date": "2026-03-31"
+  },
+  "opening_balance_xof": 50000,
+  "closing_balance_xof": 39000,
+  "lines": [
+    {
+      "line_no": 1,
+      "value_date": "2026-03-05",
+      "label": "Transfert sortant fictif",
+      "amount_xof": -20000,
+      "balance_after_xof": 30000,
+      "bank_ref": "TX-FICTIVE-WAVE-001",
+      "is_fee": false,
+      "counterparty": "Destinataire fictif",
+      "confidence_bp": 9700
+    },
+    {
+      "line_no": 2,
+      "value_date": "2026-03-05",
+      "label": "Frais de transfert Wave fictifs",
+      "amount_xof": -1000,
+      "balance_after_xof": 29000,
+      "bank_ref": "TX-FICTIVE-WAVE-001-FEE",
+      "is_fee": true,
+      "counterparty": null,
+      "confidence_bp": 9700
+    },
+    {
+      "line_no": 3,
+      "value_date": "2026-03-12",
+      "label": "Transfert entrant fictif",
+      "amount_xof": 10000,
+      "balance_after_xof": 39000,
+      "bank_ref": "TX-FICTIVE-WAVE-002",
+      "is_fee": false,
+      "counterparty": "Expéditeur fictif",
+      "confidence_bp": 9700
+    }
+  ],
+  "flags": [],
+  "overall_confidence_bp": 9700
+}

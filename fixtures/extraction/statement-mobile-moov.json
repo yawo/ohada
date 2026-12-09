@@ -1,0 +1,54 @@
+{
+  "schema_version": "1",
+  "document_type": "MOBILE_MONEY_STATEMENT",
+  "currency": "XOF",
+  "financial_account": {
+    "kind": "MOBILE_MONEY",
+    "account_name": "Portefeuille Moov Money fictif — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "account_ref": "MOOV-FICTIF-001",
+    "operator": "MOOV_MONEY"
+  },
+  "period": {
+    "start_date": "2026-03-01",
+    "end_date": "2026-03-31"
+  },
+  "opening_balance_xof": 40000,
+  "closing_balance_xof": 34900,
+  "lines": [
+    {
+      "line_no": 1,
+      "value_date": "2026-03-07",
+      "label": "Transfert sortant fictif",
+      "amount_xof": -10000,
+      "balance_after_xof": 30000,
+      "bank_ref": "TX-FICTIVE-MOOV-001",
+      "is_fee": false,
+      "counterparty": "Destinataire fictif",
+      "confidence_bp": 9700
+    },
+    {
+      "line_no": 2,
+      "value_date": "2026-03-07",
+      "label": "Frais de transfert Moov Money fictifs",
+      "amount_xof": -100,
+      "balance_after_xof": 29900,
+      "bank_ref": "TX-FICTIVE-MOOV-001-FEE",
+      "is_fee": true,
+      "counterparty": null,
+      "confidence_bp": 9700
+    },
+    {
+      "line_no": 3,
+      "value_date": "2026-03-14",
+      "label": "Transfert entrant fictif",
+      "amount_xof": 5000,
+      "balance_after_xof": 34900,
+      "bank_ref": "TX-FICTIVE-MOOV-002",
+      "is_fee": false,
+      "counterparty": "Expéditeur fictif",
+      "confidence_bp": 9700
+    }
+  ],
+  "flags": [],
+  "overall_confidence_bp": 9700
+}
