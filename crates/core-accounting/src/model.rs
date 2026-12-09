@@ -20,6 +20,8 @@ pub enum AccountingError {
     TooFewLines,
     #[error("ecriture desequilibree: debit {debit} != credit {credit}")]
     Unbalanced { debit: i64, credit: i64 },
+    #[error("solde de releve incoherent: solde calcule {expected} != solde final {actual}")]
+    StatementBalanceMismatch { expected: i64, actual: i64 },
     #[error("depassement de capacite i64")]
     Overflow,
     #[error("score de confiance hors de 0..=10000")]
@@ -30,6 +32,28 @@ pub enum AccountingError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Xof(pub i64);
+
+/// Verifie que le solde initial additionne aux montants signes du releve donne le solde final.
+pub fn validate_statement_balance(
+    opening_balance: Xof,
+    line_amounts: &[Xof],
+    closing_balance: Xof,
+) -> Result<(), AccountingError> {
+    let expected = line_amounts
+        .iter()
+        .try_fold(opening_balance.0, |balance, amount| {
+            balance
+                .checked_add(amount.0)
+                .ok_or(AccountingError::Overflow)
+        })?;
+    if expected != closing_balance.0 {
+        return Err(AccountingError::StatementBalanceMismatch {
+            expected,
+            actual: closing_balance.0,
+        });
+    }
+    Ok(())
+}
 
 /// Code compte: chiffres uniquement, classe 1 a 9 en premier chiffre.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -382,6 +406,48 @@ mod tests {
             ),
             Routing::AutoPost
         );
+        Ok(())
+    }
+
+    #[test]
+    fn statement_balance_consistent() -> Result<(), AccountingError> {
+        validate_statement_balance(Xof(100_000), &[Xof(75_000), Xof(-25_000)], Xof(150_000))
+    }
+
+    #[test]
+    fn statement_balance_mismatch_is_rejected() {
+        assert_eq!(
+            validate_statement_balance(Xof(100_000), &[Xof(75_000), Xof(-25_000)], Xof(149_999)),
+            Err(AccountingError::StatementBalanceMismatch {
+                expected: 150_000,
+                actual: 149_999
+            })
+        );
+    }
+
+    #[test]
+    fn statement_balance_overflow_is_rejected() {
+        assert_eq!(
+            validate_statement_balance(Xof(i64::MAX), &[Xof(1)], Xof(i64::MIN)),
+            Err(AccountingError::Overflow)
+        );
+    }
+
+    #[test]
+    fn statement_schema_examples_validate() -> Result<(), Box<dyn std::error::Error>> {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../specs/schemas/statement_extraction.schema.json"
+        ))?;
+        let validator = jsonschema::validator_for(&schema)?;
+        let examples = schema["examples"]
+            .as_array()
+            .ok_or("schema examples missing")?;
+
+        assert_eq!(examples.len(), 2);
+        assert!(schema["x-examples-fictitious"].as_bool() == Some(true));
+        for example in examples {
+            assert!(validator.is_valid(example), "invalid example: {example}");
+        }
         Ok(())
     }
 }

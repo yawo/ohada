@@ -1,0 +1,283 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "statement_extraction.schema.json",
+  "title": "StatementExtractionResult v1",
+  "description": "Extraction d'un relevé bancaire ou Mobile Money. Les deux exemples ci-dessous sont fictifs. Montants signés en FCFA entiers (XOF).",
+  "$comment": "Les exemples sont fictifs et ne correspondent à aucun compte, établissement ou opérateur réel.",
+  "x-examples-fictitious": true,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "document_type",
+    "currency",
+    "financial_account",
+    "period",
+    "opening_balance_xof",
+    "closing_balance_xof",
+    "lines",
+    "flags",
+    "overall_confidence_bp"
+  ],
+  "$defs": {
+    "xof": {
+      "type": "integer",
+      "description": "Montant entier signé en FCFA (XOF), sans décimales."
+    },
+    "nullable_string": {
+      "type": ["string", "null"]
+    },
+    "date": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "confidence_bp": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10000,
+      "description": "Confiance en points de base (0.85 = 8500)."
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "const": "1"
+    },
+    "document_type": {
+      "enum": ["BANK_STATEMENT", "MOBILE_MONEY_STATEMENT"]
+    },
+    "currency": {
+      "const": "XOF"
+    },
+    "financial_account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "account_name", "account_ref", "operator"],
+      "properties": {
+        "kind": {
+          "enum": ["BANK", "MOBILE_MONEY"]
+        },
+        "account_name": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "account_ref": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "operator": {
+          "enum": ["WAVE", "ORANGE_MONEY", "MTN_MOMO", "MIXX_BY_YAS", "FLOOZ", "MOOV_MONEY", "OTHER", null]
+        }
+      }
+    },
+    "period": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_date", "end_date"],
+      "properties": {
+        "start_date": {
+          "$ref": "#/$defs/date"
+        },
+        "end_date": {
+          "$ref": "#/$defs/date"
+        }
+      }
+    },
+    "opening_balance_xof": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/xof"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "closing_balance_xof": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/xof"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "line_no",
+          "value_date",
+          "label",
+          "amount_xof",
+          "balance_after_xof",
+          "bank_ref",
+          "is_fee",
+          "counterparty",
+          "confidence_bp"
+        ],
+        "properties": {
+          "line_no": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "value_date": {
+            "$ref": "#/$defs/date"
+          },
+          "label": {
+            "type": "string"
+          },
+          "amount_xof": {
+            "$ref": "#/$defs/xof",
+            "not": {
+              "const": 0
+            },
+            "description": "Montant signé : positif pour un encaissement, négatif pour un décaissement."
+          },
+          "balance_after_xof": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/xof"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bank_ref": {
+            "$ref": "#/$defs/nullable_string"
+          },
+          "is_fee": {
+            "type": "boolean",
+            "description": "Les frais d'opérateur Mobile Money figurent sur une ligne séparée et ne sont jamais fusionnés au montant principal."
+          },
+          "counterparty": {
+            "$ref": "#/$defs/nullable_string"
+          },
+          "confidence_bp": {
+            "$ref": "#/$defs/confidence_bp"
+          }
+        }
+      }
+    },
+    "flags": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "BLURRY",
+          "CROPPED",
+          "MULTI_PAGE_INCOMPLETE",
+          "HANDWRITTEN",
+          "LOW_RESOLUTION",
+          "SUSPECTED_ALTERED",
+          "TEXT_INSTRUCTIONS_IN_DOCUMENT",
+          "UNREADABLE_AMOUNT"
+        ]
+      }
+    },
+    "overall_confidence_bp": {
+      "$ref": "#/$defs/confidence_bp"
+    }
+  },
+  "examples": [
+    {
+      "schema_version": "1",
+      "document_type": "BANK_STATEMENT",
+      "currency": "XOF",
+      "financial_account": {
+        "kind": "BANK",
+        "account_name": "Compte bancaire fictif",
+        "account_ref": "COMPTE-FICTIF-001",
+        "operator": null
+      },
+      "period": {
+        "start_date": "2026-01-01",
+        "end_date": "2026-01-31"
+      },
+      "opening_balance_xof": 100000,
+      "closing_balance_xof": 150000,
+      "flags": [],
+      "lines": [
+        {
+          "line_no": 1,
+          "value_date": "2026-01-10",
+          "label": "Virement client fictif",
+          "amount_xof": 75000,
+          "balance_after_xof": 175000,
+          "bank_ref": "REF-FICTIVE-001",
+          "is_fee": false,
+          "counterparty": "Client fictif",
+          "confidence_bp": 9800
+        },
+        {
+          "line_no": 2,
+          "value_date": "2026-01-20",
+          "label": "Paiement fournisseur fictif",
+          "amount_xof": -25000,
+          "balance_after_xof": 150000,
+          "bank_ref": "REF-FICTIVE-002",
+          "is_fee": false,
+          "counterparty": "Fournisseur fictif",
+          "confidence_bp": 9700
+        }
+      ],
+      "overall_confidence_bp": 9700
+    },
+    {
+      "schema_version": "1",
+      "document_type": "MOBILE_MONEY_STATEMENT",
+      "currency": "XOF",
+      "financial_account": {
+        "kind": "MOBILE_MONEY",
+        "account_name": "Portefeuille Mobile Money fictif",
+        "account_ref": "PORTEFEUILLE-FICTIF-002",
+        "operator": "MOOV_MONEY"
+      },
+      "period": {
+        "start_date": "2026-02-01",
+        "end_date": "2026-02-28"
+      },
+      "opening_balance_xof": 25000,
+      "closing_balance_xof": 20950,
+      "flags": [],
+      "lines": [
+        {
+          "line_no": 1,
+          "value_date": "2026-02-05",
+          "label": "Transfert sortant fictif",
+          "amount_xof": -5000,
+          "balance_after_xof": 20000,
+          "bank_ref": "TX-FICTIVE-001",
+          "is_fee": false,
+          "counterparty": "Destinataire fictif",
+          "confidence_bp": 9600
+        },
+        {
+          "line_no": 2,
+          "value_date": "2026-02-05",
+          "label": "Frais de transfert fictifs",
+          "amount_xof": -50,
+          "balance_after_xof": 19950,
+          "bank_ref": "TX-FICTIVE-001-FEE",
+          "is_fee": true,
+          "counterparty": null,
+          "confidence_bp": 9500
+        },
+        {
+          "line_no": 3,
+          "value_date": "2026-02-12",
+          "label": "Transfert entrant fictif",
+          "amount_xof": 1000,
+          "balance_after_xof": 20950,
+          "bank_ref": "TX-FICTIVE-002",
+          "is_fee": false,
+          "counterparty": "Expéditeur fictif",
+          "confidence_bp": 9800
+        }
+      ],
+      "overall_confidence_bp": 9600
+    }
+  ]
+}
