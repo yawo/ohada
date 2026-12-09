@@ -12,6 +12,15 @@ class GuardMigrationTest(unittest.TestCase):
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript((ROOT / "migrations/0001_ledger.sql").read_text())
         self.db.executescript((ROOT / "migrations/sqlite/0002_guards_sqlite.sql").read_text())
+        self.db.executescript((ROOT / "migrations/0003_money_routing.sql").read_text())
+        self.db.execute("PRAGMA foreign_keys = OFF")
+        self.db.executescript(
+            "BEGIN;\n"
+            + (ROOT / "migrations/sqlite/0004_tenant_isolation.sql").read_text()
+        )
+        self.assertEqual(self.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.db.commit()
+        self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executemany(
             "INSERT INTO tenants (id, name, country_code, created_at) VALUES (?, ?, 'CI', 'now')",
             [("t1", "Tenant 1"), ("t2", "Tenant 2")],
@@ -45,12 +54,16 @@ class GuardMigrationTest(unittest.TestCase):
         )
 
     def _lines(self, entry_id, debit_account, credit_account, amount):
+        tenant_id = self.db.execute(
+            "SELECT tenant_id FROM journal_entries WHERE id = ?", (entry_id,)
+        ).fetchone()[0]
         self.db.executemany(
-            """INSERT INTO journal_lines (id, entry_id, line_no, account_code, debit, credit)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO journal_lines
+               (id, tenant_id, entry_id, line_no, account_code, debit, credit)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             [
-                (entry_id + "-d", entry_id, 1, debit_account, amount, 0),
-                (entry_id + "-c", entry_id, 2, credit_account, 0, amount),
+                (entry_id + "-d", tenant_id, entry_id, 1, debit_account, amount, 0),
+                (entry_id + "-c", tenant_id, entry_id, 2, credit_account, 0, amount),
             ],
         )
 
@@ -74,8 +87,9 @@ class GuardMigrationTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(sqlite3.IntegrityError, "compte non postable"):
             self.db.execute(
-                """INSERT INTO journal_lines (id, entry_id, line_no, account_code, debit, credit)
-                   VALUES ('bad-account', 'draft_target', 1, '301', 100, 0)"""
+                """INSERT INTO journal_lines
+                   (id, tenant_id, entry_id, line_no, account_code, debit, credit)
+                   VALUES ('bad-account', 't1', 'draft_target', 1, '301', 100, 0)"""
             )
 
     def test_reversal_target_tenant_and_uniqueness(self):

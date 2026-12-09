@@ -37,4 +37,7 @@ jobs:
         run: |
           psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/0001_ledger.sql
           psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/pg/0002_guards_pg.sql
+          psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/0003_money_routing.sql
+          psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f migrations/pg/0004_tenant_isolation.sql
           psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f tests/guards_postgres.sql
+          psql -h localhost -U postgres -d ohada -v ON_ERROR_STOP=1 -f tests/tenant_isolation_postgres.sql
