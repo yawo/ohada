@@ -1,7 +1,11 @@
 //! Ports d'infrastructure: file de traitement et reglages HITL par tenant.
 //! Aucune dependance: les implementations (Tokio en local, Redis en prod) vivent dans d'autres crates.
+//! Tests: lancer `cargo test --manifest-path crates/core-accounting/Cargo.toml`.
 
-use crate::model::{HitlReason, HitlReasonCode, Severity, Xof};
+use crate::model::{
+    HitlReason, HitlReasonCode, Severity, Xof, DEFAULT_CONFIDENCE_THRESHOLD_BP,
+    DEFAULT_HITL_AMOUNT_THRESHOLD_XOF,
+};
 
 /// Reglages HITL d'un tenant (cabinet comptable), lus dans la table `tenants`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,10 +17,9 @@ pub struct TenantHitlSettings {
 
 impl Default for TenantHitlSettings {
     fn default() -> Self {
-        // Defauts provisoires, voir migrations/0001_ledger.sql.
         Self {
-            amount_threshold_xof: 1_000_000,
-            confidence_threshold_bp: 8_500,
+            amount_threshold_xof: DEFAULT_HITL_AMOUNT_THRESHOLD_XOF,
+            confidence_threshold_bp: DEFAULT_CONFIDENCE_THRESHOLD_BP,
         }
     }
 }
@@ -58,6 +61,33 @@ pub trait JobQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_hitl_defaults_match_sql_defaults() {
+        let sql = include_str!("../../../migrations/0001_ledger.sql");
+        let defaults = TenantHitlSettings::default();
+        let sql_default = |column: &str| {
+            let definition = sql
+                .lines()
+                .find(|line| line.trim_start().starts_with(column))
+                .expect("tenant setting must have a SQL definition");
+            definition
+                .split("DEFAULT ")
+                .nth(1)
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse::<i64>().ok())
+                .expect("tenant setting must have an integer SQL default")
+        };
+
+        assert_eq!(
+            i64::from(defaults.confidence_threshold_bp),
+            sql_default("hitl_confidence_threshold_bp")
+        );
+        assert_eq!(
+            defaults.amount_threshold_xof,
+            sql_default("hitl_amount_threshold_xof")
+        );
+    }
 
     #[test]
     fn threshold_is_strict_and_zero_disables() {

@@ -248,6 +248,7 @@ pub struct HitlReason {
 
 /// Seuil de bascule par defaut: 0.85 (CLAUDE.md section 5.4).
 pub const DEFAULT_CONFIDENCE_THRESHOLD_BP: u16 = 8_500;
+pub const DEFAULT_HITL_AMOUNT_THRESHOLD_XOF: i64 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Routing {
