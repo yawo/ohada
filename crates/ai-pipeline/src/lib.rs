@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::fmt;
 use thiserror::Error;
 
+pub mod imputation;
+
 const EXTRACTION_SCHEMA: &str = include_str!("../../../specs/schemas/extraction.schema.json");
 const STATEMENT_SCHEMA: &str =
     include_str!("../../../specs/schemas/statement_extraction.schema.json");

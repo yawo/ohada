@@ -1,6 +1,46 @@
 use thiserror::Error;
 
 pub const ACCOUNT_EMBEDDING_DIMENSION: usize = 1024;
+pub const BGE_M3_MODEL: &str = "BAAI/bge-m3";
+pub const BGE_M3_MAX_TOKENS: usize = 8192;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingModel {
+    pub name: String,
+    pub version: String,
+}
+
+impl EmbeddingModel {
+    pub fn bge_m3(version: impl Into<String>) -> Self {
+        Self {
+            name: BGE_M3_MODEL.to_owned(),
+            version: version.into(),
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum EmbeddingError {
+    #[error("embedding provider failed")]
+    Provider,
+    #[error("embedding model must be {expected}, got {actual}")]
+    InvalidModel {
+        expected: &'static str,
+        actual: String,
+    },
+    #[error("embedding model version must not be empty")]
+    EmptyModelVersion,
+    #[error(transparent)]
+    InvalidEmbedding(#[from] AccountSearchError),
+}
+
+/// Produces BGE-M3 vectors. Local implementations may use fastembed/ONNX; hosted
+/// implementations must report the same model name and exact model version.
+pub trait EmbeddingProvider {
+    fn model(&self) -> &EmbeddingModel;
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, EmbeddingError>;
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -19,6 +59,8 @@ pub enum AccountSearchError {
 
 /// Searches the account catalog using fixed-size model embeddings.
 pub trait AccountSearch {
+    fn model(&self) -> &EmbeddingModel;
+
     fn top_k(
         &self,
         query_embedding: &[f32],
@@ -89,6 +131,11 @@ mod tests {
     }
 
     impl AccountSearch for InMemoryAccountSearch {
+        fn model(&self) -> &EmbeddingModel {
+            static MODEL: std::sync::OnceLock<EmbeddingModel> = std::sync::OnceLock::new();
+            MODEL.get_or_init(|| EmbeddingModel::bge_m3("test"))
+        }
+
         fn top_k(
             &self,
             query_embedding: &[f32],
