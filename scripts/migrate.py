@@ -15,12 +15,14 @@ MIGRATIONS = {
         ROOT / "migrations/sqlite/0002_guards_sqlite.sql",
         ROOT / "migrations/0003_money_routing.sql",
         ROOT / "migrations/sqlite/0004_tenant_isolation.sql",
+        ROOT / "migrations/sqlite/0005_statement_line_guards.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
         ROOT / "migrations/pg/0002_guards_pg.sql",
         ROOT / "migrations/0003_money_routing.sql",
         ROOT / "migrations/pg/0004_tenant_isolation.sql",
+        ROOT / "migrations/pg/0005_statement_line_guards.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
@@ -148,7 +150,7 @@ def sqlite_schema(connection):
     return [
         (table[0], row[1])
         for table in tables
-        for row in connection.execute(f'PRAGMA table_info("{table[0]}")')
+        for row in connection.execute(f'PRAGMA table_xinfo("{table[0]}")')
     ]
 
 
