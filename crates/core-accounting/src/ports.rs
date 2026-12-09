@@ -53,7 +53,8 @@ pub struct QueueError(pub String);
 
 /// File de traitement. Local: Tokio seul. Prod: Redis.
 pub trait JobQueue {
-    fn enqueue(&self, job: Job) -> impl std::future::Future<Output = Result<(), QueueError>> + Send;
+    fn enqueue(&self, job: Job)
+        -> impl std::future::Future<Output = Result<(), QueueError>> + Send;
     fn dequeue(&self) -> impl std::future::Future<Output = Result<Option<Job>, QueueError>> + Send;
 }
 
@@ -93,7 +94,10 @@ mod tests {
         let s = TenantHitlSettings::default();
         assert!(s.amount_reason(Xof(1_000_000)).is_none());
         assert!(s.amount_reason(Xof(1_000_001)).is_some());
-        let off = TenantHitlSettings { amount_threshold_xof: 0, ..s };
+        let off = TenantHitlSettings {
+            amount_threshold_xof: 0,
+            ..s
+        };
         assert!(off.amount_reason(Xof(i64::MAX)).is_none());
     }
 }
