@@ -26,6 +26,10 @@ class StatementLinesGuardTest(unittest.TestCase):
         self.db.executescript(
             (ROOT / "migrations/sqlite/0005_statement_line_guards.sql").read_text()
         )
+        self.db.executescript((ROOT / "migrations/0007_reconciliation.sql").read_text())
+        self.db.executescript(
+            (ROOT / "migrations/sqlite/0007_reconciliation_guards.sql").read_text()
+        )
 
         self.db.executemany(
             "INSERT INTO tenants (id, name, country_code, created_at) VALUES (?, ?, 'CI', 'now')",
@@ -103,6 +107,15 @@ class StatementLinesGuardTest(unittest.TestCase):
         finally:
             self.db.execute("ROLLBACK TO expected_failure")
             self.db.execute("RELEASE expected_failure")
+
+    def _suggestion(self, suggestion_id, *, tenant_id="t1", line_id="suggestion-line",
+                    entry_id="posted1"):
+        self.db.execute(
+            """INSERT INTO match_suggestions
+               (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+               VALUES (?, ?, ?, ?, 9000, 'AMOUNT_DATE', 'now')""",
+            (suggestion_id, tenant_id, line_id, entry_id),
+        )
 
     def test_imported_fields_and_deletion_are_immutable(self):
         self._line("immutable")
@@ -205,6 +218,35 @@ class StatementLinesGuardTest(unittest.TestCase):
                 "SELECT match_status, matched_entry_id FROM statement_lines WHERE id = 'transition'"
             ).fetchone(),
             ("UNMATCHED", None),
+        )
+
+    def test_match_suggestions_are_tenant_scoped_and_append_only(self):
+        self._line("suggestion-line")
+        self._suggestion("suggestion-1")
+        self._rejected(
+            "UPDATE match_suggestions SET score = 1 WHERE id = 'suggestion-1'"
+        )
+        self._rejected("DELETE FROM match_suggestions WHERE id = 'suggestion-1'")
+        self._rejected(
+            """INSERT INTO match_suggestions
+               (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+               VALUES ('wrong-tenant', 't2', 'suggestion-line', 'posted1', 9000, 'AMOUNT_DATE', 'now')"""
+        )
+        self._rejected(
+            """INSERT INTO match_suggestions
+               (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+               VALUES ('draft-candidate', 't1', 'suggestion-line', 'draft1', 9000, 'AMOUNT_DATE', 'now')"""
+        )
+
+    def test_reconciliation_window_defaults_to_provisional_three_days(self):
+        self.assertEqual(
+            self.db.execute(
+                "SELECT reconciliation_date_window_days FROM tenants WHERE id = 't1'"
+            ).fetchone(),
+            (3,),
+        )
+        self._rejected(
+            "UPDATE tenants SET reconciliation_date_window_days = 366 WHERE id = 't1'"
         )
 
 
