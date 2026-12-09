@@ -1,0 +1,285 @@
+//! Chargement et application des règles fiscales versionnées dans `specs/tax_rules_*.yaml`.
+
+use crate::model::{CountryCode, HitlReason, HitlReasonCode, Severity, Xof};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TaxRuleKind {
+    Vat,
+    Withholding,
+    EInvoice,
+    Airsi,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaxRule {
+    pub id: String,
+    pub country: CountryCode,
+    pub kind: TaxRuleKind,
+    pub rate_bp: Option<u32>,
+    pub amount_xof: Option<i64>,
+    pub effective_from: Option<String>,
+    pub effective_to: Option<String>,
+    pub source_url: Option<String>,
+    pub verified: bool,
+    pub verification_note: Option<String>,
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaxRuleBook {
+    pub version: u32,
+    pub country: CountryCode,
+    pub rules: Vec<TaxRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaxResolution<'a> {
+    pub rules: Vec<&'a TaxRule>,
+    pub hitl_reasons: Vec<HitlReason>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum TaxError {
+    #[error("date invalide, format attendu YYYY-MM-DD: {0}")]
+    InvalidDate(String),
+    #[error("regle fiscale invalide: {0}")]
+    InvalidRule(String),
+    #[error("regle fiscale non verifiee: {0}")]
+    UnverifiedTaxRule(String),
+    #[error("la regle ne contient aucun taux applicable")]
+    MissingRate,
+    #[error("montant de base negatif interdit")]
+    NegativeBase,
+    #[error("depassement de capacite i64")]
+    Overflow,
+}
+
+impl TaxRuleBook {
+    pub fn from_yaml(yaml: &str) -> Result<Self, TaxError> {
+        let book: Self =
+            serde_yaml::from_str(yaml).map_err(|error| TaxError::InvalidRule(error.to_string()))?;
+        book.validate()?;
+        Ok(book)
+    }
+
+    pub fn validate(&self) -> Result<(), TaxError> {
+        for rule in &self.rules {
+            if rule.id.trim().is_empty() || rule.country != self.country {
+                return Err(TaxError::InvalidRule(rule.id.clone()));
+            }
+            match (rule.rate_bp, rule.amount_xof) {
+                (Some(rate), None) if rate <= 10_000 => {}
+                (None, Some(amount)) if amount >= 0 => {}
+                (None, None) if rule.kind == TaxRuleKind::EInvoice => {}
+                _ => return Err(TaxError::InvalidRule(rule.id.clone())),
+            }
+            if let Some(from) = &rule.effective_from {
+                validate_date(from)?;
+            }
+            if let Some(to) = &rule.effective_to {
+                validate_date(to)?;
+            }
+            if let (Some(from), Some(to)) = (&rule.effective_from, &rule.effective_to) {
+                if from > to {
+                    return Err(TaxError::InvalidRule(rule.id.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Retourne toutes les règles applicables, et une raison bloquante pour chaque règle
+    /// non vérifiée. Plusieurs règles peuvent partager une nature fiscale (ex. retenues).
+    pub fn resolve(
+        &self,
+        country: CountryCode,
+        kind: TaxRuleKind,
+        date: &str,
+    ) -> Result<TaxResolution<'_>, TaxError> {
+        validate_date(date)?;
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.country == country
+                    && rule.kind == kind
+                    && rule
+                        .effective_from
+                        .as_deref()
+                        .map_or(true, |from| from <= date)
+                    && rule.effective_to.as_deref().map_or(true, |to| to >= date)
+            })
+            .collect();
+        let hitl_reasons = rules
+            .iter()
+            .filter(|rule| !rule.verified)
+            .map(|rule| HitlReason {
+                code: HitlReasonCode::UnverifiedTaxRule,
+                severity: Severity::Blocking,
+                policy_id: Some(rule.id.clone()),
+                detail: rule.verification_note.clone(),
+            })
+            .collect();
+        Ok(TaxResolution {
+            rules,
+            hitl_reasons,
+        })
+    }
+}
+
+impl TaxRule {
+    pub fn calculate_tax(&self, base: Xof) -> Result<Xof, TaxError> {
+        if !self.verified {
+            return Err(TaxError::UnverifiedTaxRule(self.id.clone()));
+        }
+        let rate_bp = self.rate_bp.ok_or(TaxError::MissingRate)?;
+        if rate_bp > 10_000 {
+            return Err(TaxError::InvalidRule(self.id.clone()));
+        }
+        calculate_tax(base, rate_bp)
+    }
+}
+
+/// Calcule un taux en points de base, arrondi au FCFA le plus proche; les demis
+/// sont arrondis à l'entier supérieur. Le calcul intermédiaire utilise un entier large.
+fn calculate_tax(base: Xof, rate_bp: u32) -> Result<Xof, TaxError> {
+    if base.0 < 0 {
+        return Err(TaxError::NegativeBase);
+    }
+    let numerator = i128::from(base.0) * i128::from(rate_bp) + 5_000;
+    let amount = numerator / 10_000;
+    let amount = i64::try_from(amount).map_err(|_| TaxError::Overflow)?;
+    Ok(Xof(amount))
+}
+
+fn validate_date(date: &str) -> Result<(), TaxError> {
+    let invalid = || TaxError::InvalidDate(date.to_owned());
+    if date.len() != 10
+        || !date.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+    {
+        return Err(invalid());
+    }
+    let year = date[0..4].parse::<u32>().map_err(|_| invalid())?;
+    let month = date[5..7].parse::<u32>().map_err(|_| invalid())?;
+    let day = date[8..10].parse::<u32>().map_err(|_| invalid())?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(invalid()),
+    };
+    if day == 0 || day > days_in_month {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CI_RULES: &str = include_str!("../../../specs/tax_rules_ci.yaml");
+    const TG_RULES: &str = include_str!("../../../specs/tax_rules_tg.yaml");
+
+    fn rule<'a>(book: &'a TaxRuleBook, id: &str) -> &'a TaxRule {
+        book.rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .expect("test rule exists")
+    }
+
+    #[test]
+    fn verified_ci_vat_uses_integer_rounding() -> Result<(), TaxError> {
+        let book = TaxRuleBook::from_yaml(CI_RULES)?;
+        let ci_rule = rule(&book, "CI_VAT_STANDARD");
+        assert_eq!(ci_rule.calculate_tax(Xof(10_000))?, Xof(1_800));
+        assert_eq!(ci_rule.calculate_tax(Xof(25))?, Xof(5));
+        assert_eq!(ci_rule.calculate_tax(Xof(24))?, Xof(4));
+        assert_eq!(ci_rule.calculate_tax(Xof(26))?, Xof(5));
+        let tg_book = TaxRuleBook::from_yaml(TG_RULES)?;
+        let tg_rule = rule(&tg_book, "TG_VAT_STANDARD");
+        assert_eq!(tg_rule.calculate_tax(Xof(10_000))?, Xof(1_800));
+        assert_eq!(tg_rule.calculate_tax(Xof(24))?, Xof(4));
+        assert_eq!(tg_rule.calculate_tax(Xof(25))?, Xof(5));
+        Ok(())
+    }
+
+    #[test]
+    fn ci_reduced_vat_is_unverified_and_routes_to_hitl() -> Result<(), TaxError> {
+        let book = TaxRuleBook::from_yaml(CI_RULES)?;
+        let resolution = book.resolve(CountryCode::Ci, TaxRuleKind::Vat, "2026-01-17")?;
+        assert!(resolution
+            .rules
+            .iter()
+            .any(|rule| rule.id == "CI_VAT_REDUCED_9"));
+        assert!(resolution
+            .hitl_reasons
+            .iter()
+            .any(|reason| reason.code == HitlReasonCode::UnverifiedTaxRule));
+        assert_eq!(
+            rule(&book, "CI_VAT_REDUCED_9").calculate_tax(Xof(10_000)),
+            Err(TaxError::UnverifiedTaxRule("CI_VAT_REDUCED_9".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tg_withholding_rates_have_expected_rounding_boundaries() -> Result<(), TaxError> {
+        let book = TaxRuleBook::from_yaml(TG_RULES)?;
+        for (id, below, tie, above, below_result, tie_result, above_result) in [
+            ("TG_WITHHOLDING_ART99_3", 49, 50, 51, 1, 2, 2),
+            ("TG_WITHHOLDING_ART99_5", 9, 10, 11, 0, 1, 1),
+            ("TG_WITHHOLDING_ART99_20", 2, 3, 4, 0, 1, 1),
+            ("TG_WITHHOLDING_ART98_NON_RESIDENT", 2, 3, 4, 0, 1, 1),
+        ] {
+            let current = rule(&book, id);
+            let rate = current.rate_bp.ok_or(TaxError::MissingRate)?;
+            assert_eq!(calculate_tax(Xof(below), rate)?, Xof(below_result));
+            assert_eq!(calculate_tax(Xof(tie), rate)?, Xof(tie_result));
+            assert_eq!(calculate_tax(Xof(above), rate)?, Xof(above_result));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_filters_country_kind_and_effective_date() -> Result<(), TaxError> {
+        let book = TaxRuleBook::from_yaml(CI_RULES)?;
+        let before = book.resolve(CountryCode::Ci, TaxRuleKind::Vat, "2026-01-16")?;
+        let after = book.resolve(CountryCode::Ci, TaxRuleKind::Vat, "2026-01-17")?;
+        assert!(!before
+            .rules
+            .iter()
+            .any(|rule| rule.id == "CI_VAT_REDUCED_9"));
+        assert!(after.rules.iter().any(|rule| rule.id == "CI_VAT_REDUCED_9"));
+        assert!(book
+            .resolve(CountryCode::Tg, TaxRuleKind::Vat, "2026-01-17")?
+            .rules
+            .is_empty());
+        assert!(book
+            .resolve(CountryCode::Ci, TaxRuleKind::EInvoice, "2026-01-17")?
+            .hitl_reasons
+            .iter()
+            .any(|reason| reason.code == HitlReasonCode::UnverifiedTaxRule));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_dates_and_negative_bases() {
+        assert_eq!(calculate_tax(Xof(-1), 0), Err(TaxError::NegativeBase));
+        let book = TaxRuleBook::from_yaml(CI_RULES).expect("country rules parse");
+        assert!(matches!(
+            book.resolve(CountryCode::Ci, TaxRuleKind::Vat, "2026-02-30"),
+            Err(TaxError::InvalidDate(_))
+        ));
+    }
+}

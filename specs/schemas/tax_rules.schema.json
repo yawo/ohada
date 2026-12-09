@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tax_rules.schema.json",
+  "title": "Country tax rules",
+  "description": "Country-specific XOF tax rules. Rates are integer basis points; amounts are integer FCFA.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "country", "rules"],
+  "properties": {
+    "version": { "type": "integer", "minimum": 1 },
+    "country": { "enum": ["CI", "TG"] },
+    "rules": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/rule" }
+    }
+  },
+  "$defs": {
+    "nullable_date": {
+      "type": ["string", "null"],
+      "format": "date"
+    },
+    "nullable_string": { "type": ["string", "null"] },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "country", "kind", "rate_bp", "amount_xof", "effective_from",
+        "effective_to", "source_url", "verified", "verification_note", "scope"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "country": { "enum": ["CI", "TG"] },
+        "kind": { "enum": ["VAT", "WITHHOLDING", "E_INVOICE", "AIRSI"] },
+        "rate_bp": { "type": ["integer", "null"], "minimum": 0, "maximum": 10000 },
+        "amount_xof": { "type": ["integer", "null"], "minimum": 0 },
+        "effective_from": { "$ref": "#/$defs/nullable_date" },
+        "effective_to": { "$ref": "#/$defs/nullable_date" },
+        "source_url": { "type": ["string", "null"], "format": "uri" },
+        "verified": { "type": "boolean" },
+        "verification_note": { "$ref": "#/$defs/nullable_string" },
+        "scope": { "$ref": "#/$defs/nullable_string" }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": { "const": "E_INVOICE" },
+            "rate_bp": { "type": "null" },
+            "amount_xof": { "type": "null" }
+          }
+        },
+        { "required": ["rate_bp"], "properties": { "rate_bp": { "type": "integer" }, "amount_xof": { "type": "null" } } },
+        { "required": ["amount_xof"], "properties": { "amount_xof": { "type": "integer" }, "rate_bp": { "type": "null" } } }
+      ]
+    }
+  }
+}
