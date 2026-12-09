@@ -26,6 +26,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-pipeline"
+version = "0.1.0"
+dependencies = [
+ "core-accounting",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
