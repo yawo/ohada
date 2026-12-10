@@ -1,0 +1,220 @@
+// File HITL (issue #63) : chargeurs typés des endpoints HITL (PR #33),
+// helpers de confiance et validation des lignes corrigées.
+//
+// Les chemins réels sont ceux de specs/openapi.json (tenant porté par le
+// jeton, pas dans le chemin) : GET /hitl, GET /hitl/count, GET
+// /hitl/{task_id}, POST /hitl/{task_id}/approve|correct|reject.
+// FRONTEND.md §7.4 listait des chemins /tenants/{id}/hitl/... : la spec
+// OpenAPI fait foi, pas le tableau de la spec.
+// Le frontend ne décide jamais : il affiche la décision du backend et
+// les raisons reçues. Aucune coordonnée bbox ici ni ailleurs (#42 : le
+// schéma d'extraction v1 n'en porte aucune).
+
+import { api, callApi, type ApiClient } from "../../api/client.ts"
+import { getBaseUrl } from "../../api/config.ts"
+import type { components } from "../../api/schema.d.ts"
+import { parseXof, serializeXof } from "../../lib/money.ts"
+import { XofSchema } from "../../api/schemas.ts"
+
+export type TaskSummary = components["schemas"]["TaskSummary"]
+export type TaskDetail = components["schemas"]["TaskDetail"]
+export type TaskInfo = components["schemas"]["TaskInfo"]
+export type JournalLineView = components["schemas"]["JournalLineView"]
+export type CorrectionRequest = components["schemas"]["CorrectionRequest"]
+export type CorrectionLineInput = components["schemas"]["CorrectionLineInput"]
+export type CorrectionResponse = components["schemas"]["CorrectionResponse"]
+export type ResolutionResponse = components["schemas"]["ResolutionResponse"]
+
+/** Seuil de confiance du tenant par défaut (FRONTEND.md 5.C : 8500 bp). */
+export const DEFAULT_CONFIDENCE_THRESHOLD_BP = 8500
+
+export const hitlCountKey = ["hitl", "count"] as const
+export const hitlTasksKey = ["hitl", "tasks"] as const
+export const hitlTaskKey = (taskId: string) =>
+  ["hitl", "tasks", taskId] as const
+
+/** GET /hitl/count : point de comptage pour le polling de la file. */
+export function loadHitlCount(
+  signal?: AbortSignal,
+  client: ApiClient = api(),
+) {
+  return callApi(client.GET("/hitl/count", { signal }))
+}
+
+/** GET /hitl : tâches ouvertes du tenant (paginées, 50 par défaut). */
+export function loadHitlTasks(
+  signal?: AbortSignal,
+  client: ApiClient = api(),
+) {
+  return callApi(client.GET("/hitl", { signal }))
+}
+
+/** GET /hitl/{task_id} : tâche + écriture + extraction + imputation. */
+export function loadHitlTask(
+  taskId: string,
+  signal?: AbortSignal,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.GET("/hitl/{task_id}", { params: { path: { task_id: taskId } }, signal }),
+  )
+}
+
+/** POST /hitl/{task_id}/approve : l'écriture passe à POSTED. */
+export function approveHitlTask(
+  taskId: string,
+  note?: string,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.POST("/hitl/{task_id}/approve", {
+      params: { path: { task_id: taskId } },
+      body: { note: note ?? null },
+    }),
+  )
+}
+
+/** POST /hitl/{task_id}/reject : l'écriture passe à REJECTED. */
+export function rejectHitlTask(
+  taskId: string,
+  note?: string,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.POST("/hitl/{task_id}/reject", {
+      params: { path: { task_id: taskId } },
+      body: { note: note ?? null },
+    }),
+  )
+}
+
+/** POST /hitl/{task_id}/correct : lignes corrigées puis écriture POSTED. */
+export function correctHitlTask(
+  taskId: string,
+  body: CorrectionRequest,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.POST("/hitl/{task_id}/correct", {
+      params: { path: { task_id: taskId } },
+      body,
+    }),
+  )
+}
+
+/**
+ * URL same-origin du fichier d'un document (GET
+ * /tenants/{tenant_id}/documents/{doc_id}/file, proxy STORAGE_DIR, pas
+ * d'URL présignée). Segments échappés : un tenant ou un doc_id contenant
+ * "/" ne sort jamais de son préfixe.
+ */
+export function documentFileUrl(tenantId: string, docId: string): string {
+  return `${getBaseUrl()}/tenants/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(docId)}/file`
+}
+
+/** Confiance bp -> "85 %" (format fr-FR, comme les scores de règles). */
+export function formatConfidenceBp(confidenceBp: number): string {
+  if (!Number.isInteger(confidenceBp) || confidenceBp < 0 || confidenceBp > 10000) {
+    throw new Error("La confiance doit être un entier entre 0 et 10000 bp")
+  }
+  return `${new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 2 }).format(confidenceBp / 100)} %`
+}
+
+/**
+ * Un champ est "à vérifier" (ambre, FRONTEND.md 5.C) quand sa confiance
+ * est sous le seuil du tenant. Une confiance absente (null) est aussi à
+ * vérifier : on ne suppose pas qu'un champ non noté est sûr.
+ */
+export function isBelowThreshold(
+  confidenceBp: number | null | undefined,
+  thresholdBp: number,
+): boolean {
+  if (confidenceBp === null || confidenceBp === undefined) return true
+  return confidenceBp < thresholdBp
+}
+
+export type CorrectionLineForm = {
+  account_code: string
+  debit: string
+  credit: string
+  line_role: CorrectionLineInput["line_role"]
+  label: string
+  third_party_id?: CorrectionLineInput["third_party_id"]
+  tax_rule_id?: CorrectionLineInput["tax_rule_id"]
+}
+
+export type CorrectionValidation =
+  | { ok: true; body: CorrectionRequest }
+  | { ok: false; errors: string[] }
+
+/**
+ * Validation client miroir de la règle backend (CorrectionRequest) :
+ * au moins 2 lignes, comptes renseignés, montants XOF entiers (string,
+ * Decimal échelle 0), un seul côté non nul par ligne, total débit =
+ * total crédit. Le serveur reste l'autorité ; ses erreurs sont affichées
+ * telles quelles.
+ */
+export function validateCorrectionLines(
+  lines: CorrectionLineForm[],
+  note?: string,
+): CorrectionValidation {
+  const errors: string[] = []
+  if (lines.length < 2) {
+    errors.push("Au moins deux lignes sont requises.")
+  }
+  const bodyLines: CorrectionLineInput[] = []
+  let totalDebit = parseXof("0")
+  let totalCredit = parseXof("0")
+  lines.forEach((line, index) => {
+    const label = `Ligne ${index + 1}`
+    if (line.account_code.trim() === "") {
+      errors.push(`${label} : compte manquant.`)
+      return
+    }
+    let debit = parseXof("0")
+    let credit = parseXof("0")
+    try {
+      debit = XofSchema.parse(line.debit.trim())
+    } catch {
+      errors.push(`${label} : débit XOF entier attendu.`)
+    }
+    try {
+      credit = XofSchema.parse(line.credit.trim())
+    } catch {
+      errors.push(`${label} : crédit XOF entier attendu.`)
+    }
+    if (debit.isNegative() || credit.isNegative()) {
+      errors.push(`${label} : montant négatif interdit.`)
+    }
+    if (!debit.isZero() && !credit.isZero()) {
+      errors.push(`${label} : un seul côté non nul par ligne.`)
+    }
+    if (debit.isZero() && credit.isZero()) {
+      errors.push(`${label} : débit ou crédit requis.`)
+    }
+    totalDebit = totalDebit.plus(debit)
+    totalCredit = totalCredit.plus(credit)
+    bodyLines.push({
+      account_code: line.account_code.trim(),
+      debit: serializeXof(debit),
+      credit: serializeXof(credit),
+      line_role: line.line_role,
+      third_party_id: line.third_party_id ?? null,
+      tax_rule_id: line.tax_rule_id ?? null,
+      label: line.label.trim() === "" ? null : line.label.trim(),
+    })
+  })
+  if (lines.length >= 2 && !totalDebit.equals(totalCredit)) {
+    errors.push(
+      `Écriture déséquilibrée : débit ${totalDebit.toFixed(0)} ≠ crédit ${totalCredit.toFixed(0)} XOF.`,
+    )
+  }
+  if (totalDebit.gt("9223372036854775807") || totalCredit.gt("9223372036854775807")) {
+    errors.push("Total des lignes hors limites XOF.")
+  }
+  if (errors.length > 0) return { ok: false, errors }
+  return {
+    ok: true,
+    body: { note: note?.trim() ? note.trim() : null, lines: bodyLines },
+  }
+}
