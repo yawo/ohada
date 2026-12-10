@@ -6,13 +6,14 @@
 > original draft. Do not scaffold `frontend/src/*` from this file until
 > Phase 1 (Section 8) is done.
 >
-> - Adapted: 2026-12-10, against `main` at `22087b5` (PR #31 HITL merged,
->   PR #32 fixtures merged).
+> - Adapted: 2026-12-10, against `main` at `82c1aeeb` (PR #33 api-server
+>   merged, PR #34 FRONTEND.md merged). Updated 2026-12-10 for #47.
 > - Original draft: React 19 + Vite accounting / OCR / AI-copilot workspace.
 >   Its vision and structure are kept below; every place the backend differs
 >   is marked **[ADAPTED]** and explained in Section 0.
-> - In flight, not on `main` yet: PR #33 (draft) — tenant-scoped HITL API
->   server, fixes #27. The first API endpoints will come from there.
+> - Merged: PR #33 — tenant-scoped HITL API server (`crates/api-server`,
+>   fixes #27) is on `main`. Its merged form is the reference for the
+>   HITL endpoints in §7.4. Auth is still minimal (cf. #35).
 
 ---
 
@@ -25,8 +26,8 @@ Read this section first. Everything after it is conditional on it.
 | Layer | Actual state (verified 2026-12-10) |
 | :--- | :--- |
 | Repo | `yawo/ohada`, private, Rust workspace (`Cargo.toml`: `members = ["crates/*"]`) |
-| Crates | `core-accounting` (domain rules, no I/O), `ai-pipeline` (Jev + Gemini + BGE-M3). **No `api-server` crate on `main`.** |
-| HTTP server | **None.** No Axum, no Tokio, no SQLx, no utoipa/OpenAPI in any `Cargo.toml`. No routes, no auth, no sessions. |
+| Crates | `core-accounting` (domain rules, no I/O), `ai-pipeline` (Jev + Gemini + BGE-M3), `api-server` (Axum HITL API, PR #33 merged). |
+| HTTP server | Axum server exists for HITL only (`crates/api-server`, PR #33 merged): list/count/inspect HITL tasks, approve/correct/reject. No utoipa/OpenAPI yet (cf. #42), no other routes, auth still minimal (cf. #35). |
 | Database | PostgreSQL 17 + pgvector (prod), SQLite + sqlite-vec (dev). Migrations in `migrations/` (common `0001`, `0003`, `0007`, `0008` + engine-specific `pg/` and `sqlite/` `0002`, `0004`, `0005`, `0006`, `0007`). Runner: `scripts/migrate.py`, parity check `make check-migrations`. CI: `ci.yml` (fmt, clippy `-D warnings`, `cargo test`), `migrations.yml`, `database-guards.yml` — all green on `main`. |
 | Money | `Xof(i64)` — signed integer FCFA, **0 decimals, never float** (`crates/core-accounting/src/model.rs`). DB: `BIGINT`. |
 | Confidence | `ConfidenceBp(u16)` — basis points, integer `0..=10000` (`8500` = 0.85). DB: `INTEGER confidence_bp`. No floats anywhere. |
@@ -34,7 +35,7 @@ Read this section first. Everything after it is conditional on it.
 | AI pipeline | Jev triage (`Choice` + `Noul`) → Gemini Flash/Pro extraction (Structured Outputs, `specs/schemas/extraction.schema.json` v1) → BGE-M3 embeddings (1024 dims, `specs/runtime.yaml`) Top-5 candidates → Jev `Choice` + `Score` imputation (`specs/schemas/imputation.schema.json`). No chat endpoint, no SSE/streaming, no copilot API. |
 | Queue | `JobQueue` trait (`ports.rs`); Tokio mpsc in memory locally, Redis in prod. No job-status endpoint yet. |
 | Ingest channels | WhatsApp, Email, Upload, bank statement, Mobile Money statement (`source_documents.channel`). Files are referenced by `storage_uri` + `sha256` dedup; there is **no upload endpoint yet** and no file-serving endpoint. |
-| Tenants | `tenants` table (`country_code` `CI`/`TG`, `currency = 'XOF'`, per-tenant `hitl_amount_threshold_xof` default `1_000_000`, `hitl_confidence_threshold_bp` default `8500`, `reconciliation_date_window_days` default `3`). Every domain table carries `tenant_id` with composite foreign keys. **There is no users table, no login, no auth.** Tenant identity must be established by the API server (Phase 1 decision). |
+| Tenants | `tenants` table (`country_code` `CI`/`TG`, `currency = 'XOF'`, per-tenant `hitl_amount_threshold_xof` default `1_000_000`, `hitl_confidence_threshold_bp` default `8500`, `reconciliation_date_window_days` default `3`). Every domain table carries `tenant_id` with composite foreign keys. **There is no users table, no login, no auth.** Tenant identity must be established by the API server (Phase 1 decision, cf. #35). |
 | Journals | `journal_codes` seeded from `specs/journal_codes.yaml` (HA, VE, BQ, CA, OD, AN, MM — source secondary, `verified: false`). Kinds: `PURCHASES`, `SALES`, `BANK`, `CASH`, `MOBILE_MONEY`, `MISC`, `OPENING`. |
 | Accounts | `accounts` seeded from `specs/syscohada_accounts.json` (`verified: false` — provisional examples only, expert-comptable validation required before production). Classes 1–9, `is_postable` flag. |
 
@@ -42,13 +43,13 @@ Read this section first. Everything after it is conditional on it.
 
 | # | Original assumption | Actual backend | Decision |
 | :--- | :--- | :--- | :--- |
-| 1 | Axum + PostgreSQL backend exists | No `api-server` crate, no HTTP at all on `main`. Axum/`tokio`/`anyhow` appear only in `CLAUDE.md` as planned stack. PR #33 (draft) builds the first Axum crate for HITL only. | **Do not build the frontend API client yet.** Define the contract first (Section 7, Phase 1). Frontend scaffold is Phase 2. |
-| 2 | `utoipa` OpenAPI spec exists; generate client with `openapi-typescript` | No OpenAPI spec, no utoipa. | `src/api/` stays a placeholder until Phase 1 ships utoipa. CI gate in §6.2 cannot run until then; add it in Phase 1, not now. |
+| 1 | Axum + PostgreSQL backend exists | `api-server` crate exists on `main` (PR #33 merged): Axum HITL endpoints only. No utoipa/OpenAPI yet (cf. #42). | **Do not build the frontend API client yet.** Define the contract first (Section 7, Phase 1). Frontend scaffold is Phase 2. |
+| 2 | `utoipa` OpenAPI spec exists; generate client with `openapi-typescript` | No OpenAPI spec, no utoipa. | `src/api/` stays a placeholder until #42 ships utoipa. CI gate in §6.2 cannot run until then; add it in Phase 1, not now. |
 | 3 | Money as `$540.00`, 2 decimals, `decimal.js` `ROUND_HALF_UP` to 2 dp | `Xof(i64)`, 0 decimals, FCFA. DB `BIGINT`, JSON `xof` = integer. `$` is the wrong currency; 2 dp is the wrong scale. | **XOF, 0 decimals.** `decimal.js` kept, but scale 0; display `54 000 XOF`, never `$540.00`. Formula results must be integers (round to whole XOF). See §4. |
-| 4 | Money arrives as JSON strings | `Xof(pub i64)` serializes with serde as a JSON **number**, not a string. | Phase 1 decision (not yet made): api-server DTOs should serialize XOF as **string** (`"54000"`) so the frontend parses to `Decimal` without precision risk. Do not assume either shape until the DTOs land. |
+| 4 | Money arrives as JSON strings | `Xof(pub i64)` serializes with serde as a JSON **number**, not a string. | **DECIDED (cf. #42):** api-server DTOs serialize XOF as **string** (`"54000"`) so the frontend parses to `Decimal` without precision risk. The DTO change lands in #42. |
 | 5 | Auth / multi-tenant login assumed | Tenant isolation is DB-level only (composite FKs, `tenant_id` everywhere). No users, no auth, no tenant picker. | Frontend must not invent a login screen. Auth + tenant resolution is a Phase 1 decision (see §7.1). Until then, no login UI. |
 | 6 | AI chat streams tokens (Vercel AI SDK / SSE) | Backend has no chat, no SSE, no streaming endpoint. AI is batch: triage → extraction → imputation → deterministic HITL decision (`posting.rs`: `generate_entry` → `POSTED` or `PENDING_HITL`). | Copilot drawer is **Phase 3**. Keep its UI contract (approval cards, context payload) in §5.D, but build no chat client until the endpoint is designed. Vercel AI SDK is not usable against this backend as-is. |
-| 7 | OCR viewer highlights `(x, y, w, h)` bounding boxes per field | **No bbox fields anywhere.** `extraction.schema.json` v1 and `statement_extraction.schema.json` carry only values + `confidence_bp` per field/line + `quality.flags`. Gemini is not asked for coordinates. | OCR viewer can show the document + extracted values, but **no synchronized bbox highlight** until extraction schema v2 adds coordinates (backend change, Phase 1/3). Do not build the canvas overlay now. |
+| 7 | OCR viewer highlights `(x, y, w, h)` bounding boxes per field | **No bbox fields anywhere.** `extraction.schema.json` v1 and `statement_extraction.schema.json` carry only values + `confidence_bp` per field/line + `quality.flags`. Gemini is not asked for coordinates. | **DECIDED (cf. #42): bbox deferred to extraction schema v2; viewer stays values-only.** OCR viewer can show the document + extracted values, but **no synchronized bbox highlight** until schema v2 adds coordinates. Do not build the canvas overlay now. |
 | 8 | Reconciliation matches ranked by "AI confidence" | Deterministic rules only (`reconciliation.rs`): `SAME_REFERENCE` (10000 bp), `AMOUNT_DATE` (9000 bp), `MOBILE_MONEY_SPLIT` (8000 bp); window 3 days default (tenant-configurable 0–365). Only `POSTED` entries are candidates. Scores are integers, not model probabilities. | Show `rule_applied` + integer score (bp → %). No "AI confidence" label on matches; they are rule scores. |
 | 9 | Spreadsheet formulas on any range (`=SUM`, `=IF`, `=ROUND`) | No formula engine in the backend; formulas are a frontend-only convenience. Amounts must still land as integer XOF. | Keep SheetXL formulas (§4) but constrain: results rounded to whole XOF; a formula that yields fractions is invalid for posting. |
 | 10 | "Post Journal" as a free user action | Posting is a deterministic backend decision (`posting.rs`): balanced (≥2 lines, amounts >0, known postable accounts, debit == credit), journal-route validation, HITL routing (confidence < threshold **or** any `BLOCKING` reason → `PENDING_HITL`). `POSTED` entries are **immutable** — corrections only via reversal (`reverses_entry_id`), never `UPDATE`/`DELETE` (DB guards). | The frontend never posts directly. It submits a draft; the backend decides `POSTED` vs `PENDING_HITL`. The UI must show that decision and, for `POSTED`, offer "reverse" (extourne), never "edit/delete". |
@@ -59,7 +60,7 @@ From `crates/core-accounting/src/model.rs`, `posting.rs`, `reconciliation.rs`:
 
 | Type | Shape (backend) | Frontend rule |
 | :--- | :--- | :--- |
-| `Xof` | `i64`, FCFA, 0 decimals | `Decimal`, scale 0. Serialize as string (pending Phase 1 DTO decision). Never `number` arithmetic, never `float`. |
+| `Xof` | `i64`, FCFA, 0 decimals | `Decimal`, scale 0. Serialize as string (decided, cf. #42). Never `number` arithmetic, never `float`. |
 | `ConfidenceBp` | `u16`, `0..=10000` | Integer bp; display `% = bp / 100`. Threshold default `8500`. Amber below threshold. |
 | `EntryStatus` | `DRAFT` \| `PENDING_HITL` \| `POSTED` \| `REJECTED` | Exact enum, `SCREAMING_SNAKE_CASE`. |
 | `JournalLine` | `{line_no: u32, account: string, side: DEBIT\|CREDIT, amount: Xof (>0), role: LineRole, third_party_id?, label?, tax_rule_id?}` | One of `debit`/`credit` is >0, the other 0 (DB `CHECK`). `amount` strictly positive; direction lives in `side`. |
@@ -89,7 +90,7 @@ IDs are `TEXT` (UUIDs generated by the application); dates are `TEXT`
 (`YYYY-MM-DD` for entry/value dates, ISO-8601 UTC for timestamps); JSON is
 stored as `TEXT`, not JSONB.
 
-### 0.5 What PR #33 (draft, not merged) already defines
+### 0.5 What PR #33 (merged) defines
 
 PR #33 "Add tenant-scoped HITL API server" (branch
 `copilot/create-api-server-for-hitl-validation`, fixes #27, +2412/−30, 5 files)
@@ -97,19 +98,19 @@ adds the first `crates/api-server` (Axum): list/count open HITL tasks, inspect
 extraction / imputation / reasons / lines, approve / correct / reject, tenant
 isolation + `audit_log` per action, correction of a `POSTED` entry via reversal
 + replacement, and an internal broadcast hook + count endpoint for polling new
-pending tasks. **The contract is not frozen until it merges.** Phase 1 must
-start from PR #33's merged shape, not from this spec's proposed paths (§7) —
+pending tasks. **The merged contract is the reference.** Phase 1 starts
+from PR #33's merged shape, not from this spec's proposed paths (§7) —
 if they differ, PR #33 wins and this file is updated.
 
 ### 0.6 Gaps that must close before frontend code (summary)
 
-1. No HTTP server / no OpenAPI spec (PR #33 covers HITL only).
-2. No auth, no users, no tenant resolution.
-3. No upload / file-serving endpoints (`storage_uri` is opaque).
-4. No OCR bounding boxes in extraction schema v1.
+1. HTTP server exists for HITL only (PR #33, merged); no OpenAPI spec yet (cf. #42).
+2. No auth, no users, no tenant resolution (cf. #35).
+3. No upload / file-serving endpoints (`storage_uri` is opaque) — ingestion: #36; file-serving + settings: #45.
+4. No OCR bounding boxes in extraction schema v1 — deferred to schema v2 (cf. #42).
 5. No chat / streaming endpoint for the copilot.
-6. No XOF string-vs-number DTO decision yet.
-7. Tax catalog + journal codes partly unverified (`verified: false`).
+6. XOF DTO decision taken: string (cf. #42).
+7. Tax catalog + journal codes partly unverified (`verified: false`) — validation dossier: #40.
 
 ---
 
@@ -221,7 +222,7 @@ Every editable numeric cell in TanStack Table maintains two states:
 
 ## 6. Critical Engineering Guardrails
 
-1. **Never Use JS `number` for Money:** All monetary values arriving from Axum JSON APIs must be serialized as strings (e.g., `"54000"` — **[ADAPTED]** XOF integer string, pending the Phase 1 DTO decision in §0.2 #4), parsed into `Decimal` instances at scale 0, and serialized back to strings on `POST`/`PATCH`. Never `f32`/`f64`, never `number` arithmetic. Confidence and tax rates are integers too (bp), never floats.
+1. **Never Use JS `number` for Money:** All monetary values arriving from Axum JSON APIs must be serialized as strings (e.g., `"54000"` — **[ADAPTED]** XOF integer string, decided in §0.2 #4 (cf. #42)), parsed into `Decimal` instances at scale 0, and serialized back to strings on `POST`/`PATCH`. Never `f32`/`f64`, never `number` arithmetic. Confidence and tax rates are integers too (bp), never floats.
 2. **End-to-End Type Sync:** Run `cargo test` (or `utoipa` CLI) in CI to regenerate `src/api/schema.d.ts`. Frontend builds must fail if Rust DTOs change without updating frontend consumers. **[ADAPTED]** This gate does not exist yet — no utoipa, no DTOs. Add it in Phase 1 when the first DTOs land; until then the hand-written types in `src/api/` must cite §0.3 and be reviewed against `model.rs` on every backend change.
 3. **Optimistic UI with Rollback:** Use TanStack Query `onMutate` for instant cell-edit feedback while rolling back cleanly if Axum rejects an entry due to accounting period locks or tax rules. **[ADAPTED]** Rejections to handle: unbalanced, unknown/non-postable account, invalid `tax_rule_id`, invalid journal route, `POSTED` immutability. Surface the backend's error, don't guess.
 4. **Audit Trail Transparency:** Clearly distinguish AI-generated suggestions (sparkle icon + confidence badge, with `confidence_bp` and Top-5 candidate rank) from user-confirmed entries to build trust with CPAs. Every HITL resolution must show its `HitlReason`s, `policy_id`, and the resulting `audit_log` entry. Exemptions (e.g. CI supplier exempt from FNE) are shown as traces (`exemption_traces`), not as silent passes.
@@ -232,17 +233,17 @@ Every editable numeric cell in TanStack Table maintains two states:
 
 ## 7. API contract to define first (Phase 1)
 
-**Status: PROPOSED, not existing.** Nothing below exists on `main` as of
-2026-12-10. PR #33 defines the first subset (HITL, §0.5); the rest must be
-designed in Phase 1 and frozen before the frontend scaffold (Phase 2).
+**Status: PROPOSED, not existing — except the HITL subset.** The HITL
+endpoints (§7.4, marked "in PR #33") exist on `main` (PR #33 merged);
+the rest does not exist yet as of 2026-12-10. It must be designed in
+Phase 1 and frozen before the frontend scaffold (Phase 2).
 Paths are proposals — if PR #33's merged paths differ, PR #33 wins.
 All endpoints are tenant-scoped (`tenant_id` on every row) and must return
 `403` cross-tenant. Auth scheme: TBD in Phase 1 (PR #33 documents minimal
 auth; there is no users table yet).
 
 Conventions (from the backend): IDs `TEXT` UUIDs; `entry_date` / `value_date`
-`YYYY-MM-DD`; timestamps ISO-8601 UTC; money XOF integer (string form TBD,
-§0.2 #4); confidence/rates/scores integer bp; enums `SCREAMING_SNAKE_CASE`.
+`YYYY-MM-DD`; timestamps ISO-8601 UTC; money XOF integer string (decided, §0.2 #4, cf. #42); confidence/rates/scores integer bp; enums `SCREAMING_SNAKE_CASE`.
 
 ### 7.1 Auth & tenant — TBD (blocker)
 | Endpoint | Purpose | Source |
@@ -303,13 +304,14 @@ streaming.
 | Phase | Work | Exit criteria |
 | :--- | :--- | :--- |
 | **0 — Adapted spec (this PR)** | Save this file as `frontend/FRONTEND.md`. No code. | This PR merged. Backend-reality table (§0) agreed. |
-| **1 — API contract + api-server** | Merge PR #33 (HITL API). Design + build the rest of §7 (auth/tenant, ledger, reconciliation, documents/upload/file-serving), with utoipa OpenAPI, XOF string DTO decision (§0.2 #4), and the CI type-sync gate (§6.2). Decide schema v2 (bbox) or defer it explicitly. | OpenAPI spec published; `src/api/schema.d.ts` generatable; auth + tenant resolution documented; all §7 endpoints exist or are explicitly deferred with a reason. |
+| **1 — API contract + api-server** | PR #33 (HITL API) merged. Build the rest of §7 via the Phase 1 chain: #35 auth, #36 ingestion, #37 extourne, #38 tenant, #39 déploiement, #42 OpenAPI, #43 ledger, #44 rapprochement, #45 fichiers + réglages — with utoipa OpenAPI, XOF string DTOs (§0.2 #4, cf. #42), and the CI type-sync gate (§6.2). Bbox deferred to schema v2 (cf. #42). | OpenAPI spec published; `src/api/schema.d.ts` generatable; auth + tenant resolution documented; all §7 endpoints exist or are explicitly deferred with a reason. |
 | **2 — Frontend scaffold** | Scaffold per §2–§3 against the frozen contract: Vite + React 19 + TS + Tailwind + shadcn, TanStack Table/Query, SheetXL MIT-only, `decimal.js` XOF scale 0, `openapi-typescript` client, zod mirrors of §0.3. OCR viewer without bbox overlay; copilot drawer as a disabled/placeholder shell only. | `npm run typecheck && npm run build` green in CI; no hand-written API types where generated ones exist; no `$`/2-decimal code; no `@sheetxl/sdk` import. |
 | **3 — Features** | Ledger grids (§5.A), reconciliation (§5.B), OCR review (§5.C, + bbox overlay only if schema v2 landed), copilot (§5.D, only once its endpoint exists). | Each feature gated by its §7 endpoints; HITL flows covered by integration tests mirroring issue #27's acceptance criteria. |
 
 **Why not scaffold now:** building the full scaffold today would rework the
-API client (no OpenAPI yet), money handling (string-vs-number undecided),
-HITL flows (PR #33 unmerged), OCR overlay (no bbox data), and the copilot
+API client (no OpenAPI yet), money handling (XOF string decided, cf. #42,
+DTOs still to land), HITL flows (PR #33 merged, §7 contract still to extend
+in Phase 1), OCR overlay (no bbox data, deferred to schema v2), and the copilot
 (no endpoint) — i.e. most of the frontend. The spec-first order costs one
 PR and saves those rewrites.
 
@@ -318,8 +320,8 @@ PR and saves those rewrites.
 ## 9. Open questions (need a decision, not code)
 
 1. Auth: who is the actor, how is `tenant_id` resolved per request, what token scheme? (Phase 1; PR #33's minimal auth is the starting point.)
-2. XOF in JSON: string `"54000"` or number `54000`? (Phase 1 DTO decision; frontend prefers string.)
+2. XOF in JSON: **DECIDED — string `"54000"`** (cf. #42; frontend parses to `Decimal`, scale 0).
 3. File serving: how does the viewer fetch `storage_uri` — presigned URL, proxy endpoint, or same-origin static? (Phase 1.)
-4. Extraction schema v2: add bbox coordinates per field/line, or keep the viewer values-only? (Phase 1 decision; affects §5.C.)
+4. Extraction schema v2: **DECIDED — bbox deferred to schema v2** (cf. #42); the viewer stays values-only (affects §5.C).
 5. Copilot: streaming or request/response + polling? What can it mutate, and does every mutation map to a §7.4 resolve action? (Phase 3.)
 6. Unverified data: CI reduced-VAT 9% product list, TG FEC calendar, TG withholding base, journal-code list, SYSCOHADA catalog — who validates, and by when? Until validated, the UI must show them as unverified and route to HITL.
