@@ -114,3 +114,17 @@ différée en production (`entry_deferred_reason: "IMPUTATION_UNAVAILABLE"`) :
 l'imputation réelle exige un fournisseur d'embeddings BGE-M3 qui n'existe pas
 encore dans ce dépôt ; les tests injectent une étape de test qui prouve le
 câblage ingestion → `generate_entry` → HITL.
+
+## Fichiers et réglages
+
+`GET /tenants/{id}/documents/{doc_id}/file` (scope `read`) sert le fichier
+uploadé avec son `mime_type` enregistré (proxy same-origin depuis
+`STORAGE_DIR`, pas d'URL présignée) ; le `sha256` du contenu relu est
+vérifié, et tout chemin hors du stockage du tenant est refusé. `GET /me`
+renvoie l'acteur et le(s) tenant(s) résolus depuis le jeton. `GET
+/tenants/{id}/settings` (scope `read`) renvoie `country_code`,
+`hitl_amount_threshold_xof` (XOF string), `hitl_confidence_threshold_bp`
+et `reconciliation_date_window_days`. `PATCH /tenants/{id}/settings`
+(scope `admin`) met à jour les seuils fournis uniquement (entiers, `0`
+désactive le seuil de montant) ; chaque changement est écrit dans
+`audit_log` (`SETTINGS_UPDATE`).

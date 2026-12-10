@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
     // GEMINI_API_KEY, plus JEV_API_URL). Without them the server still
     // starts, but POST /documents answers 503.
     let storage_dir = env::var("STORAGE_DIR").unwrap_or_else(|_| "storage".to_owned());
+    state = state.with_storage_dir(storage_dir.clone().into());
     match api_server::ingestion::Ingestion::from_env(storage_dir.into()) {
         Ok(ingestion) => state = state.with_ingestion(ingestion),
         Err(error) => eprintln!("warning: document ingestion disabled: {error}"),

@@ -212,6 +212,36 @@
         }
       }
     },
+    "/me": {
+      "get": {
+        "operationId": "getMe",
+        "summary": "Acteur courant et tenant(s) du jeton",
+        "description": "Exige un jeton valide (n'importe quel scope). Renvoie l'acteur et le tenant resolus depuis le jeton.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Acteur courant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/tenants": {
       "post": {
         "operationId": "createTenant",
@@ -1116,6 +1146,179 @@
         }
       }
     },
+    "/tenants/{tenant_id}/documents/{doc_id}/file": {
+      "get": {
+        "operationId": "getDocumentFile",
+        "summary": "Fichier d'un document uploade",
+        "description": "Exige le scope read. Sert le fichier uploade (proxy same-origin depuis STORAGE_DIR, pas d'URL presignee) avec le mime_type enregistre. Le sha256 du contenu relu est verifie contre celui enregistre. Tenant du chemin = tenant du jeton (403 sinon) ; document inconnu ou fichier absent : 404.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "doc_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant TEXT (UUID) du document"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Contenu du fichier, Content-Type = mime_type enregistre",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "description": "Fichier corrompu (sha256 ne correspond pas)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Stockage documentaire non configure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/settings": {
+      "get": {
+        "operationId": "getTenantSettings",
+        "summary": "Reglages du tenant",
+        "description": "Exige le scope read. Renvoie country_code, hitl_amount_threshold_xof (XOF string), hitl_confidence_threshold_bp (entier bp) et reconciliation_date_window_days.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reglages du tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchTenantSettings",
+        "summary": "Mise a jour des reglages du tenant",
+        "description": "Exige le scope admin. Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TenantSettingsPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Reglages mis a jour",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/journals": {
       "get": {
         "operationId": "listJournals",
@@ -1242,6 +1445,15 @@
           "type": "string"
         },
         "description": "Identifiant TEXT (UUID) de la tache HITL"
+      },
+      "TenantId": {
+        "name": "tenant_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Identifiant TEXT du tenant (doit correspondre au tenant du jeton)"
       }
     },
     "responses": {
@@ -2354,6 +2566,99 @@
         "properties": {
           "document": {
             "$ref": "#/components/schemas/Document"
+          }
+        }
+      },
+      "MeResponse": {
+        "type": "object",
+        "required": [
+          "actor",
+          "tenant_id",
+          "tenants",
+          "scopes"
+        ],
+        "properties": {
+          "actor": {
+            "type": "string",
+            "description": "Acteur porte par le jeton"
+          },
+          "tenant_id": {
+            "type": "string",
+            "description": "Tenant resolu depuis le jeton"
+          },
+          "tenants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tenant(s) accessibles avec ce jeton (un seul aujourd'hui)"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "hitl",
+                "admin"
+              ]
+            }
+          }
+        }
+      },
+      "TenantSettings": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "country_code",
+          "hitl_amount_threshold_xof",
+          "hitl_confidence_threshold_bp",
+          "reconciliation_date_window_days"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG"
+            ]
+          },
+          "hitl_amount_threshold_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "hitl_confidence_threshold_bp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "Seuil de confiance en points de base (8500 = 0.85)"
+          },
+          "reconciliation_date_window_days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365,
+            "description": "Fenetre de rapprochement en jours"
+          }
+        }
+      },
+      "TenantSettingsPatch": {
+        "type": "object",
+        "properties": {
+          "hitl_amount_threshold_xof": {
+            "$ref": "#/components/schemas/XofAmount",
+            "description": "Seuil de montant TTC en XOF ; 0 = desactive. Entier >= 0."
+          },
+          "hitl_confidence_threshold_bp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "reconciliation_date_window_days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365
           }
         }
       }

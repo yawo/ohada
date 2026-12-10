@@ -17,10 +17,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use sqlx::{any::AnyPoolOptions, Any, AnyPool, Row, Transaction};
-use std::{collections::HashMap, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+pub(crate) mod files_settings;
 pub mod ingestion;
 
 #[derive(Clone)]
@@ -31,6 +32,9 @@ pub struct AppState {
     /// Document ingestion stack (`POST /documents`); `None` disables the
     /// endpoint with 503 (e.g. provider keys missing at startup).
     ingestion: Option<Arc<ingestion::Ingestion>>,
+    /// Document storage directory (`STORAGE_DIR`); `None` means the file
+    /// endpoint falls back to the ingestion stack's directory, then 503.
+    storage_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -82,7 +86,20 @@ impl AppState {
             token_hash_key: Arc::new(token_hash_key),
             pending_hitl,
             ingestion: None,
+            storage_dir: None,
         })
+    }
+
+    /// Attach the document storage directory (`STORAGE_DIR`). It is set
+    /// even when provider keys are missing, so the file endpoint keeps
+    /// working while `POST /documents` answers 503.
+    pub fn with_storage_dir(mut self, storage_dir: PathBuf) -> Self {
+        self.storage_dir = Some(storage_dir);
+        self
+    }
+
+    pub(crate) fn storage_dir(&self) -> Option<PathBuf> {
+        self.storage_dir.clone()
     }
 
     /// Attach the document ingestion stack built by
@@ -468,6 +485,7 @@ pub const API_ROUTES: &[&str] = &[
     "/auth/rotate",
     "/documents",
     "/documents/:id",
+    "/me",
     "/hitl",
     "/hitl/count",
     "/hitl/:task_id",
@@ -478,6 +496,8 @@ pub const API_ROUTES: &[&str] = &[
     "/openapi.json",
     "/tenants",
     "/tenants/:tenant_id/accounts",
+    "/tenants/:tenant_id/documents/:doc_id/file",
+    "/tenants/:tenant_id/settings",
     "/tenants/:tenant_id/financial-accounts",
     "/tenants/:tenant_id/journal-entries",
     "/tenants/:tenant_id/journal-entries/:entry_id",
@@ -831,6 +851,15 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))
+        .route("/me", get(files_settings::get_me))
+        .route(
+            "/tenants/:tenant_id/documents/:doc_id/file",
+            get(files_settings::get_document_file),
+        )
+        .route(
+            "/tenants/:tenant_id/settings",
+            get(files_settings::get_tenant_settings).patch(files_settings::patch_tenant_settings),
+        )
         .route("/hitl", get(list_tasks))
         .route("/hitl/count", get(count_tasks))
         .route("/hitl/:task_id", get(task_detail))
@@ -3056,6 +3085,8 @@ mod tests {
                      CHECK (hitl_amount_threshold_xof >= 0),
                  hitl_confidence_threshold_bp INTEGER NOT NULL DEFAULT 8500
                      CHECK (hitl_confidence_threshold_bp BETWEEN 0 AND 10000),
+                 reconciliation_date_window_days INTEGER NOT NULL DEFAULT 3
+                     CHECK (reconciliation_date_window_days BETWEEN 0 AND 365),
                  created_at TEXT NOT NULL
              );
              INSERT INTO tenants (id, name, country_code, created_at)
@@ -5382,6 +5413,206 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(entries, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn document_file_serves_bytes_verifies_sha256_and_scopes() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(invoice_ingestion(storage_dir.clone()))).await?;
+        let bytes = b"%PDF-1.4 test file";
+        let sha256 = crate::ingestion::sha256_hex(bytes);
+        sqlx::query(
+            "INSERT INTO source_documents \
+             (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at) \
+             VALUES ($1, 'tenant-a', 'UPLOAD', $2, $3, 'application/pdf', 'now')",
+        )
+        .bind("doc-file-a")
+        .bind(format!("tenant-a/{sha256}"))
+        .bind(&sha256)
+        .execute(&pool)
+        .await?;
+        std::fs::create_dir_all(storage_dir.join("tenant-a"))?;
+        std::fs::write(storage_dir.join("tenant-a").join(&sha256), bytes)?;
+
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/documents/doc-file-a/file",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/pdf")
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        assert_eq!(&body[..], bytes);
+
+        let cross = request(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-a/documents/doc-file-a/file",
+            "",
+        )
+        .await;
+        assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+        let missing = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/documents/nope/file",
+            "",
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn document_file_rejects_traversal_and_corrupted_content() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(invoice_ingestion(storage_dir.clone()))).await?;
+        sqlx::query(
+            "INSERT INTO source_documents \
+             (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at) \
+             VALUES ('doc-evil', 'tenant-a', 'UPLOAD', '../../etc/passwd', \
+                     '../../etc/passwd', 'text/plain', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let evil = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/documents/doc-evil/file",
+            "",
+        )
+        .await;
+        assert_eq!(evil.status(), StatusCode::NOT_FOUND);
+
+        let sha256 = crate::ingestion::sha256_hex(b"original bytes");
+        sqlx::query(
+            "INSERT INTO source_documents \
+             (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at) \
+             VALUES ('doc-corrupt', 'tenant-a', 'UPLOAD', $1, $2, 'application/pdf', 'now')",
+        )
+        .bind(format!("tenant-a/{sha256}"))
+        .bind(&sha256)
+        .execute(&pool)
+        .await?;
+        std::fs::create_dir_all(storage_dir.join("tenant-a"))?;
+        std::fs::write(storage_dir.join("tenant-a").join(&sha256), b"tampered")?;
+        let corrupt = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/documents/doc-corrupt/file",
+            "",
+        )
+        .await;
+        assert_eq!(corrupt.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn me_returns_actor_and_tenant_from_token() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json(app.clone(), &tokens.read_a, "/me").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["actor"], "reader-a");
+        assert_eq!(value["tenant_id"], "tenant-a");
+        assert_eq!(value["tenants"], json!(["tenant-a"]));
+        assert_eq!(value["scopes"], json!(["read"]));
+        let (admin_status, admin_value) = fetch_json(app.clone(), &tokens.a, "/me").await;
+        assert_eq!(admin_status, StatusCode::OK);
+        assert_eq!(admin_value["actor"], "reviewer-a");
+        assert_eq!(admin_value["scopes"], json!(["admin"]));
+        let anon = request(app.clone(), "", "GET", "/me", "").await;
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tenant_settings_get_patch_and_audit() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let (status, value) =
+            fetch_json(app.clone(), &tokens.read_a, "/tenants/tenant-a/settings").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["country_code"], "CI");
+        assert_eq!(value["hitl_amount_threshold_xof"], "1000000");
+        assert_eq!(value["hitl_confidence_threshold_bp"], 8500);
+        assert_eq!(value["reconciliation_date_window_days"], 3);
+
+        let cross = request(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-a/settings",
+            "",
+        )
+        .await;
+        assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+        let denied = request(
+            app.clone(),
+            &tokens.read_a,
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            r#"{"hitl_amount_threshold_xof": "0"}"#,
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        for body in [
+            r#"{"hitl_amount_threshold_xof": "-1"}"#,
+            r#"{"hitl_confidence_threshold_bp": 10001}"#,
+            r#"{"reconciliation_date_window_days": 366}"#,
+            r#"{}"#,
+        ] {
+            let bad = request(
+                app.clone(),
+                &tokens.a,
+                "PATCH",
+                "/tenants/tenant-a/settings",
+                body,
+            )
+            .await;
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let patched = request(
+            app.clone(),
+            &tokens.a,
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            r#"{"hitl_amount_threshold_xof": "0", "hitl_confidence_threshold_bp": 9000, "reconciliation_date_window_days": 7}"#,
+        )
+        .await;
+        assert_eq!(patched.status(), StatusCode::OK);
+        let patched_value: Value =
+            serde_json::from_slice(&to_bytes(patched.into_body(), usize::MAX).await?)?;
+        assert_eq!(patched_value["hitl_amount_threshold_xof"], "0");
+        assert_eq!(patched_value["hitl_confidence_threshold_bp"], 9000);
+        assert_eq!(patched_value["reconciliation_date_window_days"], 7);
+        let (again_status, again) =
+            fetch_json(app.clone(), &tokens.read_a, "/tenants/tenant-a/settings").await;
+        assert_eq!(again_status, StatusCode::OK);
+        assert_eq!(again["hitl_confidence_threshold_bp"], 9000);
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-a' AND action = 'SETTINGS_UPDATE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audits, 1);
         Ok(())
     }
 }
