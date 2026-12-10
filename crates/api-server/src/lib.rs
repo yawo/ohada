@@ -469,6 +469,7 @@ pub const API_ROUTES: &[&str] = &[
     "/hitl/:task_id/approve",
     "/hitl/:task_id/correct",
     "/hitl/:task_id/reject",
+    "/entries/:id/reverse",
     "/openapi.json",
     "/tenants",
     "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
@@ -825,6 +826,7 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl/:task_id/approve", post(approve_task))
         .route("/hitl/:task_id/correct", post(correct_task))
         .route("/hitl/:task_id/reject", post(reject_task))
+        .route("/entries/:id/reverse", post(reverse_entry))
         .route("/openapi.json", get(openapi_spec))
         .route("/tenants", post(create_tenant))
         .route(
@@ -1461,6 +1463,283 @@ async fn insert_lines(
     Ok(())
 }
 
+/// Ecriture lue en base, avec les colonnes utiles a une extourne.
+struct OriginalEntry {
+    journal_code: String,
+    entry_date: String,
+    description: String,
+    document_id: Option<String>,
+    extraction_id: Option<String>,
+    confidence_bp: Option<i32>,
+    tax_context_json: Option<String>,
+    status: String,
+    reverses_entry_id: Option<String>,
+}
+
+/// Catalogue des comptes lu dans la table `accounts`, pour valider une
+/// extourne generee dans `core-accounting` (comptes connus et imputables).
+struct DbAccountCatalog {
+    accounts: HashMap<String, bool>,
+}
+
+impl core_accounting::AccountCatalog for DbAccountCatalog {
+    fn contains(&self, code: &core_accounting::AccountCode) -> bool {
+        self.accounts.contains_key(code.as_str())
+    }
+
+    fn is_postable(&self, code: &core_accounting::AccountCode) -> bool {
+        self.accounts.get(code.as_str()).copied().unwrap_or(false)
+    }
+}
+
+async fn load_account_catalog(tx: &mut Transaction<'_, Any>) -> Result<DbAccountCatalog, ApiError> {
+    let rows = sqlx::query("SELECT code, is_postable FROM accounts")
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut accounts = HashMap::new();
+    for row in rows {
+        let code: String = row.try_get("code")?;
+        let postable: i32 = row.try_get("is_postable")?;
+        accounts.insert(code, postable == 1);
+    }
+    Ok(DbAccountCatalog { accounts })
+}
+
+fn role_name(role: core_accounting::LineRole) -> &'static str {
+    match role {
+        core_accounting::LineRole::Principal => "PRINCIPAL",
+        core_accounting::LineRole::VatInput => "VAT_INPUT",
+        core_accounting::LineRole::VatOutput => "VAT_OUTPUT",
+        core_accounting::LineRole::Withholding => "WITHHOLDING",
+        core_accounting::LineRole::MobileMoneyFee => "MOBILE_MONEY_FEE",
+        core_accounting::LineRole::ThirdParty => "THIRD_PARTY",
+        core_accounting::LineRole::Other => "OTHER",
+    }
+}
+
+fn parse_role(value: &str) -> Result<core_accounting::LineRole, ApiError> {
+    Ok(match value {
+        "PRINCIPAL" => core_accounting::LineRole::Principal,
+        "VAT_INPUT" => core_accounting::LineRole::VatInput,
+        "VAT_OUTPUT" => core_accounting::LineRole::VatOutput,
+        "WITHHOLDING" => core_accounting::LineRole::Withholding,
+        "MOBILE_MONEY_FEE" => core_accounting::LineRole::MobileMoneyFee,
+        "THIRD_PARTY" => core_accounting::LineRole::ThirdParty,
+        "OTHER" => core_accounting::LineRole::Other,
+        _ => return Err(ApiError::internal()),
+    })
+}
+
+/// Resultat d'une extourne creee par [`create_reversal`].
+struct ReversalOutcome {
+    reversal_id: String,
+    entry_date: String,
+    total_xof: i64,
+}
+
+/// Cree la seule extourne possible d'une ecriture POSTED (issue #37).
+///
+/// Regles : originale POSTED du meme tenant, jamais une extourne elle-meme,
+/// jamais deja extournee (unicite en base). L'extourne est generee par
+/// `core-accounting` (lignes inversees, equilibre verifie, `EXT-` prefixe),
+/// inseree DRAFT puis passee POSTED dans la meme transaction — les gardes
+/// SQL exigent qu'une ecriture naisse DRAFT ou PENDING_HITL et verifient
+/// l'inversion exacte des totaux au passage a POSTED. L'originale n'est
+/// jamais modifiee : "marquee comme extournee" signifie simplement qu'une
+/// ligne d'extourne la reference via `reverses_entry_id`.
+async fn create_reversal(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    original_id: &str,
+    reversal_id: &str,
+    reversal_date: &str,
+) -> Result<ReversalOutcome, ApiError> {
+    let row = sqlx::query(
+        "SELECT journal_code, entry_date, description, document_id, extraction_id, \
+         confidence_bp, tax_context_json, status, reverses_entry_id FROM journal_entries \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(original_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "entry not found"))?;
+    let original = OriginalEntry {
+        journal_code: row.try_get("journal_code")?,
+        entry_date: row.try_get("entry_date")?,
+        description: row.try_get("description")?,
+        document_id: row.try_get("document_id")?,
+        extraction_id: row.try_get("extraction_id")?,
+        confidence_bp: row.try_get("confidence_bp")?,
+        tax_context_json: row.try_get("tax_context_json")?,
+        status: row.try_get("status")?,
+        reverses_entry_id: row.try_get("reverses_entry_id")?,
+    };
+    if original.status != "POSTED" {
+        return Err(conflict("only a POSTED entry can be reversed"));
+    }
+    if original.reverses_entry_id.is_some() {
+        return Err(conflict("entry is itself a reversal"));
+    }
+    let existing_reversal: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = $1 AND reverses_entry_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(original_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if existing_reversal != 0 {
+        return Err(conflict("posted entry already has a reversal"));
+    }
+    let previous_lines = load_lines(tx, tenant_id, original_id).await?;
+    let mut journal_lines = Vec::with_capacity(previous_lines.len());
+    for (index, line) in previous_lines.into_iter().enumerate() {
+        let (side, amount) = match (line.debit > 0, line.credit > 0) {
+            (true, false) => (core_accounting::Side::Debit, line.debit),
+            (false, true) => (core_accounting::Side::Credit, line.credit),
+            _ => return Err(ApiError::internal()),
+        };
+        journal_lines.push(core_accounting::JournalLine {
+            line_no: u32::try_from(index + 1).map_err(|_| ApiError::internal())?,
+            account: core_accounting::AccountCode::new(&line.account_code)
+                .map_err(|_| ApiError::internal())?,
+            side,
+            amount: core_accounting::Xof(amount),
+            role: parse_role(&line.line_role)?,
+            third_party_id: line.third_party_id,
+            label: line.label,
+            tax_rule_id: line.tax_rule_id,
+        });
+    }
+    let draft = core_accounting::JournalEntryDraft {
+        id: original_id.to_owned(),
+        tenant_id: tenant_id.to_owned(),
+        journal_code: original.journal_code,
+        entry_date: original.entry_date,
+        description: original.description,
+        document_id: original.document_id,
+        reverses_entry_id: None,
+        confidence: original
+            .confidence_bp
+            .and_then(|bp| u16::try_from(bp).ok())
+            .and_then(|bp| core_accounting::ConfidenceBp::new(bp).ok()),
+        lines: journal_lines,
+    };
+    let catalog = load_account_catalog(tx).await?;
+    let reversed = core_accounting::reverse_entry(
+        &draft,
+        core_accounting::EntryStatus::Posted,
+        reversal_id,
+        reversal_date,
+        &catalog,
+    )
+    .map_err(|error| match error {
+        core_accounting::ReversalError::NotPosted | core_accounting::ReversalError::IsReversal => {
+            conflict("entry cannot be reversed in its current state")
+        }
+        core_accounting::ReversalError::EmptyReversalId
+        | core_accounting::ReversalError::InvalidDate(_) => bad_request("invalid reversal"),
+        core_accounting::ReversalError::Accounting(_) => ApiError::internal(),
+    })?;
+    let reversed_draft = reversed.draft();
+    sqlx::query(
+        "INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, document_id, \
+          extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at) \
+         VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, $8, $9, $10, CAST(CURRENT_TIMESTAMP AS TEXT), NULL)",
+    )
+    .bind(reversal_id)
+    .bind(tenant_id)
+    .bind(&reversed_draft.journal_code)
+    .bind(&reversed_draft.entry_date)
+    .bind(&reversed_draft.description)
+    .bind(&reversed_draft.document_id)
+    .bind(&original.extraction_id)
+    .bind(original_id)
+    .bind(
+        reversed_draft
+            .confidence
+            .map(|confidence| i32::from(confidence.get())),
+    )
+    .bind(&original.tax_context_json)
+    .execute(&mut **tx)
+    .await?;
+    let reversed_lines = reversed_draft
+        .lines
+        .iter()
+        .map(|line| {
+            let (debit, credit) = match line.side {
+                core_accounting::Side::Debit => (line.amount.0, 0i64),
+                core_accounting::Side::Credit => (0i64, line.amount.0),
+            };
+            CorrectionLine {
+                account_code: line.account.as_str().to_owned(),
+                debit,
+                credit,
+                line_role: role_name(line.role).to_owned(),
+                third_party_id: line.third_party_id.clone(),
+                label: line.label.clone(),
+                tax_rule_id: line.tax_rule_id.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+    insert_lines(tx, tenant_id, reversal_id, &reversed_lines).await?;
+    sqlx::query(
+        "UPDATE journal_entries SET status = 'POSTED', posted_at = CAST(CURRENT_TIMESTAMP AS TEXT) \
+         WHERE tenant_id = $1 AND id = $2 AND status = 'DRAFT'",
+    )
+    .bind(tenant_id)
+    .bind(reversal_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(ReversalOutcome {
+        reversal_id: reversal_id.to_owned(),
+        entry_date: reversed_draft.entry_date.clone(),
+        total_xof: reversed.total().0,
+    })
+}
+
+/// Endpoint `POST /entries/:id/reverse` (issue #37) : extourne seule d'une
+/// ecriture POSTED. Scope `hitl` (`admin` inclus). L'extourne nait POSTED,
+/// l'originale reste inchangee, chaque extourne est ecrite dans `audit_log`.
+async fn reverse_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(entry_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    let mut tx = state.pool.begin().await?;
+    let reversal = create_reversal(
+        &mut tx,
+        &principal.tenant_id,
+        &entry_id,
+        &Uuid::new_v4().to_string(),
+        &ingestion::today_iso(),
+    )
+    .await?;
+    write_audit(
+        &mut tx,
+        &principal,
+        "REVERSE",
+        "JOURNAL_ENTRY",
+        &entry_id,
+        json!({
+            "reversal_entry_id": reversal.reversal_id,
+            "entry_date": reversal.entry_date,
+            "total_xof": reversal.total_xof.to_string(),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "entry_id": entry_id,
+        "reversal_entry_id": reversal.reversal_id,
+        "status": "POSTED",
+        "entry_date": reversal.entry_date,
+        "total_xof": reversal.total_xof.to_string(),
+    })))
+}
+
 async fn create_posted_correction(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
@@ -1479,16 +1758,6 @@ async fn create_posted_correction(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| conflict("posted entry no longer exists"))?;
-    let existing_reversal: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = $1 AND reverses_entry_id = $2",
-    )
-    .bind(tenant_id)
-    .bind(original_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    if existing_reversal != 0 {
-        return Err(conflict("posted entry already has a reversal"));
-    }
     let journal_code: String = original.try_get("journal_code")?;
     let entry_date: String = original.try_get("entry_date")?;
     let description: String = original.try_get("description")?;
@@ -1496,47 +1765,10 @@ async fn create_posted_correction(
     let extraction_id: Option<String> = original.try_get("extraction_id")?;
     let confidence_bp: Option<i32> = original.try_get("confidence_bp")?;
     let tax_context_json: Option<String> = original.try_get("tax_context_json")?;
-    let previous_lines = load_lines(tx, tenant_id, original_id).await?;
-    let reversal_description = format!("Extourne {original_id}");
-    sqlx::query(
-        "INSERT INTO journal_entries \
-         (id, tenant_id, journal_code, entry_date, description, status, document_id, \
-          extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at) \
-         VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, $8, $9, $10, CAST(CURRENT_TIMESTAMP AS TEXT), NULL)",
-    )
-    .bind(reversal_id)
-    .bind(tenant_id)
-    .bind(&journal_code)
-    .bind(&entry_date)
-    .bind(reversal_description)
-    .bind(&document_id)
-    .bind(&extraction_id)
-    .bind(original_id)
-    .bind(confidence_bp)
-    .bind(&tax_context_json)
-    .execute(&mut **tx)
-    .await?;
-    let reversed_lines = previous_lines
-        .iter()
-        .map(|line| CorrectionLine {
-            account_code: line.account_code.clone(),
-            debit: line.credit,
-            credit: line.debit,
-            line_role: line.line_role.clone(),
-            third_party_id: line.third_party_id.clone(),
-            label: line.label.clone(),
-            tax_rule_id: line.tax_rule_id.clone(),
-        })
-        .collect::<Vec<_>>();
-    insert_lines(tx, tenant_id, reversal_id, &reversed_lines).await?;
-    sqlx::query(
-        "UPDATE journal_entries SET status = 'POSTED', posted_at = CAST(CURRENT_TIMESTAMP AS TEXT) \
-         WHERE tenant_id = $1 AND id = $2 AND status = 'DRAFT'",
-    )
-    .bind(tenant_id)
-    .bind(reversal_id)
-    .execute(&mut **tx)
-    .await?;
+    // L'extourne seule est partagee avec POST /entries/:id/reverse (issue #37) :
+    // memes regles, meme generation dans core-accounting. La correction reprend
+    // la date de l'originale, comme avant ; le libelle devient "EXT- <description>".
+    create_reversal(tx, tenant_id, original_id, reversal_id, &entry_date).await?;
 
     let replacement_description = format!("Correction de {original_id}: {description}");
     sqlx::query(
@@ -2517,6 +2749,147 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(audit_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reverse_posted_entry_creates_linked_posted_reversal_and_audits() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let approved = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/hitl/task-tenant-a/approve",
+            r#"{}"#,
+        )
+        .await;
+        assert_eq!(approved.status(), StatusCode::OK);
+
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/entries/entry-tenant-a/reverse",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["entry_id"], "entry-tenant-a");
+        assert_eq!(value["status"], "POSTED");
+        assert_eq!(value["total_xof"], "100");
+        assert_eq!(value["entry_date"], ingestion::today_iso());
+        let reversal_id = value["reversal_entry_id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("reversal response omitted reversal_entry_id"))?
+            .to_owned();
+        assert_ne!(reversal_id, "entry-tenant-a");
+
+        // L'originale est inchangee.
+        let original_debit: i64 = sqlx::query_scalar(
+            "SELECT debit FROM journal_lines WHERE entry_id = 'entry-tenant-a' AND line_no = 1",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(original_debit, 100);
+
+        // L'extourne est POSTED, liee, libellee EXT-, lignes exactement inversees.
+        let (status, reverses, description): (String, Option<String>, String) = sqlx::query_as(
+            "SELECT status, reverses_entry_id, description FROM journal_entries WHERE id = $1",
+        )
+        .bind(&reversal_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(status, "POSTED");
+        assert_eq!(reverses.as_deref(), Some("entry-tenant-a"));
+        assert!(description.starts_with("EXT- "), "{description}");
+        let (debit, credit): (i64, i64) = sqlx::query_as(
+            "SELECT debit, credit FROM journal_lines WHERE entry_id = $1 AND line_no = 1",
+        )
+        .bind(&reversal_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((debit, credit), (0, 100));
+        let (debit, credit): (i64, i64) = sqlx::query_as(
+            "SELECT debit, credit FROM journal_lines WHERE entry_id = $1 AND line_no = 2",
+        )
+        .bind(&reversal_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((debit, credit), (100, 0));
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'REVERSE' AND entity_id = 'entry-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+
+        // Une seule extourne par ecriture, et jamais d'extourne d'extourne.
+        let again = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/entries/entry-tenant-a/reverse",
+            "",
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::CONFLICT);
+        let reversal_of_reversal = request(
+            app,
+            &tokens.a,
+            "POST",
+            &format!("/entries/{reversal_id}/reverse"),
+            "",
+        )
+        .await;
+        assert_eq!(reversal_of_reversal.status(), StatusCode::CONFLICT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reverse_entry_rejects_pending_cross_tenant_read_only_and_unknown() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        // Ecriture PENDING_HITL : pas d'extourne possible.
+        let pending = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/entries/entry-tenant-a/reverse",
+            "",
+        )
+        .await;
+        assert_eq!(pending.status(), StatusCode::CONFLICT);
+        // Autre tenant : existence non revelee.
+        let cross_tenant = request(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/entries/entry-tenant-a/reverse",
+            "",
+        )
+        .await;
+        assert_eq!(cross_tenant.status(), StatusCode::NOT_FOUND);
+        let unknown = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/entries/no-such-entry/reverse",
+            "",
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        // Scope read seul : refuse avant toute lecture.
+        let read_only = request(
+            app,
+            &tokens.read_a,
+            "POST",
+            "/entries/entry-tenant-a/reverse",
+            "",
+        )
+        .await;
+        assert_eq!(read_only.status(), StatusCode::FORBIDDEN);
         Ok(())
     }
 
