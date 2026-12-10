@@ -59,3 +59,28 @@ intégrations internes peuvent appeler
 `AppState::notify_pending_hitl` après la création d'une tâche pour émettre un
 événement broadcast ; `GET /hitl/count` fournit aussi un point de comptage pour
 le polling.
+
+Le contrat HTTP est servi par `GET /openapi.json` (route publique).
+
+## Contrat API et conventions DTO
+
+Le contrat HTTP est figé dans `specs/openapi.json` (OpenAPI 3). Toute route
+ajoutée, retirée ou modifiée doit être répercutée dans ce fichier dans le même
+commit : le test `openapi_spec_covers_all_routes` compare les routes axum
+(`API_ROUTES`) aux chemins documentés et casse la CI en cas d'écart. La spec
+est maintenue à la main (pas de génération `utoipa`) et servie telle quelle par
+`GET /openapi.json`.
+
+Conventions des DTO :
+
+- Montants XOF : entiers `i64` (FCFA, 0 décimale) sérialisés en **string**
+  JSON (`"54000"`), jamais en nombre, pour éviter toute perte de précision
+  côté client (décision FRONTEND.md §0.2 #4). En entrée, les deux formes
+  (string ou entier JSON) restent acceptées.
+- Identifiants : `TEXT` (UUID), sérialisés en string.
+- Dates : `entry_date` au format `YYYY-MM-DD` ; horodatages en TEXT
+  (`CAST(CURRENT_TIMESTAMP AS TEXT)`).
+- Enums : `SCREAMING_SNAKE_CASE` (`POSTED`, `PENDING_HITL`, `VAT_INPUT`, ...).
+- Confidences, taux et scores : entiers en points de base
+  (`confidence_bp`, 0-10000).
+- Erreurs : `{ "error": "message" }` avec le code HTTP adapté.
