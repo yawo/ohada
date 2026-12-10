@@ -6,17 +6,19 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use sqlx::{any::AnyPoolOptions, Any, AnyPool, Row, Transaction};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::SystemTime};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct AppState {
     pool: AnyPool,
-    credentials: Arc<HashMap<String, TenantPrincipal>>,
+    token_hash_key: Arc<Vec<u8>>,
     pending_hitl: broadcast::Sender<PendingHitlNotification>,
 }
 
@@ -24,12 +26,32 @@ pub struct AppState {
 struct TenantPrincipal {
     tenant_id: String,
     actor_id: String,
+    token_id: String,
+    scopes: Vec<ApiScope>,
 }
 
 pub struct TenantCredential {
     pub tenant_id: String,
     pub actor_id: String,
     pub token: String,
+    pub scopes: Vec<ApiScope>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApiScope {
+    Read,
+    Hitl,
+    Admin,
+}
+
+impl ApiScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Hitl => "hitl",
+            Self::Admin => "admin",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -39,37 +61,71 @@ pub struct PendingHitlNotification {
 }
 
 impl AppState {
-    pub fn new(pool: AnyPool, credentials: Vec<TenantCredential>) -> Result<Self> {
-        let mut principals = HashMap::new();
-        for credential in credentials {
-            if credential.tenant_id.trim().is_empty()
-                || credential.actor_id.trim().is_empty()
-                || credential.token.trim().is_empty()
-            {
-                bail!("tenant credentials must not contain empty fields");
-            }
-            if principals
-                .insert(
-                    credential.token,
-                    TenantPrincipal {
-                        tenant_id: credential.tenant_id,
-                        actor_id: credential.actor_id,
-                    },
-                )
-                .is_some()
-            {
-                bail!("tenant credentials must use unique tokens");
-            }
-        }
-        if principals.is_empty() {
-            bail!("at least one tenant credential is required");
+    pub fn new(pool: AnyPool, token_hash_key: Vec<u8>) -> Result<Self> {
+        if token_hash_key.len() < 32 {
+            bail!("API_TOKEN_HASH_KEY must be at least 32 bytes");
         }
         let (pending_hitl, _) = broadcast::channel(256);
         Ok(Self {
             pool,
-            credentials: Arc::new(principals),
+            token_hash_key: Arc::new(token_hash_key),
             pending_hitl,
         })
+    }
+
+    pub async fn bootstrap_tokens(&self, credentials: Vec<TenantCredential>) -> Result<()> {
+        if credentials.is_empty() {
+            bail!("at least one tenant credential is required");
+        }
+        let mut hashes = HashMap::new();
+        let mut seed_tenant = HashMap::new();
+        let mut tx = self.pool.begin().await?;
+        for credential in &credentials {
+            if credential.tenant_id.trim().is_empty()
+                || credential.actor_id.trim().is_empty()
+                || credential.token.trim().is_empty()
+                || credential.scopes.is_empty()
+            {
+                bail!("tenant credentials must not contain empty fields");
+            }
+            let token_hash = hash_token(&self.token_hash_key, &credential.token)?;
+            if hashes.insert(token_hash.clone(), ()).is_some() {
+                bail!("tenant credentials must use unique tokens");
+            }
+            if !seed_tenant.contains_key(&credential.tenant_id) {
+                let existing: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE tenant_id = $1")
+                        .bind(&credential.tenant_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                seed_tenant.insert(credential.tenant_id.clone(), existing == 0);
+            }
+        }
+        for credential in credentials {
+            if !seed_tenant
+                .get(&credential.tenant_id)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let token_hash = hash_token(&self.token_hash_key, &credential.token)?;
+            let scopes = encode_scopes(&credential.scopes);
+            sqlx::query(
+                "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, CAST(CURRENT_TIMESTAMP AS TEXT)) \
+                 ON CONFLICT (token_hash) DO NOTHING",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(credential.tenant_id)
+            .bind(credential.actor_id)
+            .bind(token_hash)
+            .bind(scopes)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub fn subscribe_pending_hitl(&self) -> broadcast::Receiver<PendingHitlNotification> {
@@ -87,23 +143,268 @@ impl AppState {
 pub fn parse_tenant_credentials(value: &str) -> Result<Vec<TenantCredential>> {
     let mut credentials = Vec::new();
     for record in value.split(';').filter(|record| !record.trim().is_empty()) {
-        let mut fields = record.splitn(3, ':');
-        let tenant_id = fields.next().unwrap_or_default();
-        let actor_id = fields.next().unwrap_or_default();
-        let token = fields.next().unwrap_or_default();
+        let fields = record.splitn(4, ':').collect::<Vec<_>>();
+        let tenant_id = fields.first().copied().unwrap_or_default();
+        let actor_id = fields.get(1).copied().unwrap_or_default();
+        let (scopes, token) = if fields.len() == 4 {
+            let scopes = parse_scopes(fields[2])
+                .ok_or_else(|| anyhow::anyhow!("API_TENANT_TOKENS contains an unknown scope"))?;
+            (scopes, fields[3].to_owned())
+        } else {
+            (
+                vec![ApiScope::Read],
+                fields.get(2).copied().unwrap_or_default().to_owned(),
+            )
+        };
         if tenant_id.is_empty() || actor_id.is_empty() || token.is_empty() {
-            bail!("API_TENANT_TOKENS entries must use tenant_id:actor_id:token");
+            bail!("API_TENANT_TOKENS entries must use tenant_id:actor_id:[scopes:]token");
         }
         credentials.push(TenantCredential {
             tenant_id: tenant_id.to_owned(),
             actor_id: actor_id.to_owned(),
-            token: token.to_owned(),
+            token,
+            scopes,
         });
     }
     if credentials.is_empty() {
         bail!("API_TENANT_TOKENS must contain at least one credential");
     }
     Ok(credentials)
+}
+
+fn parse_scopes(value: &str) -> Option<Vec<ApiScope>> {
+    let scopes = value
+        .split(',')
+        .map(|scope| match scope {
+            "read" => Some(ApiScope::Read),
+            "hitl" => Some(ApiScope::Hitl),
+            "admin" => Some(ApiScope::Admin),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if scopes.is_empty() {
+        return None;
+    }
+    Some(scopes)
+}
+
+fn encode_scopes(scopes: &[ApiScope]) -> String {
+    scopes
+        .iter()
+        .map(|scope| scope.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn decode_scopes(scopes: &str) -> Option<Vec<ApiScope>> {
+    parse_scopes(scopes)
+}
+
+fn hash_token(key: &[u8], token: &str) -> Result<String> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .map_err(|_| anyhow::anyhow!("invalid API_TOKEN_HASH_KEY"))?;
+    mac.update(token.as_bytes());
+    Ok(format!("{:x}", mac.finalize().into_bytes()))
+}
+
+const AUTH_FAILURE_LIMIT: u32 = 5;
+const AUTH_FAILURE_WINDOW_SECONDS: i64 = 300;
+const AUTH_LOCK_DURATION_SECONDS: i64 = 300;
+const RATE_LIMIT_REQUESTS: i64 = 60;
+const RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
+
+fn unix_timestamp() -> Result<i64, ApiError> {
+    let seconds = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ApiError::internal())?
+        .as_secs();
+    i64::try_from(seconds).map_err(|_| ApiError::internal())
+}
+
+async fn authenticate(
+    headers: &HeaderMap,
+    state: &AppState,
+    required_scope: ApiScope,
+) -> Result<TenantPrincipal, ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let token_hash = hash_token(&state.token_hash_key, token).map_err(|_| ApiError::internal())?;
+    let now = unix_timestamp()?;
+    let locked_until: Option<i64> =
+        sqlx::query_scalar("SELECT locked_until FROM api_auth_state WHERE token_hash = $1")
+            .bind(&token_hash)
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten();
+    if locked_until.is_some_and(|until| until > now) {
+        audit_auth_event(
+            &state.pool,
+            None,
+            "anonymous",
+            "AUTH_FAILURE",
+            &token_hash,
+            "locked",
+        )
+        .await?;
+        return Err(ApiError::new(
+            StatusCode::LOCKED,
+            "authentication temporarily locked",
+        ));
+    }
+
+    let row = if token.is_empty() {
+        None
+    } else {
+        sqlx::query(
+            "SELECT id, tenant_id, actor, scopes FROM api_tokens \
+             WHERE token_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&state.pool)
+        .await?
+    };
+    let Some(row) = row else {
+        let locked_until: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO api_auth_state \
+             (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+             VALUES ($1, 1, $2, NULL, $2, 0, $2) \
+             ON CONFLICT (token_hash) DO UPDATE SET \
+               failures = CASE WHEN $2 - api_auth_state.failure_window_start >= $3 \
+                               THEN 1 ELSE api_auth_state.failures + 1 END, \
+               failure_window_start = CASE WHEN $2 - api_auth_state.failure_window_start >= $3 \
+                                           THEN $2 ELSE api_auth_state.failure_window_start END, \
+               locked_until = CASE \
+                 WHEN CASE WHEN $2 - api_auth_state.failure_window_start >= $3 \
+                           THEN 1 ELSE api_auth_state.failures + 1 END >= $4 \
+                 THEN $2 + $5 ELSE NULL END, \
+               updated_at = $2 \
+             RETURNING locked_until",
+        )
+        .bind(&token_hash)
+        .bind(now)
+        .bind(AUTH_FAILURE_WINDOW_SECONDS)
+        .bind(i64::from(AUTH_FAILURE_LIMIT))
+        .bind(AUTH_LOCK_DURATION_SECONDS)
+        .fetch_one(&state.pool)
+        .await?;
+        audit_auth_event(
+            &state.pool,
+            None,
+            "anonymous",
+            "AUTH_FAILURE",
+            &token_hash,
+            "invalid_token",
+        )
+        .await?;
+        if locked_until.is_some_and(|until| until > now) {
+            audit_auth_event(
+                &state.pool,
+                None,
+                "anonymous",
+                "AUTH_LOCKOUT",
+                &token_hash,
+                "repeated_authentication_failures",
+            )
+            .await?;
+            return Err(ApiError::new(
+                StatusCode::LOCKED,
+                "authentication temporarily locked",
+            ));
+        }
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+
+    let tenant_id: String = row.try_get("tenant_id")?;
+    let actor_id: String = row.try_get("actor")?;
+    let token_id: String = row.try_get("id")?;
+    let scope_value: String = row.try_get("scopes")?;
+    let scopes = decode_scopes(&scope_value).ok_or_else(ApiError::internal)?;
+    let request_count: i64 = sqlx::query_scalar(
+        "INSERT INTO api_auth_state \
+         (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+         VALUES ($1, 0, $2, NULL, $2, 1, $2) \
+         ON CONFLICT (token_hash) DO UPDATE SET \
+           failures = 0, failure_window_start = $2, locked_until = NULL, \
+           request_count = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
+                                THEN 1 ELSE api_auth_state.request_count + 1 END, \
+           rate_window_start = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
+                                    THEN $2 ELSE api_auth_state.rate_window_start END, \
+           updated_at = $2 \
+         RETURNING request_count",
+    )
+    .bind(&token_hash)
+    .bind(now)
+    .bind(RATE_LIMIT_WINDOW_SECONDS)
+    .fetch_one(&state.pool)
+    .await?;
+    audit_auth_event(
+        &state.pool,
+        Some(&tenant_id),
+        &actor_id,
+        "AUTH_SUCCESS",
+        &token_hash,
+        "authenticated",
+    )
+    .await?;
+    if request_count > RATE_LIMIT_REQUESTS {
+        audit_auth_event(
+            &state.pool,
+            Some(&tenant_id),
+            &actor_id,
+            "AUTH_RATE_LIMITED",
+            &token_hash,
+            "request_limit_exceeded",
+        )
+        .await?;
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+        ));
+    }
+    if !scopes.contains(&ApiScope::Admin) && !scopes.contains(&required_scope) {
+        audit_auth_event(
+            &state.pool,
+            Some(&tenant_id),
+            &actor_id,
+            "AUTH_SCOPE_DENIED",
+            &token_hash,
+            required_scope.as_str(),
+        )
+        .await?;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    Ok(TenantPrincipal {
+        tenant_id,
+        actor_id,
+        token_id,
+        scopes,
+    })
+}
+
+async fn audit_auth_event(
+    pool: &AnyPool,
+    tenant_id: Option<&str>,
+    actor: &str,
+    action: &str,
+    token_hash: &str,
+    detail: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
+         VALUES ($1, $2, $3, $4, 'API_TOKEN', $5, $6, CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(tenant_id)
+    .bind(actor)
+    .bind(action)
+    .bind(token_hash)
+    .bind(json!({ "detail": detail }).to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn connect_database(database_url: &str) -> Result<AnyPool> {
@@ -116,6 +417,7 @@ pub async fn connect_database(database_url: &str) -> Result<AnyPool> {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/auth/rotate", post(rotate_token))
         .route("/hitl", get(list_tasks))
         .route("/hitl/count", get(count_tasks))
         .route("/hitl/:task_id", get(task_detail))
@@ -153,21 +455,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn principal<'a>(
-    headers: &HeaderMap,
-    state: &'a AppState,
-) -> Result<&'a TenantPrincipal, ApiError> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-    state
-        .credentials
-        .get(token)
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"))
-}
-
 #[derive(Deserialize)]
 struct ListQuery {
     limit: Option<i64>,
@@ -179,7 +466,7 @@ async fn list_tasks(
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = principal(&headers, &state)?;
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let rows = sqlx::query(
@@ -213,7 +500,7 @@ async fn count_tasks(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = principal(&headers, &state)?;
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM hitl_tasks t JOIN journal_entries e \
          ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
@@ -230,7 +517,7 @@ async fn task_detail(
     headers: HeaderMap,
     Path(task_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = principal(&headers, &state)?;
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     let row = task_row(&state.pool, &principal.tenant_id, &task_id)
         .await?
         .ok_or_else(not_found)?;
@@ -372,7 +659,7 @@ async fn approve_task(
     Path(task_id): Path<String>,
     Json(request): Json<ResolutionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = principal(&headers, &state)?;
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let mut tx = state.pool.begin().await?;
     let entry_id = open_pending_entry(&mut tx, &principal.tenant_id, &task_id).await?;
     sqlx::query(
@@ -396,7 +683,7 @@ async fn approve_task(
     .await?;
     write_audit(
         &mut tx,
-        principal,
+        &principal,
         "APPROVE",
         "HITL_TASK",
         &task_id,
@@ -415,7 +702,7 @@ async fn reject_task(
     Path(task_id): Path<String>,
     Json(request): Json<ResolutionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = principal(&headers, &state)?;
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let mut tx = state.pool.begin().await?;
     let entry_id = open_pending_entry(&mut tx, &principal.tenant_id, &task_id).await?;
     sqlx::query(
@@ -439,7 +726,7 @@ async fn reject_task(
     .await?;
     write_audit(
         &mut tx,
-        principal,
+        &principal,
         "REJECT",
         "HITL_TASK",
         &task_id,
@@ -458,7 +745,7 @@ async fn correct_task(
     Path(task_id): Path<String>,
     Json(request): Json<CorrectionRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = principal(&headers, &state)?;
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     validate_lines(&request.lines)?;
     let mut tx = state.pool.begin().await?;
     let task = task_row_tx(&mut tx, &principal.tenant_id, &task_id)
@@ -498,7 +785,7 @@ async fn correct_task(
         .await?;
         write_audit(
             &mut tx,
-            principal,
+            &principal,
             "CORRECT",
             "HITL_TASK",
             &task_id,
@@ -531,7 +818,7 @@ async fn correct_task(
     .await?;
     write_audit(
         &mut tx,
-        principal,
+        &principal,
         "CORRECT_POSTED_VIA_REVERSAL",
         "JOURNAL_ENTRY",
         &entry_id,
@@ -860,6 +1147,54 @@ async fn write_audit(
     Ok(())
 }
 
+async fn rotate_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Admin).await?;
+    let token = format!("ohada_{}", Uuid::new_v4().simple());
+    let token_hash = hash_token(&state.token_hash_key, &token).map_err(|_| ApiError::internal())?;
+    let token_id = Uuid::new_v4().to_string();
+    let scopes = encode_scopes(&principal.scopes);
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE tenants SET id = id WHERE id = $1")
+        .bind(&principal.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE api_tokens SET revoked_at = CAST(CURRENT_TIMESTAMP AS TEXT) \
+         WHERE tenant_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(&principal.tenant_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+         VALUES ($1, $2, $3, $4, $5, CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(&token_id)
+    .bind(&principal.tenant_id)
+    .bind(&principal.actor_id)
+    .bind(&token_hash)
+    .bind(scopes)
+    .execute(&mut *tx)
+    .await?;
+    write_audit(
+        &mut tx,
+        &principal,
+        "TOKEN_ROTATE",
+        "API_TOKEN",
+        &principal.token_id,
+        json!({ "new_token_id": token_id, "scopes": principal.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>() }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "token": token,
+        "scopes": principal.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
+    })))
+}
+
 fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "task not found")
 }
@@ -882,14 +1217,33 @@ mod tests {
     use sqlx::any::AnyPoolOptions;
     use tower::ServiceExt;
 
-    async fn test_app() -> Result<(Router, AnyPool)> {
+    struct TestTokens {
+        a: String,
+        b: String,
+        hash_key: Vec<u8>,
+    }
+
+    async fn test_app() -> Result<(Router, AnyPool, TestTokens)> {
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
         sqlx::raw_sql(
-            "CREATE TABLE journal_entries (
+            "CREATE TABLE tenants (id TEXT PRIMARY KEY);
+             INSERT INTO tenants (id) VALUES ('tenant-a'), ('tenant-b');
+             CREATE TABLE api_tokens (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor TEXT NOT NULL,
+                 token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
+                 created_at TEXT NOT NULL, revoked_at TEXT
+             );
+             CREATE TABLE api_auth_state (
+                 token_hash TEXT PRIMARY KEY, failures INTEGER NOT NULL,
+                 failure_window_start INTEGER NOT NULL, locked_until INTEGER,
+                 rate_window_start INTEGER NOT NULL, request_count INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE journal_entries (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, journal_code TEXT NOT NULL,
                  entry_date TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL,
                  document_id TEXT, extraction_id TEXT, reverses_entry_id TEXT, confidence_bp INTEGER,
@@ -920,7 +1274,7 @@ mod tests {
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, payload_json TEXT NOT NULL
              );
              CREATE TABLE audit_log (
-                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+                 id TEXT PRIMARY KEY, tenant_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL,
                  entity TEXT NOT NULL, entity_id TEXT NOT NULL, detail_json TEXT, at TEXT NOT NULL
              );
              CREATE TABLE accounts (code TEXT PRIMARY KEY, is_postable INTEGER NOT NULL);
@@ -992,22 +1346,29 @@ mod tests {
             .execute(&pool)
             .await?;
         }
-        let app = router(AppState::new(
-            pool.clone(),
-            vec![
+        let tokens = TestTokens {
+            a: Uuid::new_v4().simple().to_string(),
+            b: Uuid::new_v4().simple().to_string(),
+            hash_key: Uuid::new_v4().to_string().into_bytes(),
+        };
+        let state = AppState::new(pool.clone(), tokens.hash_key.clone())?;
+        state
+            .bootstrap_tokens(vec![
                 TenantCredential {
                     tenant_id: "tenant-a".to_owned(),
                     actor_id: "reviewer-a".to_owned(),
-                    token: "token-a".to_owned(),
+                    token: tokens.a.clone(),
+                    scopes: vec![ApiScope::Admin],
                 },
                 TenantCredential {
                     tenant_id: "tenant-b".to_owned(),
                     actor_id: "reviewer-b".to_owned(),
-                    token: "token-b".to_owned(),
+                    token: tokens.b.clone(),
+                    scopes: vec![ApiScope::Admin],
                 },
-            ],
-        )?);
-        Ok((app, pool))
+            ])
+            .await?;
+        Ok((router(state), pool, tokens))
     }
 
     async fn request(app: Router, token: &str, method: &str, uri: &str, body: &str) -> Response {
@@ -1026,20 +1387,24 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_scope_and_approval_cycle_are_enforced() -> Result<()> {
-        let (app, pool) = test_app().await?;
-        let list = request(app.clone(), "token-a", "GET", "/hitl", "").await;
+        let (app, pool, tokens) = test_app().await?;
+        let list = request(app.clone(), &tokens.a, "GET", "/hitl", "").await;
         assert_eq!(list.status(), StatusCode::OK);
         let body = to_bytes(list.into_body(), usize::MAX).await?;
         let value: Value = serde_json::from_slice(&body)?;
         assert_eq!(value["tasks"].as_array().map(Vec::len), Some(1));
         assert_eq!(value["tasks"][0]["id"], "task-tenant-a");
 
-        let cross_tenant = request(app.clone(), "token-a", "GET", "/hitl/task-tenant-b", "").await;
+        let cross_tenant = request(app.clone(), &tokens.a, "GET", "/hitl/task-tenant-b", "").await;
         assert_eq!(cross_tenant.status(), StatusCode::NOT_FOUND);
+        let tenant_b_list = request(app.clone(), &tokens.b, "GET", "/hitl", "").await;
+        let tenant_b_value: Value =
+            serde_json::from_slice(&to_bytes(tenant_b_list.into_body(), usize::MAX).await?)?;
+        assert_eq!(tenant_b_value["tasks"][0]["id"], "task-tenant-b");
 
         let approved = request(
             app.clone(),
-            "token-a",
+            &tokens.a,
             "POST",
             "/hitl/task-tenant-a/approve",
             r#"{"note":"verified"}"#,
@@ -1062,10 +1427,10 @@ mod tests {
 
     #[tokio::test]
     async fn correction_posts_and_records_audit() -> Result<()> {
-        let (app, pool) = test_app().await?;
+        let (app, pool, tokens) = test_app().await?;
         let response = request(
             app,
-            "token-a",
+            &tokens.a,
             "POST",
             "/hitl/task-tenant-a/correct",
             r#"{"note":"corrected tax coding","lines":[
@@ -1081,17 +1446,18 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(rows, 1);
-        let action: String =
-            sqlx::query_scalar("SELECT action FROM audit_log WHERE tenant_id = 'tenant-a'")
-                .fetch_one(&pool)
-                .await?;
+        let action: String = sqlx::query_scalar(
+            "SELECT action FROM audit_log WHERE tenant_id = 'tenant-a' AND action = 'CORRECT'",
+        )
+        .fetch_one(&pool)
+        .await?;
         assert_eq!(action, "CORRECT");
         Ok(())
     }
 
     #[tokio::test]
     async fn task_detail_returns_extraction_imputation_and_reasons() -> Result<()> {
-        let (app, pool) = test_app().await?;
+        let (app, pool, tokens) = test_app().await?;
         sqlx::query("INSERT INTO extractions (id, tenant_id, payload_json) VALUES ($1, $2, $3)")
             .bind("extraction-a")
             .bind("tenant-a")
@@ -1126,7 +1492,7 @@ mod tests {
         .execute(&pool)
         .await?;
 
-        let response = request(app, "token-a", "GET", "/hitl/task-tenant-a", "").await;
+        let response = request(app, &tokens.a, "GET", "/hitl/task-tenant-a", "").await;
         assert_eq!(response.status(), StatusCode::OK);
         let value: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
@@ -1138,10 +1504,10 @@ mod tests {
 
     #[tokio::test]
     async fn rejection_changes_entry_and_audits_action() -> Result<()> {
-        let (app, pool) = test_app().await?;
+        let (app, pool, tokens) = test_app().await?;
         let response = request(
             app,
-            "token-a",
+            &tokens.a,
             "POST",
             "/hitl/task-tenant-a/reject",
             r#"{"note":"supporting document missing"}"#,
@@ -1153,20 +1519,21 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(entry_status, "REJECTED");
-        let audit_action: String =
-            sqlx::query_scalar("SELECT action FROM audit_log WHERE tenant_id = 'tenant-a'")
-                .fetch_one(&pool)
-                .await?;
+        let audit_action: String = sqlx::query_scalar(
+            "SELECT action FROM audit_log WHERE tenant_id = 'tenant-a' AND action = 'REJECT'",
+        )
+        .fetch_one(&pool)
+        .await?;
         assert_eq!(audit_action, "REJECT");
         Ok(())
     }
 
     #[tokio::test]
     async fn posted_correction_creates_a_reversal_without_editing_original() -> Result<()> {
-        let (app, pool) = test_app().await?;
+        let (app, pool, tokens) = test_app().await?;
         let approved = request(
             app.clone(),
-            "token-a",
+            &tokens.a,
             "POST",
             "/hitl/task-tenant-a/approve",
             r#"{}"#,
@@ -1176,7 +1543,7 @@ mod tests {
 
         let response = request(
             app,
-            "token-a",
+            &tokens.a,
             "POST",
             "/hitl/task-tenant-a/correct",
             r#"{"lines":[
@@ -1209,30 +1576,180 @@ mod tests {
 
     #[tokio::test]
     async fn internal_notification_and_count_hook_are_available() -> Result<()> {
-        let (app, pool) = test_app().await?;
-        let state = AppState::new(
-            pool,
-            vec![TenantCredential {
-                tenant_id: "tenant-a".to_owned(),
-                actor_id: "reviewer-a".to_owned(),
-                token: "token-a".to_owned(),
-            }],
-        )?;
+        let (app, pool, tokens) = test_app().await?;
+        let state = AppState::new(pool, tokens.hash_key.clone())?;
         let mut receiver = state.subscribe_pending_hitl();
         state.notify_pending_hitl("tenant-a", "task-tenant-a");
         assert_eq!(receiver.recv().await?.task_id, "task-tenant-a");
 
-        let count = request(app, "token-a", "GET", "/hitl/count", "").await;
+        let count = request(app, &tokens.a, "GET", "/hitl/count", "").await;
         let value: Value = serde_json::from_slice(&to_bytes(count.into_body(), usize::MAX).await?)?;
         assert_eq!(value["count"], 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rotation_revokes_old_token_and_audits_without_storing_plaintext() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let response = request(app.clone(), &tokens.a, "POST", "/auth/rotate", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let replacement = value["token"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("rotation response omitted token"))?;
+
+        let old_token = request(app.clone(), &tokens.a, "GET", "/hitl", "").await;
+        assert_eq!(old_token.status(), StatusCode::UNAUTHORIZED);
+        let new_token = request(app.clone(), replacement, "GET", "/hitl", "").await;
+        assert_eq!(new_token.status(), StatusCode::OK);
+
+        let stored_hash: String = sqlx::query_scalar(
+            "SELECT token_hash FROM api_tokens WHERE tenant_id = 'tenant-a' AND revoked_at IS NULL",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stored_hash, hash_token(&tokens.hash_key, replacement)?);
+        assert_ne!(stored_hash, replacement);
+        let revoked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM api_tokens WHERE token_hash = $1 AND revoked_at IS NOT NULL",
+        )
+        .bind(hash_token(&tokens.hash_key, &tokens.a)?)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(revoked, 1);
+        let restarted = router(AppState::new(pool.clone(), tokens.hash_key.clone())?);
+        let bootstrap = AppState::new(pool.clone(), tokens.hash_key.clone())?;
+        bootstrap
+            .bootstrap_tokens(vec![TenantCredential {
+                tenant_id: "tenant-a".to_owned(),
+                actor_id: "reviewer-a".to_owned(),
+                token: tokens.a.clone(),
+                scopes: vec![ApiScope::Admin],
+            }])
+            .await?;
+        let old_after_restart = request(restarted, &tokens.a, "GET", "/hitl", "").await;
+        assert_eq!(old_after_restart.status(), StatusCode::UNAUTHORIZED);
+        let rotations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-a' AND action = 'TOKEN_ROTATE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(rotations, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_tokens_are_rejected_and_audited() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let unknown = Uuid::new_v4().simple().to_string();
+        let response = request(app, &unknown, "GET", "/hitl", "").await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let (tenant_id, action): (Option<String>, String) =
+            sqlx::query_as("SELECT tenant_id, action FROM audit_log WHERE entity_id = $1")
+                .bind(hash_token(&tokens.hash_key, &unknown)?)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(tenant_id, None);
+        assert_eq!(action, "AUTH_FAILURE");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn insufficient_scope_is_forbidden_and_audited() -> Result<()> {
+        let (_, pool, tokens) = test_app().await?;
+        let token = Uuid::new_v4().simple().to_string();
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+             VALUES ($1, 'tenant-a', 'reader', $2, 'read', 'now')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(hash_token(&tokens.hash_key, &token)?)
+        .execute(&pool)
+        .await?;
+        let app = router(AppState::new(pool.clone(), tokens.hash_key.clone())?);
+
+        let read = request(app.clone(), &token, "GET", "/hitl", "").await;
+        assert_eq!(read.status(), StatusCode::OK);
+        let write = request(app, &token, "POST", "/hitl/task-tenant-a/approve", "{}").await;
+        assert_eq!(write.status(), StatusCode::FORBIDDEN);
+        let denied: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-a' AND action = 'AUTH_SCOPE_DENIED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(denied, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_authentication_failures_trigger_temporary_lockout() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let second_app = router(AppState::new(pool.clone(), tokens.hash_key.clone())?);
+        let unknown = Uuid::new_v4().simple().to_string();
+        for attempt in 0..AUTH_FAILURE_LIMIT {
+            let current_app = if attempt % 2 == 0 {
+                app.clone()
+            } else {
+                second_app.clone()
+            };
+            let response = request(current_app, &unknown, "GET", "/hitl", "").await;
+            let expected = if attempt + 1 == AUTH_FAILURE_LIMIT {
+                StatusCode::LOCKED
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(response.status(), expected);
+        }
+        let locked = request(second_app, &unknown, "GET", "/hitl", "").await;
+        assert_eq!(locked.status(), StatusCode::LOCKED);
+        let lockouts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'AUTH_LOCKOUT' AND entity_id = $1",
+        )
+        .bind(hash_token(&tokens.hash_key, &unknown)?)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(lockouts, 1);
+        let failures: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'AUTH_FAILURE' AND entity_id = $1",
+        )
+        .bind(hash_token(&tokens.hash_key, &unknown)?)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(failures, i64::from(AUTH_FAILURE_LIMIT) + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authenticated_requests_are_rate_limited_per_token() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let second_app = router(AppState::new(pool, tokens.hash_key.clone())?);
+        for request_number in 0..RATE_LIMIT_REQUESTS {
+            let current_app = if request_number % 2 == 0 {
+                app.clone()
+            } else {
+                second_app.clone()
+            };
+            let response = request(current_app, &tokens.a, "GET", "/hitl/count", "").await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let limited = request(second_app, &tokens.a, "GET", "/hitl/count", "").await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         Ok(())
     }
 
     #[test]
     fn credentials_reject_malformed_records() {
         assert!(parse_tenant_credentials("tenant:actor").is_err());
-        assert!(parse_tenant_credentials("tenant:actor:token")
-            .map(|credentials| credentials.len())
-            .is_ok_and(|length| length == 1));
+        let token = Uuid::new_v4().simple().to_string();
+        let legacy = parse_tenant_credentials(&format!("tenant:actor:{token}"));
+        assert!(legacy
+            .as_ref()
+            .is_ok_and(|values| values.len() == 1 && values[0].scopes == [ApiScope::Read]));
+        let scoped = parse_tenant_credentials(&format!("tenant:actor:read,hitl:{token}"));
+        assert!(scoped.as_ref().is_ok_and(|values| {
+            values.len() == 1 && values[0].scopes == [ApiScope::Read, ApiScope::Hitl]
+        }));
+        assert!(parse_tenant_credentials(&format!("tenant:actor:write:{token}")).is_err());
     }
 }
