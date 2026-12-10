@@ -31,6 +31,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY migrations ./migrations
 COPY specs ./specs
+COPY prompts ./prompts
 
 RUN cargo build --release --locked -p api-server
 
