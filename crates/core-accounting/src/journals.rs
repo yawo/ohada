@@ -3,6 +3,22 @@ use thiserror::Error;
 
 const DEFAULT_JOURNALS_YAML: &str = include_str!("../../../specs/journal_codes.yaml");
 
+impl JournalKind {
+    /// Code stocke en base (`journal_codes.kind`), identique au nom
+    /// SCREAMING_SNAKE_CASE de la contrainte CHECK de la migration 0001.
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Purchases => "PURCHASES",
+            Self::Sales => "SALES",
+            Self::Bank => "BANK",
+            Self::Cash => "CASH",
+            Self::MobileMoney => "MOBILE_MONEY",
+            Self::Misc => "MISC",
+            Self::Opening => "OPENING",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JournalKind {

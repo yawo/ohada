@@ -212,6 +212,52 @@
         }
       }
     },
+    "/tenants": {
+      "post": {
+        "operationId": "createTenant",
+        "summary": "Creation de tenant avec seed des journaux et parametres HITL",
+        "description": "Exige le scope admin. Cree le tenant (country_code CI ou TG), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTenantRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Tenant cree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTenantResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
     "/hitl": {
       "get": {
         "operationId": "listTasks",
@@ -952,6 +998,170 @@
             "description": "Nouveau jeton, renvoye une seule fois"
           },
           "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "hitl",
+                "admin"
+              ]
+            }
+          }
+        }
+      },
+      "CreateFinancialAccountRequest": {
+        "type": "object",
+        "required": [
+          "kind",
+          "label",
+          "ledger_account_code",
+          "journal_code"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant fourni par le client ; genere sinon"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "BANK",
+              "MOBILE_MONEY"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "description": "Ex. \"SGBCI compte courant\", \"Wave entreprise\""
+          },
+          "mm_operator": {
+            "type": "string",
+            "enum": [
+              "WAVE",
+              "ORANGE_MONEY",
+              "MTN_MOMO",
+              "MIXX_BY_YAS",
+              "FLOOZ",
+              "MOOV_MONEY",
+              "OTHER"
+            ],
+            "description": "Requis pour MOBILE_MONEY, interdit pour BANK"
+          },
+          "external_ref": {
+            "type": "string",
+            "description": "IBAN / numero de compte / numero Mobile Money"
+          },
+          "ledger_account_code": {
+            "type": "string",
+            "description": "Compte du plan SYSCOHADA, 52x pour la banque, 55x pour Mobile Money ; doit exister et etre postable"
+          },
+          "journal_code": {
+            "type": "string",
+            "description": "Journal d'imputation, parmi les journaux par defaut du tenant (HA, VE, BQ, CA, OD, AN, MM)"
+          }
+        }
+      },
+      "CreateTenantRequest": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "country_code"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant du tenant, fourni par le client"
+          },
+          "name": {
+            "type": "string"
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG"
+            ]
+          },
+          "hitl_amount_threshold_xof": {
+            "$ref": "#/components/schemas/XofAmount",
+            "description": "Seuil HITL de montant TTC ; defaut 1000000, 0 = desactive"
+          },
+          "financial_accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CreateFinancialAccountRequest"
+            }
+          }
+        }
+      },
+      "CreateTenantResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "country_code",
+          "hitl_amount_threshold_xof",
+          "journals",
+          "financial_accounts",
+          "token",
+          "token_scopes"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG"
+            ]
+          },
+          "hitl_amount_threshold_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "journals": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Codes des journaux par defaut crees (HA, VE, BQ, CA, OD, AN, MM)"
+          },
+          "financial_accounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "kind",
+                "ledger_account_code",
+                "journal_code"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "ledger_account_code": {
+                  "type": "string"
+                },
+                "journal_code": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "token": {
+            "type": "string",
+            "description": "Premier jeton API admin, renvoye une seule fois"
+          },
+          "token_scopes": {
             "type": "array",
             "items": {
               "type": "string",
