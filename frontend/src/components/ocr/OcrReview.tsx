@@ -63,10 +63,12 @@ function DocumentViewer({
   const [objectUrl, setObjectUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
+    const controller = new AbortController()
     let cancelled = false
     let url: string | null = null
     const token = getToken()
     fetch(documentFileUrl(tenantId, documentId), {
+      signal: controller.signal,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
       .then(async (response) => {
@@ -87,6 +89,7 @@ function DocumentViewer({
       })
     return () => {
       cancelled = true
+      controller.abort()
       if (url) URL.revokeObjectURL(url)
     }
   }, [tenantId, documentId])

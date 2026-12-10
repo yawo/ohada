@@ -139,6 +139,8 @@ export type CorrectionLineForm = {
   credit: string
   line_role: CorrectionLineInput["line_role"]
   label: string
+  third_party_id?: CorrectionLineInput["third_party_id"]
+  tax_rule_id?: CorrectionLineInput["tax_rule_id"]
 }
 
 export type CorrectionValidation =
@@ -181,6 +183,9 @@ export function validateCorrectionLines(
     } catch {
       errors.push(`${label} : crédit XOF entier attendu.`)
     }
+    if (debit.isNegative() || credit.isNegative()) {
+      errors.push(`${label} : montant négatif interdit.`)
+    }
     if (!debit.isZero() && !credit.isZero()) {
       errors.push(`${label} : un seul côté non nul par ligne.`)
     }
@@ -194,13 +199,18 @@ export function validateCorrectionLines(
       debit: serializeXof(debit),
       credit: serializeXof(credit),
       line_role: line.line_role,
+      third_party_id: line.third_party_id ?? null,
+      tax_rule_id: line.tax_rule_id ?? null,
       label: line.label.trim() === "" ? null : line.label.trim(),
     })
   })
   if (lines.length >= 2 && !totalDebit.equals(totalCredit)) {
     errors.push(
-      `Écriture déséquilibrée : débit ${serializeXof(totalDebit)} ≠ crédit ${serializeXof(totalCredit)} XOF.`,
+      `Écriture déséquilibrée : débit ${totalDebit.toFixed(0)} ≠ crédit ${totalCredit.toFixed(0)} XOF.`,
     )
+  }
+  if (totalDebit.gt("9223372036854775807") || totalCredit.gt("9223372036854775807")) {
+    errors.push("Total des lignes hors limites XOF.")
   }
   if (errors.length > 0) return { ok: false, errors }
   return {

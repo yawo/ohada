@@ -64,6 +64,8 @@ function CorrectionForm({
       credit: line.credit,
       line_role: line.line_role,
       label: line.label ?? "",
+      third_party_id: line.third_party_id,
+      tax_rule_id: line.tax_rule_id,
     })),
   )
   const [errors, setErrors] = useState<string[]>([])
@@ -485,7 +487,7 @@ export function HitlDetail({
       {resolution && (
         <section className="space-y-2 rounded-lg border p-4" aria-labelledby="audit-title">
           <h2 id="audit-title" className="font-semibold">
-            Trace d'audit
+            Résumé de la résolution
           </h2>
           {resolution.kind === "resolution" ? (
             <p className="text-sm">

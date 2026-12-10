@@ -352,3 +352,15 @@ test("HITL : 403 inter-tenants remonte en ApiError forbidden", async () => {
     return true
   })
 })
+
+test("correction : préserve le tiers et la règle fiscale des lignes existantes", () => {
+  const result = validateCorrectionLines([
+    { account_code: "601", debit: "20", credit: "0", line_role: "PRINCIPAL", label: "", third_party_id: "tiers-existant", tax_rule_id: "regle-existante" },
+    { account_code: "401", debit: "0", credit: "20", line_role: "OTHER", label: "" },
+  ])
+  assert.equal(result.ok, true)
+  if (result.ok) {
+    assert.equal(result.body.lines[0]?.third_party_id, "tiers-existant")
+    assert.equal(result.body.lines[0]?.tax_rule_id, "regle-existante")
+  }
+})
