@@ -11,6 +11,7 @@ import type { components } from "../../api/schema.d.ts"
 export type AccountView = components["schemas"]["AccountView"]
 export type JournalView = components["schemas"]["JournalView"]
 export type ThirdPartyView = components["schemas"]["ThirdPartyView"]
+export type TaxRuleView = components["schemas"]["TaxRuleView"]
 
 function tenantPath(tenantId: string) {
   return {
@@ -34,6 +35,13 @@ export function loadJournals(tenantId: string, signal?: AbortSignal, client: Api
 export function loadThirdParties(tenantId: string, signal?: AbortSignal, client: ApiClient = api()) {
   return callApi(
     client.GET("/tenants/{tenant_id}/third-parties", { ...tenantPath(tenantId), signal }),
+  )
+}
+
+/** Catalogue fiscal du pays du tenant (issue #72) : règles + état de vérification. */
+export function loadTaxRules(tenantId: string, signal?: AbortSignal, client: ApiClient = api()) {
+  return callApi(
+    client.GET("/tenants/{tenant_id}/tax-rules", { ...tenantPath(tenantId), signal }),
   )
 }
 

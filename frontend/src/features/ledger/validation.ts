@@ -3,9 +3,10 @@
 // les mêmes noms de règles que le serveur. Aucun montant n'est calculé
 // en `number` : tout passe par `Decimal` échelle 0.
 //
-// Sans catalogue fiscal autoritatif, aucune règle n'est déclarée vérifiée.
-// La saisie libre est indisponible ; les références existantes recopiées
-// sont transmises au backend comme non vérifiées (revue HITL).
+// Règles fiscales (#72) : le sélecteur liste le catalogue du pays du
+// tenant (GET /tenants/{id}/tax-rules) ; un identifiant hors catalogue
+// est refusé côté client, et le serveur décide seul du HITL — le client
+// n'envoie plus aucun indicateur « non vérifiée ».
 
 import Decimal from "decimal.js"
 import type { components } from "../../api/schema.d.ts"
@@ -15,6 +16,7 @@ import { parseXof, serializeXof } from "../../lib/money.ts"
 export type AccountView = components["schemas"]["AccountView"]
 export type JournalView = components["schemas"]["JournalView"]
 export type ThirdPartyView = components["schemas"]["ThirdPartyView"]
+export type TaxRuleView = components["schemas"]["TaxRuleView"]
 export type EntryStatus = components["schemas"]["EntryStatus"]
 export type JournalEntryView = components["schemas"]["JournalEntryView"]
 export type SubmitJournalEntryRequest = components["schemas"]["SubmitJournalEntryRequest"]
@@ -46,6 +48,7 @@ export type Catalogue = {
   accounts: AccountView[]
   journals: JournalView[]
   thirdParties: ThirdPartyView[]
+  taxRules: TaxRuleView[]
 }
 
 export type DraftValidation = {
@@ -59,7 +62,7 @@ const ZERO = new Decimal(0)
 
 export function validateDraftLines(
   lines: DraftLineInput[],
-  catalogue: Pick<Catalogue, "accounts" | "thirdParties">,
+  catalogue: Pick<Catalogue, "accounts" | "thirdParties" | "taxRules">,
 ): DraftValidation {
   const errors: string[] = []
   let debitTotal = new Decimal(0)
@@ -70,6 +73,7 @@ export function validateDraftLines(
   }
   const accountByCode = new Map(catalogue.accounts.map((a) => [a.code, a]))
   const thirdPartyIds = new Set(catalogue.thirdParties.map((t) => t.id))
+  const taxRuleIds = new Set(catalogue.taxRules.map((r) => r.id))
 
   lines.forEach((line, index) => {
     const label = `Ligne ${index + 1}`
@@ -111,6 +115,13 @@ export function validateDraftLines(
     }
     if (line.tax_rule_id !== undefined && line.tax_rule_id !== null && line.tax_rule_id.trim() === "") {
       errors.push(`${label} : identifiant de règle fiscale vide`)
+    } else if (
+      line.tax_rule_id !== undefined &&
+      line.tax_rule_id !== null &&
+      line.tax_rule_id.trim() !== "" &&
+      !taxRuleIds.has(line.tax_rule_id)
+    ) {
+      errors.push(`${label} : règle fiscale « ${line.tax_rule_id} » inconnue du catalogue`)
     }
   })
 
@@ -150,34 +161,17 @@ export function validateDraft(draft: DraftInput, catalogue: Catalogue): DraftVal
   }
 }
 
-/** Règles fiscales déclarées non vérifiées (partent en HITL, §6.6). */
-export function collectUnverifiedTaxRuleIds(lines: DraftLineInput[]): string[] {
-  const ids: string[] = []
-  for (const line of lines) {
-    if (
-      line.tax_rule_id !== undefined &&
-      line.tax_rule_id !== null &&
-      line.tax_rule_id.trim() !== "" &&
-      !ids.includes(line.tax_rule_id)
-    ) {
-      ids.push(line.tax_rule_id)
-    }
-  }
-  return ids
-}
-
 /**
  * Construit la requête de soumission. À appeler uniquement après une
  * validation OK : `serializeXof` lève une erreur sur un montant non
- * entier, ce qui ne doit plus arriver ici.
+ * entier, ce qui ne doit plus arriver ici. Aucun indicateur « non
+ * vérifiée » n'est envoyé : le serveur décide seul du HITL (#72).
  */
 export function toSubmitRequest(draft: DraftInput): SubmitJournalEntryRequest {
-  const unverified = collectUnverifiedTaxRuleIds(draft.lines)
   return {
     journal_code: draft.journal_code,
     entry_date: draft.entry_date,
     description: draft.description,
-    ...(unverified.length > 0 ? { unverified_tax_rule_ids: unverified } : {}),
     lines: draft.lines.map((line) => {
       if (line.amount === null) {
         throw new Error("toSubmitRequest exige une validation OK (montant manquant)")

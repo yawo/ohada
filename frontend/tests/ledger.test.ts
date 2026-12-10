@@ -3,6 +3,7 @@ import test from "node:test"
 import Decimal from "decimal.js"
 import { createApiClient } from "../src/api/client.ts"
 import { setApiConfig } from "../src/api/config.ts"
+import { TaxRuleViewSchema } from "../src/api/schemas.ts"
 import {
   computeAmountColumn,
   evaluateCell,
@@ -12,19 +13,20 @@ import {
   roundToIntegerXof,
   type FormulaGrid,
 } from "../src/components/grid/formulas.ts"
+import { loadTaxRules } from "../src/features/ledger/catalogues.ts"
 import { listJournalEntries, reverseEntry, submitJournalEntry } from "../src/features/ledger/entries.ts"
 import {
   applyEntryFilters,
   canDeleteEntry,
   canEditEntry,
   canReverseEntry,
-  collectUnverifiedTaxRuleIds,
   toSubmitRequest,
   validateDraft,
   type AccountView,
   type DraftLineInput,
   type JournalEntryView,
   type JournalView,
+  type TaxRuleView,
   type ThirdPartyView,
 } from "../src/features/ledger/validation.ts"
 
@@ -42,6 +44,10 @@ const JOURNALS: JournalView[] = [
 ]
 const THIRD_PARTIES: ThirdPartyView[] = [
   { id: "tp-1", kind: "SUPPLIER", name: "Fournisseur A", tax_id: "CI-123", is_resident: true },
+]
+const TAX_RULES: TaxRuleView[] = [
+  { id: "CI_VAT_STANDARD", country: "CI", kind: "VAT", rate_bp: 1800, verified: true },
+  { id: "CI_VAT_REDUCED_9", country: "CI", kind: "VAT", rate_bp: 900, effective_from: "2026-01-17", verified: false, verification_note: "Liste DGI à vérifier." },
 ]
 
 function line(patch: Partial<DraftLineInput> = {}): DraftLineInput {
@@ -70,7 +76,7 @@ function balancedDraft() {
   }
 }
 
-const catalogue = { accounts: ACCOUNTS, journals: JOURNALS, thirdParties: THIRD_PARTIES }
+const catalogue = { accounts: ACCOUNTS, journals: JOURNALS, thirdParties: THIRD_PARTIES, taxRules: TAX_RULES }
 
 // --- Formules ---------------------------------------------------------------
 
@@ -192,32 +198,37 @@ test("validation : déséquilibre, 1 ligne, montant nul, compte non comptabilisa
   assert.equal(validateDraft(badDate, catalogue).errors.some((e) => e.includes("YYYY-MM-DD")), true)
 })
 
-test("validation : tiers inconnu refusé, règle fiscale non vérifiée collectée", () => {
+test("validation : tiers inconnu refusé, règle fiscale hors catalogue refusée", () => {
   const draft = balancedDraft()
   draft.lines[0] = line({
     third_party_id: "tp-zzz",
-    tax_rule_id: "ci-vat-9",
+    tax_rule_id: "CI_VAT_STANDARD",
   })
   draft.lines[1] = line({
     account_code: "401",
     side: "CREDIT",
-    tax_rule_id: "ci-vat-18",
+    tax_rule_id: "CI_NOPE",
   })
   const result = validateDraft(draft, catalogue)
   assert.equal(result.errors.some((e) => e.includes("tiers inconnu")), true)
-  assert.deepEqual(collectUnverifiedTaxRuleIds(draft.lines), ["ci-vat-9", "ci-vat-18"])
-  assert.deepEqual(collectUnverifiedTaxRuleIds([line({ tax_rule_id: "ci-vat-9" })]), [
-    "ci-vat-9",
-  ])
+  assert.equal(
+    result.errors.some((e) => e.includes("CI_NOPE") && e.includes("inconnue du catalogue")),
+    true,
+  )
+  // Règle du catalogue (vérifiée ou non) : acceptée côté client, le
+  // serveur décide seul du HITL.
+  const known = balancedDraft()
+  known.lines[0] = line({ tax_rule_id: "CI_VAT_REDUCED_9" })
+  assert.equal(validateDraft(known, catalogue).ok, true)
 })
 
-test("soumission : montants sérialisés en string XOF, règles non vérifiées déclarées", () => {
+test("soumission : montants sérialisés en string XOF, aucun indicateur client non vérifiée", () => {
   const draft = balancedDraft()
-  draft.lines[0] = line({ tax_rule_id: "ci-vat-9" })
+  draft.lines[0] = line({ tax_rule_id: "CI_VAT_REDUCED_9" })
   const request = toSubmitRequest(draft)
   assert.equal(request.lines[0]?.amount_xof, "54000")
   assert.equal(typeof request.lines[0]?.amount_xof, "string")
-  assert.deepEqual(request.unverified_tax_rule_ids, ["ci-vat-9"])
+  assert.equal("unverified_tax_rule_ids" in request, false)
   assert.throws(() => toSubmitRequest({ ...draft, lines: [line({ amount: null, amountRaw: "" })] }))
 })
 
@@ -354,4 +365,72 @@ test("câblage : soumission en string XOF, extourne en POST /entries/{id}/revers
   const reversal = await reverseEntry("entry-1", reverseClient)
   assert.equal(reversal.reversal_entry_id, "entry-2")
   assert.equal(reversal.status, "POSTED")
+})
+
+// --- Catalogue fiscal (#72) --------------------------------------------------
+
+test("catalogue fiscal : liste par pays, jeton Bearer, tenant échappé", async () => {
+  const client = createApiClient(async (request) => {
+    assert.equal(request.method, "GET")
+    assert.equal(request.headers.get("Authorization"), "Bearer ohada_test")
+    assert.equal(
+      request.url,
+      "https://ledger.invalid/tenants/tenant%2Fid/tax-rules",
+    )
+    return Response.json({
+      country: "CI",
+      tax_rules: [
+        { id: "CI_VAT_STANDARD", country: "CI", kind: "VAT", rate_bp: 1800, verified: true },
+        { id: "CI_VAT_REDUCED_9", country: "CI", kind: "VAT", rate_bp: 900, effective_from: "2026-01-17", verified: false },
+      ],
+    })
+  })
+  const response = await loadTaxRules("tenant/id", undefined, client)
+  assert.equal(response.country, "CI")
+  assert.equal(response.tax_rules.length, 2)
+  assert.equal(response.tax_rules.find((rule) => rule.id === "CI_VAT_REDUCED_9")?.verified, false)
+  assert.equal(response.tax_rules.find((rule) => rule.id === "CI_VAT_STANDARD")?.verified, true)
+})
+
+test("catalogue fiscal : schéma zod — enums exactes, bornes, vérification exposée", () => {
+  const parsed = TaxRuleViewSchema.safeParse({
+    id: "CI_VAT_REDUCED_9",
+    country: "CI",
+    kind: "VAT",
+    rate_bp: 900,
+    effective_from: "2026-01-17",
+    verified: false,
+    verification_note: "Liste DGI à vérifier.",
+  })
+  assert.equal(parsed.success, true)
+  const badKind = TaxRuleViewSchema.safeParse({
+    id: "X",
+    country: "CI",
+    kind: "TVA",
+    verified: true,
+  })
+  assert.equal(badKind.success, false)
+  const badCountry = TaxRuleViewSchema.safeParse({
+    id: "X",
+    country: "FR",
+    kind: "VAT",
+    verified: true,
+  })
+  assert.equal(badCountry.success, false)
+  const badRate = TaxRuleViewSchema.safeParse({
+    id: "X",
+    country: "CI",
+    kind: "VAT",
+    rate_bp: 10001,
+    verified: true,
+  })
+  assert.equal(badRate.success, false)
+  const badDate = TaxRuleViewSchema.safeParse({
+    id: "X",
+    country: "CI",
+    kind: "VAT",
+    effective_from: "17/01/2026",
+    verified: true,
+  })
+  assert.equal(badDate.success, false)
 })

@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use core_accounting::tax::{TaxError, TaxRuleBook};
 use core_accounting::{
     generate_entry, seed_default_journals, AccountCode, ConfidenceBp, CountryCode,
     EntryGenerationError, EntryIdGenerator, EntryKind, EntryPolicyContext, EntryStatus,
@@ -524,6 +525,7 @@ pub const API_ROUTES: &[&str] = &[
     "/openapi.json",
     "/tenants",
     "/tenants/:tenant_id/accounts",
+    "/tenants/:tenant_id/tax-rules",
     "/tenants/:tenant_id/documents/:doc_id/file",
     "/tenants/:tenant_id/settings",
     "/tenants/:tenant_id/financial-accounts",
@@ -907,6 +909,7 @@ pub fn router(state: AppState) -> Router {
             get(get_journal_entry),
         )
         .route("/tenants/:tenant_id/accounts", get(list_accounts))
+        .route("/tenants/:tenant_id/tax-rules", get(list_tax_rules))
         .route("/tenants/:tenant_id/journals", get(list_journals))
         .route("/tenants/:tenant_id/third-parties", get(list_third_parties))
         .route(
@@ -2439,6 +2442,29 @@ async fn list_accounts(
     Ok(Json(json!({ "accounts": accounts })))
 }
 
+/// `GET /tenants/{tenant_id}/tax-rules` (scope read) : catalogue fiscal du
+/// pays du tenant, lu depuis `specs/tax_rules_*.yaml` (source unique).
+/// Chaque règle expose son identifiant, son pays, sa période de validité
+/// et son état de vérification tel quel ; une règle `verified: false`
+/// n'est jamais appliquée silencieusement.
+async fn list_tax_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let Some(tenant) = load_tenant_ledger_settings(&state.pool, &tenant_id).await? else {
+        return Err(bad_request("tenant not registered"));
+    };
+    let book = TaxRuleBook::for_country(tenant.country).map_err(|_| ApiError::internal())?;
+    let country = match tenant.country {
+        CountryCode::Ci => "CI",
+        CountryCode::Tg => "TG",
+    };
+    Ok(Json(json!({ "country": country, "tax_rules": book.rules })))
+}
+
 async fn list_journals(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2563,8 +2589,6 @@ struct SubmitJournalEntryRequest {
     #[serde(default)]
     electronic_invoice_present: bool,
     tax_attestation_expires_on: Option<String>,
-    #[serde(default)]
-    unverified_tax_rule_ids: Vec<String>,
     ci_exemption: Option<CiExemptionInput>,
     lines: Vec<JournalEntryLineInput>,
 }
@@ -2735,6 +2759,31 @@ async fn submit_journal_entry(
     let Some(tenant) = load_tenant_ledger_settings(&state.pool, &tenant_id).await? else {
         return Err(bad_request("tenant not registered"));
     };
+    // Contrôle serveur des règles fiscales (#72) : les identifiants
+    // référencés par les lignes sont validés contre le livre du pays du
+    // tenant ; inconnu (ou d'un autre pays) et hors période de validité
+    // sont rejetés en 400 ; une règle connue mais non vérifiée part en
+    // HITL. Aucun indicateur client n'est lu ni cru.
+    let tax_rule_book =
+        TaxRuleBook::for_country(tenant.country).map_err(|_| ApiError::internal())?;
+    let mut referenced_tax_rule_ids: Vec<String> = Vec::new();
+    for line in &request.lines {
+        if let Some(id) = &line.tax_rule_id {
+            if !referenced_tax_rule_ids.contains(id) {
+                referenced_tax_rule_ids.push(id.clone());
+            }
+        }
+    }
+    let unverified_tax_rule_ids = tax_rule_book
+        .validate_references(&referenced_tax_rule_ids, &request.entry_date)
+        .map_err(|error| match error {
+            TaxError::UnknownTaxRule(_) => bad_request("unknown tax rule"),
+            TaxError::TaxRuleNotApplicable(_) => {
+                bad_request("tax rule not applicable on entry date")
+            }
+            TaxError::InvalidDate(_) => bad_request("invalid date"),
+            _ => ApiError::internal(),
+        })?;
     let journal_kind: Option<String> = sqlx::query_scalar(
         "SELECT kind FROM journal_codes WHERE tenant_id = $1 AND code = $2 AND is_active = 1",
     )
@@ -2875,7 +2924,7 @@ async fn submit_journal_entry(
             basis: exemption.basis,
         }),
         tax_attestation_expires_on: request.tax_attestation_expires_on,
-        unverified_tax_rule_ids: request.unverified_tax_rule_ids,
+        unverified_tax_rule_ids,
     };
     let catalog = load_account_catalog(&state.pool).await?;
     let mut ids = UuidEntryIds;
@@ -5351,6 +5400,163 @@ mod tests {
             ),
         ];
         for (body, expected_error) in cases {
+            let (status, value) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                "/tenants/tenant-a/journal-entries",
+                body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+            assert_eq!(value["error"], expected_error, "body: {body}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tax_rules_catalogue_is_country_scoped_and_exposes_verification() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/tax-rules",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["country"], "CI");
+        let rules = value["tax_rules"].as_array().expect("tax_rules array");
+        assert_eq!(rules.len(), 9);
+        let standard = rules
+            .iter()
+            .find(|rule| rule["id"] == "CI_VAT_STANDARD")
+            .expect("CI_VAT_STANDARD");
+        assert_eq!(standard["verified"], true);
+        assert_eq!(standard["kind"], "VAT");
+        assert_eq!(standard["rate_bp"], 1800);
+        let reduced = rules
+            .iter()
+            .find(|rule| rule["id"] == "CI_VAT_REDUCED_9")
+            .expect("CI_VAT_REDUCED_9");
+        assert_eq!(reduced["verified"], false);
+        assert_eq!(reduced["effective_from"], "2026-01-17");
+        assert!(rules.iter().all(|rule| rule["country"] == "CI"));
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/tax-rules",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["country"], "TG");
+        let rules = value["tax_rules"].as_array().expect("tax_rules array");
+        assert_eq!(rules.len(), 7);
+        assert!(rules.iter().all(|rule| rule["country"] == "TG"));
+        assert!(rules
+            .iter()
+            .any(|rule| rule["id"] == "TG_VAT_STANDARD" && rule["verified"] == true));
+
+        // Isolement inter-tenants : le jeton TG ne lit pas le catalogue CI.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-a/tax-rules",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_tax_rule_is_validated_server_side() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        // Règle vérifiée : POSTED.
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"Vente TVA normale",
+                "confidence_bp":9900,
+                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                         {"account_code":"4431","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT","tax_rule_id":"CI_VAT_STANDARD"},
+                         {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "POSTED");
+
+        // L'ancien indicateur client est ignoré : déclarer la règle
+        // vérifiée comme non vérifiée ne change rien, le serveur décide.
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"Vente TVA normale",
+                "confidence_bp":9900,"unverified_tax_rule_ids":["CI_VAT_STANDARD"],
+                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                         {"account_code":"4431","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT","tax_rule_id":"CI_VAT_STANDARD"},
+                         {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "POSTED");
+
+        // Règle connue mais non vérifiée : le serveur seul l'envoie en HITL.
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"VE","entry_date":"2026-01-17","description":"Vente TVA réduite",
+                "confidence_bp":9900,
+                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                         {"account_code":"4431","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT","tax_rule_id":"CI_VAT_REDUCED_9"},
+                         {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "PENDING_HITL");
+        let reasons = value["reasons"].as_array().expect("reasons array");
+        let reason = reasons
+            .iter()
+            .find(|reason| reason["code"] == "UNVERIFIED_TAX_RULE")
+            .expect("UNVERIFIED_TAX_RULE reason");
+        assert_eq!(reason["policy_id"], "UNVERIFIED_TAX_RULE");
+        assert_eq!(reason["detail"], "CI_VAT_REDUCED_9");
+
+        // Identifiant inconnu, d'un autre pays, hors période : 400.
+        for (body, expected_error) in [
+            (
+                r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                             {"account_code":"4431","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT","tax_rule_id":"CI_NOPE"},
+                             {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#,
+                "unknown tax rule",
+            ),
+            (
+                r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                             {"account_code":"4431","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT","tax_rule_id":"TG_VAT_STANDARD"},
+                             {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#,
+                "unknown tax rule",
+            ),
+            (
+                r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                             {"account_code":"4431","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT","tax_rule_id":"CI_VAT_REDUCED_9"},
+                             {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#,
+                "tax rule not applicable on entry date",
+            ),
+        ] {
             let (status, value) = fetch_json_req(
                 app.clone(),
                 &tokens.a,

@@ -17,7 +17,7 @@ import { useGridKeyboard } from "@/components/grid/useGridKeyboard.ts"
 import { isApiError } from "@/api/client.ts"
 import { formatXof } from "@/lib/money.ts"
 import { cn } from "@/lib/utils.ts"
-import { activeJournals, postableAccounts, type AccountView, type JournalView, type ThirdPartyView } from "./catalogues.ts"
+import { activeJournals, postableAccounts, type AccountView, type JournalView, type TaxRuleView, type ThirdPartyView } from "./catalogues.ts"
 import { submitJournalEntry, type SubmitJournalEntryResponse } from "./entries.ts"
 import {
   toSubmitRequest,
@@ -71,6 +71,8 @@ export type EntryFormProps = {
   accounts: AccountView[]
   journals: JournalView[]
   thirdParties: ThirdPartyView[]
+  /** Catalogue fiscal du pays du tenant (GET /tenants/{id}/tax-rules). */
+  taxRules: TaxRuleView[]
   /** Brouillon pré-rempli (écriture de remplacement après extourne). */
   initialDraft?: DraftInput | null
   onSubmitted: (response: SubmitJournalEntryResponse) => void
@@ -81,6 +83,7 @@ export function EntryForm({
   accounts,
   journals,
   thirdParties,
+  taxRules,
   initialDraft = null,
   onSubmitted,
 }: EntryFormProps) {
@@ -123,8 +126,8 @@ export function EntryForm({
     [journalCode, entryDate, description, linesWithAmounts],
   )
   const validation = useMemo(
-    () => validateDraft(draft, { accounts, journals, thirdParties }),
-    [draft, accounts, journals, thirdParties],
+    () => validateDraft(draft, { accounts, journals, thirdParties, taxRules }),
+    [draft, accounts, journals, thirdParties, taxRules],
   )
 
   const keyboard = useGridKeyboard(lines.length, 1, {
@@ -334,9 +337,27 @@ export function EntryForm({
                     </select>
                   </td>
                   <td className="px-1 py-1">
-                    <span className="text-xs text-muted-foreground">
-                      {line.tax_rule_id ? `${line.tax_rule_id} (non vérifiée)` : "Catalogue indisponible"}
-                    </span>
+                    <select
+                      aria-label={`Règle fiscale de la ligne ${index + 1}`}
+                      value={line.tax_rule_id ?? ""}
+                      onChange={(event) =>
+                        updateLine(line.key, { tax_rule_id: event.target.value === "" ? null : event.target.value })
+                      }
+                      className="w-36 rounded border bg-background px-1 py-0.5"
+                    >
+                      <option value="">— Aucune —</option>
+                      {taxRules.map((rule) => (
+                        <option key={rule.id} value={rule.id}>
+                          {rule.id}
+                          {rule.verified ? "" : " (non vérifiée — HITL)"}
+                        </option>
+                      ))}
+                    </select>
+                    {taxRules.length === 0 && (
+                      <span className="mt-0.5 block text-xs text-muted-foreground">
+                        Catalogue indisponible
+                      </span>
+                    )}
                   </td>
                   <td className="px-1 py-1">
                     <input

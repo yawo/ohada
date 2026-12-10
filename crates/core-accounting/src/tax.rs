@@ -49,6 +49,10 @@ pub enum TaxError {
     InvalidDate(String),
     #[error("regle fiscale invalide: {0}")]
     InvalidRule(String),
+    #[error("regle fiscale inconnue: {0}")]
+    UnknownTaxRule(String),
+    #[error("regle fiscale hors periode de validite: {0}")]
+    TaxRuleNotApplicable(String),
     #[error("regle fiscale non verifiee: {0}")]
     UnverifiedTaxRule(String),
     #[error("la regle ne contient aucun taux applicable")]
@@ -60,6 +64,50 @@ pub enum TaxError {
 }
 
 impl TaxRuleBook {
+    const CI_RULES_YAML: &str = include_str!("../../../specs/tax_rules_ci.yaml");
+    const TG_RULES_YAML: &str = include_str!("../../../specs/tax_rules_tg.yaml");
+
+    /// Livre de règles du pays du tenant, lu depuis `specs/tax_rules_*.yaml`
+    /// (source unique, compilée dans le binaire ; aucune règle inventée).
+    pub fn for_country(country: CountryCode) -> Result<Self, TaxError> {
+        let yaml = match country {
+            CountryCode::Ci => Self::CI_RULES_YAML,
+            CountryCode::Tg => Self::TG_RULES_YAML,
+        };
+        Self::from_yaml(yaml)
+    }
+
+    pub fn find(&self, id: &str) -> Option<&TaxRule> {
+        self.rules.iter().find(|rule| rule.id == id)
+    }
+
+    /// Valide les identifiants de règles référencés par les lignes d'une
+    /// écriture, à la date d'écriture : identifiant inconnu (ou d'un autre
+    /// pays) et règle hors période de validité sont rejetés ; retourne les
+    /// identifiants des règles connues mais non vérifiées, que le serveur
+    /// enverra en HITL. Le client ne décide jamais de cet aiguillage.
+    pub fn validate_references(&self, ids: &[String], date: &str) -> Result<Vec<String>, TaxError> {
+        validate_date(date)?;
+        let mut unverified: Vec<String> = Vec::new();
+        for id in ids {
+            let rule = self
+                .find(id)
+                .ok_or_else(|| TaxError::UnknownTaxRule(id.clone()))?;
+            if rule
+                .effective_from
+                .as_deref()
+                .is_some_and(|from| from > date)
+                || rule.effective_to.as_deref().is_some_and(|to| to < date)
+            {
+                return Err(TaxError::TaxRuleNotApplicable(format!("{id} on {date}")));
+            }
+            if !rule.verified && !unverified.contains(id) {
+                unverified.push(id.clone());
+            }
+        }
+        Ok(unverified)
+    }
+
     pub fn from_yaml(yaml: &str) -> Result<Self, TaxError> {
         let book: Self =
             serde_yaml::from_str(yaml).map_err(|error| TaxError::InvalidRule(error.to_string()))?;
@@ -188,8 +236,8 @@ fn validate_date(date: &str) -> Result<(), TaxError> {
 mod tests {
     use super::*;
 
-    const CI_RULES: &str = include_str!("../../../specs/tax_rules_ci.yaml");
-    const TG_RULES: &str = include_str!("../../../specs/tax_rules_tg.yaml");
+    const CI_RULES: &str = TaxRuleBook::CI_RULES_YAML;
+    const TG_RULES: &str = TaxRuleBook::TG_RULES_YAML;
 
     fn rule<'a>(book: &'a TaxRuleBook, id: &str) -> &'a TaxRule {
         book.rules
@@ -281,5 +329,49 @@ mod tests {
             book.resolve(CountryCode::Ci, TaxRuleKind::Vat, "2026-02-30"),
             Err(TaxError::InvalidDate(_))
         ));
+    }
+
+    #[test]
+    fn validate_references_decides_server_side() -> Result<(), TaxError> {
+        let ci = TaxRuleBook::for_country(CountryCode::Ci)?;
+        let tg = TaxRuleBook::for_country(CountryCode::Tg)?;
+        // Règle vérifiée : rien à signaler.
+        assert_eq!(
+            ci.validate_references(&["CI_VAT_STANDARD".to_owned()], "2026-01-05")?,
+            Vec::<String>::new()
+        );
+        // Règle connue mais non vérifiée : retournée, jamais rejetée.
+        assert_eq!(
+            ci.validate_references(&["CI_VAT_REDUCED_9".to_owned()], "2026-01-17")?,
+            vec!["CI_VAT_REDUCED_9".to_owned()]
+        );
+        // Dédupliquée.
+        assert_eq!(
+            ci.validate_references(
+                &["CI_VAT_REDUCED_9".to_owned(), "CI_VAT_REDUCED_9".to_owned()],
+                "2026-01-17"
+            )?,
+            vec!["CI_VAT_REDUCED_9".to_owned()]
+        );
+        // Identifiant inconnu : rejet.
+        assert!(matches!(
+            ci.validate_references(&["CI_NOPE".to_owned()], "2026-01-05"),
+            Err(TaxError::UnknownTaxRule(_))
+        ));
+        // Règle d'un autre pays : inconnue ici.
+        assert!(matches!(
+            ci.validate_references(&["TG_VAT_STANDARD".to_owned()], "2026-01-05"),
+            Err(TaxError::UnknownTaxRule(_))
+        ));
+        assert!(matches!(
+            tg.validate_references(&["CI_VAT_STANDARD".to_owned()], "2026-01-05"),
+            Err(TaxError::UnknownTaxRule(_))
+        ));
+        // Règle hors période de validité : rejet (taux réduit effectif le 2026-01-17).
+        assert!(matches!(
+            ci.validate_references(&["CI_VAT_REDUCED_9".to_owned()], "2026-01-05"),
+            Err(TaxError::TaxRuleNotApplicable(_))
+        ));
+        Ok(())
     }
 }
