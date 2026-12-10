@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use core_accounting::seed_default_journals;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -230,6 +231,25 @@ const AUTH_LOCK_DURATION_SECONDS: i64 = 300;
 const RATE_LIMIT_REQUESTS: i64 = 60;
 const RATE_LIMIT_WINDOW_SECONDS: i64 = 60;
 
+/// Seuil HITL par defaut (XOF) applique a la creation d'un tenant, sauf
+/// valeur fournie dans la requete. Meme defaut que la colonne
+/// `tenants.hitl_amount_threshold_xof` (migration 0001) et que la regle
+/// `AMOUNT_OVER_THRESHOLD` de `specs/hitl_policies.yaml` (defaut provisoire
+/// a valider avec un cabinet pilote) ; `0` desactive le seuil.
+const DEFAULT_HITL_AMOUNT_THRESHOLD_XOF: i64 = 1_000_000;
+
+/// Operateurs Mobile Money acceptes (`financial_accounts.mm_operator`,
+/// migration 0003).
+const MM_OPERATORS: &[&str] = &[
+    "WAVE",
+    "ORANGE_MONEY",
+    "MTN_MOMO",
+    "MIXX_BY_YAS",
+    "FLOOZ",
+    "MOOV_MONEY",
+    "OTHER",
+];
+
 fn unix_timestamp() -> Result<i64, ApiError> {
     let seconds = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -450,6 +470,7 @@ pub const API_ROUTES: &[&str] = &[
     "/hitl/:task_id/correct",
     "/hitl/:task_id/reject",
     "/openapi.json",
+    "/tenants",
     "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
     "/tenants/:tenant_id/match-suggestions",
     "/tenants/:tenant_id/statement-lines/:line_id/match",
@@ -805,6 +826,7 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl/:task_id/correct", post(correct_task))
         .route("/hitl/:task_id/reject", post(reject_task))
         .route("/openapi.json", get(openapi_spec))
+        .route("/tenants", post(create_tenant))
         .route(
             "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
             get(list_statement_lines),
@@ -1554,14 +1576,35 @@ async fn write_audit(
     entity_id: &str,
     detail: Value,
 ) -> Result<(), ApiError> {
+    write_audit_for_tenant(
+        tx,
+        &principal.tenant_id,
+        &principal.actor_id,
+        action,
+        entity,
+        entity_id,
+        detail,
+    )
+    .await
+}
+
+async fn write_audit_for_tenant(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    actor: &str,
+    action: &str,
+    entity: &str,
+    entity_id: &str,
+    detail: Value,
+) -> Result<(), ApiError> {
     let detail = serde_json::to_string(&detail).map_err(|_| ApiError::internal())?;
     sqlx::query(
         "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, CAST(CURRENT_TIMESTAMP AS TEXT))",
     )
     .bind(Uuid::new_v4().to_string())
-    .bind(&principal.tenant_id)
-    .bind(&principal.actor_id)
+    .bind(tenant_id)
+    .bind(actor)
     .bind(action)
     .bind(entity)
     .bind(entity_id)
@@ -1623,6 +1666,245 @@ fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "task not found")
 }
 
+/// Montant XOF optionnel dans un DTO : accepte string, entier ou absence
+/// (voir `de_xof` pour la convention string).
+fn de_xof_opt<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => text
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("invalid XOF amount string")),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("XOF amount must be an integer")),
+        Some(_) => Err(serde::de::Error::custom(
+            "XOF amount must be a string or an integer",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateFinancialAccountRequest {
+    id: Option<String>,
+    kind: String,
+    label: String,
+    mm_operator: Option<String>,
+    external_ref: Option<String>,
+    ledger_account_code: String,
+    journal_code: String,
+}
+
+#[derive(Deserialize)]
+struct CreateTenantRequest {
+    id: String,
+    name: String,
+    country_code: String,
+    #[serde(default, deserialize_with = "de_xof_opt")]
+    hitl_amount_threshold_xof: Option<i64>,
+    #[serde(default)]
+    financial_accounts: Vec<CreateFinancialAccountRequest>,
+}
+
+fn validate_financial_account(account: &CreateFinancialAccountRequest) -> Result<(), ApiError> {
+    if account.label.trim().is_empty()
+        || account.ledger_account_code.trim().is_empty()
+        || account.journal_code.trim().is_empty()
+        || account.id.as_ref().is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(bad_request("financial account fields must not be empty"));
+    }
+    let ledger_code = account.ledger_account_code.as_str();
+    match account.kind.as_str() {
+        "BANK" => {
+            if !ledger_code.starts_with("52") {
+                return Err(bad_request(
+                    "bank financial account requires a 52x ledger account",
+                ));
+            }
+            if account.mm_operator.is_some() {
+                return Err(bad_request(
+                    "bank financial account must not carry a mobile money operator",
+                ));
+            }
+        }
+        "MOBILE_MONEY" => {
+            if !ledger_code.starts_with("55") {
+                return Err(bad_request(
+                    "mobile money financial account requires a 55x ledger account",
+                ));
+            }
+            match account.mm_operator.as_deref() {
+                Some(operator) if MM_OPERATORS.contains(&operator) => {}
+                _ => {
+                    return Err(bad_request(
+                        "mobile money financial account requires a known operator",
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(bad_request(
+                "financial account kind must be BANK or MOBILE_MONEY",
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// `POST /tenants` (scope admin) : cree un tenant avec son `country_code`,
+/// insere les journaux par defaut via `seed_default_journals`, cree les
+/// comptes financiers fournis a la creation, applique le seuil HITL du
+/// tenant, emet le premier jeton API (mecanisme hache, issue #35) et trace
+/// la creation dans `audit_log`. Tout est realise dans une seule
+/// transaction ; un doublon d'identifiant est refuse en 409.
+async fn create_tenant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateTenantRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Admin).await?;
+    let tenant_id = request.id.trim().to_owned();
+    let name = request.name.trim().to_owned();
+    if tenant_id.is_empty() || name.is_empty() {
+        return Err(bad_request("tenant id and name must not be empty"));
+    }
+    if !matches!(request.country_code.as_str(), "CI" | "TG") {
+        return Err(bad_request("country_code must be CI or TG"));
+    }
+    let threshold = request
+        .hitl_amount_threshold_xof
+        .unwrap_or(DEFAULT_HITL_AMOUNT_THRESHOLD_XOF);
+    if threshold < 0 {
+        return Err(bad_request("hitl_amount_threshold_xof must be >= 0"));
+    }
+    for account in &request.financial_accounts {
+        validate_financial_account(account)?;
+    }
+
+    let mut tx = state.pool.begin().await?;
+    let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = $1")
+        .bind(&tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if existing != 0 {
+        return Err(conflict("tenant already exists"));
+    }
+    sqlx::query(
+        "INSERT INTO tenants (id, name, country_code, hitl_amount_threshold_xof, created_at) \
+         VALUES ($1, $2, $3, $4, CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(&tenant_id)
+    .bind(&name)
+    .bind(&request.country_code)
+    .bind(threshold)
+    .execute(&mut *tx)
+    .await?;
+
+    let journals = seed_default_journals(&tenant_id).map_err(|_| ApiError::internal())?;
+    let mut journal_codes = Vec::with_capacity(journals.len());
+    for journal in &journals {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1)",
+        )
+        .bind(&tenant_id)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&mut *tx)
+        .await?;
+        journal_codes.push(journal.code.clone());
+    }
+
+    let mut created_accounts = Vec::with_capacity(request.financial_accounts.len());
+    for account in &request.financial_accounts {
+        if !journal_codes.contains(&account.journal_code) {
+            return Err(bad_request(
+                "financial account journal_code must be one of the seeded journals",
+            ));
+        }
+        let postable: Option<i32> =
+            sqlx::query_scalar("SELECT is_postable FROM accounts WHERE code = $1")
+                .bind(&account.ledger_account_code)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if postable != Some(1) {
+            return Err(bad_request("unknown or non-postable ledger account"));
+        }
+        let account_id = account
+            .id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        sqlx::query(
+            "INSERT INTO financial_accounts \
+             (id, tenant_id, kind, label, mm_operator, external_ref, \
+              ledger_account_code, journal_code, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CAST(CURRENT_TIMESTAMP AS TEXT))",
+        )
+        .bind(&account_id)
+        .bind(&tenant_id)
+        .bind(&account.kind)
+        .bind(&account.label)
+        .bind(&account.mm_operator)
+        .bind(&account.external_ref)
+        .bind(&account.ledger_account_code)
+        .bind(&account.journal_code)
+        .execute(&mut *tx)
+        .await?;
+        created_accounts.push(json!({
+            "id": account_id,
+            "kind": account.kind,
+            "ledger_account_code": account.ledger_account_code,
+            "journal_code": account.journal_code,
+        }));
+    }
+
+    let token = format!("ohada_{}", Uuid::new_v4().simple());
+    let token_hash = hash_token(&state.token_hash_key, &token).map_err(|_| ApiError::internal())?;
+    let token_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+         VALUES ($1, $2, 'admin', $3, 'admin', CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(&token_id)
+    .bind(&tenant_id)
+    .bind(&token_hash)
+    .execute(&mut *tx)
+    .await?;
+    write_audit_for_tenant(
+        &mut tx,
+        &tenant_id,
+        &principal.actor_id,
+        "TENANT_CREATE",
+        "TENANT",
+        &tenant_id,
+        json!({
+            "country_code": request.country_code,
+            "journals": journal_codes.len(),
+            "financial_accounts": created_accounts.len(),
+            "token_id": token_id,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": tenant_id,
+            "name": name,
+            "country_code": request.country_code,
+            "hitl_amount_threshold_xof": threshold.to_string(),
+            "journals": journal_codes,
+            "financial_accounts": created_accounts,
+            "token": token,
+            "token_scopes": ["admin"],
+        })),
+    ))
+}
+
 fn bad_request(message: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
 }
@@ -1661,10 +1943,19 @@ mod tests {
             .connect("sqlite::memory:")
             .await?;
         sqlx::raw_sql(
-            "CREATE TABLE tenants (id TEXT PRIMARY KEY, country_code TEXT NOT NULL,
-                 hitl_amount_threshold_xof INTEGER NOT NULL DEFAULT 1000000,
-                 hitl_confidence_threshold_bp INTEGER NOT NULL DEFAULT 8500);
-             INSERT INTO tenants (id, country_code) VALUES ('tenant-a', 'CI'), ('tenant-b', 'TG');
+            "CREATE TABLE tenants (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                 country_code TEXT NOT NULL CHECK (country_code IN ('CI', 'TG')),
+                 currency TEXT NOT NULL DEFAULT 'XOF' CHECK (currency = 'XOF'),
+                 hitl_amount_threshold_xof BIGINT NOT NULL DEFAULT 1000000
+                     CHECK (hitl_amount_threshold_xof >= 0),
+                 hitl_confidence_threshold_bp INTEGER NOT NULL DEFAULT 8500
+                     CHECK (hitl_confidence_threshold_bp BETWEEN 0 AND 10000),
+                 created_at TEXT NOT NULL
+             );
+             INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-a', 'Cabinet A', 'CI', 'now'),
+                    ('tenant-b', 'Cabinet B', 'TG', 'now');
              CREATE TABLE api_tokens (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor TEXT NOT NULL,
                  token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
@@ -1722,7 +2013,10 @@ mod tests {
                  entity TEXT NOT NULL, entity_id TEXT NOT NULL, detail_json TEXT, at TEXT NOT NULL
              );
              CREATE TABLE accounts (code TEXT PRIMARY KEY, is_postable INTEGER NOT NULL);
-             CREATE TABLE journal_codes (tenant_id TEXT NOT NULL, code TEXT NOT NULL);
+             CREATE TABLE journal_codes (
+                 tenant_id TEXT NOT NULL, code TEXT NOT NULL, label TEXT NOT NULL,
+                 kind TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1
+             );
              CREATE TABLE financial_accounts (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
                  label TEXT NOT NULL, mm_operator TEXT, external_ref TEXT,
@@ -1766,7 +2060,7 @@ mod tests {
         .await?;
         sqlx::query(
             "INSERT INTO accounts (code, is_postable) VALUES ('6317', 1), ('55', 1),
-             ('4452', 1), ('401', 1), ('601', 1)",
+             ('4452', 1), ('401', 1), ('601', 1), ('521', 1), ('551', 1)",
         )
         .execute(&pool)
         .await?;
@@ -1814,7 +2108,9 @@ mod tests {
             .execute(&pool)
             .await?;
             sqlx::raw_sql(&format!(
-                "INSERT INTO journal_codes (tenant_id, code) VALUES ('{t}', 'BQ'), ('{t}', 'MM');
+                "INSERT INTO journal_codes (tenant_id, code, label, kind) \
+                 VALUES ('{t}', 'BQ', 'Journal de banque', 'BANK'), \
+                        ('{t}', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY');
                  INSERT INTO source_documents (id, tenant_id) VALUES ('doc-{t}', '{t}');
                  INSERT INTO financial_accounts
                  (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at)
@@ -1928,6 +2224,150 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(audit_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tenant_creation_seeds_journals_accounts_threshold_token_and_audits() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{
+                "id": "tenant-c", "name": "Cabinet C", "country_code": "CI",
+                "financial_accounts": [
+                    {"id": "fa-bank-c", "kind": "BANK", "label": "SGBCI courant",
+                     "ledger_account_code": "521", "journal_code": "BQ"},
+                    {"id": "fa-mm-c", "kind": "MOBILE_MONEY", "label": "Wave entreprise",
+                     "mm_operator": "WAVE", "ledger_account_code": "551", "journal_code": "MM"}
+                ]
+            }"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["id"], "tenant-c");
+        assert_eq!(value["country_code"], "CI");
+        assert_eq!(value["hitl_amount_threshold_xof"], "1000000");
+        assert_eq!(
+            value["journals"].as_array().map(Vec::len),
+            Some(7),
+            "all default journals are seeded"
+        );
+        for code in ["HA", "VE", "BQ", "CA", "OD", "AN", "MM"] {
+            assert!(value["journals"]
+                .as_array()
+                .is_some_and(|journals| journals.iter().any(|journal| journal == code)));
+        }
+        assert_eq!(
+            value["financial_accounts"].as_array().map(Vec::len),
+            Some(2)
+        );
+        let token = value["token"].as_str().expect("first token returned once");
+        assert!(token.starts_with("ohada_"));
+        assert_eq!(value["token_scopes"], json!(["admin"]));
+
+        let tenant: (String, i64) = sqlx::query_as(
+            "SELECT country_code, hitl_amount_threshold_xof FROM tenants WHERE id = 'tenant-c'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(tenant, ("CI".to_owned(), 1_000_000));
+        let journal_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_codes WHERE tenant_id = 'tenant-c'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(journal_count, 7);
+        let journal_kinds: Vec<String> = sqlx::query_scalar(
+            "SELECT kind FROM journal_codes WHERE tenant_id = 'tenant-c' ORDER BY code",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            journal_kinds,
+            [
+                "OPENING",
+                "BANK",
+                "CASH",
+                "PURCHASES",
+                "MOBILE_MONEY",
+                "MISC",
+                "SALES"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        );
+        let account_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM financial_accounts WHERE tenant_id = 'tenant-c'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(account_count, 2);
+        let other_tenant_journals: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_codes WHERE tenant_id = 'tenant-a'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(other_tenant_journals, 2, "other tenants are untouched");
+        let stored_hash: String =
+            sqlx::query_scalar("SELECT token_hash FROM api_tokens WHERE tenant_id = 'tenant-c'")
+                .fetch_one(&pool)
+                .await?;
+        assert_ne!(stored_hash, token, "only the token hash is stored");
+        let audit: (String, String) = sqlx::query_as(
+            "SELECT action, entity FROM audit_log \
+             WHERE tenant_id = 'tenant-c' AND action = 'TENANT_CREATE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit, ("TENANT_CREATE".to_owned(), "TENANT".to_owned()));
+
+        // Le premier jeton authentifie le nouveau tenant.
+        let list = request(app.clone(), token, "GET", "/hitl", "").await;
+        assert_eq!(list.status(), StatusCode::OK);
+
+        // Doublon refuse proprement, sans effet de bord.
+        let duplicate = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-c", "name": "Cabinet C", "country_code": "CI"}"#,
+        )
+        .await;
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+        let tenant_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-c'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(tenant_count, 1);
+
+        // Pays invalide et seuil explicite a zero (desactive).
+        let invalid_country = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-d", "name": "Cabinet D", "country_code": "FR"}"#,
+        )
+        .await;
+        assert_eq!(invalid_country.status(), StatusCode::BAD_REQUEST);
+        let disabled = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-d", "name": "Cabinet D", "country_code": "TG",
+                "hitl_amount_threshold_xof": "0"}"#,
+        )
+        .await;
+        assert_eq!(disabled.status(), StatusCode::CREATED);
+        let disabled_value: Value =
+            serde_json::from_slice(&to_bytes(disabled.into_body(), usize::MAX).await?)?;
+        assert_eq!(disabled_value["hitl_amount_threshold_xof"], "0");
         Ok(())
     }
 
