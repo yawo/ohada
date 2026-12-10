@@ -258,6 +258,47 @@
         }
       }
     },
+    "/entries/{id}/reverse": {
+      "post": {
+        "operationId": "reverseEntry",
+        "summary": "Extourner une ecriture POSTED",
+        "description": "Exige le scope hitl (admin inclus). Cree la seule extourne possible de l'ecriture : lignes exactement inversees, libelle prefixe EXT-, journal d'origine, date du jour, nee POSTED sans passer par HITL. L'originale n'est jamais modifiee.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/EntryId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Extourne creee et postee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReversalResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
     "/hitl": {
       "get": {
         "operationId": "listTasks",
@@ -885,15 +926,6 @@
       }
     },
     "parameters": {
-      "TaskId": {
-        "name": "task_id",
-        "in": "path",
-        "required": true,
-        "schema": {
-          "type": "string"
-        },
-        "description": "Identifiant TEXT (UUID) de la tache HITL"
-      },
       "DocumentId": {
         "name": "id",
         "in": "path",
@@ -902,6 +934,24 @@
           "type": "string"
         },
         "description": "Identifiant TEXT (UUID) du document"
+      },
+      "EntryId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Identifiant TEXT (UUID) de l'ecriture a extourner"
+      },
+      "TaskId": {
+        "name": "task_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Identifiant TEXT (UUID) de la tache HITL"
       }
     },
     "responses": {
@@ -1507,6 +1557,37 @@
               "POSTED",
               "REJECTED"
             ]
+          }
+        }
+      },
+      "ReversalResponse": {
+        "type": "object",
+        "required": [
+          "entry_id",
+          "reversal_entry_id",
+          "status",
+          "entry_date",
+          "total_xof"
+        ],
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "reversal_entry_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "POSTED"
+            ]
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "total_xof": {
+            "$ref": "#/components/schemas/XofAmount"
           }
         }
       },

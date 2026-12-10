@@ -48,6 +48,9 @@ Routes disponibles : `GET /hitl` (tâches ouvertes, pagination `limit` /
 d'imputation, raisons et lignes), ainsi que `POST /hitl/{task_id}/approve`,
 `POST /hitl/{task_id}/correct` et `POST /hitl/{task_id}/reject`. Les lectures
 exigent `read`, les décisions HITL `hitl`, et `admin` inclut les deux droits.
+`POST /entries/{id}/reverse` (scope `hitl`) extourne seule une écriture
+`POSTED` : lignes exactement inversées, libellé préfixé `EXT-`, née `POSTED`,
+originale inchangée, trace dans `audit_log`.
 `POST /auth/rotate` exige `admin`, révoque immédiatement tous les jetons actifs
 du tenant et renvoie le nouveau jeton une seule fois. Chaque succès, échec,
 limitation, verrouillage, rotation et action HITL est écrit dans `audit_log`;

@@ -465,7 +465,7 @@ fn validate_mobile_money_lines(
     Ok(())
 }
 
-fn validate_date(date: &str) -> Result<(), EntryGenerationError> {
+pub(crate) fn validate_date(date: &str) -> Result<(), EntryGenerationError> {
     let invalid = || EntryGenerationError::InvalidDate(date.to_owned());
     if date.len() != 10
         || !date.bytes().enumerate().all(|(index, byte)| match index {
