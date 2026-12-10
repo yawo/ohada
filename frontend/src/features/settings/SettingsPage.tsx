@@ -1,13 +1,13 @@
 import { useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
-import { fetchMe, resetApiClient } from "@/api/client"
 import {
   clearToken,
   getBaseUrl,
   getToken,
-  setBaseUrl,
-  setToken,
+  getSessionVersion,
+  setApiConfig,
+  DEFAULT_API_BASE_URL,
 } from "@/api/config"
 import { useTenant } from "@/api/tenant"
 
@@ -64,26 +64,13 @@ export default function SettingsPage() {
   const [saved, setSaved] = useState(false)
 
   function save() {
-    const trimmed = token.trim()
-    if (trimmed === "") {
-      clearToken()
-    } else {
-      setToken(trimmed)
+    const before = getSessionVersion()
+    setApiConfig(token.trim() || null, baseUrl.trim() || DEFAULT_API_BASE_URL)
+    if (getSessionVersion() === before) {
+      void queryClient.invalidateQueries({ queryKey: ["api", "me"] })
+      setSaved(true)
     }
-    setBaseUrl(baseUrl.trim() === "" ? "http://127.0.0.1:3000" : baseUrl.trim())
-    resetApiClient()
-    void queryClient.invalidateQueries({ queryKey: ["api", "me"] })
-    setSaved(true)
-  }
-
-  async function testConnection() {
-    save()
-    try {
-      await fetchMe()
-    } catch {
-      // L'etat est affiche par ConnectionStatus (401/403/reseau).
-    }
-    void queryClient.invalidateQueries({ queryKey: ["api", "me"] })
+    // A changed session remounts this view and automatically checks GET /me.
   }
 
   return (
@@ -136,7 +123,7 @@ export default function SettingsPage() {
           <Button type="button" onClick={save}>
             Enregistrer
           </Button>
-          <Button type="button" variant="outline" onClick={() => void testConnection()}>
+          <Button type="button" variant="outline" onClick={save}>
             Tester la connexion
           </Button>
           <Button
@@ -145,8 +132,6 @@ export default function SettingsPage() {
             onClick={() => {
               clearToken()
               setTokenInput("")
-              resetApiClient()
-              void queryClient.invalidateQueries({ queryKey: ["api", "me"] })
               setSaved(false)
             }}
           >
