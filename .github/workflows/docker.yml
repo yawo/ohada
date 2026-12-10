@@ -1,0 +1,39 @@
+---
+name: Docker
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # Image construite mais jamais poussee : ce job verifie seulement
+      # qu'elle se construit et que le serveur demarre.
+      - name: Build image (no push)
+        run: docker build -t ohada-api:test .
+      - name: Start container on SQLite and check /healthz
+        run: |
+          docker run -d --rm --name ohada-api \
+            -p 8080:8080 \
+            -e DATABASE_URL='sqlite:/tmp/ohada-test.db' \
+            -e API_TOKEN_HASH_KEY='ci-test-key-that-is-at-least-32-bytes-long' \
+            -e PORT=8080 \
+            ohada-api:test
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz; then
+              docker rm -f ohada-api
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "--- container logs ---"
+          docker logs ohada-api || true
+          docker rm -f ohada-api || true
+          exit 1
