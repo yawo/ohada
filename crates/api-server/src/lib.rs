@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -17,12 +17,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use sqlx::{any::AnyPoolOptions, Any, AnyPool, Row, Transaction};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::SystemTime};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 pub(crate) mod files_settings;
 pub mod ingestion;
+pub mod migrations;
+
+pub use migrations::run_migrations;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -466,6 +469,30 @@ async fn audit_auth_event(
     Ok(())
 }
 
+/// Adresse d'ecoute du serveur, dans l'ordre :
+/// 1. `API_BIND_ADDR` (ex. `127.0.0.1:3000`) si definie ;
+/// 2. `PORT` (Cloud Run injecte `PORT`, typiquement 8080) -> `0.0.0.0:PORT` ;
+/// 3. defaut local `127.0.0.1:3000`.
+pub fn resolve_bind_address(api_bind_addr: Option<&str>, port: Option<&str>) -> Result<SocketAddr> {
+    if let Some(addr) = api_bind_addr.filter(|v| !v.is_empty()) {
+        return addr
+            .parse()
+            .context("API_BIND_ADDR must be a socket address");
+    }
+    if let Some(port) = port.filter(|v| !v.is_empty()) {
+        let port: u16 = port.parse().context("PORT must be a port number")?;
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    Ok(SocketAddr::from(([127, 0, 0, 1], 3000)))
+}
+
+/// Sondes de vivacite (`GET /healthz`, publique, sans authentification) :
+/// repond 200 des que le serveur ecoute. Ne touche pas a la base : un
+/// demarrage reussi (migrations appliquees) suffit.
+async fn healthz() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
 pub async fn connect_database(database_url: &str) -> Result<AnyPool> {
     sqlx::any::install_default_drivers();
     Ok(AnyPoolOptions::new()
@@ -493,6 +520,7 @@ pub const API_ROUTES: &[&str] = &[
     "/hitl/:task_id/correct",
     "/hitl/:task_id/reject",
     "/entries/:id/reverse",
+    "/healthz",
     "/openapi.json",
     "/tenants",
     "/tenants/:tenant_id/accounts",
@@ -867,6 +895,7 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl/:task_id/correct", post(correct_task))
         .route("/hitl/:task_id/reject", post(reject_task))
         .route("/entries/:id/reverse", post(reverse_entry))
+        .route("/healthz", get(healthz))
         .route("/openapi.json", get(openapi_spec))
         .route("/tenants", post(create_tenant))
         .route(
@@ -4692,6 +4721,38 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
         assert!(value["paths"]["/hitl"].is_object());
         assert!(value["paths"]["/auth/rotate"].is_object());
+        Ok(())
+    }
+
+    #[test]
+    fn bind_address_resolution() {
+        // Defaut local.
+        assert_eq!(
+            resolve_bind_address(None, None).expect("default address"),
+            SocketAddr::from(([127, 0, 0, 1], 3000))
+        );
+        // Cloud Run injecte PORT : ecoute sur toutes les interfaces.
+        assert_eq!(
+            resolve_bind_address(None, Some("8080")).expect("PORT address"),
+            SocketAddr::from(([0, 0, 0, 0], 8080))
+        );
+        // API_BIND_ADDR gagne sur PORT.
+        assert_eq!(
+            resolve_bind_address(Some("127.0.0.1:3000"), Some("8080")).expect("explicit address"),
+            SocketAddr::from(([127, 0, 0, 1], 3000))
+        );
+        assert!(resolve_bind_address(Some("not-an-address"), None).is_err());
+        assert!(resolve_bind_address(None, Some("not-a-port")).is_err());
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_ok_without_auth() -> Result<()> {
+        let (app, _pool, _tokens) = test_app().await?;
+        let response = request(app, "", "GET", "/healthz", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["status"], Value::from("ok"));
         Ok(())
     }
     #[tokio::test]
