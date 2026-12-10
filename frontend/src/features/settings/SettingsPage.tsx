@@ -11,6 +11,8 @@ import {
 } from "@/api/config"
 import { useTenant } from "@/api/tenant"
 
+import TenantSettingsPanel from "./TenantSettingsPanel"
+
 const inputClassName =
   "w-full rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
 
@@ -78,8 +80,7 @@ export default function SettingsPage() {
       <div className="space-y-2">
         <h1 className="text-2xl font-semibold">Réglages du tenant</h1>
         <p className="text-muted-foreground">
-          Seuils HITL et fenêtre de rapprochement (GET/PATCH
-          /tenants/{"{id}"}/settings). Prévu dans l'issue #65.
+          Configurez la connexion API et les seuils du tenant.
         </p>
       </div>
 
@@ -143,6 +144,7 @@ export default function SettingsPage() {
         ) : null}
         <ConnectionStatus />
       </div>
+      <TenantSettingsPanel />
     </section>
   )
 }
