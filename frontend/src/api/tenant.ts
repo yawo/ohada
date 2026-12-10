@@ -3,9 +3,10 @@
 // jamais d'une saisie libre. Une 401 (jeton invalide) ou une 403 (scope
 // insuffisant) est exposee telle quelle pour l'ecran de configuration.
 
+import { useSyncExternalStore } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { fetchMe, isApiError, type ApiError } from "./client.ts"
-import { hasToken } from "./config.ts"
+import { getSessionVersion, hasToken, subscribeToSession } from "./config.ts"
 
 export type TenantContext = {
   /** Tenant resolu depuis le jeton (null tant que /me n'a pas repondu). */
@@ -22,11 +23,15 @@ export type TenantContext = {
   error: ApiError | null
 }
 
+export const meQueryKey = (version: number) => ["api", "me", version] as const
+
 export function useTenant(): TenantContext {
+  const version = useSyncExternalStore(subscribeToSession, getSessionVersion)
+  const configured = hasToken()
   const query = useQuery({
-    queryKey: ["api", "me"],
+    queryKey: meQueryKey(version),
     queryFn: () => fetchMe(),
-    enabled: hasToken(),
+    enabled: configured,
     retry: false,
     staleTime: 60_000,
   })
@@ -34,11 +39,13 @@ export function useTenant(): TenantContext {
   const error =
     query.error !== null && isApiError(query.error) ? query.error : null
 
+  const identity = configured && query.isSuccess ? query.data : undefined
+
   return {
-    tenantId: query.data?.tenant_id ?? null,
-    actor: query.data?.actor ?? null,
-    scopes: query.data?.scopes ?? [],
-    isConfigured: hasToken(),
+    tenantId: identity?.tenant_id ?? null,
+    actor: identity?.actor ?? null,
+    scopes: identity?.scopes ?? [],
+    isConfigured: configured,
     isLoading: query.isPending,
     error,
   }
