@@ -3,13 +3,9 @@
 // les mêmes noms de règles que le serveur. Aucun montant n'est calculé
 // en `number` : tout passe par `Decimal` échelle 0.
 //
-// Limite connue : aucun endpoint ne liste les règles fiscales
-// (`tax_rule_id` est un identifiant libre dans la requête, et les règles
-// non vérifiées se déclarent via `unverified_tax_rule_ids`). La saisie
-// ne peut donc pas proposer un catalogue de règles ni leur état
-// `verified` : l'utilisateur saisit l'identifiant et coche « règle non
-// vérifiée » le cas échéant — la règle part alors en HITL
-// (`UNVERIFIED_TAX_RULE`, FRONTEND.md §6.6), jamais appliquée en silence.
+// Sans catalogue fiscal autoritatif, aucune règle n'est déclarée vérifiée.
+// La saisie libre est indisponible ; les références existantes recopiées
+// sont transmises au backend comme non vérifiées (revue HITL).
 
 import Decimal from "decimal.js"
 import type { components } from "../../api/schema.d.ts"
@@ -37,8 +33,6 @@ export type DraftLineInput = {
   third_party_id?: string | null
   label?: string | null
   tax_rule_id?: string | null
-  /** Vrai si la règle fiscale saisie est connue non vérifiée. */
-  taxRuleUnverified: boolean
 }
 
 export type DraftInput = {
@@ -161,7 +155,6 @@ export function collectUnverifiedTaxRuleIds(lines: DraftLineInput[]): string[] {
   const ids: string[] = []
   for (const line of lines) {
     if (
-      line.taxRuleUnverified &&
       line.tax_rule_id !== undefined &&
       line.tax_rule_id !== null &&
       line.tax_rule_id.trim() !== "" &&

@@ -54,7 +54,6 @@ function line(patch: Partial<DraftLineInput> = {}): DraftLineInput {
     third_party_id: null,
     label: null,
     tax_rule_id: null,
-    taxRuleUnverified: false,
     ...patch,
   }
 }
@@ -198,25 +197,23 @@ test("validation : tiers inconnu refusé, règle fiscale non vérifiée collect�
   draft.lines[0] = line({
     third_party_id: "tp-zzz",
     tax_rule_id: "ci-vat-9",
-    taxRuleUnverified: true,
   })
   draft.lines[1] = line({
     account_code: "401",
     side: "CREDIT",
     tax_rule_id: "ci-vat-18",
-    taxRuleUnverified: false,
   })
   const result = validateDraft(draft, catalogue)
   assert.equal(result.errors.some((e) => e.includes("tiers inconnu")), true)
-  assert.deepEqual(collectUnverifiedTaxRuleIds(draft.lines), ["ci-vat-9"])
-  assert.deepEqual(collectUnverifiedTaxRuleIds([line({ tax_rule_id: "ci-vat-9", taxRuleUnverified: true })]), [
+  assert.deepEqual(collectUnverifiedTaxRuleIds(draft.lines), ["ci-vat-9", "ci-vat-18"])
+  assert.deepEqual(collectUnverifiedTaxRuleIds([line({ tax_rule_id: "ci-vat-9" })]), [
     "ci-vat-9",
   ])
 })
 
 test("soumission : montants sérialisés en string XOF, règles non vérifiées déclarées", () => {
   const draft = balancedDraft()
-  draft.lines[0] = line({ tax_rule_id: "ci-vat-9", taxRuleUnverified: true })
+  draft.lines[0] = line({ tax_rule_id: "ci-vat-9" })
   const request = toSubmitRequest(draft)
   assert.equal(request.lines[0]?.amount_xof, "54000")
   assert.equal(typeof request.lines[0]?.amount_xof, "string")

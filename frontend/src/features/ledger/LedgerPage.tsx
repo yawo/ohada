@@ -24,7 +24,7 @@ import {
   type EntryStatus,
 } from "./validation.ts"
 
-const PAGE_SIZE = 200
+const PAGE_SIZE = 100 // Plafond du serveur, la taille gouverne aussi les offsets.
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10)
@@ -44,12 +44,11 @@ function reversalReplacementDraft(entry: JournalEntryView): DraftInput {
       third_party_id: line.third_party_id,
       label: line.label,
       tax_rule_id: line.tax_rule_id,
-      taxRuleUnverified: false,
     })),
   }
 }
 
-function Ledger({ tenantId }: { tenantId: string }) {
+function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean }) {
   const queryClient = useQueryClient()
 
   const [statusFilter, setStatusFilter] = useState<EntryStatus | "">("")
@@ -62,7 +61,7 @@ function Ledger({ tenantId }: { tenantId: string }) {
   const [maxTotal, setMaxTotal] = useState("")
   const [offset, setOffset] = useState(0)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [reversal, setReversal] = useState<ReversalResponse | null>(null)
+  const [reversal, setReversal] = useState<{ original: JournalEntryView; result: ReversalResponse } | null>(null)
   const [reversing, setReversing] = useState(false)
   const [reversalError, setReversalError] = useState<string | null>(null)
   const [replacementDraft, setReplacementDraft] = useState<DraftInput | null>(null)
@@ -137,12 +136,13 @@ function Ledger({ tenantId }: { tenantId: string }) {
   }
 
   const handleReverse = async (entry: JournalEntryView) => {
+    if (!canWrite || reversing) return
     setReversalError(null)
     setReversal(null)
     setReversing(true)
     try {
       const response = await reverseEntry(entry.id)
-      setReversal(response)
+      setReversal({ original: entry, result: response })
       void queryClient.invalidateQueries({ queryKey: ["ledger", tenantId] })
     } catch (error) {
       setReversalError(
@@ -167,9 +167,9 @@ function Ledger({ tenantId }: { tenantId: string }) {
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl font-semibold">Ledger</h1>
-        <Button type="button" onClick={() => setShowForm((value) => !value)}>
+        {canWrite && <Button type="button" onClick={() => setShowForm((value) => !value)}>
           {showForm ? "Masquer la saisie" : "Nouvelle écriture"}
-        </Button>
+        </Button>}
       </div>
 
       <div className="flex flex-wrap gap-3 rounded-md border p-3">
@@ -378,7 +378,7 @@ function Ledger({ tenantId }: { tenantId: string }) {
               </pre>
             </details>
           )}
-          {canReverseEntry(selectedEntry.status) ? (
+          {canWrite && canReverseEntry(selectedEntry.status) && reversal?.original.id !== selectedEntry.id ? (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
@@ -403,13 +403,13 @@ function Ledger({ tenantId }: { tenantId: string }) {
               Extourne refusée : {reversalError}
             </p>
           )}
-          {reversal !== null && (
+          {reversal?.original.id === selectedEntry.id && (
             <div role="status" className="space-y-2 rounded border border-green-600/40 bg-green-600/10 p-2 text-sm">
               <p>
-                Extourne créée (POSTED) — {reversal.reversal_entry_id} · {formatXof(reversal.total_xof)} ·{" "}
-                {reversal.entry_date}
+                Extourne créée (POSTED) — {reversal.result.reversal_entry_id} · {formatXof(reversal.result.total_xof)} ·{" "}
+                {reversal.result.entry_date}
               </p>
-              <Button type="button" variant="outline" onClick={() => startReplacement(selectedEntry)}>
+              <Button type="button" variant="outline" onClick={() => startReplacement(reversal.original)}>
                 Saisir l'écriture de remplacement
               </Button>
             </div>
@@ -417,7 +417,7 @@ function Ledger({ tenantId }: { tenantId: string }) {
         </section>
       )}
 
-      {showForm && (
+      {canWrite && showForm && (
         <EntryForm
           key={formKey}
           tenantId={tenantId}
@@ -435,12 +435,12 @@ function Ledger({ tenantId }: { tenantId: string }) {
 export default function LedgerPage() {
   const tenant = useTenant()
   if (tenant.tenantId !== null) {
-    return <Ledger tenantId={tenant.tenantId} />
+    return <Ledger tenantId={tenant.tenantId} canWrite={tenant.scopes.includes("hitl") || tenant.scopes.includes("admin")} />
   }
   return (
     <section className="space-y-2">
       <h1 className="text-2xl font-semibold">Ledger</h1>
-      {tenant.isLoading ? (
+      {tenant.isConfigured && tenant.isLoading ? (
         <p className="text-muted-foreground">Résolution du tenant…</p>
       ) : tenant.error !== null ? (
         <p role="alert" className="rounded border border-destructive/40 bg-destructive/10 p-2 text-sm text-destructive">

@@ -55,7 +55,6 @@ function emptyLine(): FormLine {
     third_party_id: null,
     label: null,
     tax_rule_id: null,
-    taxRuleUnverified: false,
   }
 }
 
@@ -335,24 +334,9 @@ export function EntryForm({
                     </select>
                   </td>
                   <td className="px-1 py-1">
-                    <input
-                      type="text"
-                      aria-label={`Règle fiscale de la ligne ${index + 1}`}
-                      value={line.tax_rule_id ?? ""}
-                      placeholder="ex. ci-vat-18"
-                      onChange={(event) =>
-                        updateLine(line.key, { tax_rule_id: event.target.value === "" ? null : event.target.value })
-                      }
-                      className="w-28 rounded border bg-background px-1 py-0.5"
-                    />
-                    <label className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground">
-                      <input
-                        type="checkbox"
-                        checked={line.taxRuleUnverified}
-                        onChange={(event) => updateLine(line.key, { taxRuleUnverified: event.target.checked })}
-                      />
-                      Non vérifiée
-                    </label>
+                    <span className="text-xs text-muted-foreground">
+                      {line.tax_rule_id ? `${line.tax_rule_id} (non vérifiée)` : "Catalogue indisponible"}
+                    </span>
                   </td>
                   <td className="px-1 py-1">
                     <input
