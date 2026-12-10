@@ -20,6 +20,7 @@ MIGRATIONS = {
         ROOT / "migrations/0007_reconciliation.sql",
         ROOT / "migrations/sqlite/0007_reconciliation_guards.sql",
         ROOT / "migrations/0008_extraction_confidence.sql",
+        ROOT / "migrations/sqlite/0009_authentication.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -31,6 +32,7 @@ MIGRATIONS = {
         ROOT / "migrations/0007_reconciliation.sql",
         ROOT / "migrations/pg/0007_reconciliation_guards.sql",
         ROOT / "migrations/0008_extraction_confidence.sql",
+        ROOT / "migrations/pg/0009_authentication.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
@@ -86,7 +88,10 @@ def apply_sqlite(database_url):
                 load_sqlite_vec(connection)
             sql = migration.read_text(encoding="utf-8")
             quoted_version = version.replace("'", "''")
-            rebuilds_tables = version == "0004_tenant_isolation.sql"
+            rebuilds_tables = version in (
+                "0004_tenant_isolation.sql",
+                "0009_authentication.sql",
+            )
             try:
                 if rebuilds_tables:
                     connection.execute("PRAGMA foreign_keys = OFF")
@@ -225,7 +230,10 @@ def check_schema(database_url):
                 load_sqlite_vec(sqlite_connection)
             sql = migration.read_text(encoding="utf-8")
             version = migration.name.replace("'", "''")
-            rebuilds_tables = migration.name == "0004_tenant_isolation.sql"
+            rebuilds_tables = migration.name in (
+                "0004_tenant_isolation.sql",
+                "0009_authentication.sql",
+            )
             if rebuilds_tables:
                 sqlite_connection.execute("PRAGMA foreign_keys = OFF")
             migration_sql = (

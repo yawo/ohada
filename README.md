@@ -21,30 +21,41 @@ un schéma PostgreSQL vide, applique toutes les migrations sur les deux moteurs
 
 ## API HITL
 
-Lancez l'API avec `DATABASE_URL` et `API_TENANT_TOKENS` :
+Lancez l'API après migration de la base :
 
 ```sh
-DATABASE_URL=sqlite:dev.db \
-API_TENANT_TOKENS='tenant-id:reviewer-id:secret-token' \
-cargo run -p api-server
+API_TOKEN_HASH_KEY="${API_TOKEN_HASH_KEY:?set a stable secret of at least 32 bytes}" \
+DATABASE_URL=sqlite:dev.db cargo run -p api-server
 ```
 
 `API_BIND_ADDR` configure l'écoute ; par défaut le serveur reste lié à
-`127.0.0.1:3000`. Chaque credential `tenant-id:reviewer-id:secret-token`,
-séparé par `;`, donne accès à un seul tenant. Le client s'authentifie en
-envoyant le secret comme jeton porteur dans l'en-tête `Authorization` ;
-l'identifiant d'acteur vient du credential, jamais d'un paramètre fourni par
-le client. Ces tokens constituent une authentification minimale : les stocker
-dans un gestionnaire de secrets et remplacer ce mécanisme par une
-authentification robuste avant toute exposition publique.
+`127.0.0.1:3000`. `API_TOKEN_HASH_KEY` doit être générée aléatoirement,
+conservée dans un gestionnaire de secrets et rester stable entre les
+redémarrages. Pour provisionner les premiers jetons d'un tenant, définissez
+temporairement `API_TENANT_TOKENS` dans le format
+`tenant-id:actor-id:scopes:token`, avec des entrées séparées par `;` et des
+scopes séparés par `,` (`read`, `hitl`, `admin`). L'ancien format
+`tenant-id:actor-id:token` reste accepté en lecture seule ; ajoutez un scope
+explicite pour les opérations HITL ou admin. Les jetons sont
+hachés par HMAC-SHA-256 avec cette clé avant insertion et ne sont provisionnés
+que si le tenant n'a pas encore d'historique de jetons ; retirez donc cette
+variable après le provisionnement initial. Le jeton porteur doit être transmis dans
+`Authorization`, et l'identifiant d'acteur vient de la base, jamais de la
+requête cliente.
 
 Routes disponibles : `GET /hitl` (tâches ouvertes, pagination `limit` /
 `offset`), `GET /hitl/count`, `GET /hitl/{task_id}` (extraction, décision
 d'imputation, raisons et lignes), ainsi que `POST /hitl/{task_id}/approve`,
-`POST /hitl/{task_id}/correct` et `POST /hitl/{task_id}/reject`. Les actions
-sont atomiques et ajoutent une ligne à `audit_log`. Une correction d'une
-écriture déjà postée conserve l'original et crée une extourne et une nouvelle
-écriture postée. Les intégrations internes peuvent appeler
+`POST /hitl/{task_id}/correct` et `POST /hitl/{task_id}/reject`. Les lectures
+exigent `read`, les décisions HITL `hitl`, et `admin` inclut les deux droits.
+`POST /auth/rotate` exige `admin`, révoque immédiatement tous les jetons actifs
+du tenant et renvoie le nouveau jeton une seule fois. Chaque succès, échec,
+limitation, verrouillage, rotation et action HITL est écrit dans `audit_log`;
+les échecs sans tenant connu y sont enregistrés avec `tenant_id` nul. Une
+limitation par jeton et un verrouillage temporaire après cinq échecs répétés
+sont également appliqués. Une correction d'une écriture déjà postée conserve
+l'original et crée une extourne et une nouvelle écriture postée. Les
+intégrations internes peuvent appeler
 `AppState::notify_pending_hitl` après la création d'une tâche pour émettre un
 événement broadcast ; `GET /hitl/count` fournit aussi un point de comptage pour
 le polling.

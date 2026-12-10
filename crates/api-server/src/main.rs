@@ -5,15 +5,22 @@ use std::{env, net::SocketAddr};
 #[tokio::main]
 async fn main() -> Result<()> {
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
-    let credentials = env::var("API_TENANT_TOKENS").context(
-        "API_TENANT_TOKENS must use tenant_id:actor_id:token entries separated by semicolons",
-    )?;
+    let credentials = env::var("API_TENANT_TOKENS")
+        .ok()
+        .map(|value| parse_tenant_credentials(&value))
+        .transpose()?;
     let address = env::var("API_BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:3000".to_owned())
         .parse::<SocketAddr>()
         .context("API_BIND_ADDR must be a socket address")?;
+    let token_hash_key = env::var("API_TOKEN_HASH_KEY")
+        .context("API_TOKEN_HASH_KEY must be set to a stable secret of at least 32 bytes")?
+        .into_bytes();
     let pool = connect_database(&database_url).await?;
-    let state = AppState::new(pool, parse_tenant_credentials(&credentials)?)?;
+    let state = AppState::new(pool, token_hash_key)?;
+    if let Some(credentials) = credentials {
+        state.bootstrap_tokens(credentials).await?;
+    }
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, router(state)).await?;
     Ok(())

@@ -69,8 +69,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "hmac",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
  "tower",
