@@ -6,7 +6,12 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use core_accounting::seed_default_journals;
+use core_accounting::{
+    generate_entry, seed_default_journals, AccountCode, ConfidenceBp, CountryCode,
+    EntryGenerationError, EntryIdGenerator, EntryKind, EntryPolicyContext, EntryStatus,
+    ExemptionEvidence, FinancialAccountKind, JournalEntryDraft, JournalKind, JournalLine,
+    JournalRoute, LineRole, Side, TenantHitlSettings, Xof,
+};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -472,6 +477,12 @@ pub const API_ROUTES: &[&str] = &[
     "/entries/:id/reverse",
     "/openapi.json",
     "/tenants",
+    "/tenants/:tenant_id/accounts",
+    "/tenants/:tenant_id/financial-accounts",
+    "/tenants/:tenant_id/journal-entries",
+    "/tenants/:tenant_id/journal-entries/:entry_id",
+    "/tenants/:tenant_id/journals",
+    "/tenants/:tenant_id/third-parties",
     "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
     "/tenants/:tenant_id/match-suggestions",
     "/tenants/:tenant_id/statement-lines/:line_id/match",
@@ -829,6 +840,21 @@ pub fn router(state: AppState) -> Router {
         .route("/entries/:id/reverse", post(reverse_entry))
         .route("/openapi.json", get(openapi_spec))
         .route("/tenants", post(create_tenant))
+        .route(
+            "/tenants/:tenant_id/journal-entries",
+            get(list_journal_entries).post(submit_journal_entry),
+        )
+        .route(
+            "/tenants/:tenant_id/journal-entries/:entry_id",
+            get(get_journal_entry),
+        )
+        .route("/tenants/:tenant_id/accounts", get(list_accounts))
+        .route("/tenants/:tenant_id/journals", get(list_journals))
+        .route("/tenants/:tenant_id/third-parties", get(list_third_parties))
+        .route(
+            "/tenants/:tenant_id/financial-accounts",
+            get(list_financial_accounts),
+        )
         .route(
             "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
             get(list_statement_lines),
@@ -1492,9 +1518,12 @@ impl core_accounting::AccountCatalog for DbAccountCatalog {
     }
 }
 
-async fn load_account_catalog(tx: &mut Transaction<'_, Any>) -> Result<DbAccountCatalog, ApiError> {
+async fn load_account_catalog<'e, E>(executor: E) -> Result<DbAccountCatalog, ApiError>
+where
+    E: sqlx::Executor<'e, Database = Any>,
+{
     let rows = sqlx::query("SELECT code, is_postable FROM accounts")
-        .fetch_all(&mut **tx)
+        .fetch_all(executor)
         .await?;
     let mut accounts = HashMap::new();
     for row in rows {
@@ -1625,7 +1654,7 @@ async fn create_reversal(
             .and_then(|bp| core_accounting::ConfidenceBp::new(bp).ok()),
         lines: journal_lines,
     };
-    let catalog = load_account_catalog(tx).await?;
+    let catalog = load_account_catalog(&mut **tx).await?;
     let reversed = core_accounting::reverse_entry(
         &draft,
         core_accounting::EntryStatus::Posted,
@@ -2137,6 +2166,850 @@ async fn create_tenant(
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Ledger (#43) : journal-entries, accounts, journals, third-parties,
+// financial-accounts. Toutes les routes sont tenant-scopees (403 sinon).
+// ---------------------------------------------------------------------------
+
+/// Nom `SCREAMING_SNAKE_CASE` d'un enum de domaine serialise par serde
+/// (meme convention que `ingestion::serde_name`, prive a ce module).
+fn serde_name(value: &impl Serialize) -> String {
+    serde_json::to_string(value)
+        .map(|encoded| encoded.trim_matches('"').to_owned())
+        .unwrap_or_default()
+}
+
+struct TenantLedgerSettings {
+    country: CountryCode,
+    settings: TenantHitlSettings,
+}
+
+async fn load_tenant_ledger_settings(
+    pool: &AnyPool,
+    tenant_id: &str,
+) -> Result<Option<TenantLedgerSettings>, ApiError> {
+    let row = sqlx::query(
+        "SELECT country_code, hitl_amount_threshold_xof, hitl_confidence_threshold_bp \
+         FROM tenants WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let country = match row.try_get::<String, _>("country_code")?.as_str() {
+        "CI" => CountryCode::Ci,
+        "TG" => CountryCode::Tg,
+        _ => return Ok(None),
+    };
+    Ok(Some(TenantLedgerSettings {
+        country,
+        settings: TenantHitlSettings {
+            amount_threshold_xof: row.try_get("hitl_amount_threshold_xof")?,
+            confidence_threshold_bp: u16::try_from(
+                row.try_get::<i32, _>("hitl_confidence_threshold_bp")?,
+            )
+            .map_err(|_| ApiError::internal())?,
+        },
+    }))
+}
+
+fn journal_line_json(row: &sqlx::any::AnyRow) -> Result<Value, sqlx::Error> {
+    Ok(json!({
+        "line_no": row.try_get::<i32, _>("line_no")?,
+        "account_code": row.try_get::<String, _>("account_code")?,
+        "debit": row.try_get::<i64, _>("debit")?.to_string(),
+        "credit": row.try_get::<i64, _>("credit")?.to_string(),
+        "line_role": row.try_get::<String, _>("line_role")?,
+        "third_party_id": row.try_get::<Option<String>, _>("third_party_id")?,
+        "label": row.try_get::<Option<String>, _>("label")?,
+        "tax_rule_id": row.try_get::<Option<String>, _>("tax_rule_id")?,
+    }))
+}
+
+fn entry_json(
+    row: &sqlx::any::AnyRow,
+    lines: Vec<Value>,
+    total_xof: i64,
+) -> Result<Value, sqlx::Error> {
+    Ok(json!({
+        "id": row.try_get::<String, _>("id")?,
+        "tenant_id": row.try_get::<String, _>("tenant_id")?,
+        "journal_code": row.try_get::<String, _>("journal_code")?,
+        "entry_date": row.try_get::<String, _>("entry_date")?,
+        "description": row.try_get::<String, _>("description")?,
+        "status": row.try_get::<String, _>("status")?,
+        "document_id": row.try_get::<Option<String>, _>("document_id")?,
+        "extraction_id": row.try_get::<Option<String>, _>("extraction_id")?,
+        "reverses_entry_id": row.try_get::<Option<String>, _>("reverses_entry_id")?,
+        "confidence_bp": row.try_get::<Option<i32>, _>("confidence_bp")?,
+        "tax_context": row.try_get::<Option<String>, _>("tax_context_json")?
+            .and_then(|value| serde_json::from_str::<Value>(&value).ok()),
+        "total_xof": total_xof.to_string(),
+        "created_at": row.try_get::<String, _>("created_at")?,
+        "posted_at": row.try_get::<Option<String>, _>("posted_at")?,
+        "lines": lines,
+    }))
+}
+
+async fn load_entry_lines(
+    pool: &AnyPool,
+    tenant_id: &str,
+    entry_id: &str,
+) -> Result<(Vec<Value>, i64), ApiError> {
+    let rows = sqlx::query(
+        "SELECT line_no, account_code, debit, credit, line_role, third_party_id, label, tax_rule_id \
+         FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2 ORDER BY line_no",
+    )
+    .bind(tenant_id)
+    .bind(entry_id)
+    .fetch_all(pool)
+    .await?;
+    let mut total = 0i64;
+    let mut lines = Vec::with_capacity(rows.len());
+    for row in &rows {
+        total = total
+            .checked_add(row.try_get::<i64, _>("debit")?)
+            .ok_or_else(ApiError::internal)?;
+        lines.push(journal_line_json(row)?);
+    }
+    Ok((lines, total))
+}
+
+const ENTRY_COLUMNS: &str = "id, tenant_id, journal_code, entry_date, description, status, \
+    document_id, extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, \
+    posted_at";
+
+#[derive(Deserialize)]
+struct JournalEntriesQuery {
+    status: Option<String>,
+    journal_code: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+async fn list_journal_entries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<JournalEntriesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    if let Some(status) = &query.status {
+        if !matches!(
+            status.as_str(),
+            "DRAFT" | "PENDING_HITL" | "POSTED" | "REJECTED"
+        ) {
+            return Err(bad_request("invalid status"));
+        }
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let rows = sqlx::query(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM journal_entries WHERE tenant_id = $1 \
+         AND ($2 IS NULL OR status = $2) \
+         AND ($3 IS NULL OR journal_code = $3) \
+         AND ($4 IS NULL OR entry_date >= $4) \
+         AND ($5 IS NULL OR entry_date <= $5) \
+         ORDER BY entry_date, created_at, id LIMIT $6 OFFSET $7"
+    ))
+    .bind(&tenant_id)
+    .bind(query.status.as_deref())
+    .bind(query.journal_code.as_deref())
+    .bind(query.from.as_deref())
+    .bind(query.to.as_deref())
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let entry_id: String = row.try_get("id")?;
+        let (lines, total) = load_entry_lines(&state.pool, &tenant_id, &entry_id).await?;
+        entries.push(entry_json(row, lines, total)?);
+    }
+    Ok(Json(json!({ "entries": entries })))
+}
+
+async fn get_journal_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, entry_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let row = sqlx::query(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM journal_entries WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(&tenant_id)
+    .bind(&entry_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "journal entry not found"))?;
+    let (lines, total) = load_entry_lines(&state.pool, &tenant_id, &entry_id).await?;
+    Ok(Json(json!({ "entry": entry_json(&row, lines, total)? })))
+}
+
+async fn list_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let rows = sqlx::query(
+        "SELECT code, label, class, normal_balance, is_postable FROM accounts ORDER BY code",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let accounts = rows
+        .iter()
+        .map(|row| {
+            Ok(json!({
+                "code": row.try_get::<String, _>("code")?,
+                "label": row.try_get::<String, _>("label")?,
+                "class": row.try_get::<i32, _>("class")?,
+                "normal_balance": row.try_get::<String, _>("normal_balance")?,
+                "is_postable": row.try_get::<i32, _>("is_postable")? != 0,
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(json!({ "accounts": accounts })))
+}
+
+async fn list_journals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let rows = sqlx::query(
+        "SELECT code, label, kind, is_active FROM journal_codes \
+         WHERE tenant_id = $1 ORDER BY code",
+    )
+    .bind(&tenant_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let journals = rows
+        .iter()
+        .map(|row| {
+            Ok(json!({
+                "code": row.try_get::<String, _>("code")?,
+                "label": row.try_get::<String, _>("label")?,
+                "kind": row.try_get::<String, _>("kind")?,
+                "is_active": row.try_get::<i32, _>("is_active")? != 0,
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(json!({ "journals": journals })))
+}
+
+async fn list_third_parties(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let rows = sqlx::query(
+        "SELECT id, kind, name, tax_id, is_resident FROM third_parties \
+         WHERE tenant_id = $1 ORDER BY name, id",
+    )
+    .bind(&tenant_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let third_parties = rows
+        .iter()
+        .map(|row| {
+            Ok(json!({
+                "id": row.try_get::<String, _>("id")?,
+                "kind": row.try_get::<String, _>("kind")?,
+                "name": row.try_get::<String, _>("name")?,
+                "tax_id": row.try_get::<Option<String>, _>("tax_id")?,
+                "is_resident": row.try_get::<Option<i32>, _>("is_resident")?
+                    .map(|value| value != 0),
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(json!({ "third_parties": third_parties })))
+}
+
+async fn list_financial_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let rows = sqlx::query(
+        "SELECT id, kind, label, mm_operator, external_ref, ledger_account_code, \
+         journal_code, is_active, created_at FROM financial_accounts \
+         WHERE tenant_id = $1 ORDER BY created_at, id",
+    )
+    .bind(&tenant_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let accounts = rows
+        .iter()
+        .map(|row| {
+            Ok(json!({
+                "id": row.try_get::<String, _>("id")?,
+                "kind": row.try_get::<String, _>("kind")?,
+                "label": row.try_get::<String, _>("label")?,
+                "mm_operator": row.try_get::<Option<String>, _>("mm_operator")?,
+                "external_ref": row.try_get::<Option<String>, _>("external_ref")?,
+                "ledger_account_code": row.try_get::<String, _>("ledger_account_code")?,
+                "journal_code": row.try_get::<String, _>("journal_code")?,
+                "is_active": row.try_get::<i32, _>("is_active")? != 0,
+                "created_at": row.try_get::<String, _>("created_at")?,
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(json!({ "financial_accounts": accounts })))
+}
+
+#[derive(Deserialize)]
+struct JournalEntryLineInput {
+    account_code: String,
+    side: String,
+    #[serde(deserialize_with = "de_xof")]
+    amount_xof: i64,
+    #[serde(default = "default_line_role")]
+    line_role: String,
+    third_party_id: Option<String>,
+    label: Option<String>,
+    tax_rule_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CiExemptionInput {
+    exemption: String,
+    basis: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SubmitJournalEntryRequest {
+    journal_code: String,
+    entry_date: String,
+    description: String,
+    document_id: Option<String>,
+    confidence_bp: Option<u16>,
+    entry_kind: Option<String>,
+    #[serde(default, deserialize_with = "de_xof_opt")]
+    decision_amount_xof: Option<i64>,
+    #[serde(default)]
+    electronic_invoice_present: bool,
+    tax_attestation_expires_on: Option<String>,
+    #[serde(default)]
+    unverified_tax_rule_ids: Vec<String>,
+    ci_exemption: Option<CiExemptionInput>,
+    lines: Vec<JournalEntryLineInput>,
+}
+
+fn parse_entry_kind(value: &str) -> Option<EntryKind> {
+    match value {
+        "PURCHASE_INVOICE" => Some(EntryKind::PurchaseInvoice),
+        "SALES_INVOICE" => Some(EntryKind::SalesInvoice),
+        "BANK_STATEMENT" => Some(EntryKind::BankStatement),
+        "MOBILE_MONEY_STATEMENT" => Some(EntryKind::MobileMoneyStatement),
+        _ => None,
+    }
+}
+
+fn parse_line_role(value: &str) -> Option<LineRole> {
+    match value {
+        "PRINCIPAL" => Some(LineRole::Principal),
+        "VAT_INPUT" => Some(LineRole::VatInput),
+        "VAT_OUTPUT" => Some(LineRole::VatOutput),
+        "WITHHOLDING" => Some(LineRole::Withholding),
+        "MOBILE_MONEY_FEE" => Some(LineRole::MobileMoneyFee),
+        "THIRD_PARTY" => Some(LineRole::ThirdParty),
+        "OTHER" => Some(LineRole::Other),
+        _ => None,
+    }
+}
+
+struct UuidEntryIds;
+
+impl EntryIdGenerator for UuidEntryIds {
+    fn next_id(&mut self) -> String {
+        Uuid::new_v4().to_string()
+    }
+}
+
+/// Traduction d'une erreur de `generate_entry` en 400 avec raison (sauf
+/// defaut de configuration, 500) : le frontend ne recoit jamais de
+/// message d'erreur brut de la base.
+fn entry_generation_error(error: EntryGenerationError) -> ApiError {
+    use core_accounting::AccountingError;
+    match error {
+        EntryGenerationError::Accounting(AccountingError::UnknownAccount(_)) => {
+            bad_request("unknown account")
+        }
+        EntryGenerationError::Accounting(AccountingError::NonPostableAccount(_)) => {
+            bad_request("non-postable account")
+        }
+        EntryGenerationError::Accounting(AccountingError::Unbalanced { .. }) => {
+            bad_request("journal lines are not balanced")
+        }
+        EntryGenerationError::Accounting(AccountingError::TooFewLines) => {
+            bad_request("at least two journal lines are required")
+        }
+        EntryGenerationError::Accounting(AccountingError::NonPositiveAmount) => {
+            bad_request("journal line amounts must be positive")
+        }
+        EntryGenerationError::Accounting(AccountingError::Overflow) => {
+            bad_request("journal line totals overflow")
+        }
+        EntryGenerationError::Accounting(AccountingError::InvalidAccountCode(_)) => {
+            bad_request("invalid account code")
+        }
+        EntryGenerationError::Accounting(_) => bad_request("invalid journal entry"),
+        EntryGenerationError::InvalidJournalRoute => {
+            bad_request("journal route does not match the entry")
+        }
+        EntryGenerationError::InvalidFinancialAccount => bad_request(
+            "financial account ledger account must be a postable bank 52x or mobile money 55x account",
+        ),
+        EntryGenerationError::MissingMobileMoneyPrincipal => bad_request(
+            "mobile money entries require a principal line on the configured 55x account",
+        ),
+        EntryGenerationError::MissingFinancialAccountPrincipal => bad_request(
+            "statement entries require a principal line on the configured financial account",
+        ),
+        EntryGenerationError::InvalidMobileMoneyFee => {
+            bad_request("mobile money fees must be separate lines posted to account 6317")
+        }
+        EntryGenerationError::InvalidDate(_) => bad_request("invalid date"),
+        EntryGenerationError::EntryDateMismatch => {
+            bad_request("entry date and decision date do not match")
+        }
+        EntryGenerationError::NegativeDecisionAmount => {
+            bad_request("decision amount cannot be negative")
+        }
+        EntryGenerationError::InvalidSettings => bad_request("invalid tenant HITL settings"),
+        EntryGenerationError::InvalidPolicy(_)
+        | EntryGenerationError::InvalidPolicySpec(_)
+        | EntryGenerationError::EmptyGeneratedId => ApiError::internal(),
+    }
+}
+
+/// `POST /tenants/{tenant_id}/journal-entries` (scope hitl) : soumet un
+/// brouillon d'ecriture. Le backend valide (equilibre, routage de journal,
+/// regles HITL via `generate_entry`) et repond `POSTED` ou `PENDING_HITL`
+/// avec les raisons ; le frontend ne decide jamais. La route du journal est
+/// derivee du journal du tenant (HA -> achats, VE -> ventes, BQ -> releve
+/// bancaire, MM -> releve Mobile Money) ; les journaux CA, OD et AN ne
+/// recoivent pas de brouillon soumis (aucune route dans `posting.rs`).
+/// La soumission est tracee dans `audit_log` (`JOURNAL_ENTRY_SUBMIT`).
+/// L'extourne (#37, ouverte) n'est pas couverte ici.
+async fn submit_journal_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Json(request): Json<SubmitJournalEntryRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let journal_code = request.journal_code.trim().to_owned();
+    if journal_code.is_empty() || request.description.trim().is_empty() {
+        return Err(bad_request(
+            "journal_code and description must not be empty",
+        ));
+    }
+    if request.lines.len() < 2 {
+        return Err(bad_request("at least two journal lines are required"));
+    }
+    let mut draft_lines = Vec::with_capacity(request.lines.len());
+    let mut total_debit = 0i64;
+    for (index, line) in request.lines.iter().enumerate() {
+        let side = match line.side.as_str() {
+            "DEBIT" => Side::Debit,
+            "CREDIT" => Side::Credit,
+            _ => return Err(bad_request("invalid journal line side")),
+        };
+        let role = parse_line_role(&line.line_role)
+            .ok_or_else(|| bad_request("invalid journal line role"))?;
+        if line.amount_xof <= 0 {
+            return Err(bad_request("journal line amounts must be positive"));
+        }
+        if line
+            .third_party_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(bad_request("third_party_id must not be empty"));
+        }
+        if matches!(side, Side::Debit) {
+            total_debit = total_debit
+                .checked_add(line.amount_xof)
+                .ok_or_else(|| bad_request("journal line totals overflow"))?;
+        }
+        draft_lines.push(JournalLine {
+            line_no: u32::try_from(index + 1).map_err(|_| bad_request("too many journal lines"))?,
+            account: AccountCode::new(&line.account_code)
+                .map_err(|_| bad_request("invalid account code"))?,
+            side,
+            amount: Xof(line.amount_xof),
+            role,
+            third_party_id: line.third_party_id.clone(),
+            label: line.label.clone(),
+            tax_rule_id: line.tax_rule_id.clone(),
+        });
+    }
+    if let Some(document_id) = &request.document_id {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM source_documents WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(&tenant_id)
+        .bind(document_id)
+        .fetch_one(&state.pool)
+        .await?;
+        if exists != 1 {
+            return Err(bad_request("document does not belong to this tenant"));
+        }
+    }
+    let Some(tenant) = load_tenant_ledger_settings(&state.pool, &tenant_id).await? else {
+        return Err(bad_request("tenant not registered"));
+    };
+    let journal_kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM journal_codes WHERE tenant_id = $1 AND code = $2 AND is_active = 1",
+    )
+    .bind(&tenant_id)
+    .bind(&journal_code)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(journal_kind) = journal_kind else {
+        return Err(bad_request("unknown journal for this tenant"));
+    };
+    let (entry_kind, journal_route) = match journal_kind.as_str() {
+        "PURCHASES" => (
+            EntryKind::PurchaseInvoice,
+            JournalRoute::Invoice {
+                code: journal_code.clone(),
+                kind: JournalKind::Purchases,
+            },
+        ),
+        "SALES" => (
+            EntryKind::SalesInvoice,
+            JournalRoute::Invoice {
+                code: journal_code.clone(),
+                kind: JournalKind::Sales,
+            },
+        ),
+        "BANK" | "MOBILE_MONEY" => {
+            let is_bank = journal_kind.as_str() == "BANK";
+            let (kind, journal_kind) = if is_bank {
+                ("BANK", JournalKind::Bank)
+            } else {
+                ("MOBILE_MONEY", JournalKind::MobileMoney)
+            };
+            let ledger_account: Option<String> = sqlx::query_scalar(
+                "SELECT ledger_account_code FROM financial_accounts \
+                 WHERE tenant_id = $1 AND journal_code = $2 AND kind = $3 ORDER BY id LIMIT 1",
+            )
+            .bind(&tenant_id)
+            .bind(&journal_code)
+            .bind(kind)
+            .fetch_optional(&state.pool)
+            .await?;
+            let Some(ledger_account) = ledger_account else {
+                return Err(bad_request("journal has no linked financial account"));
+            };
+            let ledger_account =
+                AccountCode::new(&ledger_account).map_err(|_| ApiError::internal())?;
+            (
+                if is_bank {
+                    EntryKind::BankStatement
+                } else {
+                    EntryKind::MobileMoneyStatement
+                },
+                JournalRoute::FinancialAccount {
+                    kind: if is_bank {
+                        FinancialAccountKind::Bank
+                    } else {
+                        FinancialAccountKind::MobileMoney
+                    },
+                    journal_code: journal_code.clone(),
+                    journal_kind,
+                    ledger_account,
+                },
+            )
+        }
+        _ => {
+            return Err(bad_request("journal kind cannot receive submitted entries"));
+        }
+    };
+    if let Some(declared_kind) = &request.entry_kind {
+        match parse_entry_kind(declared_kind) {
+            Some(kind) if kind == entry_kind => {}
+            _ => {
+                return Err(bad_request("entry_kind does not match the journal"));
+            }
+        }
+    }
+    let mut supplier_known = false;
+    let mut supplier_has_tax_id = false;
+    let mut seen_third_parties: Vec<String> = Vec::new();
+    for line in &request.lines {
+        let Some(third_party_id) = &line.third_party_id else {
+            continue;
+        };
+        if seen_third_parties.contains(third_party_id) {
+            continue;
+        }
+        seen_third_parties.push(third_party_id.clone());
+        let tax_id: Option<Option<String>> =
+            sqlx::query_scalar("SELECT tax_id FROM third_parties WHERE tenant_id = $1 AND id = $2")
+                .bind(&tenant_id)
+                .bind(third_party_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        let Some(tax_id) = tax_id else {
+            return Err(bad_request("third party does not belong to this tenant"));
+        };
+        supplier_known = true;
+        if tax_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            supplier_has_tax_id = true;
+        }
+    }
+    let confidence = request
+        .confidence_bp
+        .map(ConfidenceBp::new)
+        .transpose()
+        .map_err(|_| bad_request("confidence out of range"))?;
+    let decision_amount = request.decision_amount_xof.unwrap_or(total_debit);
+    let draft = JournalEntryDraft {
+        id: Uuid::new_v4().to_string(),
+        tenant_id: tenant_id.clone(),
+        journal_code: journal_code.clone(),
+        entry_date: request.entry_date.clone(),
+        description: request.description.clone(),
+        document_id: request.document_id.clone(),
+        reverses_entry_id: None,
+        confidence,
+        lines: draft_lines,
+    };
+    let context = EntryPolicyContext {
+        country: tenant.country,
+        entry_kind,
+        entry_date: request.entry_date.clone(),
+        created_at: ingestion::now_iso(),
+        decision_amount_xof: Xof(decision_amount),
+        purchase_invoice_with_vat: entry_kind == EntryKind::PurchaseInvoice
+            && draft
+                .lines
+                .iter()
+                .any(|line| line.role == LineRole::VatInput),
+        electronic_invoice_present: request.electronic_invoice_present,
+        supplier_known,
+        supplier_has_tax_id,
+        ci_exemption: request.ci_exemption.map(|exemption| ExemptionEvidence {
+            exemption: exemption.exemption,
+            basis: exemption.basis,
+        }),
+        tax_attestation_expires_on: request.tax_attestation_expires_on,
+        unverified_tax_rule_ids: request.unverified_tax_rule_ids,
+    };
+    let catalog = load_account_catalog(&state.pool).await?;
+    let mut ids = UuidEntryIds;
+    let generation = generate_entry(
+        draft,
+        journal_route,
+        &context,
+        tenant.settings,
+        &catalog,
+        &mut ids,
+    )
+    .map_err(entry_generation_error)?;
+    let target_status = match generation.target_status {
+        EntryStatus::Posted => "POSTED",
+        EntryStatus::PendingHitl => "PENDING_HITL",
+        _ => return Err(ApiError::internal()),
+    };
+    let entry = generation.entry.draft();
+    let total_xof = generation.entry.total().0;
+    let tax_context = json!({
+        "country": match tenant.country {
+            CountryCode::Ci => "CI",
+            CountryCode::Tg => "TG",
+        },
+        "entry_kind": match entry_kind {
+            EntryKind::PurchaseInvoice => "PURCHASE_INVOICE",
+            EntryKind::SalesInvoice => "SALES_INVOICE",
+            EntryKind::BankStatement => "BANK_STATEMENT",
+            EntryKind::MobileMoneyStatement => "MOBILE_MONEY_STATEMENT",
+        },
+        "unverified_tax_rule_ids": context.unverified_tax_rule_ids,
+        "decision_amount_xof": decision_amount.to_string(),
+    })
+    .to_string();
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, document_id, \
+          extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at) \
+         VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, NULL, NULL, $7, $8, CAST(CURRENT_TIMESTAMP AS TEXT), NULL)",
+    )
+    .bind(&entry.id)
+    .bind(&tenant_id)
+    .bind(&entry.journal_code)
+    .bind(&entry.entry_date)
+    .bind(&entry.description)
+    .bind(&entry.document_id)
+    .bind(entry.confidence.map(|confidence| i32::from(confidence.get())))
+    .bind(&tax_context)
+    .execute(&mut *tx)
+    .await?;
+    for line in &entry.lines {
+        let (debit, credit) = match line.side {
+            Side::Debit => (line.amount.0, 0i64),
+            Side::Credit => (0i64, line.amount.0),
+        };
+        sqlx::query(
+            "INSERT INTO journal_lines \
+             (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, \
+              third_party_id, label, tax_rule_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&tenant_id)
+        .bind(&entry.id)
+        .bind(i32::try_from(line.line_no).map_err(|_| ApiError::internal())?)
+        .bind(line.account.as_str())
+        .bind(debit)
+        .bind(credit)
+        .bind(serde_name(&line.role))
+        .bind(&line.third_party_id)
+        .bind(&line.label)
+        .bind(&line.tax_rule_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let mut hitl_task_id = None;
+    if let Some(task) = &generation.hitl_task {
+        hitl_task_id = Some(task.id.clone());
+        sqlx::query(
+            "INSERT INTO hitl_tasks \
+             (id, tenant_id, entry_id, document_id, status, created_at, assigned_to, \
+              resolved_by, resolved_at, resolution_note) \
+             VALUES ($1, $2, $3, $4, 'OPEN', $5, NULL, NULL, NULL, NULL)",
+        )
+        .bind(&task.id)
+        .bind(&tenant_id)
+        .bind(&task.entry_id)
+        .bind(&task.document_id)
+        .bind(&task.created_at)
+        .execute(&mut *tx)
+        .await?;
+        for reason in &task.reasons {
+            sqlx::query(
+                "INSERT INTO hitl_reasons \
+                 (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(&reason.id)
+            .bind(&tenant_id)
+            .bind(&task.id)
+            .bind(serde_name(&reason.reason.code))
+            .bind(match reason.reason.severity {
+                core_accounting::Severity::Blocking => "BLOCKING",
+                core_accounting::Severity::Warning => "WARNING",
+            })
+            .bind(&reason.reason.policy_id)
+            .bind(
+                reason
+                    .reason
+                    .detail
+                    .as_ref()
+                    .map(|detail| serde_json::to_string(detail).unwrap_or_default()),
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    for trace in &generation.exemption_traces {
+        sqlx::query(
+            "INSERT INTO exemption_traces (id, entry_id, exemption, basis, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&trace.id)
+        .bind(&trace.entry_id)
+        .bind(&trace.exemption)
+        .bind(&trace.basis)
+        .bind(&trace.created_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if target_status == "POSTED" {
+        sqlx::query(
+            "UPDATE journal_entries SET status = 'POSTED', posted_at = CAST(CURRENT_TIMESTAMP AS TEXT) \
+             WHERE tenant_id = $1 AND id = $2 AND status = 'DRAFT'",
+        )
+        .bind(&tenant_id)
+        .bind(&entry.id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE journal_entries SET status = 'PENDING_HITL' \
+             WHERE tenant_id = $1 AND id = $2 AND status = 'DRAFT'",
+        )
+        .bind(&tenant_id)
+        .bind(&entry.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let reasons: Vec<Value> = generation
+        .hitl_task
+        .as_ref()
+        .map(|task| {
+            task.reasons
+                .iter()
+                .map(|reason| serde_json::to_value(&reason.reason).unwrap_or(Value::Null))
+                .collect()
+        })
+        .unwrap_or_default();
+    write_audit(
+        &mut tx,
+        &principal,
+        "JOURNAL_ENTRY_SUBMIT",
+        "JOURNAL_ENTRY",
+        &entry.id,
+        json!({
+            "status": target_status,
+            "journal_code": entry.journal_code,
+            "total_xof": total_xof.to_string(),
+            "hitl_task_id": hitl_task_id,
+            "reasons": reasons.iter().filter_map(|reason| reason.get("code").and_then(Value::as_str)).collect::<Vec<_>>(),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    if let Some(task_id) = &hitl_task_id {
+        state.notify_pending_hitl(&tenant_id, task_id);
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": entry.id,
+            "status": target_status,
+            "total_xof": total_xof.to_string(),
+            "journal_code": entry.journal_code,
+            "entry_date": entry.entry_date,
+            "hitl_task_id": hitl_task_id,
+            "reasons": reasons,
+        })),
+    ))
+}
+
 fn bad_request(message: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
 }
@@ -2244,7 +3117,11 @@ mod tests {
                  id TEXT PRIMARY KEY, tenant_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL,
                  entity TEXT NOT NULL, entity_id TEXT NOT NULL, detail_json TEXT, at TEXT NOT NULL
              );
-             CREATE TABLE accounts (code TEXT PRIMARY KEY, is_postable INTEGER NOT NULL);
+             CREATE TABLE accounts (
+                 code TEXT PRIMARY KEY, label TEXT NOT NULL, class INTEGER NOT NULL,
+                 normal_balance TEXT NOT NULL, system TEXT NOT NULL DEFAULT 'NORMAL',
+                 is_postable INTEGER NOT NULL
+             );
              CREATE TABLE journal_codes (
                  tenant_id TEXT NOT NULL, code TEXT NOT NULL, label TEXT NOT NULL,
                  kind TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1
@@ -2269,7 +3146,14 @@ mod tests {
                  statement_line_id TEXT NOT NULL, candidate_entry_id TEXT NOT NULL,
                  score INTEGER NOT NULL, rule_applied TEXT NOT NULL, created_at TEXT NOT NULL
              );
-             CREATE TABLE third_parties (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
+             CREATE TABLE third_parties (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
+                 name TEXT NOT NULL, tax_id TEXT, is_resident INTEGER, created_at TEXT NOT NULL
+             );
+             CREATE TABLE exemption_traces (
+                 id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, exemption TEXT NOT NULL,
+                 basis TEXT, created_at TEXT NOT NULL
+             );
              CREATE TRIGGER prevent_posted_entry_update BEFORE UPDATE ON journal_entries
              WHEN OLD.status = 'POSTED' BEGIN SELECT RAISE(ABORT, 'posted entry immutable'); END;
              CREATE TRIGGER prevent_posted_line_delete BEFORE DELETE ON journal_lines
@@ -2291,8 +3175,19 @@ mod tests {
         .execute(&pool)
         .await?;
         sqlx::query(
-            "INSERT INTO accounts (code, is_postable) VALUES ('6317', 1), ('55', 1),
-             ('4452', 1), ('401', 1), ('601', 1), ('521', 1), ('551', 1)",
+            "INSERT INTO accounts (code, label, class, normal_balance, is_postable) VALUES
+             ('4431', 'TVA facturée', 4, 'CREDIT', 1),
+             ('4452', 'TVA récupérable sur achats', 4, 'DEBIT', 1),
+             ('447', 'État, impôts retenus à la source', 4, 'CREDIT', 1),
+             ('55', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
+             ('631', 'Frais de services bancaires et assimilés', 6, 'DEBIT', 0),
+             ('6317', 'Frais d''instruments de monnaie électronique', 6, 'DEBIT', 1),
+             ('401', 'Fournisseurs', 4, 'CREDIT', 1),
+             ('411', 'Clients', 4, 'DEBIT', 1),
+             ('521', 'Banques', 5, 'DEBIT', 1),
+             ('551', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
+             ('601', 'Achats de marchandises', 6, 'DEBIT', 1),
+             ('701', 'Ventes de marchandises', 7, 'CREDIT', 1)",
         )
         .execute(&pool)
         .await?;
@@ -2342,7 +3237,15 @@ mod tests {
             sqlx::raw_sql(&format!(
                 "INSERT INTO journal_codes (tenant_id, code, label, kind) \
                  VALUES ('{t}', 'BQ', 'Journal de banque', 'BANK'), \
-                        ('{t}', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY');
+                        ('{t}', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY'), \
+                        ('{t}', 'HA', 'Journal des achats', 'PURCHASES'), \
+                        ('{t}', 'VE', 'Journal des ventes', 'SALES'), \
+                        ('{t}', 'CA', 'Journal de caisse', 'CASH'), \
+                        ('{t}', 'OD', 'Journal des opérations diverses', 'MISC'), \
+                        ('{t}', 'AN', 'Journal des à-nouveaux', 'OPENING');
+                 INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, is_resident, created_at) \
+                 VALUES ('tp-supplier-{t}', '{t}', 'SUPPLIER', 'Fournisseur test', 'CI1234567A', 1, 'now'), \
+                        ('tp-no-tax-{t}', '{t}', 'SUPPLIER', 'Fournisseur sans NIF', NULL, 1, 'now');
                  INSERT INTO source_documents (id, tenant_id) VALUES ('doc-{t}', '{t}');
                  INSERT INTO financial_accounts
                  (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at)
@@ -2543,7 +3446,7 @@ mod tests {
             sqlx::query_scalar("SELECT COUNT(*) FROM journal_codes WHERE tenant_id = 'tenant-a'")
                 .fetch_one(&pool)
                 .await?;
-        assert_eq!(other_tenant_journals, 2, "other tenants are untouched");
+        assert_eq!(other_tenant_journals, 7, "other tenants are untouched");
         let stored_hash: String =
             sqlx::query_scalar("SELECT token_hash FROM api_tokens WHERE tenant_id = 'tenant-c'")
                 .fetch_one(&pool)
@@ -3984,6 +4887,501 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    // --- Ledger (#43) ---------------------------------------------------
+
+    async fn fetch_json_req(
+        app: Router,
+        token: &str,
+        method: &str,
+        uri: &str,
+        body: &str,
+    ) -> Result<(StatusCode, Value)> {
+        let response = request(app, token, method, uri, body).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        Ok((status, value))
+    }
+
+    const SALES_DRAFT: &str = r#"{
+        "journal_code": "VE", "entry_date": "2026-01-05", "description": "Vente test",
+        "confidence_bp": 9900,
+        "lines": [
+            {"account_code": "411", "side": "DEBIT", "amount_xof": "1180", "line_role": "THIRD_PARTY"},
+            {"account_code": "4431", "side": "CREDIT", "amount_xof": "180", "line_role": "VAT_OUTPUT"},
+            {"account_code": "701", "side": "CREDIT", "amount_xof": "1000", "line_role": "OTHER"}
+        ]
+    }"#;
+
+    const CI_PURCHASE_DRAFT: &str = r#"{
+        "journal_code": "HA", "entry_date": "2026-01-05", "description": "Achat test",
+        "confidence_bp": 9900,
+        "lines": [
+            {"account_code": "601", "side": "DEBIT", "amount_xof": "1000", "line_role": "PRINCIPAL"},
+            {"account_code": "4452", "side": "DEBIT", "amount_xof": "180", "line_role": "VAT_INPUT"},
+            {"account_code": "401", "side": "CREDIT", "amount_xof": "1180", "line_role": "THIRD_PARTY"}
+        ]
+    }"#;
+
+    #[tokio::test]
+    async fn ledger_lists_detail_and_reference_data() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/journal-entries",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["entries"].as_array().map(Vec::len), Some(3));
+        let pending = value["entries"]
+            .as_array()
+            .expect("entries array")
+            .iter()
+            .find(|entry| entry["id"] == "entry-tenant-a")
+            .expect("seeded pending entry");
+        assert_eq!(pending["status"], "PENDING_HITL");
+        assert_eq!(pending["lines"].as_array().map(Vec::len), Some(2));
+        assert_eq!(pending["total_xof"], "100");
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/journal-entries?status=POSTED",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["entries"].as_array().map(Vec::len), Some(2));
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/journal-entries?status=PENDING_HITL&journal_code=OD",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["entries"].as_array().map(Vec::len), Some(1));
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/journal-entries?from=2026-01-02&to=2026-01-02",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["entries"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["entries"][0]["id"], "posted-2-tenant-a");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/journal-entries?status=BOGUS",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/journal-entries/entry-tenant-a",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["entry"]["id"], "entry-tenant-a");
+        assert_eq!(value["entry"]["lines"].as_array().map(Vec::len), Some(2));
+        assert!(value["entry"]["tax_context"].is_null());
+        assert!(value["entry"]["confidence_bp"].is_null());
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/journal-entries/no-such-entry",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/accounts",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let accounts = value["accounts"].as_array().expect("accounts array");
+        let vat = accounts
+            .iter()
+            .find(|account| account["code"] == "4431")
+            .expect("catalogue 4431");
+        assert_eq!(vat["label"], "TVA facturée");
+        assert_eq!(vat["class"], 4);
+        assert_eq!(vat["normal_balance"], "CREDIT");
+        assert_eq!(vat["is_postable"], true);
+        assert_eq!(
+            accounts
+                .iter()
+                .find(|account| account["code"] == "631")
+                .expect("catalogue 631")["is_postable"],
+            false
+        );
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/journals",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let codes: Vec<&str> = value["journals"]
+            .as_array()
+            .expect("journals array")
+            .iter()
+            .filter_map(|journal| journal["code"].as_str())
+            .collect();
+        assert_eq!(codes, ["AN", "BQ", "CA", "HA", "MM", "OD", "VE"]);
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/third-parties",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["third_parties"].as_array().map(Vec::len), Some(2));
+        let third_parties = value["third_parties"].as_array().expect("tiers array");
+        let supplier = third_parties
+            .iter()
+            .find(|party| party["id"] == "tp-supplier-tenant-a")
+            .expect("fournisseur avec NIF");
+        assert_eq!(supplier["tax_id"], "CI1234567A");
+        let no_tax = third_parties
+            .iter()
+            .find(|party| party["id"] == "tp-no-tax-tenant-a")
+            .expect("fournisseur sans NIF");
+        assert!(no_tax["tax_id"].is_null());
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let financial = value["financial_accounts"]
+            .as_array()
+            .expect("financial accounts array");
+        assert_eq!(financial.len(), 2);
+        let bank = financial
+            .iter()
+            .find(|account| account["id"] == "fa-bank-tenant-a")
+            .expect("compte banque");
+        assert_eq!(bank["kind"], "BANK");
+        assert_eq!(bank["ledger_account_code"], "521");
+        assert_eq!(bank["journal_code"], "BQ");
+        let mobile = financial
+            .iter()
+            .find(|account| account["id"] == "fa-mm-tenant-a")
+            .expect("compte mobile money");
+        assert_eq!(mobile["mm_operator"], "WAVE");
+
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-a/journal-entries",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_balanced_sales_draft_posts_and_audits() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            SALES_DRAFT,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "POSTED");
+        assert_eq!(value["total_xof"], "1180");
+        assert!(value["hitl_task_id"].is_null());
+        assert_eq!(value["reasons"].as_array().map(Vec::len), Some(0));
+        let entry_id = value["id"].as_str().expect("entry id").to_owned();
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            &format!("/tenants/tenant-a/journal-entries/{entry_id}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["entry"]["status"], "POSTED");
+        assert_eq!(value["entry"]["lines"].as_array().map(Vec::len), Some(3));
+        assert_eq!(value["entry"]["tax_context"]["country"], "CI");
+        assert_eq!(value["entry"]["tax_context"]["entry_kind"], "SALES_INVOICE");
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'JOURNAL_ENTRY_SUBMIT' \
+             AND entity = 'JOURNAL_ENTRY' AND entity_id = $1",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_ci_purchase_without_e_invoice_goes_to_hitl() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            CI_PURCHASE_DRAFT,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "PENDING_HITL");
+        assert_eq!(value["total_xof"], "1180");
+        let task_id = value["hitl_task_id"]
+            .as_str()
+            .expect("hitl task id")
+            .to_owned();
+        assert!(value["reasons"]
+            .as_array()
+            .expect("reasons array")
+            .iter()
+            .any(|reason| reason["code"] == "MISSING_E_INVOICE"));
+        let task_entry: Option<String> = sqlx::query_scalar(
+            "SELECT entry_id FROM hitl_tasks WHERE tenant_id = $1 AND id = $2 AND status = 'OPEN'",
+        )
+        .bind("tenant-a")
+        .bind(&task_id)
+        .fetch_optional(&pool)
+        .await?;
+        assert!(task_entry.is_some());
+        let reason_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hitl_reasons WHERE tenant_id = $1 AND task_id = $2 \
+             AND reason_code = 'MISSING_E_INVOICE'",
+        )
+        .bind("tenant-a")
+        .bind(&task_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(reason_count, 1);
+
+        // TG, meme brouillon sans tiers : fournisseur inconnu sans NIF.
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            CI_PURCHASE_DRAFT,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "PENDING_HITL");
+        assert!(value["reasons"]
+            .as_array()
+            .expect("reasons array")
+            .iter()
+            .any(|reason| reason["code"] == "SUPPLIER_UNKNOWN_NO_TAX_ID"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_rejects_unbalanced_unknown_and_non_postable() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let cases = [
+            (
+                r#"{"journal_code":"HA","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"601","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"},
+                             {"account_code":"401","side":"CREDIT","amount_xof":"999","line_role":"THIRD_PARTY"}]}"#,
+                "journal lines are not balanced",
+            ),
+            (
+                r#"{"journal_code":"HA","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"601","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"},
+                             {"account_code":"9999","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
+                "unknown account",
+            ),
+            (
+                r#"{"journal_code":"HA","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"631","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"},
+                             {"account_code":"401","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
+                "non-postable account",
+            ),
+            (
+                r#"{"journal_code":"HA","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"601","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"}]}"#,
+                "at least two journal lines are required",
+            ),
+            (
+                r#"{"journal_code":"ZZ","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"601","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"},
+                             {"account_code":"401","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
+                "unknown journal for this tenant",
+            ),
+            (
+                r#"{"journal_code":"OD","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
+                    "lines":[{"account_code":"601","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"},
+                             {"account_code":"401","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
+                "journal kind cannot receive submitted entries",
+            ),
+        ];
+        for (body, expected_error) in cases {
+            let (status, value) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                "/tenants/tenant-a/journal-entries",
+                body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+            assert_eq!(value["error"], expected_error, "body: {body}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_bank_and_mobile_money_statements_route_to_financial_journals() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"BQ","entry_date":"2026-01-05","description":"Relevé banque",
+                "confidence_bp":9900,
+                "lines":[{"account_code":"521","side":"DEBIT","amount_xof":"54000","line_role":"PRINCIPAL"},
+                         {"account_code":"401","side":"CREDIT","amount_xof":"54000","line_role":"THIRD_PARTY"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "POSTED");
+        assert_eq!(value["total_xof"], "54000");
+
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"MM","entry_date":"2026-01-05","description":"Relevé Wave",
+                "confidence_bp":9900,
+                "lines":[{"account_code":"55","side":"DEBIT","amount_xof":"950","line_role":"PRINCIPAL"},
+                         {"account_code":"6317","side":"DEBIT","amount_xof":"50","line_role":"MOBILE_MONEY_FEE"},
+                         {"account_code":"401","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "POSTED");
+
+        // Frais Mobile Money sur un autre compte que 6317 : refuse.
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"MM","entry_date":"2026-01-05","description":"Relevé Wave",
+                "confidence_bp":9900,
+                "lines":[{"account_code":"55","side":"DEBIT","amount_xof":"950","line_role":"PRINCIPAL"},
+                         {"account_code":"631","side":"DEBIT","amount_xof":"50","line_role":"MOBILE_MONEY_FEE"},
+                         {"account_code":"401","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            value["error"],
+            "mobile money fees must be separate lines posted to account 6317"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_ci_exempt_supplier_posts_with_trace() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"HA","entry_date":"2026-01-05","description":"Achat dispense",
+                "confidence_bp":9900,
+                "ci_exemption":{"exemption":"BANK","basis":"supplier category"},
+                "lines":[{"account_code":"601","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"},
+                         {"account_code":"401","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "POSTED");
+        let entry_id = value["id"].as_str().expect("entry id").to_owned();
+        let trace_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM exemption_traces WHERE entry_id = $1 AND exemption = 'BANK'",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(trace_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submit_enforces_tenant_isolation_and_scope() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            SALES_DRAFT,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            SALES_DRAFT,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = 'tenant-a' AND description = 'Vente test'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 0);
         Ok(())
     }
 }
