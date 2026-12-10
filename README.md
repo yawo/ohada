@@ -19,9 +19,18 @@ puis lancez `make migrate-pg`. `make check-migrations` est destiné à CI : il e
 un schéma PostgreSQL vide, applique toutes les migrations sur les deux moteurs
 (SQLite en mémoire et PostgreSQL), puis compare les noms des tables et colonnes.
 
+Le serveur applique aussi ces migrations automatiquement à son démarrage
+(`crates/api-server/src/migrations.rs`, mêmes fichiers et même ordre) : un
+démarrage sur une base vide crée le schéma, un redémarrage ne rejoue rien.
+Cas particulier : la migration `0006` sur SQLite crée une table virtuelle
+`vec0` et exige l'extension sqlite-vec ; définissez `SQLITE_VEC_PATH` vers
+le `vec0.so` (dans l'image Docker, `/usr/local/lib/vec0.so`). Sans cette
+variable, 0006 est ignorée avec un avertissement — la table
+`account_embeddings` n'est utilisée par aucun code Rust à ce jour.
+
 ## API HITL
 
-Lancez l'API après migration de la base :
+Lancez l'API (les migrations s'appliquent automatiquement au démarrage) :
 
 ```sh
 API_TOKEN_HASH_KEY="${API_TOKEN_HASH_KEY:?set a stable secret of at least 32 bytes}" \
@@ -114,3 +123,90 @@ différée en production (`entry_deferred_reason: "IMPUTATION_UNAVAILABLE"`) :
 l'imputation réelle exige un fournisseur d'embeddings BGE-M3 qui n'existe pas
 encore dans ce dépôt ; les tests injectent une étape de test qui prouve le
 câblage ingestion → `generate_entry` → HITL.
+
+## Déploiement (Cloud Run)
+
+### Image Docker
+
+Image multi-étapes, base finale Debian slim (bookworm, glibc), utilisateur
+non root (`ohada`, uid 10001), binaire `api-server` seul + `vec0.so`.
+Un binaire statique musl a été écarté : les dépendances Rust compilent pour
+`x86_64-unknown-linux-musl`, mais un binaire statique musl ne peut pas
+charger l'extension sqlite-vec (`vec0.so`, liée à glibc), nécessaire à la
+migration 0006 sur SQLite — l'image slim applique donc l'intégralité des
+migrations au démarrage. Aucun secret n'est présent dans l'image : tout
+arrive par variables d'environnement (Secret Manager en production).
+
+Construction et test local (SQLite, vérifie `/healthz` après démarrage) :
+
+```sh
+docker build -t ohada-api .
+docker run --rm -p 8080:8080 \
+  -e DATABASE_URL='sqlite:/tmp/ohada-test.db' \
+  -e API_TOKEN_HASH_KEY='cle-de-test-d-au-moins-32-octets-pour-les-tests' \
+  ohada-api
+curl http://127.0.0.1:8080/healthz
+# {"status":"ok"}
+```
+
+### Variables d'environnement
+
+| Variable | Défaut | Description |
+| --- | --- | --- |
+| `DATABASE_URL` | — (obligatoire) | `sqlite:dev.db` en local ; `postgres://...` en production (Cloud SQL). |
+| `API_BIND_ADDR` | `127.0.0.1:3000` | Adresse d'écoute, prioritaire sur `PORT`. |
+| `PORT` | — | Injectée par Cloud Run (8080) : le serveur écoute alors sur `0.0.0.0:PORT`. |
+| `API_TOKEN_HASH_KEY` | — (obligatoire) | Secret stable d'au moins 32 octets (HMAC-SHA-256 des jetons) ; cf. issue #35. |
+| `API_TENANT_TOKENS` | — | Provisionnement initial des jetons (`tenant-id:actor-id:scopes:token`, `;` entre entrées) ; retirer après. |
+| `STORAGE_DIR` | `storage` | Stockage des pièces uploadées (`/var/lib/ohada/storage` dans l'image). |
+| `SQLITE_VEC_PATH` | — | Chemin du `vec0.so` sqlite-vec (migration 0006 SQLite) ; `/usr/local/lib/vec0.so` dans l'image. |
+| `JEV_API_KEY`, `JEV_API_URL` | — | Triage Jev (sans ces clés, `POST /documents` répond 503). |
+| `GEMINI_API_KEY`, `GEMINI_API_URL`, `GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL` | — | Extraction Gemini (sans ces clés, `POST /documents` répond 503). |
+
+### Cloud Run
+
+Instance PostgreSQL 17 + pgvector (Cloud SQL) :
+
+```sh
+gcloud sql instances create ohada-pg \
+  --database-version=POSTGRES_17 --tier=db-custom-1-3840 --region=REGION
+gcloud sql databases create ohada --instance=ohada-pg
+# L'extension vector est créée par la migration 0006 au démarrage ;
+# l'utilisateur de base doit donc pouvoir exécuter CREATE EXTENSION,
+# sinon créez-la une fois : CREATE EXTENSION IF NOT EXISTS vector;
+```
+
+Secrets (jamais en clair, jamais commités) :
+
+```sh
+openssl rand -hex 32 | gcloud secrets create api-token-hash-key --data-file=-
+gcloud secrets create database-url --data-file=- <<<"postgres://USER:PASSWORD@/ohada?host=/cloudsql/PROJECT:REGION:ohada-pg"
+gcloud secrets create jev-api-key --data-file=- <<<"VOTRE_CLE_JEV"
+gcloud secrets create gemini-api-key --data-file=- <<<"VOTRE_CLE_GEMINI"
+```
+
+Construction de l'image et déploiement du service :
+
+```sh
+gcloud builds submit --tag REGION-docker.pkg.dev/PROJECT/ohada/api-server .
+gcloud run deploy ohada-api \
+  --image REGION-docker.pkg.dev/PROJECT/ohada/api-server \
+  --region REGION \
+  --add-cloudsql-instances PROJECT:REGION:ohada-pg \
+  --set-secrets DATABASE_URL=database-url:latest,API_TOKEN_HASH_KEY=api-token-hash-key:latest,JEV_API_KEY=jev-api-key:latest,GEMINI_API_KEY=gemini-api-key:latest
+```
+
+Sonde de démarrage (à déclarer dans le YAML du service, `gcloud run services replace`) :
+
+```yaml
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  failureThreshold: 6
+```
+
+`GET /healthz` est publique et ne touche pas la base : elle répond 200 dès
+que le serveur écoute, donc après l'application des migrations au démarrage.

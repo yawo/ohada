@@ -31,6 +31,31 @@
         }
       }
     },
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "summary": "Sonde de vivacite",
+        "description": "Route publique, sans authentification. Repond 200 des que le serveur ecoute (demarrage reussi, migrations appliquees). Utilisee par la sonde de demarrage Cloud Run et par le job Docker CI.",
+        "responses": {
+          "200": {
+            "description": "Service en cours d'execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "example": "ok"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/auth/rotate": {
       "post": {
         "operationId": "rotateToken",

@@ -1,21 +1,28 @@
 use anyhow::{Context, Result};
-use api_server::{connect_database, parse_tenant_credentials, router, AppState};
-use std::{env, net::SocketAddr};
+use api_server::{
+    connect_database, parse_tenant_credentials, resolve_bind_address, router, run_migrations,
+    AppState,
+};
+use std::env;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
+    let address = resolve_bind_address(
+        env::var("API_BIND_ADDR").ok().as_deref(),
+        env::var("PORT").ok().as_deref(),
+    )?;
+    let token_hash_key = env::var("API_TOKEN_HASH_KEY")
+        .context("API_TOKEN_HASH_KEY must be set to a stable secret of at least 32 bytes")?
+        .into_bytes();
+    // Les migrations s'appliquent au demarrage, avant de servir : meme
+    // fichiers et meme ordre que `scripts/migrate.py` (SQLite en dev,
+    // PostgreSQL 17 + pgvector en production via DATABASE_URL).
+    run_migrations(&database_url).await?;
     let credentials = env::var("API_TENANT_TOKENS")
         .ok()
         .map(|value| parse_tenant_credentials(&value))
         .transpose()?;
-    let address = env::var("API_BIND_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:3000".to_owned())
-        .parse::<SocketAddr>()
-        .context("API_BIND_ADDR must be a socket address")?;
-    let token_hash_key = env::var("API_TOKEN_HASH_KEY")
-        .context("API_TOKEN_HASH_KEY must be set to a stable secret of at least 32 bytes")?
-        .into_bytes();
     let pool = connect_database(&database_url).await?;
     let mut state = AppState::new(pool, token_hash_key)?;
     if let Some(credentials) = credentials {
