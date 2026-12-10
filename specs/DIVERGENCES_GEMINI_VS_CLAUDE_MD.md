@@ -15,6 +15,7 @@
 | Embeddings | dimension non précisée | BAAI/bge-m3, dimension 1024 en local et en production (`specs/runtime.yaml`). Changer de modèle implique de recalculer les embeddings et d'adapter les migrations. |
 | Journaux | non précisés | Les journaux par défaut HA, VE, BQ, CA, OD, AN et MM sont seedés depuis `specs/journal_codes.yaml`; ils restent modifiables par le cabinet. |
 | Appel API FNE à la vente | "appeler l'API FNE de la DGI" | Non couvert par CLAUDE.md, non vérifié. Non codé |
+| Coordonnées OCR (bbox) | surlignage des zones OCR dans le viewer | Reporté : schéma d'extraction v1 sans coordonnées, viewer frontend valeurs-seules ; schéma v2 ultérieur si besoin (issue #42) |
 
 ## Points ouverts (décision ou validation nécessaire)
 - `specs/syscohada_accounts.json` existe avec des exemples minimaux explicitement marqués `verified: false`; ils restent à valider par un expert-comptable avant la production. Les références `52x` restent exclues car elles ne désignent pas un compte précis.

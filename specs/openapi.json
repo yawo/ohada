@@ -1,0 +1,894 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "ohada api-server",
+    "version": "0.1.0",
+    "description": "API HITL du serveur ohada. Authentification par jeton porteur (Authorization: Bearer ...) avec scopes read, hitl et admin. Conventions DTO : montants XOF en string (\"54000\"), identifiants TEXT (UUID), dates YYYY-MM-DD, enums SCREAMING_SNAKE_CASE, confidences en entiers bp (0-10000), erreurs { \"error\": \"message\" }."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:3000",
+      "description": "Local (API_BIND_ADDR)"
+    }
+  ],
+  "paths": {
+    "/openapi.json": {
+      "get": {
+        "operationId": "openapiSpec",
+        "summary": "Spec OpenAPI du service",
+        "description": "Route publique, sans authentification. Sert exactement le fichier specs/openapi.json commite dans le depot.",
+        "responses": {
+          "200": {
+            "description": "La spec OpenAPI (ce document)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/rotate": {
+      "post": {
+        "operationId": "rotateToken",
+        "summary": "Rotation des jetons du tenant",
+        "description": "Exige le scope admin. Revoque immediatement tous les jetons actifs du tenant et renvoie le nouveau jeton une seule fois.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Nouveau jeton",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/hitl": {
+      "get": {
+        "operationId": "listTasks",
+        "summary": "Taches HITL ouvertes",
+        "description": "Exige le scope read. Liste paginee des taches ouvertes du tenant.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page de taches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/hitl/count": {
+      "get": {
+        "operationId": "countTasks",
+        "summary": "Nombre de taches HITL ouvertes",
+        "description": "Exige le scope read. Point de comptage pour le polling.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Comptage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CountResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/hitl/{task_id}": {
+      "get": {
+        "operationId": "taskDetail",
+        "summary": "Detail d'une tache HITL",
+        "description": "Exige le scope read. Renvoie la tache, l'ecriture, l'extraction, la decision d'imputation, les raisons HITL et les lignes de journal.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Detail de la tache",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/hitl/{task_id}/approve": {
+      "post": {
+        "operationId": "approveTask",
+        "summary": "Approuver une tache HITL",
+        "description": "Exige le scope hitl. L'ecriture passe a POSTED.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolutionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tache approuvee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolutionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/hitl/{task_id}/correct": {
+      "post": {
+        "operationId": "correctTask",
+        "summary": "Corriger une tache HITL",
+        "description": "Exige le scope hitl. Sur une tache ouverte, remplace les lignes et poste l'ecriture. Sur une ecriture deja postee, conserve l'original et cree une extourne plus une nouvelle ecriture postee.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CorrectionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tache corrigee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CorrectionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/hitl/{task_id}/reject": {
+      "post": {
+        "operationId": "rejectTask",
+        "summary": "Rejeter une tache HITL",
+        "description": "Exige le scope hitl. L'ecriture passe a REJECTED.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolutionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tache rejetee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolutionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Jeton porteur transmis dans Authorization. Scopes : read, hitl, admin (admin inclut read et hitl)."
+      }
+    },
+    "parameters": {
+      "TaskId": {
+        "name": "task_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Identifiant TEXT (UUID) de la tache HITL"
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Requete invalide",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Jeton absent, invalide, limite ou verrouille",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Scope insuffisant",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Tache introuvable",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Etat incompatible avec l'operation",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "XofAmount": {
+        "type": "string",
+        "pattern": "^-?[0-9]+$",
+        "description": "Montant XOF (i64, FCFA, 0 decimales) serialise en string. En entree, un entier JSON reste accepte.",
+        "example": "54000"
+      },
+      "LineRole": {
+        "type": "string",
+        "enum": [
+          "PRINCIPAL",
+          "VAT_INPUT",
+          "VAT_OUTPUT",
+          "WITHHOLDING",
+          "MOBILE_MONEY_FEE",
+          "THIRD_PARTY",
+          "OTHER"
+        ]
+      },
+      "RotateResponse": {
+        "type": "object",
+        "required": [
+          "token",
+          "scopes"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "Nouveau jeton, renvoye une seule fois"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "hitl",
+                "admin"
+              ]
+            }
+          }
+        }
+      },
+      "TaskSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "entry_id",
+          "created_at",
+          "entry_date",
+          "description",
+          "confidence_bp"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant TEXT (UUID)"
+          },
+          "entry_id": {
+            "type": "string",
+            "description": "Identifiant TEXT (UUID) de l'ecriture"
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Horodatage TEXT (CURRENT_TIMESTAMP)"
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date",
+            "description": "Date d'ecriture YYYY-MM-DD"
+          },
+          "description": {
+            "type": "string"
+          },
+          "confidence_bp": {
+            "type": "integer",
+            "nullable": true,
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "Confiance en points de base"
+          }
+        }
+      },
+      "TaskListResponse": {
+        "type": "object",
+        "required": [
+          "tasks"
+        ],
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskSummary"
+            }
+          }
+        }
+      },
+      "CountResponse": {
+        "type": "object",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "JournalLineView": {
+        "type": "object",
+        "required": [
+          "line_no",
+          "account_code",
+          "debit",
+          "credit",
+          "line_role",
+          "third_party_id",
+          "label",
+          "tax_rule_id"
+        ],
+        "properties": {
+          "line_no": {
+            "type": "integer"
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "debit": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "credit": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "line_role": {
+            "$ref": "#/components/schemas/LineRole"
+          },
+          "third_party_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "label": {
+            "type": "string",
+            "nullable": true
+          },
+          "tax_rule_id": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ImputationRunView": {
+        "type": "object",
+        "required": [
+          "line_ref",
+          "candidates",
+          "selected_code",
+          "confidence_bp",
+          "model",
+          "prompt_version",
+          "decision",
+          "created_at"
+        ],
+        "properties": {
+          "line_ref": {
+            "type": "string"
+          },
+          "candidates": {
+            "description": "Candidats proposes (JSON libre)"
+          },
+          "selected_code": {
+            "type": "string",
+            "nullable": true
+          },
+          "confidence_bp": {
+            "type": "integer",
+            "nullable": true,
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "model": {
+            "type": "string"
+          },
+          "prompt_version": {
+            "type": "string"
+          },
+          "decision": {
+            "description": "Decision detaillee (JSON libre)"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        }
+      },
+      "HitlReasonView": {
+        "type": "object",
+        "required": [
+          "reason_code",
+          "severity",
+          "policy_id",
+          "detail"
+        ],
+        "properties": {
+          "reason_code": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "policy_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "detail": {
+            "description": "Detail (JSON libre)",
+            "nullable": true
+          }
+        }
+      },
+      "TaskInfo": {
+        "type": "object",
+        "required": [
+          "id",
+          "entry_id",
+          "document_id",
+          "status",
+          "created_at",
+          "resolved_by",
+          "resolved_at",
+          "resolution_note"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "document_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "APPROVED",
+              "REJECTED",
+              "CORRECTED"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "resolved_by": {
+            "type": "string",
+            "nullable": true
+          },
+          "resolved_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "resolution_note": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "EntryInfo": {
+        "type": "object",
+        "required": [
+          "status",
+          "entry_date",
+          "description",
+          "confidence_bp",
+          "tax_context"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "DRAFT",
+              "PENDING_HITL",
+              "POSTED",
+              "REJECTED"
+            ]
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "description": {
+            "type": "string"
+          },
+          "confidence_bp": {
+            "type": "integer",
+            "nullable": true,
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "tax_context": {
+            "description": "Contexte fiscal (JSON libre)",
+            "nullable": true
+          }
+        }
+      },
+      "TaskDetail": {
+        "type": "object",
+        "required": [
+          "task",
+          "entry",
+          "extraction",
+          "imputation",
+          "reasons",
+          "lines"
+        ],
+        "properties": {
+          "task": {
+            "$ref": "#/components/schemas/TaskInfo"
+          },
+          "entry": {
+            "$ref": "#/components/schemas/EntryInfo"
+          },
+          "extraction": {
+            "description": "Payload d'extraction (schema extraction.schema.json)",
+            "nullable": true
+          },
+          "imputation": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImputationRunView"
+            }
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HitlReasonView"
+            }
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JournalLineView"
+            }
+          }
+        }
+      },
+      "ResolutionRequest": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ResolutionResponse": {
+        "type": "object",
+        "required": [
+          "task_id",
+          "entry_id",
+          "status"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "POSTED",
+              "REJECTED"
+            ]
+          }
+        }
+      },
+      "CorrectionLineInput": {
+        "type": "object",
+        "required": [
+          "account_code",
+          "debit",
+          "credit"
+        ],
+        "properties": {
+          "account_code": {
+            "type": "string"
+          },
+          "debit": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "credit": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "line_role": {
+            "$ref": "#/components/schemas/LineRole",
+            "default": "OTHER"
+          },
+          "third_party_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "label": {
+            "type": "string",
+            "nullable": true
+          },
+          "tax_rule_id": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "CorrectionRequest": {
+        "type": "object",
+        "required": [
+          "lines"
+        ],
+        "properties": {
+          "note": {
+            "type": "string",
+            "nullable": true
+          },
+          "lines": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "$ref": "#/components/schemas/CorrectionLineInput"
+            },
+            "description": "Au moins deux lignes, equilibrees (total debit = total credit), un seul cote non nul par ligne"
+          }
+        }
+      },
+      "CorrectionResponse": {
+        "type": "object",
+        "required": [
+          "task_id",
+          "entry_id",
+          "status",
+          "reversal_entry_id",
+          "replacement_entry_id"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "POSTED"
+            ]
+          },
+          "reversal_entry_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "Present si l'ecriture etait deja postee (extourne)"
+          },
+          "replacement_entry_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "Present si l'ecriture etait deja postee (nouvelle ecriture)"
+          }
+        }
+      }
+    }
+  }
+}

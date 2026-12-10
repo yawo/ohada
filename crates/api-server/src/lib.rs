@@ -415,6 +415,28 @@ pub async fn connect_database(database_url: &str) -> Result<AnyPool> {
         .await?)
 }
 
+/// Spec OpenAPI commitee, servie telle quelle par `GET /openapi.json`.
+/// Elle doit couvrir exactement `API_ROUTES` : le test
+/// `openapi_spec_covers_all_routes` casse la CI sinon.
+const OPENAPI_SPEC: &str = include_str!("../../../specs/openapi.json");
+
+/// Routes exposees par l'API, en syntaxe axum. Source unique partagee par le
+/// routeur et le test de couverture du contrat OpenAPI.
+pub const API_ROUTES: &[&str] = &[
+    "/auth/rotate",
+    "/hitl",
+    "/hitl/count",
+    "/hitl/:task_id",
+    "/hitl/:task_id/approve",
+    "/hitl/:task_id/correct",
+    "/hitl/:task_id/reject",
+    "/openapi.json",
+];
+
+async fn openapi_spec() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "application/json")], OPENAPI_SPEC)
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/auth/rotate", post(rotate_token))
@@ -424,6 +446,7 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl/:task_id/approve", post(approve_task))
         .route("/hitl/:task_id/correct", post(correct_task))
         .route("/hitl/:task_id/reject", post(reject_task))
+        .route("/openapi.json", get(openapi_spec))
         .with_state(state)
 }
 
@@ -538,8 +561,8 @@ async fn task_detail(
             Ok(json!({
                 "line_no": line.try_get::<i32, _>("line_no")?,
                 "account_code": line.try_get::<String, _>("account_code")?,
-                "debit": line.try_get::<i64, _>("debit")?,
-                "credit": line.try_get::<i64, _>("credit")?,
+                "debit": line.try_get::<i64, _>("debit")?.to_string(),
+                "credit": line.try_get::<i64, _>("credit")?.to_string(),
                 "line_role": line.try_get::<String, _>("line_role")?,
                 "third_party_id": line.try_get::<Option<String>, _>("third_party_id")?,
                 "label": line.try_get::<Option<String>, _>("label")?,
@@ -847,10 +870,33 @@ struct ResolutionRequest {
     note: Option<String>,
 }
 
+/// Montants XOF (i64) serialises en string dans les DTO (`"54000"`), decision
+/// FRONTEND.md 0.2 #4. La deserialisation accepte aussi les entiers JSON pour
+/// rester compatible avec les clients existants.
+fn ser_xof<S: serde::Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&value.to_string())
+}
+
+fn de_xof<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    match Value::deserialize(deserializer)? {
+        Value::String(text) => text
+            .parse::<i64>()
+            .map_err(|_| serde::de::Error::custom("invalid XOF amount string")),
+        Value::Number(number) => number
+            .as_i64()
+            .ok_or_else(|| serde::de::Error::custom("XOF amount must be an integer")),
+        _ => Err(serde::de::Error::custom(
+            "XOF amount must be a string or an integer",
+        )),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CorrectionLine {
     pub account_code: String,
+    #[serde(serialize_with = "ser_xof", deserialize_with = "de_xof")]
     pub debit: i64,
+    #[serde(serialize_with = "ser_xof", deserialize_with = "de_xof")]
     pub credit: i64,
     #[serde(default = "default_line_role")]
     pub line_role: String,
@@ -1751,5 +1797,88 @@ mod tests {
             values.len() == 1 && values[0].scopes == [ApiScope::Read, ApiScope::Hitl]
         }));
         assert!(parse_tenant_credentials(&format!("tenant:actor:write:{token}")).is_err());
+    }
+    #[test]
+    fn openapi_spec_covers_all_routes() {
+        fn to_openapi_path(route: &str) -> String {
+            route
+                .split('/')
+                .map(|segment| {
+                    segment
+                        .strip_prefix(':')
+                        .map(|name| format!("{{{name}}}"))
+                        .unwrap_or_else(|| segment.to_owned())
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        }
+        let spec: Value =
+            serde_json::from_str(OPENAPI_SPEC).expect("openapi spec must be valid json");
+        let version = spec["openapi"].as_str().expect("openapi version");
+        assert!(version.starts_with("3."), "openapi 3.x required");
+        let paths = spec["paths"].as_object().expect("paths object");
+        let documented: std::collections::BTreeSet<&String> = paths.keys().collect();
+        let expected: std::collections::BTreeSet<String> = API_ROUTES
+            .iter()
+            .map(|route| to_openapi_path(route))
+            .collect();
+        for route in &expected {
+            let entry = paths
+                .get(route)
+                .unwrap_or_else(|| panic!("route {route} missing from specs/openapi.json"));
+            assert!(
+                entry.as_object().is_some_and(|ops| !ops.is_empty()),
+                "route {route} has no operation in specs/openapi.json"
+            );
+        }
+        assert_eq!(
+            documented.len(),
+            expected.len(),
+            "specs/openapi.json documents routes that do not exist: {documented:?} vs {expected:?}"
+        );
+    }
+
+    #[test]
+    fn xof_amounts_serialize_as_strings() {
+        let line = CorrectionLine {
+            account_code: "6317".to_owned(),
+            debit: 90,
+            credit: 0,
+            line_role: "VAT_INPUT".to_owned(),
+            third_party_id: None,
+            label: None,
+            tax_rule_id: None,
+        };
+        let value = serde_json::to_value(&line).expect("correction line serializes");
+        assert_eq!(value["debit"], Value::from("90"));
+        assert_eq!(value["credit"], Value::from("0"));
+
+        let from_strings: CorrectionLine =
+            serde_json::from_str(r#"{"account_code":"6317","debit":"90","credit":"0"}"#)
+                .expect("string amounts deserialize");
+        assert_eq!(from_strings.debit, 90);
+        assert_eq!(from_strings.credit, 0);
+
+        let from_numbers: CorrectionLine =
+            serde_json::from_str(r#"{"account_code":"6317","debit":90,"credit":0}"#)
+                .expect("integer amounts stay accepted");
+        assert_eq!(from_numbers.debit, 90);
+
+        assert!(serde_json::from_str::<CorrectionLine>(
+            r#"{"account_code":"6317","debit":"9.5","credit":"0"}"#
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn openapi_endpoint_serves_committed_spec() -> Result<()> {
+        let (app, _pool, _tokens) = test_app().await?;
+        let response = request(app, "", "GET", "/openapi.json", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert!(value["paths"]["/hitl"].is_object());
+        assert!(value["paths"]["/auth/rotate"].is_object());
+        Ok(())
     }
 }
