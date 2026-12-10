@@ -2686,6 +2686,532 @@
             "maximum": 365
           }
         }
+      },
+      "EntryStatus": {
+        "type": "string",
+        "description": "Statut d'une ecriture (crates/core-accounting/src/model.rs).",
+        "enum": [
+          "DRAFT",
+          "PENDING_HITL",
+          "POSTED",
+          "REJECTED"
+        ]
+      },
+      "HitlReasonCode": {
+        "type": "string",
+        "description": "Code de raison HITL (crates/core-accounting/src/model.rs, FRONTEND.md 0.3).",
+        "enum": [
+          "LOW_CONFIDENCE",
+          "MISSING_E_INVOICE",
+          "SUPPLIER_UNKNOWN_NO_TAX_ID",
+          "TAX_ATTESTATION_EXPIRED",
+          "AMOUNT_OVER_THRESHOLD",
+          "UNVERIFIED_TAX_RULE",
+          "ACCOUNT_NOT_IN_CANDIDATES",
+          "PROPOSAL_UNBALANCED",
+          "MOBILE_MONEY_SPLIT_UNCERTAIN",
+          "EXTRACTION_INCONSISTENT"
+        ]
+      },
+      "HitlReason": {
+        "type": "object",
+        "description": "Raison HITL telle que renvoyee par POST /tenants/{tenant_id}/journal-entries (champ code, pas reason_code).",
+        "required": [
+          "code",
+          "severity",
+          "policy_id",
+          "detail"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/HitlReasonCode"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "BLOCKING",
+              "WARNING"
+            ]
+          },
+          "policy_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "detail": {
+            "type": "string",
+            "description": "Detail (chaine libre)",
+            "nullable": true
+          }
+        }
+      },
+      "JournalEntryLineInput": {
+        "type": "object",
+        "description": "Ligne de brouillon d'ecriture (POST /tenants/{tenant_id}/journal-entries).",
+        "required": [
+          "account_code",
+          "side",
+          "amount_xof"
+        ],
+        "properties": {
+          "account_code": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "DEBIT",
+              "CREDIT"
+            ]
+          },
+          "amount_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "line_role": {
+            "$ref": "#/components/schemas/LineRole",
+            "default": "PRINCIPAL"
+          },
+          "third_party_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "label": {
+            "type": "string",
+            "nullable": true
+          },
+          "tax_rule_id": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "SubmitJournalEntryRequest": {
+        "type": "object",
+        "description": "Brouillon d'ecriture soumis (POST /tenants/{tenant_id}/journal-entries, scope hitl).",
+        "required": [
+          "journal_code",
+          "entry_date",
+          "description",
+          "lines"
+        ],
+        "properties": {
+          "journal_code": {
+            "type": "string"
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "description": {
+            "type": "string"
+          },
+          "document_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "confidence_bp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000,
+            "nullable": true
+          },
+          "entry_kind": {
+            "type": "string",
+            "enum": [
+              "PURCHASE_INVOICE",
+              "SALES_INVOICE",
+              "BANK_STATEMENT",
+              "MOBILE_MONEY_STATEMENT"
+            ],
+            "nullable": true
+          },
+          "decision_amount_xof": {
+            "$ref": "#/components/schemas/XofAmount",
+            "nullable": true
+          },
+          "electronic_invoice_present": {
+            "type": "boolean"
+          },
+          "tax_attestation_expires_on": {
+            "type": "string",
+            "format": "date",
+            "nullable": true
+          },
+          "unverified_tax_rule_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ci_exemption": {
+            "type": "object",
+            "nullable": true,
+            "required": [
+              "exemption"
+            ],
+            "properties": {
+              "exemption": {
+                "type": "string"
+              },
+              "basis": {
+                "type": "string",
+                "nullable": true
+              }
+            }
+          },
+          "lines": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "$ref": "#/components/schemas/JournalEntryLineInput"
+            }
+          }
+        }
+      },
+      "SubmitJournalEntryResponse": {
+        "type": "object",
+        "description": "Ecriture creee (POSTED ou PENDING_HITL) avec les raisons HITL le cas echeant.",
+        "required": [
+          "id",
+          "status",
+          "total_xof",
+          "journal_code",
+          "entry_date",
+          "hitl_task_id",
+          "reasons"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "POSTED",
+              "PENDING_HITL"
+            ]
+          },
+          "total_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "journal_code": {
+            "type": "string"
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "hitl_task_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HitlReason"
+            }
+          }
+        }
+      },
+      "JournalEntryView": {
+        "type": "object",
+        "description": "Ecriture avec lignes, telle que renvoyee par GET /tenants/{tenant_id}/journal-entries (crates/api-server/src/lib.rs, entry_json).",
+        "required": [
+          "id",
+          "tenant_id",
+          "journal_code",
+          "entry_date",
+          "description",
+          "status",
+          "total_xof",
+          "created_at",
+          "lines"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "journal_code": {
+            "type": "string"
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "description": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/EntryStatus"
+          },
+          "document_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "extraction_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "reverses_entry_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "confidence_bp": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000,
+            "nullable": true
+          },
+          "tax_context": {
+            "description": "Contexte fiscal (JSON libre)",
+            "nullable": true
+          },
+          "total_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "posted_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JournalLineView"
+            }
+          }
+        }
+      },
+      "JournalEntryListResponse": {
+        "type": "object",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JournalEntryView"
+            }
+          }
+        }
+      },
+      "JournalEntryDetailResponse": {
+        "type": "object",
+        "required": [
+          "entry"
+        ],
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/JournalEntryView"
+          }
+        }
+      },
+      "AccountView": {
+        "type": "object",
+        "description": "Compte du catalogue SYSCOHADA (table accounts).",
+        "required": [
+          "code",
+          "label",
+          "class",
+          "normal_balance",
+          "is_postable"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "class": {
+            "type": "integer"
+          },
+          "normal_balance": {
+            "type": "string"
+          },
+          "is_postable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AccountListResponse": {
+        "type": "object",
+        "required": [
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountView"
+            }
+          }
+        }
+      },
+      "JournalView": {
+        "type": "object",
+        "description": "Code journal du tenant (table journal_codes).",
+        "required": [
+          "code",
+          "label",
+          "kind",
+          "is_active"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "PURCHASES",
+              "SALES",
+              "BANK",
+              "CASH",
+              "MOBILE_MONEY",
+              "MISC",
+              "OPENING"
+            ]
+          },
+          "is_active": {
+            "type": "boolean"
+          }
+        }
+      },
+      "JournalListResponse": {
+        "type": "object",
+        "required": [
+          "journals"
+        ],
+        "properties": {
+          "journals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JournalView"
+            }
+          }
+        }
+      },
+      "ThirdPartyView": {
+        "type": "object",
+        "description": "Tiers du tenant (table third_parties).",
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "tax_id",
+          "is_resident"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "SUPPLIER",
+              "CUSTOMER",
+              "OTHER"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "tax_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "is_resident": {
+            "type": "boolean",
+            "nullable": true
+          }
+        }
+      },
+      "ThirdPartyListResponse": {
+        "type": "object",
+        "required": [
+          "third_parties"
+        ],
+        "properties": {
+          "third_parties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ThirdPartyView"
+            }
+          }
+        }
+      },
+      "FinancialAccountView": {
+        "type": "object",
+        "description": "Compte financier du tenant (table financial_accounts).",
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "mm_operator",
+          "external_ref",
+          "ledger_account_code",
+          "journal_code",
+          "is_active",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "BANK",
+              "MOBILE_MONEY"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "mm_operator": {
+            "type": "string",
+            "nullable": true
+          },
+          "external_ref": {
+            "type": "string",
+            "nullable": true
+          },
+          "ledger_account_code": {
+            "type": "string"
+          },
+          "journal_code": {
+            "type": "string"
+          },
+          "is_active": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        }
+      },
+      "FinancialAccountListResponse": {
+        "type": "object",
+        "required": [
+          "financial_accounts"
+        ],
+        "properties": {
+          "financial_accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FinancialAccountView"
+            }
+          }
+        }
       }
     }
   }
