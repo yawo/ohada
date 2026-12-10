@@ -915,6 +915,296 @@
           }
         }
       }
+    },
+    "/tenants/{tenant_id}/journal-entries": {
+      "get": {
+        "operationId": "listJournalEntries",
+        "summary": "Ecritures du grand livre",
+        "description": "Exige le scope read. Liste paginee des ecritures du tenant, avec leurs lignes. Filtres : status (EntryStatus), journal_code, from/to (entry_date YYYY-MM-DD).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Statut de l'ecriture",
+            "schema": {
+              "$ref": "#/components/schemas/EntryStatus"
+            }
+          },
+          {
+            "name": "journal_code",
+            "in": "query",
+            "required": false,
+            "description": "Code journal",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Date d'ecriture minimale (YYYY-MM-DD)",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Date d'ecriture maximale (YYYY-MM-DD)",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Taille de page",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Decalage",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page d'ecritures",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JournalEntryListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "operationId": "submitJournalEntry",
+        "summary": "Soumettre un brouillon d'ecriture",
+        "description": "Exige le scope hitl. Le backend valide le brouillon (equilibre, routage de journal, regles HITL via generate_entry) et repond POSTED ou PENDING_HITL + raisons ; le frontend ne decide jamais. La route est derivee du journal du tenant (HA achats, VE ventes, BQ releve bancaire, MM releve Mobile Money). La soumission est tracee dans audit_log (JOURNAL_ENTRY_SUBMIT). L'extourne (#37) n'est pas couverte ici.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitJournalEntryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Ecriture creee (POSTED ou PENDING_HITL)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmitJournalEntryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/journal-entries/{entry_id}": {
+      "get": {
+        "operationId": "getJournalEntry",
+        "summary": "Detail d'une ecriture",
+        "description": "Exige le scope read. Ecriture + lignes + tax_context_json + confidence_bp.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ecriture",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JournalEntryDetailResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/accounts": {
+      "get": {
+        "operationId": "listAccounts",
+        "summary": "Catalogue SYSCOHADA",
+        "description": "Exige le scope read. Catalogue comptable (code, label, classe, sens normal, imputable), lu dans la table accounts alimentee par specs/syscohada_accounts.json.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Catalogue comptable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/journals": {
+      "get": {
+        "operationId": "listJournals",
+        "summary": "Journaux du tenant",
+        "description": "Exige le scope read. Codes journaux du tenant (code, label, kind, is_active).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Journaux",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JournalListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/third-parties": {
+      "get": {
+        "operationId": "listThirdParties",
+        "summary": "Tiers du tenant",
+        "description": "Exige le scope read. Fournisseurs et clients du tenant (kind, tax_id).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tiers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThirdPartyListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/financial-accounts": {
+      "get": {
+        "operationId": "listFinancialAccounts",
+        "summary": "Comptes financiers du tenant",
+        "description": "Exige le scope read. Comptes bancaires et Mobile Money du tenant (kind, mm_operator, ledger_account_code, journal_code).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Comptes financiers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FinancialAccountListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
     }
   },
   "components": {
