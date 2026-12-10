@@ -19,8 +19,9 @@ Spécification : [`FRONTEND.md`](./FRONTEND.md) (sections 2, 3 et 8 pour ce scaf
 npm ci
 npm run dev        # développement
 npm run typecheck  # tsc -b (gate CI)
-npm test           # tests du contrat XOF
+npm test           # tests du contrat XOF + gate type-sync (schema.d.ts)
 npm run build      # tsc -b && vite build (gate CI)
+npm run generate:api  # régénère src/api/schema.d.ts depuis specs/openapi.json
 ```
 
 ## État

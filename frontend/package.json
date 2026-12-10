@@ -9,6 +9,7 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "typecheck": "tsc -b",
+    "generate:api": "npx -y -p typescript@5.9.3 -p openapi-typescript@7.13.0 openapi-typescript ../specs/openapi.json -o src/api/schema.d.ts",
     "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts"
   },
   "dependencies": {
@@ -24,6 +25,7 @@
     "cn": "^0.5.2",
     "decimal.js": "^10.6.0",
     "lucide-react": "^1.89.0",
+    "openapi-fetch": "^0.17.0",
     "radix-ui": "^1.8.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
