@@ -5,8 +5,10 @@ edition = "2021"
 rust-version = "1.75"
 
 [dependencies]
+base64 = "0.22"
 core-accounting = { path = "../core-accounting" }
 jsonschema = "0.65"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"

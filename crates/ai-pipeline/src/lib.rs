@@ -4,7 +4,22 @@ use serde_json::Value;
 use std::fmt;
 use thiserror::Error;
 
+pub mod clients;
 pub mod imputation;
+
+use std::sync::Arc;
+
+impl<T: JevClient + ?Sized> JevClient for Arc<T> {
+    fn triage(&self, document: &DocumentInput) -> Result<JevTriage, PipelineError> {
+        (**self).triage(document)
+    }
+}
+
+impl<T: GeminiClient + ?Sized> GeminiClient for Arc<T> {
+    fn extract(&self, request: GeminiRequest<'_>) -> Result<String, PipelineError> {
+        (**self).extract(request)
+    }
+}
 
 const EXTRACTION_SCHEMA: &str = include_str!("../../../specs/schemas/extraction.schema.json");
 const STATEMENT_SCHEMA: &str =

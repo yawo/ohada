@@ -61,6 +61,157 @@
         }
       }
     },
+    "/documents": {
+      "post": {
+        "operationId": "uploadDocument",
+        "summary": "Ingestion d'une piece justificative par upload",
+        "description": "Exige le scope hitl. Binaire brut (corps = fichier, Content-Type = type MIME) ou multipart/form-data (champ file, champ texte optionnel financial_account_id). Types acceptes : application/pdf, image/png, image/jpeg, image/webp ; 20 Mio max. Stocke le fichier sous STORAGE_DIR/<tenant>/<sha256>, insere source_documents, puis lance le pipeline triage -> extraction -> lignes de releve / etape d'ecriture. Repond 201 avec le statut du document (ERROR en cas d'echec du pipeline). Meme sha256 pour le meme tenant : 409 sans duplication.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "financial_account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Compte financier du tenant, requis pour les releves (upload binaire uniquement ; en multipart, champ de formulaire)"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/pdf": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/png": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/jpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  },
+                  "financial_account_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Document ingere (voir document.status)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "description": "Type MIME non accepte",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Ingestion non configuree (cles fournisseur absentes)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/documents/{id}": {
+      "get": {
+        "operationId": "getDocument",
+        "summary": "Statut d'un document ingere",
+        "description": "Exige le scope read. Renvoie le document, son statut derive (RECEIVED, ACCEPTED, IGNORED, EXTRACTED, PENDING_HITL, POSTED, REJECTED ou ERROR) et, le cas echeant, l'extraction, l'ecriture et la tache HITL associees. Un document d'un autre tenant repond 404.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DocumentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/hitl": {
       "get": {
         "operationId": "listTasks",
@@ -696,6 +847,15 @@
           "type": "string"
         },
         "description": "Identifiant TEXT (UUID) de la tache HITL"
+      },
+      "DocumentId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Identifiant TEXT (UUID) du document"
       }
     },
     "responses": {
@@ -1472,6 +1632,147 @@
                 "type": "boolean"
               }
             }
+          }
+        }
+      },
+      "Document": {
+        "type": "object",
+        "required": [
+          "id",
+          "tenant_id",
+          "channel",
+          "storage_uri",
+          "sha256",
+          "mime_type",
+          "received_at",
+          "triage_status",
+          "status",
+          "statement_lines_count"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant TEXT (UUID) du document"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "WHATSAPP",
+              "EMAIL",
+              "UPLOAD",
+              "BANK_STATEMENT",
+              "MOBILE_MONEY_STATEMENT"
+            ]
+          },
+          "storage_uri": {
+            "type": "string",
+            "description": "Chemin relatif sous STORAGE_DIR: <tenant>/<sha256>"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Empreinte hexadecimale du fichier"
+          },
+          "mime_type": {
+            "type": "string",
+            "enum": [
+              "application/pdf",
+              "image/png",
+              "image/jpeg",
+              "image/webp"
+            ]
+          },
+          "received_at": {
+            "type": "string",
+            "description": "Horodatage ISO-8601 UTC"
+          },
+          "document_type": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "PURCHASE_INVOICE",
+              "SALES_INVOICE",
+              "BANK_STATEMENT",
+              "MOBILE_MONEY_STATEMENT",
+              null
+            ]
+          },
+          "triage_status": {
+            "type": "string",
+            "enum": [
+              "RECEIVED",
+              "ACCEPTED",
+              "IGNORED"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "RECEIVED",
+              "ACCEPTED",
+              "IGNORED",
+              "EXTRACTED",
+              "PENDING_HITL",
+              "POSTED",
+              "REJECTED",
+              "ERROR"
+            ],
+            "description": "Statut derive: ERROR si error_message est present, sinon statut de l'ecriture, de l'extraction ou du triage"
+          },
+          "error_message": {
+            "type": "string",
+            "nullable": true
+          },
+          "extraction_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "confidence_bp": {
+            "type": "integer",
+            "nullable": true,
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "entry_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "entry_status": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "DRAFT",
+              "PENDING_HITL",
+              "POSTED",
+              "REJECTED",
+              null
+            ]
+          },
+          "hitl_task_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "entry_deferred_reason": {
+            "type": "string",
+            "nullable": true,
+            "description": "IMPUTATION_UNAVAILABLE quand l'extraction existe sans ecriture (imputation non disponible en production)"
+          },
+          "statement_lines_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "DocumentResponse": {
+        "type": "object",
+        "required": [
+          "document"
+        ],
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/Document"
           }
         }
       }
