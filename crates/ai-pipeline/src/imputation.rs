@@ -197,6 +197,31 @@ pub struct ImputationChoice {
     pub product_category_hint: Option<String>,
 }
 
+impl<T: JevImputationClient + ?Sized> JevImputationClient for std::sync::Arc<T> {
+    fn model_name(&self) -> &str {
+        (**self).model_name()
+    }
+
+    fn choice(
+        &self,
+        system_prompt: &'static str,
+        line_ref: &str,
+        description: &str,
+        candidates: &[Candidate],
+    ) -> Result<JevChoice, ImputationError> {
+        (**self).choice(system_prompt, line_ref, description, candidates)
+    }
+
+    fn score(
+        &self,
+        system_prompt: &'static str,
+        extraction: &Value,
+        choices: &[ImputationChoice],
+    ) -> Result<JevScore, ImputationError> {
+        (**self).score(system_prompt, extraction, choices)
+    }
+}
+
 pub trait JevImputationClient {
     fn model_name(&self) -> &str;
 
