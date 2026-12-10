@@ -431,10 +431,347 @@ pub const API_ROUTES: &[&str] = &[
     "/hitl/:task_id/correct",
     "/hitl/:task_id/reject",
     "/openapi.json",
+    "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
+    "/tenants/:tenant_id/match-suggestions",
+    "/tenants/:tenant_id/statement-lines/:line_id/match",
+    "/tenants/:tenant_id/statement-lines/:line_id/ignore",
+    "/tenants/:tenant_id/statement-lines/:line_id/split",
 ];
 
 async fn openapi_spec() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/json")], OPENAPI_SPEC)
+}
+
+/// Verifie que le tenant du chemin correspond au tenant du jeton (403 sinon).
+fn require_tenant_path(principal: &TenantPrincipal, tenant_id: &str) -> Result<(), ApiError> {
+    if principal.tenant_id != tenant_id {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "tenant path mismatch"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct StatementLinesQuery {
+    match_status: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+fn statement_line_json(row: &sqlx::any::AnyRow) -> Result<Value, sqlx::Error> {
+    Ok(json!({
+        "id": row.try_get::<String, _>("id")?,
+        "financial_account_id": row.try_get::<String, _>("financial_account_id")?,
+        "document_id": row.try_get::<String, _>("document_id")?,
+        "line_no": row.try_get::<i32, _>("line_no")?,
+        "value_date": row.try_get::<String, _>("value_date")?,
+        "label": row.try_get::<String, _>("label")?,
+        "amount_xof": row.try_get::<i64, _>("amount_xof")?.to_string(),
+        "balance_after_xof": row
+            .try_get::<Option<i64>, _>("balance_after_xof")?
+            .map(|value| value.to_string()),
+        "counterparty": row.try_get::<Option<String>, _>("counterparty")?,
+        "bank_ref": row.try_get::<Option<String>, _>("bank_ref")?,
+        "is_fee": row.try_get::<i32, _>("is_fee")? != 0,
+        "match_status": row.try_get::<String, _>("match_status")?,
+        "matched_entry_id": row.try_get::<Option<String>, _>("matched_entry_id")?,
+    }))
+}
+
+async fn list_statement_lines(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, financial_account_id)): Path<(String, String)>,
+    Query(query): Query<StatementLinesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let account_exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM financial_accounts WHERE tenant_id = $1 AND id = $2")
+            .bind(&tenant_id)
+            .bind(&financial_account_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if account_exists.is_none() {
+        return Err(not_found());
+    }
+    if let Some(status) = &query.match_status {
+        if !matches!(
+            status.as_str(),
+            "UNMATCHED" | "SUGGESTED" | "MATCHED" | "IGNORED"
+        ) {
+            return Err(bad_request("invalid match_status"));
+        }
+    }
+    let rows = sqlx::query(
+        "SELECT id, financial_account_id, document_id, line_no, value_date, label,          amount_xof, balance_after_xof, counterparty, bank_ref, is_fee, match_status,          matched_entry_id FROM statement_lines          WHERE tenant_id = $1 AND financial_account_id = $2          AND ($3 IS NULL OR match_status = $3)          AND ($4 IS NULL OR value_date >= $4)          AND ($5 IS NULL OR value_date <= $5)          ORDER BY value_date, line_no, id",
+    )
+    .bind(&tenant_id)
+    .bind(&financial_account_id)
+    .bind(query.match_status.as_deref())
+    .bind(query.from.as_deref())
+    .bind(query.to.as_deref())
+    .fetch_all(&state.pool)
+    .await?;
+    let lines = rows
+        .iter()
+        .map(statement_line_json)
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(json!({ "lines": lines })))
+}
+
+#[derive(Deserialize)]
+struct MatchSuggestionsQuery {
+    statement_line_id: String,
+}
+
+async fn list_match_suggestions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<MatchSuggestionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let line_exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM statement_lines WHERE tenant_id = $1 AND id = $2")
+            .bind(&tenant_id)
+            .bind(&query.statement_line_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if line_exists.is_none() {
+        return Err(not_found());
+    }
+    // Seules les ecritures POSTED sont candidates, meme si une suggestion plus
+    // ancienne pointe vers une ecriture depuis rejetee.
+    let rows = sqlx::query(
+        "SELECT s.id, s.statement_line_id, s.candidate_entry_id, s.score, s.rule_applied,          s.created_at FROM match_suggestions s          JOIN journal_entries e ON e.id = s.candidate_entry_id AND e.tenant_id = s.tenant_id          WHERE s.tenant_id = $1 AND s.statement_line_id = $2 AND e.status = 'POSTED'          ORDER BY s.score DESC, s.created_at, s.id",
+    )
+    .bind(&tenant_id)
+    .bind(&query.statement_line_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let suggestions = rows
+        .iter()
+        .map(|row| {
+            Ok(json!({
+                "id": row.try_get::<String, _>("id")?,
+                "statement_line_id": row.try_get::<String, _>("statement_line_id")?,
+                "candidate_entry_id": row.try_get::<String, _>("candidate_entry_id")?,
+                "score": row.try_get::<i32, _>("score")?,
+                "rule_applied": row.try_get::<String, _>("rule_applied")?,
+                "created_at": row.try_get::<String, _>("created_at")?,
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(json!({ "suggestions": suggestions })))
+}
+
+#[derive(Deserialize)]
+struct MatchRequest {
+    suggestion_id: String,
+}
+
+async fn match_statement_line(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, line_id)): Path<(String, String)>,
+    Json(request): Json<MatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let mut tx = state.pool.begin().await?;
+    let suggestion = sqlx::query(
+        "SELECT candidate_entry_id FROM match_suggestions          WHERE tenant_id = $1 AND id = $2 AND statement_line_id = $3",
+    )
+    .bind(&tenant_id)
+    .bind(&request.suggestion_id)
+    .bind(&line_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let candidate_entry_id: String = match suggestion {
+        Some(row) => row.try_get("candidate_entry_id")?,
+        None => return Err(not_found()),
+    };
+    let entry_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM journal_entries WHERE tenant_id = $1 AND id = $2")
+            .bind(&tenant_id)
+            .bind(&candidate_entry_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if entry_status.as_deref() != Some("POSTED") {
+        return Err(conflict("candidate entry is not posted"));
+    }
+    let updated = sqlx::query(
+        "UPDATE statement_lines SET match_status = 'MATCHED', matched_entry_id = $1          WHERE tenant_id = $2 AND id = $3 AND match_status IN ('UNMATCHED', 'SUGGESTED')",
+    )
+    .bind(&candidate_entry_id)
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(conflict("statement line is not matchable"));
+    }
+    write_audit(
+        &mut tx,
+        &principal,
+        "MATCH",
+        "STATEMENT_LINE",
+        &line_id,
+        json!({
+            "suggestion_id": request.suggestion_id,
+            "matched_entry_id": candidate_entry_id,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "id": line_id,
+        "match_status": "MATCHED",
+        "matched_entry_id": candidate_entry_id,
+    })))
+}
+
+async fn ignore_statement_line(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, line_id)): Path<(String, String)>,
+    Json(request): Json<ResolutionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let mut tx = state.pool.begin().await?;
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT match_status FROM statement_lines WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let status = match status {
+        Some(status) => status,
+        None => return Err(not_found()),
+    };
+    if !matches!(status.as_str(), "UNMATCHED" | "SUGGESTED") {
+        return Err(conflict("statement line is not ignorable"));
+    }
+    sqlx::query(
+        "UPDATE statement_lines SET match_status = 'IGNORED', matched_entry_id = NULL          WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .execute(&mut *tx)
+    .await?;
+    write_audit(
+        &mut tx,
+        &principal,
+        "IGNORE",
+        "STATEMENT_LINE",
+        &line_id,
+        json!({ "note": request.note }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "id": line_id, "match_status": "IGNORED" })))
+}
+
+#[derive(Deserialize)]
+struct SplitRequest {
+    #[serde(deserialize_with = "de_xof")]
+    fee_amount: i64,
+}
+
+async fn split_statement_line(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, line_id)): Path<(String, String)>,
+    Json(request): Json<SplitRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    if request.fee_amount <= 0 {
+        return Err(bad_request("fee amount must be positive"));
+    }
+    let mut tx = state.pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT l.financial_account_id, l.document_id, l.value_date, l.label, l.amount_xof,          l.counterparty, l.match_status, fa.kind FROM statement_lines l          JOIN financial_accounts fa ON fa.id = l.financial_account_id AND fa.tenant_id = l.tenant_id          WHERE l.tenant_id = $1 AND l.id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = match row {
+        Some(row) => row,
+        None => return Err(not_found()),
+    };
+    let kind: String = row.try_get("kind")?;
+    if kind != "MOBILE_MONEY" {
+        return Err(bad_request("split only applies to mobile money lines"));
+    }
+    let match_status: String = row.try_get("match_status")?;
+    if match_status == "MATCHED" {
+        return Err(conflict("statement line already matched"));
+    }
+    let amount: i64 = row.try_get("amount_xof")?;
+    if request.fee_amount >= amount.abs() {
+        return Err(bad_request("fee amount must be below the line amount"));
+    }
+    // Montants signes: les frais gardent le sens de la ligne d'origine et ne
+    // sont jamais fusionnes au principal (CLAUDE.md, comptes 55x et 6317).
+    let sign: i64 = if amount < 0 { -1 } else { 1 };
+    let fee_signed = sign * request.fee_amount;
+    let principal_amount = amount - fee_signed;
+    let document_id: String = row.try_get("document_id")?;
+    let next_line_no: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(line_no), 0) + 1 FROM statement_lines          WHERE tenant_id = $1 AND document_id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&document_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let fee_line_id = Uuid::new_v4().to_string();
+    let fee_label = format!("{} (frais)", row.try_get::<String, _>("label")?);
+    sqlx::query(
+        "INSERT INTO statement_lines          (id, tenant_id, financial_account_id, document_id, line_no, value_date, label,           amount_xof, counterparty, is_fee, match_status, created_at)          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, 'UNMATCHED',          CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(&fee_line_id)
+    .bind(&tenant_id)
+    .bind(row.try_get::<String, _>("financial_account_id")?)
+    .bind(&document_id)
+    .bind(next_line_no)
+    .bind(row.try_get::<String, _>("value_date")?)
+    .bind(&fee_label)
+    .bind(fee_signed)
+    .bind(row.try_get::<Option<String>, _>("counterparty")?)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE statement_lines SET amount_xof = $1 WHERE tenant_id = $2 AND id = $3")
+        .bind(principal_amount)
+        .bind(&tenant_id)
+        .bind(&line_id)
+        .execute(&mut *tx)
+        .await?;
+    write_audit(
+        &mut tx,
+        &principal,
+        "SPLIT",
+        "STATEMENT_LINE",
+        &line_id,
+        json!({
+            "fee_line_id": fee_line_id,
+            "fee_amount": request.fee_amount.to_string(),
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "line": { "id": line_id, "amount_xof": principal_amount.to_string() },
+        "fee_line": {
+            "id": fee_line_id,
+            "amount_xof": fee_signed.to_string(),
+            "is_fee": true,
+        },
+    })))
 }
 
 pub fn router(state: AppState) -> Router {
@@ -447,6 +784,26 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl/:task_id/correct", post(correct_task))
         .route("/hitl/:task_id/reject", post(reject_task))
         .route("/openapi.json", get(openapi_spec))
+        .route(
+            "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
+            get(list_statement_lines),
+        )
+        .route(
+            "/tenants/:tenant_id/match-suggestions",
+            get(list_match_suggestions),
+        )
+        .route(
+            "/tenants/:tenant_id/statement-lines/:line_id/match",
+            post(match_statement_line),
+        )
+        .route(
+            "/tenants/:tenant_id/statement-lines/:line_id/ignore",
+            post(ignore_statement_line),
+        )
+        .route(
+            "/tenants/:tenant_id/statement-lines/:line_id/split",
+            post(split_statement_line),
+        )
         .with_state(state)
 }
 
@@ -1324,6 +1681,28 @@ mod tests {
                  entity TEXT NOT NULL, entity_id TEXT NOT NULL, detail_json TEXT, at TEXT NOT NULL
              );
              CREATE TABLE accounts (code TEXT PRIMARY KEY, is_postable INTEGER NOT NULL);
+             CREATE TABLE source_documents (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
+             CREATE TABLE journal_codes (tenant_id TEXT NOT NULL, code TEXT NOT NULL);
+             CREATE TABLE financial_accounts (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
+                 label TEXT NOT NULL, mm_operator TEXT, external_ref TEXT,
+                 ledger_account_code TEXT NOT NULL, journal_code TEXT NOT NULL,
+                 is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+             );
+             CREATE TABLE statement_lines (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+                 financial_account_id TEXT NOT NULL, document_id TEXT NOT NULL,
+                 line_no INTEGER NOT NULL, value_date TEXT NOT NULL, label TEXT NOT NULL,
+                 amount_xof INTEGER NOT NULL, balance_after_xof INTEGER,
+                 counterparty TEXT, bank_ref TEXT, is_fee INTEGER NOT NULL DEFAULT 0,
+                 match_status TEXT NOT NULL DEFAULT 'UNMATCHED',
+                 matched_entry_id TEXT, created_at TEXT NOT NULL
+             );
+             CREATE TABLE match_suggestions (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+                 statement_line_id TEXT NOT NULL, candidate_entry_id TEXT NOT NULL,
+                 score INTEGER NOT NULL, rule_applied TEXT NOT NULL, created_at TEXT NOT NULL
+             );
              CREATE TABLE third_parties (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
              CREATE TRIGGER prevent_posted_entry_update BEFORE UPDATE ON journal_entries
              WHEN OLD.status = 'POSTED' BEGIN SELECT RAISE(ABORT, 'posted entry immutable'); END;
@@ -1389,6 +1768,34 @@ mod tests {
             .bind(format!("reason-{tenant_id}"))
             .bind(tenant_id)
             .bind(format!("task-{tenant_id}"))
+            .execute(&pool)
+            .await?;
+            sqlx::raw_sql(&format!(
+                "INSERT INTO journal_codes (tenant_id, code) VALUES ('{t}', 'BQ'), ('{t}', 'MM');
+                 INSERT INTO source_documents (id, tenant_id) VALUES ('doc-{t}', '{t}');
+                 INSERT INTO financial_accounts
+                 (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at)
+                 VALUES ('fa-bank-{t}', '{t}', 'BANK', 'banque test', '521', 'BQ', 'now'),
+                        ('fa-mm-{t}', '{t}', 'MOBILE_MONEY', 'wave test', '55', 'MM', 'now');
+                 UPDATE financial_accounts SET mm_operator = 'WAVE' WHERE id = 'fa-mm-{t}';
+                 INSERT INTO journal_entries
+                 (id, tenant_id, journal_code, entry_date, description, status, created_at)
+                 VALUES ('posted-1-{t}', '{t}', 'OD', '2026-01-01', 'posted entry', 'POSTED', 'now'),
+                        ('posted-2-{t}', '{t}', 'OD', '2026-01-02', 'posted entry 2', 'POSTED', 'now');
+                 INSERT INTO statement_lines
+                 (id, tenant_id, financial_account_id, document_id, line_no, value_date,
+                  label, amount_xof, bank_ref, created_at)
+                 VALUES ('sl-1-{t}', '{t}', 'fa-bank-{t}', 'doc-{t}', 1, '2026-01-02',
+                         'virement client', 54000, 'REF-1', 'now'),
+                        ('sl-2-{t}', '{t}', 'fa-mm-{t}', 'doc-{t}', 2, '2026-01-03',
+                         'paiement wave', -10000, NULL, 'now');
+                 INSERT INTO match_suggestions
+                 (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+                 VALUES ('sug-1-{t}', '{t}', 'sl-1-{t}', 'posted-1-{t}', 10000, 'SAME_REFERENCE', 'now'),
+                        ('sug-2-{t}', '{t}', 'sl-1-{t}', 'posted-2-{t}', 9000, 'AMOUNT_DATE', 'now'),
+                        ('sug-3-{t}', '{t}', 'sl-1-{t}', 'entry-{t}', 8000, 'MOBILE_MONEY_SPLIT', 'now');",
+                t = tenant_id
+            ))
             .execute(&pool)
             .await?;
         }
@@ -1879,6 +2286,232 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
         assert!(value["paths"]["/hitl"].is_object());
         assert!(value["paths"]["/auth/rotate"].is_object());
+        Ok(())
+    }
+    #[tokio::test]
+    async fn statement_lines_are_listed_with_filters_and_tenant_scoped() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-bank-tenant-a/statement-lines",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let lines = value["lines"].as_array().expect("lines array");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["amount_xof"], Value::from("54000"));
+        assert_eq!(lines[0]["is_fee"], Value::from(false));
+        assert_eq!(lines[0]["match_status"], Value::from("UNMATCHED"));
+        assert_eq!(lines[0]["bank_ref"], Value::from("REF-1"));
+
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-bank-tenant-a/statement-lines?match_status=MATCHED",
+            "",
+        )
+        .await;
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["lines"].as_array().expect("lines array").len(), 0);
+
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-bank-tenant-a/statement-lines?match_status=BOGUS",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-b/financial-accounts/fa-bank-tenant-b/statement-lines",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = request(
+            app,
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-unknown/statement-lines",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn match_suggestions_are_sorted_and_posted_only() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let response = request(
+            app,
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/match-suggestions?statement_line_id=sl-1-tenant-a",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let suggestions = value["suggestions"].as_array().expect("suggestions array");
+        // La suggestion vers une ecriture PENDING_HITL est exclue.
+        assert_eq!(suggestions.len(), 2);
+        assert_eq!(suggestions[0]["id"], Value::from("sug-1-tenant-a"));
+        assert_eq!(suggestions[0]["score"], Value::from(10000));
+        assert_eq!(
+            suggestions[0]["rule_applied"],
+            Value::from("SAME_REFERENCE")
+        );
+        assert_eq!(suggestions[1]["id"], Value::from("sug-2-tenant-a"));
+        assert_eq!(suggestions[1]["score"], Value::from(9000));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn match_accepts_a_suggestion_and_audits() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-1-tenant-a/match",
+            r#"{"suggestion_id":"sug-1-tenant-a"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["match_status"], Value::from("MATCHED"));
+        assert_eq!(value["matched_entry_id"], Value::from("posted-1-tenant-a"));
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'MATCH' AND entity = 'STATEMENT_LINE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+
+        let response = request(
+            app,
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-1-tenant-a/match",
+            r#"{"suggestion_id":"sug-2-tenant-a"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignore_marks_line_ignored_and_audits() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/ignore",
+            r#"{"note":"doublon"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["match_status"], Value::from("IGNORED"));
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'IGNORE' AND entity = 'STATEMENT_LINE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+
+        let response = request(
+            app,
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/ignore",
+            r#"{"note":"encore"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_creates_a_separate_mobile_money_fee_line() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/split",
+            r#"{"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["line"]["amount_xof"], Value::from("-9750"));
+        assert_eq!(value["fee_line"]["amount_xof"], Value::from("-250"));
+        assert_eq!(value["fee_line"]["is_fee"], Value::from(true));
+        let fee_line_id = value["fee_line"]["id"].as_str().expect("fee line id");
+
+        let stored: (i64, i64) = sqlx::query_as(
+            "SELECT amount_xof, is_fee FROM statement_lines WHERE tenant_id = 'tenant-a' AND id = $1",
+        )
+        .bind(fee_line_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stored, (-250, 1));
+        let principal: i64 = sqlx::query_scalar(
+            "SELECT amount_xof FROM statement_lines WHERE tenant_id = 'tenant-a' AND id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(principal, -9750);
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'SPLIT' AND entity = 'STATEMENT_LINE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+
+        // Split refuse sur un compte bancaire classique.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-1-tenant-a/split",
+            r#"{"fee_amount":"100"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Frais superieurs au montant : refuse.
+        let response = request(
+            app,
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/split",
+            r#"{"fee_amount":"99999"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         Ok(())
     }
 }

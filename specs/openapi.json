@@ -337,6 +337,346 @@
           }
         }
       }
+    },
+    "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/statement-lines": {
+      "get": {
+        "operationId": "listStatementLines",
+        "summary": "Lignes de releve d'un compte financier",
+        "description": "Exige le scope read. Montants XOF signes en string.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "financial_account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "match_status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "UNMATCHED",
+                "SUGGESTED",
+                "MATCHED",
+                "IGNORED"
+              ]
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementLineListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/match-suggestions": {
+      "get": {
+        "operationId": "listMatchSuggestions",
+        "summary": "Suggestions de rapprochement d'une ligne",
+        "description": "Exige le scope read. Triees par score bp decroissant ; seules les ecritures POSTED sont candidates.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "statement_line_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchSuggestionListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/statement-lines/{line_id}/match": {
+      "post": {
+        "operationId": "matchStatementLine",
+        "summary": "Accepter une suggestion de rapprochement",
+        "description": "Exige le scope hitl. La ligne passe a MATCHED avec matched_entry_id.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "line_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementLineMatchResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/statement-lines/{line_id}/ignore": {
+      "post": {
+        "operationId": "ignoreStatementLine",
+        "summary": "Ignorer une ligne de releve",
+        "description": "Exige le scope hitl. La ligne passe a IGNORED.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "line_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolutionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementLineIgnoreResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/statement-lines/{line_id}/split": {
+      "post": {
+        "operationId": "splitStatementLine",
+        "summary": "Separer les frais Mobile Money du principal",
+        "description": "Exige le scope hitl. Cree une ligne de frais distincte (is_fee, compte 6317) ; les frais ne sont jamais fusionnes au principal (55x).",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "line_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SplitRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -886,6 +1226,252 @@
             "type": "string",
             "nullable": true,
             "description": "Present si l'ecriture etait deja postee (nouvelle ecriture)"
+          }
+        }
+      },
+      "StatementLineView": {
+        "type": "object",
+        "required": [
+          "id",
+          "financial_account_id",
+          "document_id",
+          "line_no",
+          "value_date",
+          "label",
+          "amount_xof",
+          "balance_after_xof",
+          "counterparty",
+          "bank_ref",
+          "is_fee",
+          "match_status",
+          "matched_entry_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "financial_account_id": {
+            "type": "string"
+          },
+          "document_id": {
+            "type": "string"
+          },
+          "line_no": {
+            "type": "integer"
+          },
+          "value_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "label": {
+            "type": "string"
+          },
+          "amount_xof": {
+            "$ref": "#/components/schemas/XofAmount",
+            "description": "Montant signe : > 0 encaissement, < 0 decaissement"
+          },
+          "balance_after_xof": {
+            "type": "string",
+            "nullable": true,
+            "description": "Solde apres operation, XOF en string"
+          },
+          "counterparty": {
+            "type": "string",
+            "nullable": true
+          },
+          "bank_ref": {
+            "type": "string",
+            "nullable": true
+          },
+          "is_fee": {
+            "type": "boolean",
+            "description": "true pour une ligne de frais Mobile Money (6317)"
+          },
+          "match_status": {
+            "type": "string",
+            "enum": [
+              "UNMATCHED",
+              "SUGGESTED",
+              "MATCHED",
+              "IGNORED"
+            ]
+          },
+          "matched_entry_id": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "StatementLineListResponse": {
+        "type": "object",
+        "required": [
+          "lines"
+        ],
+        "properties": {
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatementLineView"
+            }
+          }
+        }
+      },
+      "MatchSuggestionView": {
+        "type": "object",
+        "required": [
+          "id",
+          "statement_line_id",
+          "candidate_entry_id",
+          "score",
+          "rule_applied",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "statement_line_id": {
+            "type": "string"
+          },
+          "candidate_entry_id": {
+            "type": "string"
+          },
+          "score": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "Score en points de base"
+          },
+          "rule_applied": {
+            "type": "string",
+            "enum": [
+              "SAME_REFERENCE",
+              "AMOUNT_DATE",
+              "MOBILE_MONEY_SPLIT"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          }
+        }
+      },
+      "MatchSuggestionListResponse": {
+        "type": "object",
+        "required": [
+          "suggestions"
+        ],
+        "properties": {
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchSuggestionView"
+            }
+          }
+        }
+      },
+      "MatchRequest": {
+        "type": "object",
+        "required": [
+          "suggestion_id"
+        ],
+        "properties": {
+          "suggestion_id": {
+            "type": "string"
+          }
+        }
+      },
+      "StatementLineMatchResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "match_status",
+          "matched_entry_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "match_status": {
+            "type": "string",
+            "enum": [
+              "MATCHED"
+            ]
+          },
+          "matched_entry_id": {
+            "type": "string"
+          }
+        }
+      },
+      "StatementLineIgnoreResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "match_status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "match_status": {
+            "type": "string",
+            "enum": [
+              "IGNORED"
+            ]
+          }
+        }
+      },
+      "SplitRequest": {
+        "type": "object",
+        "required": [
+          "fee_amount"
+        ],
+        "properties": {
+          "fee_amount": {
+            "$ref": "#/components/schemas/XofAmount",
+            "description": "Montant des frais, positif, strictement inferieur au montant de la ligne"
+          }
+        }
+      },
+      "SplitResponse": {
+        "type": "object",
+        "required": [
+          "line",
+          "fee_line"
+        ],
+        "properties": {
+          "line": {
+            "type": "object",
+            "required": [
+              "id",
+              "amount_xof"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "amount_xof": {
+                "$ref": "#/components/schemas/XofAmount"
+              }
+            }
+          },
+          "fee_line": {
+            "type": "object",
+            "required": [
+              "id",
+              "amount_xof",
+              "is_fee"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "amount_xof": {
+                "$ref": "#/components/schemas/XofAmount"
+              },
+              "is_fee": {
+                "type": "boolean"
+              }
+            }
           }
         }
       }
