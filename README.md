@@ -84,3 +84,30 @@ Conventions des DTO :
 - Confidences, taux et scores : entiers en points de base
   (`confidence_bp`, 0-10000).
 - Erreurs : `{ "error": "message" }` avec le code HTTP adapté.
+## Ingestion de documents
+
+`POST /documents` (scope `hitl`) accepte un fichier binaire brut (corps =
+fichier, `Content-Type` = type MIME) ou un `multipart/form-data` (champ
+`file`, champ texte optionnel `financial_account_id`). Types acceptés : PDF,
+PNG, JPEG, WebP ; taille maximale 20 Mio. Le fichier est stocké sous
+`STORAGE_DIR/<tenant_id>/<sha256>` (`STORAGE_DIR` vaut `storage` par défaut),
+son `sha256` est calculé, la pièce est insérée dans `source_documents`, puis
+le pipeline complet s'exécute dans l'ordre triage (Jev) → extraction
+(Gemini) → lignes de relevé (relevés, `financial_account_id` requis) →
+étape d'écriture (factures). `GET /documents/{id}` (scope `read`) renvoie le
+statut : `RECEIVED`, `ACCEPTED`, `IGNORED`, `EXTRACTED`, `PENDING_HITL`,
+`POSTED`, `REJECTED` ou `ERROR` (avec `error_message` persistant). Le même
+fichier (même `sha256`) pour le même tenant est rejeté en `409` sans
+dupliquer ni document ni extraction.
+
+Les clients HTTP réels Jev et Gemini vivent dans `crates/ai-pipeline/src/clients.rs`
+(`JEV_API_URL`, `JEV_API_KEY`, `GEMINI_API_KEY`, `GEMINI_API_URL`,
+`GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL`, `JEV_TIMEOUT_SECS`,
+`GEMINI_TIMEOUT_SECS`, délai par défaut 30 s ; les clés ne sont jamais
+journalisées). Sans ces clés, le serveur démarre quand même mais
+`POST /documents` répond `503`. Le contrat HTTP Jev est
+[À VÉRIFIER] auprès du fournisseur (voir le module). L'étape d'écriture est
+différée en production (`entry_deferred_reason: "IMPUTATION_UNAVAILABLE"`) :
+l'imputation réelle exige un fournisseur d'embeddings BGE-M3 qui n'existe pas
+encore dans ce dépôt ; les tests injectent une étape de test qui prouve le
+câblage ingestion → `generate_entry` → HITL.

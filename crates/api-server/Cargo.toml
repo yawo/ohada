@@ -5,13 +5,15 @@ edition = "2021"
 rust-version = "1.75"
 
 [dependencies]
+ai-pipeline = { path = "../ai-pipeline" }
 anyhow = "=1.0.95"
-axum = "=0.7.9"
+axum = { version = "=0.7.9", features = ["multipart"] }
+core-accounting = { path = "../core-accounting" }
 hmac = "=0.12.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "=0.8.6", default-features = false, features = ["any", "runtime-tokio-rustls", "sqlite", "postgres"] }
-tokio = { version = "=1.43.0", features = ["macros", "net", "rt-multi-thread", "sync"] }
+tokio = { version = "=1.43.0", features = ["fs", "macros", "net", "rt-multi-thread", "sync"] }
 uuid = { version = "=1.12.1", features = ["v4"] }
 sha2 = "=0.10.9"
 

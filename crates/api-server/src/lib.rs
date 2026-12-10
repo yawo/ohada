@@ -15,11 +15,16 @@ use std::{collections::HashMap, sync::Arc, time::SystemTime};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+pub mod ingestion;
+
 #[derive(Clone)]
 pub struct AppState {
     pool: AnyPool,
     token_hash_key: Arc<Vec<u8>>,
     pending_hitl: broadcast::Sender<PendingHitlNotification>,
+    /// Document ingestion stack (`POST /documents`); `None` disables the
+    /// endpoint with 503 (e.g. provider keys missing at startup).
+    ingestion: Option<Arc<ingestion::Ingestion>>,
 }
 
 #[derive(Clone)]
@@ -70,7 +75,19 @@ impl AppState {
             pool,
             token_hash_key: Arc::new(token_hash_key),
             pending_hitl,
+            ingestion: None,
         })
+    }
+
+    /// Attach the document ingestion stack built by
+    /// [`ingestion::Ingestion::from_env`].
+    pub fn with_ingestion(mut self, ingestion: ingestion::Ingestion) -> Self {
+        self.ingestion = Some(Arc::new(ingestion));
+        self
+    }
+
+    pub(crate) fn ingestion(&self) -> Option<Arc<ingestion::Ingestion>> {
+        self.ingestion.clone()
     }
 
     pub async fn bootstrap_tokens(&self, credentials: Vec<TenantCredential>) -> Result<()> {
@@ -424,6 +441,8 @@ const OPENAPI_SPEC: &str = include_str!("../../../specs/openapi.json");
 /// routeur et le test de couverture du contrat OpenAPI.
 pub const API_ROUTES: &[&str] = &[
     "/auth/rotate",
+    "/documents",
+    "/documents/:id",
     "/hitl",
     "/hitl/count",
     "/hitl/:task_id",
@@ -777,6 +796,8 @@ async fn split_statement_line(
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/auth/rotate", post(rotate_token))
+        .route("/documents", post(ingestion::upload_document))
+        .route("/documents/:id", get(ingestion::get_document))
         .route("/hitl", get(list_tasks))
         .route("/hitl/count", get(count_tasks))
         .route("/hitl/:task_id", get(task_detail))
@@ -1623,18 +1644,27 @@ mod tests {
     struct TestTokens {
         a: String,
         b: String,
+        read_a: String,
         hash_key: Vec<u8>,
     }
 
     async fn test_app() -> Result<(Router, AnyPool, TestTokens)> {
+        test_app_with_ingestion(None).await
+    }
+
+    async fn test_app_with_ingestion(
+        ingestion: Option<ingestion::Ingestion>,
+    ) -> Result<(Router, AnyPool, TestTokens)> {
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
         sqlx::raw_sql(
-            "CREATE TABLE tenants (id TEXT PRIMARY KEY);
-             INSERT INTO tenants (id) VALUES ('tenant-a'), ('tenant-b');
+            "CREATE TABLE tenants (id TEXT PRIMARY KEY, country_code TEXT NOT NULL,
+                 hitl_amount_threshold_xof INTEGER NOT NULL DEFAULT 1000000,
+                 hitl_confidence_threshold_bp INTEGER NOT NULL DEFAULT 8500);
+             INSERT INTO tenants (id, country_code) VALUES ('tenant-a', 'CI'), ('tenant-b', 'TG');
              CREATE TABLE api_tokens (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor TEXT NOT NULL,
                  token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
@@ -1674,14 +1704,24 @@ mod tests {
                  output_json TEXT NOT NULL, created_at TEXT NOT NULL
              );
              CREATE TABLE extractions (
-                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, payload_json TEXT NOT NULL
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, document_id TEXT,
+                 model TEXT, schema_version TEXT, payload_json TEXT NOT NULL,
+                 confidence_bp INTEGER, created_at TEXT
+             );
+             CREATE TABLE source_documents (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+                 channel TEXT NOT NULL DEFAULT 'UPLOAD',
+                 storage_uri TEXT NOT NULL DEFAULT '',
+                 sha256 TEXT NOT NULL DEFAULT '', mime_type TEXT NOT NULL DEFAULT 'application/pdf',
+                 received_at TEXT NOT NULL DEFAULT 'now', doc_type TEXT,
+                 triage_status TEXT NOT NULL DEFAULT 'RECEIVED',
+                 complexity TEXT, mm_operator TEXT, error_message TEXT
              );
              CREATE TABLE audit_log (
                  id TEXT PRIMARY KEY, tenant_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL,
                  entity TEXT NOT NULL, entity_id TEXT NOT NULL, detail_json TEXT, at TEXT NOT NULL
              );
              CREATE TABLE accounts (code TEXT PRIMARY KEY, is_postable INTEGER NOT NULL);
-             CREATE TABLE source_documents (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
              CREATE TABLE journal_codes (tenant_id TEXT NOT NULL, code TEXT NOT NULL);
              CREATE TABLE financial_accounts (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -1724,9 +1764,12 @@ mod tests {
         )
         .execute(&pool)
         .await?;
-        sqlx::query("INSERT INTO accounts (code, is_postable) VALUES ('6317', 1), ('55', 1)")
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO accounts (code, is_postable) VALUES ('6317', 1), ('55', 1),
+             ('4452', 1), ('401', 1), ('601', 1)",
+        )
+        .execute(&pool)
+        .await?;
         for tenant_id in ["tenant-a", "tenant-b"] {
             sqlx::query(
                 "INSERT INTO journal_entries
@@ -1802,9 +1845,13 @@ mod tests {
         let tokens = TestTokens {
             a: Uuid::new_v4().simple().to_string(),
             b: Uuid::new_v4().simple().to_string(),
+            read_a: Uuid::new_v4().simple().to_string(),
             hash_key: Uuid::new_v4().to_string().into_bytes(),
         };
-        let state = AppState::new(pool.clone(), tokens.hash_key.clone())?;
+        let mut state = AppState::new(pool.clone(), tokens.hash_key.clone())?;
+        if let Some(ingestion) = ingestion {
+            state = state.with_ingestion(ingestion);
+        }
         state
             .bootstrap_tokens(vec![
                 TenantCredential {
@@ -1818,6 +1865,12 @@ mod tests {
                     actor_id: "reviewer-b".to_owned(),
                     token: tokens.b.clone(),
                     scopes: vec![ApiScope::Admin],
+                },
+                TenantCredential {
+                    tenant_id: "tenant-a".to_owned(),
+                    actor_id: "reader-a".to_owned(),
+                    token: tokens.read_a.clone(),
+                    scopes: vec![ApiScope::Read],
                 },
             ])
             .await?;
@@ -2205,6 +2258,612 @@ mod tests {
         }));
         assert!(parse_tenant_credentials(&format!("tenant:actor:write:{token}")).is_err());
     }
+
+    // --- Document ingestion (#36) ---------------------------------------
+
+    use core_accounting::{
+        AccountCatalog, AccountCode, ConfidenceBp, EntryIdGenerator, EntryKind, EntryPolicyContext,
+        JournalEntryDraft, JournalKind, JournalLine, JournalRoute, LineRole, Side, Xof,
+    };
+    use ingestion::{persist_entry_generation, EntryStage, EntryStageOutcome, Ingestion};
+    use std::path::PathBuf;
+
+    /// Same valid invoice payload as the ai-pipeline fixtures (no
+    /// e-invoice, CI): the fixture entry stage routes it to HITL.
+    const INVOICE_EXTRACTION: &str = r#"{
+      "schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+      "supplier":{"name":"Fournisseur","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000},
+      "document":{"number":"F-1","issue_date":"2026-01-01","confidence_bp":9000},
+      "lines":[{"line_ref":"L1","description":"Service","amount_ht":1000,"vat_rate_printed_pct":18,
+        "vat_amount":180,"amount_ttc":1180,"confidence_bp":9500}],
+      "totals":{"total_ht":1000,"total_vat":180,"total_ttc":1180,"arithmetic_consistent":false},
+      "e_invoice":{"kind":"NONE","qr_code_present":false,"evidence":""},
+      "tg_tax_attestation":{"status":"NOT_APPLICABLE"},
+      "mobile_money":{"is_mobile_money":false},
+      "quality":{"overall_confidence_bp":9500,"flags":[]}
+    }"#;
+
+    const STATEMENT_EXTRACTION: &str = r#"{
+      "schema_version":"1","document_type":"BANK_STATEMENT","currency":"XOF",
+      "financial_account":{"kind":"BANK","account_name":null,"account_ref":null,"operator":null},
+      "period":{"start_date":"2026-01-01","end_date":"2026-01-31"},
+      "opening_balance_xof":1000,"closing_balance_xof":1180,
+      "lines":[{"line_no":1,"value_date":"2026-01-02","label":"Virement","amount_xof":180,
+        "balance_after_xof":1180,"bank_ref":null,"is_fee":false,"counterparty":null,"confidence_bp":9000}],
+      "flags":[],"overall_confidence_bp":9500
+    }"#;
+
+    struct MockJev(ai_pipeline::JevTriage);
+
+    impl ai_pipeline::JevClient for MockJev {
+        fn triage(
+            &self,
+            _document: &ai_pipeline::DocumentInput,
+        ) -> Result<ai_pipeline::JevTriage, ai_pipeline::PipelineError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct MockGemini {
+        response: String,
+    }
+
+    impl ai_pipeline::GeminiClient for MockGemini {
+        fn extract(
+            &self,
+            _request: ai_pipeline::GeminiRequest<'_>,
+        ) -> Result<String, ai_pipeline::PipelineError> {
+            Ok(self.response.clone())
+        }
+    }
+
+    struct FailingGemini;
+
+    impl ai_pipeline::GeminiClient for FailingGemini {
+        fn extract(
+            &self,
+            _request: ai_pipeline::GeminiRequest<'_>,
+        ) -> Result<String, ai_pipeline::PipelineError> {
+            Err(ai_pipeline::PipelineError::InvalidJson)
+        }
+    }
+
+    struct FixtureCatalog;
+
+    impl AccountCatalog for FixtureCatalog {
+        fn contains(&self, code: &AccountCode) -> bool {
+            matches!(code.as_str(), "601" | "4452" | "401")
+        }
+    }
+
+    struct UuidEntryIds;
+
+    impl EntryIdGenerator for UuidEntryIds {
+        fn next_id(&mut self) -> String {
+            Uuid::new_v4().to_string()
+        }
+    }
+
+    /// Test-only entry stage: builds a balanced draft from the invoice
+    /// totals (601 HT / 4452 VAT / 401 TTC) and runs the production
+    /// `generate_entry` + persistence. It proves the ingestion ->
+    /// decision -> HITL wiring; it is NOT a production draft builder
+    /// (real accounts come from imputation, which needs an embedding
+    /// provider that does not exist yet — see `ingestion.rs`).
+    struct FixtureEntryStage;
+
+    impl EntryStage for FixtureEntryStage {
+        #[allow(clippy::too_many_arguments)]
+        fn process<'a>(
+            &'a self,
+            pool: &'a AnyPool,
+            tenant_id: &'a str,
+            document_id: &'a str,
+            extraction_id: &'a str,
+            payload: &'a Value,
+            confidence_bp: u16,
+            country: core_accounting::CountryCode,
+            settings: core_accounting::TenantHitlSettings,
+            now: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Option<EntryStageOutcome>, ApiError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if payload["document_type"].as_str() != Some("PURCHASE_INVOICE") {
+                    return Ok(None);
+                }
+                let total_ht = payload["totals"]["total_ht"].as_i64().unwrap_or(0);
+                let total_vat = payload["totals"]["total_vat"].as_i64().unwrap_or(0);
+                let total_ttc = payload["totals"]["total_ttc"].as_i64().unwrap_or(0);
+                let entry_date = payload["document"]["issue_date"]
+                    .as_str()
+                    .unwrap_or("2026-01-01")
+                    .to_owned();
+                let description = format!(
+                    "{} {}",
+                    payload["supplier"]["name"].as_str().unwrap_or(""),
+                    payload["document"]["number"].as_str().unwrap_or("")
+                );
+                let mut lines = vec![JournalLine {
+                    line_no: 1,
+                    account: AccountCode::new("601").map_err(|_| ApiError::internal())?,
+                    side: Side::Debit,
+                    amount: Xof(total_ht),
+                    role: LineRole::Principal,
+                    third_party_id: None,
+                    label: None,
+                    tax_rule_id: None,
+                }];
+                if total_vat > 0 {
+                    lines.push(JournalLine {
+                        line_no: 2,
+                        account: AccountCode::new("4452").map_err(|_| ApiError::internal())?,
+                        side: Side::Debit,
+                        amount: Xof(total_vat),
+                        role: LineRole::VatInput,
+                        third_party_id: None,
+                        label: None,
+                        tax_rule_id: None,
+                    });
+                }
+                lines.push(JournalLine {
+                    line_no: 3,
+                    account: AccountCode::new("401").map_err(|_| ApiError::internal())?,
+                    side: Side::Credit,
+                    amount: Xof(total_ttc),
+                    role: LineRole::ThirdParty,
+                    third_party_id: None,
+                    label: None,
+                    tax_rule_id: None,
+                });
+                let draft = JournalEntryDraft {
+                    id: Uuid::new_v4().to_string(),
+                    tenant_id: tenant_id.to_owned(),
+                    journal_code: "HA".to_owned(),
+                    entry_date: entry_date.clone(),
+                    description,
+                    document_id: Some(document_id.to_owned()),
+                    reverses_entry_id: None,
+                    confidence: ConfidenceBp::new(confidence_bp).ok(),
+                    lines,
+                };
+                let context = EntryPolicyContext {
+                    country,
+                    entry_kind: EntryKind::PurchaseInvoice,
+                    entry_date,
+                    created_at: now.to_owned(),
+                    decision_amount_xof: Xof(total_ttc),
+                    purchase_invoice_with_vat: total_vat > 0,
+                    electronic_invoice_present: payload["e_invoice"]["kind"].as_str()
+                        != Some("NONE"),
+                    supplier_known: payload["supplier"]["name"].as_str().is_some(),
+                    supplier_has_tax_id: payload["supplier"]["tax_id"].as_str().is_some(),
+                    ci_exemption: None,
+                    tax_attestation_expires_on: None,
+                    unverified_tax_rule_ids: Vec::new(),
+                };
+                let mut ids = UuidEntryIds;
+                let generation = core_accounting::generate_entry(
+                    draft,
+                    JournalRoute::Invoice {
+                        code: "HA".to_owned(),
+                        kind: JournalKind::Purchases,
+                    },
+                    &context,
+                    settings,
+                    &FixtureCatalog,
+                    &mut ids,
+                )
+                .map_err(|_| ApiError::internal())?;
+                let outcome =
+                    persist_entry_generation(pool, tenant_id, extraction_id, &generation, now)
+                        .await?;
+                Ok(Some(outcome))
+            })
+        }
+    }
+
+    fn test_storage_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("ohada-ingest-test-{}", Uuid::new_v4().simple()))
+    }
+
+    fn invoice_triage() -> ai_pipeline::JevTriage {
+        ai_pipeline::JevTriage {
+            is_accounting_document: true,
+            document_type: Some(ai_pipeline::DocumentType::PurchaseInvoice),
+            complexity: Some(ai_pipeline::DocumentComplexity::Simple),
+        }
+    }
+
+    fn invoice_ingestion(storage_dir: PathBuf) -> Ingestion {
+        Ingestion {
+            storage_dir,
+            jev: Arc::new(MockJev(invoice_triage())),
+            gemini: Arc::new(MockGemini {
+                response: INVOICE_EXTRACTION.to_owned(),
+            }),
+            entry_stage: Arc::new(FixtureEntryStage),
+        }
+    }
+
+    async fn request_raw(
+        app: Router,
+        token: &str,
+        method: &str,
+        uri: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Response {
+        app.oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, ["Bearer ", token].concat())
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .expect("test request is valid"),
+        )
+        .await
+        .expect("router response")
+    }
+
+    fn multipart_body(
+        boundary: &str,
+        file_bytes: &[u8],
+        filename: &str,
+        mime: &str,
+        financial_account_id: Option<&str>,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(file_bytes);
+        body.extend_from_slice(b"\r\n");
+        if let Some(account) = financial_account_id {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"financial_account_id\"\r\n\r\n{account}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    async fn upload(
+        app: Router,
+        token: &str,
+        uri: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let response = request_raw(app, token, "POST", uri, content_type, body).await;
+        let status = response.status();
+        let value: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body"),
+        )
+        .expect("response is JSON");
+        (status, value)
+    }
+
+    async fn fetch_json(app: Router, token: &str, uri: &str) -> (StatusCode, Value) {
+        let response = request(app, token, "GET", uri, "").await;
+        let status = response.status();
+        let value: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body"),
+        )
+        .expect("response is JSON");
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn upload_invoice_reaches_pending_hitl_visible_via_hitl_endpoints() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(invoice_ingestion(storage_dir.clone()))).await?;
+        let boundary = "----testboundary";
+        let body = multipart_body(
+            boundary,
+            b"%PDF-1.4 fake invoice",
+            "facture.pdf",
+            "application/pdf",
+            None,
+        );
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            &format!("multipart/form-data; boundary={boundary}"),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["document"]["status"], "PENDING_HITL");
+        assert_eq!(value["document"]["triage_status"], "ACCEPTED");
+        assert_eq!(value["document"]["document_type"], "PURCHASE_INVOICE");
+        assert_eq!(value["document"]["entry_deferred_reason"], Value::Null);
+        let document_id = value["document"]["id"]
+            .as_str()
+            .expect("document id")
+            .to_owned();
+        let task_id = value["document"]["hitl_task_id"]
+            .as_str()
+            .expect("hitl task id")
+            .to_owned();
+        assert!(value["document"]["entry_id"].as_str().is_some());
+        assert!(storage_dir
+            .join("tenant-a")
+            .join(value["document"]["sha256"].as_str().unwrap())
+            .exists());
+
+        let (detail_status, detail) =
+            fetch_json(app.clone(), &tokens.a, &format!("/hitl/{task_id}")).await;
+        assert_eq!(detail_status, StatusCode::OK);
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        assert_eq!(detail["reasons"][0]["reason_code"], "MISSING_E_INVOICE");
+        assert_eq!(detail["entry"]["description"], "Fournisseur F-1");
+
+        let (fetched_status, fetched) =
+            fetch_json(app.clone(), &tokens.a, &format!("/documents/{document_id}")).await;
+        assert_eq!(fetched_status, StatusCode::OK);
+        assert_eq!(fetched["document"]["status"], "PENDING_HITL");
+
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-a' AND action = 'DOCUMENT_INGEST'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audits, 1);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_sha256_is_rejected_without_duplicating_rows() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(invoice_ingestion(storage_dir.clone()))).await?;
+        let bytes = b"%PDF-1.4 same invoice".to_vec();
+        let (first_status, first_value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            bytes.clone(),
+        )
+        .await;
+        assert_eq!(first_status, StatusCode::CREATED);
+        let (second_status, second_value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            bytes,
+        )
+        .await;
+        assert_eq!(second_status, StatusCode::CONFLICT);
+        assert_eq!(second_value["error"], "duplicate document");
+        assert_eq!(second_value["document_id"], first_value["document"]["id"]);
+        let documents: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM source_documents WHERE sha256 = $1")
+                .bind(first_value["document"]["sha256"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(documents, 1);
+        let extractions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM extractions")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(extractions, 1);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn extraction_failure_persists_error_status() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let ingestion = Ingestion {
+            storage_dir: storage_dir.clone(),
+            jev: Arc::new(MockJev(invoice_triage())),
+            gemini: Arc::new(FailingGemini),
+            entry_stage: Arc::new(FixtureEntryStage),
+        };
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 broken".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["document"]["status"], "ERROR");
+        assert_eq!(
+            value["document"]["error_message"],
+            "invalid JSON returned by Gemini"
+        );
+        let document_id = value["document"]["id"]
+            .as_str()
+            .expect("document id")
+            .to_owned();
+        let (fetched_status, fetched) =
+            fetch_json(app.clone(), &tokens.a, &format!("/documents/{document_id}")).await;
+        assert_eq!(fetched_status, StatusCode::OK);
+        assert_eq!(fetched["document"]["status"], "ERROR");
+        let extractions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM extractions")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(extractions, 0);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignored_document_has_no_extraction() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let ingestion = Ingestion {
+            storage_dir: storage_dir.clone(),
+            jev: Arc::new(MockJev(ai_pipeline::JevTriage {
+                is_accounting_document: false,
+                document_type: None,
+                complexity: None,
+            })),
+            gemini: Arc::new(MockGemini {
+                response: INVOICE_EXTRACTION.to_owned(),
+            }),
+            entry_stage: Arc::new(FixtureEntryStage),
+        };
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 not an invoice".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["document"]["status"], "IGNORED");
+        assert_eq!(value["document"]["extraction_id"], Value::Null);
+        let extractions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM extractions")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(extractions, 0);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn statement_upload_persists_statement_lines() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let ingestion = Ingestion {
+            storage_dir: storage_dir.clone(),
+            jev: Arc::new(MockJev(ai_pipeline::JevTriage {
+                is_accounting_document: true,
+                document_type: Some(ai_pipeline::DocumentType::BankStatement),
+                complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+            })),
+            gemini: Arc::new(MockGemini {
+                response: STATEMENT_EXTRACTION.to_owned(),
+            }),
+            entry_stage: Arc::new(FixtureEntryStage),
+        };
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        sqlx::query(
+            "INSERT INTO financial_accounts (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at) \
+             VALUES ('fa-a', 'tenant-a', 'BANK', 'Banque test', '520', 'BQ', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let boundary = "----testboundary";
+        let body = multipart_body(
+            boundary,
+            b"%PDF-1.4 statement",
+            "releve.pdf",
+            "application/pdf",
+            Some("fa-a"),
+        );
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            &format!("multipart/form-data; boundary={boundary}"),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["document"]["status"], "EXTRACTED");
+        assert_eq!(value["document"]["statement_lines_count"], 1);
+        let lines: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM statement_lines WHERE document_id = $1")
+                .bind(value["document"]["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(lines, 1);
+        let amount: i64 =
+            sqlx::query_scalar("SELECT amount_xof FROM statement_lines WHERE document_id = $1")
+                .bind(value["document"]["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(amount, 180);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn document_endpoints_enforce_scopes_and_tenant_isolation() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, _, tokens) =
+            test_app_with_ingestion(Some(invoice_ingestion(storage_dir.clone()))).await?;
+        let (forbidden_status, _) = upload(
+            app.clone(),
+            &tokens.read_a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 read only".to_vec(),
+        )
+        .await;
+        assert_eq!(forbidden_status, StatusCode::FORBIDDEN);
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 scoped".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document_id = value["document"]["id"]
+            .as_str()
+            .expect("document id")
+            .to_owned();
+        let cross = request(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            &format!("/documents/{document_id}"),
+            "",
+        )
+        .await;
+        assert_eq!(cross.status(), StatusCode::NOT_FOUND);
+        // Same bytes under another tenant are a different document.
+        let (other_status, _) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 scoped".to_vec(),
+        )
+        .await;
+        assert_eq!(other_status, StatusCode::CREATED);
+        // Without an ingestion stack the endpoint answers 503.
+        let (plain_app, _, plain_tokens) = test_app().await?;
+        let (unavailable_status, _) = upload(
+            plain_app,
+            &plain_tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 no stack".to_vec(),
+        )
+        .await;
+        assert_eq!(unavailable_status, StatusCode::SERVICE_UNAVAILABLE);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
     #[test]
     fn openapi_spec_covers_all_routes() {
         fn to_openapi_path(route: &str) -> String {
