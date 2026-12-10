@@ -1,11 +1,108 @@
+import { useRef, useState } from "react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Link } from "react-router-dom"
+import { api, callApi } from "@/api/client"
+import { useTenant } from "@/api/tenant"
+import type { components, operations } from "@/api/schema.d.ts"
+import { Button } from "@/components/ui/button"
+import { loadFinancialAccounts } from "../reconciliation/accounts"
+import { ACCEPTED_MIME_TYPES, isTerminalDocumentStatus, validateUploadFile } from "./uploadDocument"
+
+type Document = components["schemas"]["Document"]
+type UploadBody = operations["uploadDocument"]["requestBody"]["content"]["multipart/form-data"]
+const statuses: Record<Document["triage_status"], string> = {
+  RECEIVED: "Reçue, triage en cours", ACCEPTED: "Acceptée", IGNORED: "Ignorée",
+}
+
+function UploadTracker({ initial, fileName, tenantId }: { initial: Document; fileName: string; tenantId: string }) {
+  const queryClient = useQueryClient()
+  const status = useQuery({
+    queryKey: ["tenant", tenantId, "documents", initial.id], initialData: { document: initial },
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
+    staleTime: (query) => {
+      const doc = query.state.data?.document
+      return doc && isTerminalDocumentStatus(doc.triage_status, doc.status) ? Infinity : 0
+    },
+    refetchInterval: (query) => {
+      const doc = query.state.data?.document
+      return query.state.error || (doc && isTerminalDocumentStatus(doc.triage_status, doc.status)) ? false : 2500
+    },
+    queryFn: ({ signal }) => callApi(api().GET("/documents/{id}", { params: { path: { id: initial.id } }, signal })),
+  })
+  const document = status.data.document
+  return <section className="space-y-2 rounded-lg border p-4" aria-labelledby="tracking-title">
+    <h2 id="tracking-title" className="text-lg font-semibold">Suivi du document</h2>
+    <p className="break-all font-medium">{fileName}</p>
+    <p className="break-all text-xs text-muted-foreground">Identifiant : {document.id}</p>
+    <p role="status" className="text-sm">Triage : {statuses[document.triage_status]}</p>
+    {document.status === "ERROR" && <p role="alert" className="text-sm text-destructive">Le traitement du document a échoué. Le fichier reste enregistré.</p>}
+    {document.statement_lines_count > 0 && <Link className="text-sm underline" to="/reconciliation" onClick={() => void queryClient.invalidateQueries({ queryKey: ["tenant", tenantId, "reconciliation"] })}>Voir les lignes de relevé ({document.statement_lines_count})</Link>}
+    {status.isError && <p role="alert" className="text-sm text-destructive">Suivi interrompu : {status.error.message}</p>}
+    {status.isError && <Button type="button" variant="outline" size="sm" disabled={status.isFetching} onClick={() => void status.refetch()}>Reprendre le suivi</Button>}
+  </section>
+}
+
+function UploadForm({ tenantId }: { tenantId: string }) {
+  const [file, setFile] = useState<File | null>(null)
+  const [accountId, setAccountId] = useState("")
+  const [fileError, setFileError] = useState<string | null>(null)
+  const input = useRef<HTMLInputElement>(null)
+  const accounts = useQuery({ queryKey: ["tenant", tenantId, "reconciliation", "accounts"], retry: false, queryFn: ({ signal }) => loadFinancialAccounts(tenantId, signal) })
+  const upload = useMutation({
+    mutationFn: async ({ selected, financialAccountId }: { selected: File; financialAccountId: string }) => {
+      const body: UploadBody = { file: selected.name, ...(financialAccountId ? { financial_account_id: financialAccountId } : {}) }
+      return callApi(api().POST("/documents", { body, bodySerializer: () => {
+        const form = new FormData()
+        form.append("file", selected, body.file)
+        if (body.financial_account_id) form.append("financial_account_id", body.financial_account_id)
+        return form
+      } }))
+    },
+    onSuccess: () => {
+      setFile(null)
+      if (input.current) input.current.value = ""
+    },
+  })
+  return <>
+    <form className="space-y-4 rounded-lg border p-4" onSubmit={(event) => {
+      event.preventDefault()
+      if (upload.isPending || !file) return
+      const result = validateUploadFile(file)
+      if (!result.ok) { setFileError(result.error); return }
+      upload.mutate({ selected: file, financialAccountId: accountId })
+    }}>
+      <label className="grid gap-1 text-sm">
+        <span className="font-medium">Pièce à envoyer</span>
+        <input ref={input} type="file" accept={ACCEPTED_MIME_TYPES.join(",")} disabled={upload.isPending} aria-describedby="file-help" aria-invalid={Boolean(fileError)} className="w-full min-w-0 rounded-md border p-2 text-sm file:mr-3 file:rounded file:border-0 file:bg-muted file:px-3 file:py-1.5" onChange={(event) => {
+          const next = event.target.files?.[0] ?? null
+          const result = next ? validateUploadFile(next) : null
+          setFile(next)
+          setFileError(result && !result.ok ? result.error : null)
+        }} />
+        <span id="file-help" className="text-muted-foreground">PDF, PNG, JPEG ou WebP, 20 Mio maximum.</span>
+      </label>
+      <label className="grid gap-1 text-sm">
+        <span className="font-medium">Compte financier du relevé</span>
+        <select className="rounded-md border bg-background px-3 py-2" value={accountId} disabled={upload.isPending} onChange={(event) => setAccountId(event.target.value)}>
+          <option value="">Aucun (pour les autres pièces)</option>
+          {accounts.data?.financial_accounts.filter((account) => account.is_active).map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
+        </select>
+        <span className="text-muted-foreground">Choisissez un compte si vous envoyez un relevé bancaire ou Mobile Money.</span>
+      </label>
+      {accounts.isError && <p className="text-sm text-destructive" role="alert">Comptes indisponibles : {accounts.error.message}</p>}
+      {fileError && <p className="text-sm text-destructive" role="alert">{fileError}</p>}
+      <Button type="submit" disabled={!file || Boolean(fileError) || upload.isPending}>{upload.isPending ? "Envoi et traitement…" : "Envoyer la pièce"}</Button>
+      {upload.isError && <p role="alert" className="text-sm text-destructive">{upload.error.message}</p>}
+    </form>
+    {upload.isSuccess && <UploadTracker key={upload.data.document.id} initial={upload.data.document} fileName={upload.variables.selected.name} tenantId={tenantId} />}
+  </>
+}
+
 export default function UploadPage() {
-  return (
-    <section className="space-y-2">
-      <h1 className="text-2xl font-semibold">Upload de pièces</h1>
-      <p className="text-muted-foreground">
-        Envoi de documents (POST /tenants/{"{id}"}/documents) et suivi du
-        triage. Prévu dans l'issue #65.
-      </p>
-    </section>
-  )
+  const tenant = useTenant()
+  return <section className="max-w-2xl space-y-4">
+    <h1 className="text-2xl font-semibold">Upload de pièces</h1>
+    {!tenant.tenantId ? <p className="text-sm">{tenant.isConfigured && tenant.isLoading ? "Vérification de la connexion…" : tenant.error?.message ?? "Connectez l’API pour envoyer une pièce."} <Link to="/settings" className="underline">Ouvrir les réglages</Link></p>
+      : !tenant.scopes.some((scope) => scope === "hitl" || scope === "admin") ? <p>Le scope hitl est requis pour envoyer un document.</p> : <UploadForm key={tenant.tenantId} tenantId={tenant.tenantId} />}
+  </section>
 }
