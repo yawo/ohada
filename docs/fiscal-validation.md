@@ -1,0 +1,290 @@
+# Dossier de validation fiscale — revue expert-comptable
+
+## Objet
+
+Ce document est le support unique de validation des règles fiscales du projet
+**ohada** (application comptable SYSCOHADA, zone UEMOA, Côte d'Ivoire et Togo).
+Il liste **toutes** les règles non vérifiées du dépôt, pour qu'un
+expert-comptable (ou l'administration compétente) les confirme par écrit, une
+par une.
+
+- **Date du dossier :** 2026-12-10
+- **Périmètre :** `specs/tax_rules_ci.yaml` (version 1), `specs/tax_rules_tg.yaml`
+  (version 1) et `CLAUDE.md` (sections 3 à 5).
+- **Règle du projet :** **rien n'est codé en dur sans validation écrite.**
+  Toute règle marquée `[À VÉRIFIER]` dans `CLAUDE.md` ou `verified: false`
+  dans les fichiers YAML ne doit pas être implémentée en dur sans validation
+  écrite d'un expert-comptable ou de l'administration (DGI CI, OTR Togo).
+
+## Comptage — exhaustivité
+
+- Règles `verified: false` dans `specs/tax_rules_ci.yaml` : **7**
+- Règles `verified: false` dans `specs/tax_rules_tg.yaml` : **6**
+- Total YAML : **13 règles à valider**
+- Mentions `[À VÉRIFIER]` dans `CLAUDE.md` : **10 occurrences**
+  - 2 sont des mentions de principe (définition du statut au § 1 et rappel de
+    la règle au § 6) : elles sont reprises dans l'en-tête ci-dessus, pas en
+    checklist.
+  - 8 sont des mentions de règles : 6 correspondent à des règles YAML déjà
+    listées (table de couverture en fin de document) et 2 sont des règles
+    propres à `CLAUDE.md`, listées comme items à part entière.
+  - 1 mention de règle (`CLAUDE.md` § 4, AIRSI) couvre deux choses : le
+    compte comptable de l'AIRSI (item propre, non présent dans les YAML) et
+    les cas d'application côté achats (couverts par les règles YAML
+    `CI_AIRSI_SERVICE_WITHHOLDING_2` et `CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5`).
+- **Total de la checklist : 16 items** — 13 règles YAML + 3 items propres à
+  `CLAUDE.md` (`SYSCOHADA-COMPTES-PLAN`, `EXTRACTION-NIF-NCC`,
+  `CI-AIRSI-COMPTE`).
+
+## Mode d'emploi
+
+Pour chaque item, l'expert indique s'il valide l'énoncé tel quel, le corrige,
+ou le rejette. Une règle validée ne change rien dans ce document : après
+validation, mettre à jour `verified: true` dans le YAML concerné et retirer
+le marqueur `[À VÉRIFIER]` correspondant dans `CLAUDE.md` (dans une PR
+séparée, hors du présent dossier).
+
+Légende des champs :
+
+- **Énoncé actuel :** ce que disent aujourd'hui les fichiers du dépôt
+  (à confirmer, pas à prendre pour acquis).
+- **Manque :** ce qui est précisément incertain ou absent.
+- **Source attendue :** l'administration ou le document officiel à citer.
+
+---
+
+## 1. Règles transversales (SYSCOHADA / extraction)
+
+### 1.1 Comptes SYSCOHADA
+
+- [ ] **SYSCOHADA-COMPTES-PLAN** — Énoncé actuel : les numéros de comptes
+  viennent du guide d'application SYSCOHADA, pas d'une relecture du texte de
+  l'Acte uniforme (`CLAUDE.md` § 3, point 5).
+  - Manque : la référence exacte du guide d'application (édition, pages) qui
+    fonde chaque numéro de compte ; confirmation que la relecture de l'Acte
+    uniforme n'est pas une source valable.
+  - Source attendue : guide d'application SYSCOHADA ; expert-comptable.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 1.2 Extraction NIF / NCC
+
+- [ ] **EXTRACTION-NIF-NCC** — Énoncé actuel : l'agent d'extraction doit
+  extraire le fournisseur, le NIF/NCC, la date, les lignes HT, la TVA, le
+  TTC, la présence du QR Code FNE/FEC et le statut de l'attestation de
+  régularité fiscale (`CLAUDE.md` § 5, point 2). Le sigle NCC est marqué
+  `[À VÉRIFIER]`.
+  - Manque : définition et format du NCC ; distinction NIF / NCC ; dans
+    quels cas le NCC doit être extrait et vérifié.
+  - Source attendue : DGI CI ; OTR Togo ; expert-comptable.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+---
+
+## 2. Côte d'Ivoire (CI — DGI)
+
+### 2.1 TVA
+
+- [ ] **CI_VAT_REDUCED_9** — Énoncé actuel : TVA au taux réduit de 9 %,
+  applicable uniquement à une liste de produits (ordonnance 2026-03 du
+  7 janvier 2026, effectif le 17 janvier 2026). Exemples cités : lait,
+  produits pétroliers, riz et viande de luxe, aliments pour bétail. Le taux
+  est une donnée du produit/opération, pas un choix libre de l'IA
+  (`specs/tax_rules_ci.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : la liste complète des produits éligibles au taux réduit ;
+    confirmation de l'ordonnance 2026-03 et de sa date d'effet (17/01/2026) ;
+    confirmation des exemples cités.
+  - Source attendue : DGI CI (ordonnance 2026-03 et liste des produits).
+  - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (TVA réduite,
+    « liste complète à charger depuis la source DGI »).
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 2.2 Facture Normalisée Électronique (FNE)
+
+- [ ] **CI_FNE_VAT_DEDUCTION** — Énoncé actuel : une facture d'achat soumise
+  à TVA sans FNE ni RNE, dont le fournisseur n'est pas dans une catégorie
+  dispensée, est mise en attente de validation humaine (`PENDING_HITL`) avec
+  alerte fiscale ; pour un fournisseur dispensé, ne pas bloquer mais tracer
+  la dispense (`specs/tax_rules_ci.yaml`, `verified: false` ;
+  `CLAUDE.md` § 4).
+  - Manque : la conséquence exacte de l'absence de FNE/RNE sur la déduction
+    de TVA (perte totale, partielle, autre) ; confirmation de la liste des
+    catégories dispensées.
+  - Source attendue : DGI CI ; expert-comptable.
+  - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (FNE,
+    « conséquence exacte sur la déduction de TVA »).
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 2.3 AIRSI
+
+- [ ] **CI_AIRSI_REDUCED_2_5** — Énoncé actuel : AIRSI au taux réduit de
+  2,5 % sur certains produits de grande consommation
+  (`specs/tax_rules_ci.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : la liste des produits de grande consommation éligibles à ce
+    taux réduit ; confirmation du taux.
+  - Source attendue : DGI CI.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+- [ ] **CI_AIRSI_REDUCED_1_5** — Énoncé actuel : AIRSI au taux réduit de
+  1,5 % sur certains produits de grande consommation
+  (`specs/tax_rules_ci.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : la liste des produits de grande consommation éligibles à ce
+    taux réduit ; confirmation du taux.
+  - Source attendue : DGI CI.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+- [ ] **CI_AIRSI_REDUCED_0_2** — Énoncé actuel : AIRSI au taux réduit de
+  0,2 % sur certains produits de grande consommation
+  (`specs/tax_rules_ci.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : la liste des produits de grande consommation éligibles à ce
+    taux réduit ; confirmation du taux.
+  - Source attendue : DGI CI.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+- [ ] **CI_AIRSI_SERVICE_WITHHOLDING_2** — Énoncé actuel : retenue de 2 %
+  sur les paiements faits par une entreprise au régime réel à un prestataire
+  de services relevant de la taxe de l'entreprenant
+  (`specs/tax_rules_ci.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : les cas d'application de l'AIRSI aux achats/prestations ;
+    la base de calcul ; le compte comptable (voir aussi `CI-AIRSI-COMPTE`
+    ci-dessous).
+  - Source attendue : DGI CI ; expert-comptable.
+  - Couvre aussi : partie « cas d'application côté achats » de la mention
+    `[À VÉRIFIER]` de `CLAUDE.md` § 4 (AIRSI).
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+- [ ] **CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5** — Énoncé actuel : retenue
+  de 5 % sur les sommes payées par l'État et les organismes publics à ces
+  entreprises (`specs/tax_rules_ci.yaml`, `verified: false` ;
+  `CLAUDE.md` § 4).
+  - Manque : les cas d'application de l'AIRSI aux achats/prestations ;
+    le périmètre exact (« État et organismes publics ») ; la base de calcul ;
+    le compte comptable (voir aussi `CI-AIRSI-COMPTE` ci-dessous).
+  - Source attendue : DGI CI ; expert-comptable.
+  - Couvre aussi : partie « cas d'application côté achats » de la mention
+    `[À VÉRIFIER]` de `CLAUDE.md` § 4 (AIRSI).
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+- [ ] **CI-AIRSI-COMPTE** — Énoncé actuel : aucun numéro de compte comptable
+  de l'AIRSI n'est défini dans les fichiers YAML ; `CLAUDE.md` § 4 indique
+  seulement « compte comptable de l'AIRSI et cas d'application côté achats
+  `[À VÉRIFIER]` ».
+  - Manque : le numéro de compte comptable de l'AIRSI (compte de retenue /
+    impôt) ; confirmation qu'il s'agit bien d'un compte distinct des comptes
+    de TVA.
+  - Source attendue : guide d'application SYSCOHADA ; expert-comptable.
+  - Couvre aussi : partie « compte comptable de l'AIRSI » de la mention
+    `[À VÉRIFIER]` de `CLAUDE.md` § 4 (AIRSI).
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+---
+
+## 3. Togo (TG — OTR)
+
+### 3.1 TVA
+
+- [ ] **TG_VAT_TURNOVER_THRESHOLD** — Énoncé actuel : assujettissement à
+  la TVA par seuil de chiffre d'affaires — source secondaire : 100 000 000
+  FCFA, sans seuil pour les professions libérales
+  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : confirmation du seuil de 100 000 000 FCFA (la source est
+    secondaire) ; confirmation de l'absence de seuil pour les professions
+    libérales ; référence du texte (LPF ou autre).
+  - Source attendue : OTR Togo ; expert-comptable.
+  - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (TVA TG,
+    seuil de chiffre d'affaires).
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 3.2 Facture Électronique Certifiée (FEC)
+
+- [ ] **TG_FEC_REQUIREMENTS** — Énoncé actuel : la FEC est introduite par
+  la loi de finances 2026, mise en œuvre progressive. Elle doit porter un
+  QR code, un numéro unique et une empreinte. En attendant, vérifier la
+  présence d'une facture normalisée (art. 64 LPF)
+  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : les mentions obligatoires exactes de la FEC ; le calendrier de
+    mise en œuvre progressive par catégorie.
+  - Source attendue : OTR Togo (loi de finances 2026) ; expert-comptable.
+  - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (FEC,
+    « mentions obligatoires et calendrier par catégorie »).
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 3.3 Retenues à la source — prestataires résidents (art. 99 LPF)
+
+- [ ] **TG_WITHHOLDING_ART99_3** — Énoncé actuel : retenue de 3 % pour un
+  prestataire résident avec attestation de régularité fiscale en cours de
+  validité (art. 99 LPF). Versement au plus tard le 15 du mois suivant,
+  avec attestation de retenue remise au prestataire
+  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : la base de calcul (les honoraires hors taxe ne sont cités que
+    comme exemple d'une source secondaire) ; confirmation du taux et de sa
+    condition.
+  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
+    « base de calcul : honoraires hors taxe ») — partagée avec les deux
+    règles art. 99 suivantes.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+- [ ] **TG_WITHHOLDING_ART99_5** — Énoncé actuel : retenue de 5 % pour un
+  prestataire résident avec NIF seulement, sans attestation valable
+  (art. 99 LPF) (`specs/tax_rules_tg.yaml`, `verified: false` ;
+  `CLAUDE.md` § 4).
+  - Manque : la base de calcul (honoraires hors taxe, source secondaire) ;
+    confirmation du taux et de sa condition.
+  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
+    base de calcul) — partagée avec les deux autres règles art. 99.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+- [ ] **TG_WITHHOLDING_ART99_20** — Énoncé actuel : retenue de 20 % pour un
+  prestataire résident sans attestation valable ni NIF (art. 99 LPF),
+  avec annexe nominative obligatoire au versement
+  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : la base de calcul (honoraires hors taxe, source secondaire) ;
+    confirmation du taux et de sa condition ; contenu de l'annexe nominative.
+  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
+    base de calcul) — partagée avec les deux autres règles art. 99.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 3.4 Retenues à la source — prestataires non résidents (art. 98 LPF)
+
+- [ ] **TG_WITHHOLDING_ART98_NON_RESIDENT** — Énoncé actuel : retenue de
+  20 % pour un prestataire non résident, sous réserve des conventions
+  fiscales, versée dans le mois qui suit le paiement (art. 98 LPF)
+  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
+  - Manque : la base de calcul ; les conventions fiscales applicables et
+    leur effet sur le taux ; confirmation du délai de versement.
+  - Source attendue : OTR Togo (art. 98 LPF) ; expert-comptable.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+---
+
+## 4. Table de couverture des mentions `[À VÉRIFIER]` de `CLAUDE.md`
+
+| Mention (`CLAUDE.md`) | Couverte par |
+|---|---|
+| § 1 — définition du statut des règles | En-tête du présent document (règle du projet) |
+| § 3, point 5 — provenance des numéros de comptes | `SYSCOHADA-COMPTES-PLAN` (§ 1.1) |
+| § 4 CI — liste complète TVA réduite 9 % (DGI) | `CI_VAT_REDUCED_9` (§ 2.1) |
+| § 4 CI — conséquence exacte absence FNE/RNE sur déduction TVA | `CI_FNE_VAT_DEDUCTION` (§ 2.2) |
+| § 4 CI — compte comptable de l'AIRSI et cas d'application côté achats | `CI-AIRSI-COMPTE` (§ 2.3) et `CI_AIRSI_SERVICE_WITHHOLDING_2` / `CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5` (§ 2.3) |
+| § 4 TG — seuil TVA 100 000 000 FCFA, professions libérales | `TG_VAT_TURNOVER_THRESHOLD` (§ 3.1) |
+| § 4 TG — mentions obligatoires et calendrier FEC | `TG_FEC_REQUIREMENTS` (§ 3.2) |
+| § 4 TG — base de calcul art. 99 (honoraires HT) | `TG_WITHHOLDING_ART99_3`, `TG_WITHHOLDING_ART99_5`, `TG_WITHHOLDING_ART99_20` (§ 3.3) |
+| § 5, point 2 — NIF/NCC à extraire | `EXTRACTION-NIF-NCC` (§ 1.2) |
+| § 6 — ne coder aucune règle `[À VÉRIFIER]` sans validation écrite | En-tête du présent document (règle du projet) |
+
+Soit 10 occurrences couvertes : 8 mentions de règles (dont 6 rattachées à des
+règles YAML) et 2 mentions de principe reprises dans l'en-tête.
+
+---
+
+## 5. Après validation
+
+1. Pour chaque item validé : mettre `verified: true` dans le fichier YAML
+   concerné, avec la source officielle citée, et retirer le marqueur
+   `[À VÉRIFIER]` correspondant dans `CLAUDE.md`.
+2. Pour chaque item corrigé ou rejeté : corriger l'énoncé dans le YAML /
+   `CLAUDE.md` avant de le marquer vérifié.
+3. Aucune règle de ce dossier n'est à coder en dur tant qu'elle n'a pas été
+   validée par écrit.
