@@ -2462,7 +2462,26 @@ async fn list_tax_rules(
         CountryCode::Ci => "CI",
         CountryCode::Tg => "TG",
     };
-    Ok(Json(json!({ "country": country, "tax_rules": book.rules })))
+    let tax_rules: Vec<_> = book
+        .rules
+        .iter()
+        .map(|rule| {
+            json!({
+                "id": rule.id,
+                "country": rule.country,
+                "kind": rule.kind,
+                "rate_bp": rule.rate_bp,
+                "amount_xof": rule.amount_xof.map(|amount| amount.to_string()),
+                "effective_from": rule.effective_from,
+                "effective_to": rule.effective_to,
+                "source_url": rule.source_url,
+                "verified": rule.verified,
+                "verification_note": rule.verification_note,
+                "scope": rule.scope,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "country": country, "tax_rules": tax_rules })))
 }
 
 async fn list_journals(
@@ -5460,6 +5479,17 @@ mod tests {
         assert!(rules
             .iter()
             .any(|rule| rule["id"] == "TG_VAT_STANDARD" && rule["verified"] == true));
+
+        let threshold = rules
+            .iter()
+            .find(|rule| rule["id"] == "TG_VAT_TURNOVER_THRESHOLD")
+            .expect("TG_VAT_TURNOVER_THRESHOLD");
+        assert_eq!(threshold["amount_xof"], "100000000");
+        let standard = rules
+            .iter()
+            .find(|rule| rule["id"] == "TG_VAT_STANDARD")
+            .expect("TG_VAT_STANDARD");
+        assert!(standard["amount_xof"].is_null());
 
         // Isolement inter-tenants : le jeton TG ne lit pas le catalogue CI.
         let (status, _) = fetch_json_req(
