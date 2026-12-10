@@ -1,0 +1,437 @@
+//! Migrations appliquees au demarrage du serveur.
+//!
+//! Memes fichiers SQL et meme ordre que `scripts/migrate.py` (utilise par
+//! `make migrate-sqlite` / `make migrate-pg` et par CI) : les migrations
+//! communes de `migrations/`, puis la variante specifique au moteur
+//! (`migrations/sqlite/` ou `migrations/pg/`). Chaque migration appliquee
+//! est enregistree dans `_schema_migrations`, ce qui rend l'operation
+//! idempotente : un redemarrage ne rejoue rien.
+//!
+//! Moteur choisi d'apres `DATABASE_URL` : `sqlite:` en dev (et dans
+//! l'image Docker de test), `postgres://` / `postgresql://` en production
+//! (Cloud Run, PostgreSQL 17 + pgvector).
+//!
+//! Cas particulier SQLite : la migration `0006_account_embeddings_sqlite.sql`
+//! cree une table virtuelle `vec0`, qui exige l'extension sqlite-vec.
+//! sqlx sait charger une extension (`SqliteConnectOptions::extension`), mais
+//! il faut le chemin du `.so` : definir `SQLITE_VEC_PATH` (dans l'image
+//! Docker, `/usr/local/lib/vec0.so`). Sans cette variable, la migration 0006
+//! est ignoree avec un avertissement et le serveur demarre quand meme : la
+//! table `account_embeddings` n'est utilisee par aucun code Rust a ce jour
+//! (l'imputation BGE-M3 n'existe pas encore dans ce depot), et
+//! `make migrate-sqlite` reste disponible pour l'appliquer manuellement.
+
+use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
+use std::str::FromStr;
+
+/// Table de suivi des migrations, identique a `scripts/migrate.py`.
+pub const MIGRATION_TABLE: &str = "_schema_migrations";
+
+/// Migration SQLite necessitant l'extension sqlite-vec (`vec0`).
+const SQLITE_VEC_MIGRATION: &str = "0006_account_embeddings_sqlite.sql";
+
+/// Migrations qui reconstruisent des tables sous SQLite (memes que dans
+/// `scripts/migrate.py`) : les cles etrangeres sont coupees le temps de
+/// l'operation, puis verifiees avant de les reactiver.
+const TABLE_REBUILD_MIGRATIONS: &[&str] = &["0004_tenant_isolation.sql", "0009_authentication.sql"];
+
+/// (nom de version, contenu SQL) dans l'ordre d'application SQLite.
+/// Ordre identique a `MIGRATIONS["sqlite"]` de `scripts/migrate.py`.
+const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_ledger.sql",
+        include_str!("../../../migrations/0001_ledger.sql"),
+    ),
+    (
+        "0002_guards_sqlite.sql",
+        include_str!("../../../migrations/sqlite/0002_guards_sqlite.sql"),
+    ),
+    (
+        "0003_money_routing.sql",
+        include_str!("../../../migrations/0003_money_routing.sql"),
+    ),
+    (
+        "0004_tenant_isolation.sql",
+        include_str!("../../../migrations/sqlite/0004_tenant_isolation.sql"),
+    ),
+    (
+        "0005_statement_line_guards.sql",
+        include_str!("../../../migrations/sqlite/0005_statement_line_guards.sql"),
+    ),
+    (
+        "0006_account_embeddings_sqlite.sql",
+        include_str!("../../../migrations/sqlite/0006_account_embeddings_sqlite.sql"),
+    ),
+    (
+        "0007_reconciliation.sql",
+        include_str!("../../../migrations/0007_reconciliation.sql"),
+    ),
+    (
+        "0007_reconciliation_guards.sql",
+        include_str!("../../../migrations/sqlite/0007_reconciliation_guards.sql"),
+    ),
+    (
+        "0008_extraction_confidence.sql",
+        include_str!("../../../migrations/0008_extraction_confidence.sql"),
+    ),
+    (
+        "0009_authentication.sql",
+        include_str!("../../../migrations/sqlite/0009_authentication.sql"),
+    ),
+    (
+        "0010_document_ingestion.sql",
+        include_str!("../../../migrations/0010_document_ingestion.sql"),
+    ),
+];
+
+/// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
+/// Ordre identique a `MIGRATIONS["pg"]` de `scripts/migrate.py`.
+const PG_MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_ledger.sql",
+        include_str!("../../../migrations/0001_ledger.sql"),
+    ),
+    (
+        "0002_guards_pg.sql",
+        include_str!("../../../migrations/pg/0002_guards_pg.sql"),
+    ),
+    (
+        "0003_money_routing.sql",
+        include_str!("../../../migrations/0003_money_routing.sql"),
+    ),
+    (
+        "0004_tenant_isolation.sql",
+        include_str!("../../../migrations/pg/0004_tenant_isolation.sql"),
+    ),
+    (
+        "0005_statement_line_guards.sql",
+        include_str!("../../../migrations/pg/0005_statement_line_guards.sql"),
+    ),
+    (
+        "0006_account_embeddings_pg.sql",
+        include_str!("../../../migrations/pg/0006_account_embeddings_pg.sql"),
+    ),
+    (
+        "0007_reconciliation.sql",
+        include_str!("../../../migrations/0007_reconciliation.sql"),
+    ),
+    (
+        "0007_reconciliation_guards.sql",
+        include_str!("../../../migrations/pg/0007_reconciliation_guards.sql"),
+    ),
+    (
+        "0008_extraction_confidence.sql",
+        include_str!("../../../migrations/0008_extraction_confidence.sql"),
+    ),
+    (
+        "0009_authentication.sql",
+        include_str!("../../../migrations/pg/0009_authentication.sql"),
+    ),
+    (
+        "0010_document_ingestion.sql",
+        include_str!("../../../migrations/0010_document_ingestion.sql"),
+    ),
+];
+
+/// Applique les migrations manquantes pour `database_url`, puis rend la main.
+/// A appeler au demarrage, avant de servir les requetes.
+pub async fn run_migrations(database_url: &str) -> Result<()> {
+    let vec_extension = std::env::var("SQLITE_VEC_PATH")
+        .ok()
+        .filter(|v| !v.is_empty());
+    run_migrations_with_vec_extension(database_url, vec_extension.as_deref()).await
+}
+
+/// Comme [`run_migrations`], avec le chemin de l'extension sqlite-vec
+/// explicite (plutot que lu dans `SQLITE_VEC_PATH`) : point d'entree
+/// testable.
+async fn run_migrations_with_vec_extension(
+    database_url: &str,
+    vec_extension: Option<&str>,
+) -> Result<()> {
+    if database_url.starts_with("sqlite:") {
+        apply_sqlite(database_url, vec_extension).await
+    } else if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        apply_postgres(database_url).await
+    } else {
+        bail!("DATABASE_URL must start with sqlite: or postgres://");
+    }
+}
+
+fn migration_sql(version: &str, sql: &str) -> String {
+    format!("BEGIN;\n{sql}\nINSERT INTO {MIGRATION_TABLE} (version) VALUES ('{version}');\nCOMMIT;")
+}
+
+async fn apply_sqlite(database_url: &str, vec_extension: Option<&str>) -> Result<()> {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let mut options =
+        SqliteConnectOptions::from_str(database_url).context("invalid sqlite DATABASE_URL")?;
+    options = options.create_if_missing(true);
+    if let Some(path) = vec_extension {
+        options = options.extension(path.to_owned());
+    }
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .context("cannot open SQLite database for migrations")?;
+    let mut conn = pool.acquire().await?;
+
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS {MIGRATION_TABLE} (version TEXT PRIMARY KEY)"
+    ))
+    .execute(&mut *conn)
+    .await?;
+    let applied: HashSet<String> =
+        sqlx::query_scalar(&format!("SELECT version FROM {MIGRATION_TABLE}"))
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+
+    for (version, sql) in SQLITE_MIGRATIONS {
+        if applied.contains(*version) {
+            continue;
+        }
+        if *version == SQLITE_VEC_MIGRATION && vec_extension.is_none() {
+            eprintln!(
+                "warning: skipping migration {version} (sqlite-vec extension not configured; \
+                 set SQLITE_VEC_PATH to the vec0 shared library, or run `make migrate-sqlite`)"
+            );
+            continue;
+        }
+        let rebuild = TABLE_REBUILD_MIGRATIONS.contains(version);
+        if rebuild {
+            sqlx::query("PRAGMA foreign_keys=OFF")
+                .execute(&mut *conn)
+                .await?;
+        }
+        sqlx::raw_sql(&migration_sql(version, sql))
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("applying migration {version}"))?;
+        if rebuild {
+            let violations = sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&mut *conn)
+                .await?;
+            sqlx::query("PRAGMA foreign_keys=ON")
+                .execute(&mut *conn)
+                .await?;
+            if !violations.is_empty() {
+                bail!("foreign-key violations after migration {version}");
+            }
+        }
+        eprintln!("applied migration {version}");
+    }
+    Ok(())
+}
+
+async fn apply_postgres(database_url: &str) -> Result<()> {
+    use sqlx::postgres::PgPoolOptions;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(database_url)
+        .await
+        .context("cannot connect to PostgreSQL for migrations")?;
+    let mut conn = pool.acquire().await?;
+
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS {MIGRATION_TABLE} (version TEXT PRIMARY KEY)"
+    ))
+    .execute(&mut *conn)
+    .await?;
+    let applied: HashSet<String> =
+        sqlx::query_scalar(&format!("SELECT version FROM {MIGRATION_TABLE}"))
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+
+    for (version, sql) in PG_MIGRATIONS {
+        if applied.contains(*version) {
+            continue;
+        }
+        sqlx::raw_sql(&migration_sql(version, sql))
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("applying migration {version}"))?;
+        eprintln!("applied migration {version}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Extrait, dans l'ordre, les noms de fichiers `*.sql` cites dans un
+    /// bloc `MIGRATIONS[...]` de `scripts/migrate.py`.
+    fn migrate_py_versions(kind: &str) -> Vec<String> {
+        const MIGRATE_PY: &str = include_str!("../../../scripts/migrate.py");
+        let block_start = MIGRATE_PY
+            .find(&format!("\"{kind}\": ("))
+            .unwrap_or_else(|| panic!("migrate.py has no {kind} block"));
+        let block = &MIGRATE_PY[block_start..];
+        let block_end = block.find("),\n").expect("migrate.py block end");
+        let block = &block[..block_end];
+        block
+            .match_indices(".sql")
+            .map(|(index, _)| {
+                let before = &block[..index];
+                let start = before.rfind('/').map_or(0, |i| i + 1);
+                format!("{}.sql", &before[start..])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn migration_lists_mirror_migrate_py() {
+        let sqlite_expected: Vec<&str> = SQLITE_MIGRATIONS.iter().map(|(v, _)| *v).collect();
+        assert_eq!(
+            migrate_py_versions("sqlite"),
+            sqlite_expected,
+            "SQLite migration list diverged from scripts/migrate.py"
+        );
+        let pg_expected: Vec<&str> = PG_MIGRATIONS.iter().map(|(v, _)| *v).collect();
+        assert_eq!(
+            migrate_py_versions("pg"),
+            pg_expected,
+            "PostgreSQL migration list diverged from scripts/migrate.py"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_migrations_apply_and_are_idempotent() -> Result<()> {
+        // Sans extension sqlite-vec : 0006 est ignoree avec un avertissement,
+        // toutes les autres migrations s'appliquent.
+        // (Fichier temporaire : une base `sqlite::memory:` ne survit pas a
+        // la fermeture du pool.)
+        let dir = std::env::temp_dir().join("ohada-migration-idempotent-test.db");
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let applied = applied_versions(&file_url).await?;
+        assert_eq!(applied.len(), SQLITE_MIGRATIONS.len() - 1);
+        assert!(!applied.contains(SQLITE_VEC_MIGRATION));
+        assert!(applied.contains("0001_ledger.sql"));
+        assert!(applied.contains("0010_document_ingestion.sql"));
+
+        // Second passage : rien a appliquer, schema inchange.
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let applied_again = applied_versions(&file_url).await?;
+        assert_eq!(applied, applied_again);
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_migrations_create_expected_tables() -> Result<()> {
+        // Fichier temporaire : une base `sqlite::memory:` ne survit pas a
+        // la fermeture du pool.
+        let dir = std::env::temp_dir().join("ohada-migration-test.db");
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await?;
+        for expected in [
+            "tenants",
+            "accounts",
+            "journal_entries",
+            "journal_lines",
+            "hitl_tasks",
+            "api_tokens",
+            "source_documents",
+            "audit_log",
+            "_schema_migrations",
+        ] {
+            assert!(
+                tables.contains(&expected.to_string()),
+                "missing table {expected}"
+            );
+        }
+        assert!(
+            !tables.contains(&"account_embeddings".to_string()),
+            "account_embeddings must be absent without the sqlite-vec extension"
+        );
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_migrations_apply_vec_extension_when_available() -> Result<()> {
+        // Chemin du vec0.so : SQLITE_VEC_PATH si defini, sinon l'installation
+        // pip standard. Sans extension disponible, le test ne peut rien
+        // prouver : il signale le cas et passe (le job Docker CI couvre le
+        // cas avec extension).
+        let candidates = [
+            std::env::var("SQLITE_VEC_PATH").ok(),
+            Some("/usr/local/lib/python3.12/dist-packages/sqlite_vec/vec0.so".to_string()),
+            Some("/usr/local/lib/python3.11/dist-packages/sqlite_vec/vec0.so".to_string()),
+        ];
+        let Some(path) = candidates
+            .into_iter()
+            .flatten()
+            .find(|p| std::path::Path::new(p).exists())
+        else {
+            eprintln!("skipping vec extension test: no vec0.so available");
+            return Ok(());
+        };
+        let dir = std::env::temp_dir().join("ohada-migration-vec-test.db");
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        run_migrations_with_vec_extension(&file_url, Some(&path)).await?;
+        let applied = applied_versions(&file_url).await?;
+        assert!(
+            applied.contains(SQLITE_VEC_MIGRATION),
+            "0006 must be applied when the sqlite-vec extension is configured"
+        );
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?
+            .create_if_missing(true)
+            .extension(path);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert!(tables.contains(&"account_embeddings".to_string()));
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_database_scheme_is_rejected() {
+        assert!(run_migrations("mysql://localhost/ohada").await.is_err());
+        assert!(run_migrations("").await.is_err());
+    }
+
+    /// Lit `_schema_migrations` d'une base SQLite deja migree.
+    async fn applied_versions(database_url: &str) -> Result<HashSet<String>> {
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let versions: Vec<String> = sqlx::query_scalar("SELECT version FROM _schema_migrations")
+            .fetch_all(&pool)
+            .await?;
+        Ok(versions.into_iter().collect())
+    }
+}
