@@ -3909,6 +3909,88 @@ mod tests {
         Ok((router(state), pool, tokens))
     }
 
+    /// Base de test construite par les vraies migrations (fichiers SQL, meme
+    /// ordre que `scripts/migrate.py`), pas par le schema ecrit a la main de
+    /// `test_app()` : les garde-fous des migrations (triggers de
+    /// `0005_statement_line_guards`, CHECK, `statement_line_match_events`)
+    /// sont actifs. Fichier SQLite temporaire, a supprimer en fin de test.
+    /// Donnees minimales : une ligne Wave SANS suggestion (la condition du
+    /// bug #81) et deux ecritures POSTED. Les colonnes NOT NULL / CHECK du
+    /// vrai schema sont respectees (posted_at obligatoire pour POSTED,
+    /// mm_operator et ledger 55x pour MOBILE_MONEY, channel/sha256 du
+    /// document).
+    async fn test_app_with_real_migrations(
+    ) -> Result<(Router, AnyPool, TestTokens, std::path::PathBuf)> {
+        let path =
+            std::env::temp_dir().join(format!("ohada-migrated-{}.db", Uuid::new_v4().simple()));
+        let database_url = format!("sqlite:{}", path.display());
+        run_migrations(&database_url).await?;
+        let pool = connect_database(&database_url).await?;
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-a', 'Cabinet A', 'CI', 'now');
+             INSERT INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('55', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
+                    ('601', 'Achats de marchandises', 6, 'DEBIT', 1),
+                    ('701', 'Ventes de marchandises', 7, 'CREDIT', 1);
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-a', 'OD', 'Journal des opérations diverses', 'MISC'),
+                    ('tenant-a', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY');
+             INSERT INTO source_documents
+             (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+             VALUES ('doc-tenant-a', 'tenant-a', 'UPLOAD', '', 'sha-migrated', 'application/pdf', 'now');
+             INSERT INTO financial_accounts
+             (id, tenant_id, kind, label, mm_operator, ledger_account_code, journal_code, created_at)
+             VALUES ('fa-mm-tenant-a', 'tenant-a', 'MOBILE_MONEY', 'wave test', 'WAVE', '55', 'MM', 'now');
+             -- Les ecritures naissent PENDING_HITL (garde-fou 0002 : une
+             -- ecriture ne nait jamais POSTED), avec deux lignes equilibrees,
+             -- puis passent a POSTED par UPDATE (posted_at obligatoire).
+             INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('posted-1-tenant-a', 'tenant-a', 'OD', '2026-01-01', 'posted entry', 'PENDING_HITL', 'now'),
+                    ('posted-2-tenant-a', 'tenant-a', 'OD', '2026-01-02', 'posted entry 2', 'PENDING_HITL', 'now');
+             INSERT INTO journal_lines
+             (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+             VALUES ('jl-1a-tenant-a', 'posted-1-tenant-a', 1, '601', 10000, 0, 'OTHER', 'tenant-a'),
+                    ('jl-1b-tenant-a', 'posted-1-tenant-a', 2, '701', 0, 10000, 'OTHER', 'tenant-a'),
+                    ('jl-2a-tenant-a', 'posted-2-tenant-a', 1, '601', 10000, 0, 'OTHER', 'tenant-a'),
+                    ('jl-2b-tenant-a', 'posted-2-tenant-a', 2, '701', 0, 10000, 'OTHER', 'tenant-a');
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-01'
+             WHERE id = 'posted-1-tenant-a';
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-02'
+             WHERE id = 'posted-2-tenant-a';
+             INSERT INTO statement_lines
+             (id, tenant_id, financial_account_id, document_id, line_no, value_date, label, amount_xof, bank_ref, created_at)
+             VALUES ('sl-2-tenant-a', 'tenant-a', 'fa-mm-tenant-a', 'doc-tenant-a', 2, '2026-01-03', 'paiement wave', -10000, NULL, 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let tokens = TestTokens {
+            a: Uuid::new_v4().simple().to_string(),
+            b: Uuid::new_v4().simple().to_string(),
+            read_a: Uuid::new_v4().simple().to_string(),
+            hash_key: Uuid::new_v4().to_string().into_bytes(),
+        };
+        let state = AppState::new(pool.clone(), tokens.hash_key.clone())?;
+        state
+            .bootstrap_tokens(vec![
+                TenantCredential {
+                    tenant_id: "tenant-a".to_owned(),
+                    actor_id: "reviewer-a".to_owned(),
+                    token: tokens.a.clone(),
+                    scopes: vec![ApiScope::Admin],
+                },
+                TenantCredential {
+                    tenant_id: "tenant-a".to_owned(),
+                    actor_id: "reader-a".to_owned(),
+                    token: tokens.read_a.clone(),
+                    scopes: vec![ApiScope::Read],
+                },
+            ])
+            .await?;
+        Ok((router(state), pool, tokens, path))
+    }
+
     async fn request(app: Router, token: &str, method: &str, uri: &str, body: &str) -> Response {
         app.oneshot(
             Request::builder()
@@ -5877,6 +5959,104 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allocate_wave_fee_without_suggestion_on_migrated_database() -> Result<()> {
+        let (app, pool, tokens, path) = test_app_with_real_migrations().await?;
+        // La base vient des vraies migrations : 0011 est appliquee.
+        let applied: Vec<String> =
+            sqlx::query_scalar("SELECT version FROM _schema_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await?;
+        assert!(
+            applied
+                .iter()
+                .any(|version| version == "0011_statement_line_allocations.sql"),
+            "migrations appliquees : {applied:?}",
+        );
+        // Precondition du bug : la ligne Wave sl-2 n'a AUCUNE suggestion.
+        let suggestions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM match_suggestions WHERE tenant_id = 'tenant-a' AND statement_line_id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(suggestions, 0);
+
+        // Meme repartition avec frais que le test sur schema ecrit a la main,
+        // mais sans suggestion : principal -9750 sur deux ecritures POSTED
+        // choisies a la main + frais 250.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-6000"},{"entry_id":"posted-2-tenant-a","amount_xof":"-3750"}],"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["match_status"], Value::from("MATCHED"));
+        assert_eq!(value["fee_line"]["amount_xof"], Value::from("-250"));
+        assert_eq!(value["fee_line"]["is_fee"], Value::from(true));
+        let fee_line_id = value["fee_line"]["id"].as_str().expect("fee line id");
+
+        // Principal + frais = montant importe : -6000 + -3750 + -250 = -10000.
+        let principal: i64 = value["allocations"]
+            .as_array()
+            .expect("allocations array")
+            .iter()
+            .map(|item| {
+                item["amount_xof"]
+                    .as_str()
+                    .expect("amount string")
+                    .parse::<i64>()
+                    .expect("i64 amount")
+            })
+            .sum();
+        let fee: i64 = value["fee_line"]["amount_xof"]
+            .as_str()
+            .expect("fee string")
+            .parse()
+            .expect("i64 fee");
+        assert_eq!(principal, -9750);
+        assert_eq!(principal + fee, -10000);
+
+        // Ligne de frais creee a part (is_fee = 1), a rapprocher vers 6317.
+        let fee_row: (i64, i64, String) = sqlx::query_as(
+            "SELECT amount_xof, is_fee, label FROM statement_lines          WHERE tenant_id = 'tenant-a' AND id = $1",
+        )
+        .bind(fee_line_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(fee_row, (-250, 1, "paiement wave (frais)".to_owned()));
+
+        // La ligne importee elle-meme est intacte : montant et libelle inchanges.
+        let line: (i64, String) = sqlx::query_as(
+            "SELECT amount_xof, label FROM statement_lines          WHERE tenant_id = 'tenant-a' AND id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line, (-10000, "paiement wave".to_owned()));
+
+        // Les garde-fous des migrations ont tourne : l'evenement de
+        // rapprochement est trace (table absente du schema ecrit a la main).
+        let events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statement_line_match_events WHERE statement_line_id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(events, 1);
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'SPLIT_ALLOCATIONS' AND entity = 'STATEMENT_LINE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+
+        std::fs::remove_file(&path).ok();
         Ok(())
     }
 

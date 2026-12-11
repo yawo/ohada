@@ -10,10 +10,11 @@
 
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createApiClient } from "../src/api/client.ts"
+import { callApi, createApiClient } from "../src/api/client.ts"
 import { setApiConfig } from "../src/api/config.ts"
 import {
   allocateStatementLine,
+  loadPostedEntries,
   loadStatementLineAllocations,
   validateAllocations,
 } from "../src/features/reconciliation/allocations.ts"
@@ -324,6 +325,127 @@ test("split Wave : frais saisis, principal + frais = montant importe, ligne inta
       { entry_id: "posted-1", amount_xof: "-6000" },
       { entry_id: "posted-2", amount_xof: "-3750" },
     ],
+    fee_amount: "250",
+  })
+})
+
+test("split Wave sans suggestion : écritures choisies à la main, frais saisis, principal + frais = montant importé, ligne intacte", async () => {
+  setApiConfig("ohada_test", "https://ledger.invalid")
+  const seen: string[] = []
+  const bodies: string[] = []
+  const client = createApiClient(async (request) => {
+    const url = new URL(request.url)
+    seen.push(`${request.method} ${url.pathname}`)
+    if (request.method === "POST") bodies.push(await request.text())
+    if (
+      request.method === "GET" &&
+      url.pathname === "/tenants/tenant-a/match-suggestions"
+    ) {
+      // La ligne Wave n'a AUCUNE suggestion de rapprochement.
+      return Response.json({ suggestions: [] })
+    }
+    if (
+      request.method === "GET" &&
+      url.pathname === "/tenants/tenant-a/journal-entries"
+    ) {
+      assert.equal(url.searchParams.get("status"), "POSTED")
+      return Response.json({
+        entries: [
+          { id: "posted-1", tenant_id: "tenant-a", journal_code: "OD", entry_date: "2026-01-01", description: "posted entry", status: "POSTED", total_xof: "10000", created_at: "now", lines: [] },
+          { id: "posted-2", tenant_id: "tenant-a", journal_code: "OD", entry_date: "2026-01-02", description: "posted entry 2", status: "POSTED", total_xof: "5000", created_at: "now", lines: [] },
+        ],
+      })
+    }
+    if (
+      request.method === "POST" &&
+      url.pathname === "/tenants/tenant-a/statement-lines/line-1/allocations"
+    ) {
+      return Response.json({
+        id: "line-1",
+        match_status: "MATCHED",
+        matched_entry_id: "posted-1",
+        allocations: [
+          { entry_id: "posted-1", amount_xof: "-9750", position: 1 },
+        ],
+        fee_line: { id: "fee-1", amount_xof: "-250", is_fee: true },
+      })
+    }
+    if (
+      request.method === "GET" &&
+      url.pathname === "/tenants/tenant-a/statement-lines/line-1/allocations"
+    ) {
+      return Response.json({
+        line_id: "line-1",
+        amount_xof: WAVE_LINE_AMOUNT,
+        match_status: "MATCHED",
+        allocations: [
+          { entry_id: "posted-1", amount_xof: "-9750", position: 1 },
+        ],
+      })
+    }
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404 })
+  })
+
+  // Aucune suggestion pour la ligne Wave : le formulaire « Répartir » ne
+  // doit pas disparaître pour autant.
+  const suggestions = await callApi(
+    client.GET("/tenants/{tenant_id}/match-suggestions", {
+      params: { path: { tenant_id: "tenant-a" }, query: { statement_line_id: "line-1" } },
+    }),
+  )
+  assert.equal(suggestions.suggestions.length, 0)
+
+  // Les écritures POSTED se choisissent à la main dans le formulaire.
+  const posted = await loadPostedEntries("tenant-a", undefined, client)
+  assert.equal(posted.entries.length, 2)
+  assert.deepEqual(
+    posted.entries.map((entry) => entry.id),
+    ["posted-1", "posted-2"],
+  )
+
+  // Une seule écriture choisie + frais = répartition valide.
+  const validated = validateAllocations(
+    WAVE_LINE_AMOUNT,
+    [{ entryId: "posted-1", amount: "-9750" }],
+    "250",
+  )
+  assert.equal(validated.ok, true)
+  if (!validated.ok) return
+  assert.equal(validated.fee_amount, "250")
+  const allocated = await allocateStatementLine(
+    "tenant-a",
+    "line-1",
+    validated.allocations,
+    validated.fee_amount,
+    undefined,
+    client,
+  )
+  assert.equal(allocated.match_status, "MATCHED")
+  assert.equal(allocated.fee_line?.amount_xof, "-250")
+  assert.equal(allocated.fee_line?.is_fee, true)
+
+  // Principal + frais = montant importé.
+  const principal = allocated.allocations.reduce(
+    (sum, item) => sum + Number(item.amount_xof),
+    0,
+  )
+  assert.equal(principal, -9750)
+  assert.equal(principal + Number(allocated.fee_line?.amount_xof), Number(WAVE_LINE_AMOUNT))
+
+  // Relecture : la ligne importée affiche toujours son montant d'origine.
+  const reloaded = await loadStatementLineAllocations("tenant-a", "line-1", undefined, client)
+  assert.equal(reloaded.amount_xof, WAVE_LINE_AMOUNT)
+
+  // L'ancienne route .../split n'a jamais été appelée.
+  assert.deepEqual(seen, [
+    "GET /tenants/tenant-a/match-suggestions",
+    "GET /tenants/tenant-a/journal-entries",
+    "POST /tenants/tenant-a/statement-lines/line-1/allocations",
+    "GET /tenants/tenant-a/statement-lines/line-1/allocations",
+  ])
+  assert.equal(bodies.length, 1)
+  assert.deepEqual(JSON.parse(bodies[0]!), {
+    allocations: [{ entry_id: "posted-1", amount_xof: "-9750" }],
     fee_amount: "250",
   })
 })

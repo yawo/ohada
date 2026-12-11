@@ -9,8 +9,9 @@ import { Button } from "@/components/ui/button"
 import { formatXof, parseXof } from "@/lib/money"
 import { loadTenantSettings, tenantSettingsKey } from "../settings/settingsQuery"
 import { loadFinancialAccounts } from "./accounts"
-import { allocateStatementLine, loadStatementLineAllocations, validateAllocations } from "./allocations"
+import { allocateStatementLine, loadPostedEntries, loadStatementLineAllocations, validateAllocations } from "./allocations"
 import { ruleLabel, scoreToPercent } from "./rules"
+import type { JournalEntryView } from "../ledger/entries.ts"
 
 type Line = components["schemas"]["StatementLineView"]
 type Account = { kind: string; mm_operator?: string | null }
@@ -30,6 +31,11 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
   const [fee, setFee] = useState("")
   const [allocError, setAllocError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  // Lignes ajoutees a la main (sans suggestion) : ecriture choisie dans la
+  // liste des POSTED + montant saisi. `key` stable par ligne ajoutee.
+  const [extraRows, setExtraRows] = useState<Array<{ key: string; entryId: string; amount: string }>>([])
+  const [newEntryId, setNewEntryId] = useState("")
+  const [rowCounter, setRowCounter] = useState(0)
   const rootKey = ["tenant", tenantId, "reconciliation"] as const
   const open = line.match_status === "UNMATCHED" || line.match_status === "SUGGESTED"
   // Saisie des frais : lignes Mobile Money uniquement, jamais sur une ligne
@@ -46,16 +52,23 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
     queryKey: [...rootKey, "allocations", line.id], enabled: line.match_status === "MATCHED", retry: false,
     queryFn: ({ signal }) => loadStatementLineAllocations(tenantId, line.id, signal),
   })
+  // Ecritures POSTED choisies a la main : la repartition ne depend plus des
+  // suggestions — une ligne Wave sans suggestion se repartit quand meme.
+  const postedEntries = useQuery({
+    queryKey: [...rootKey, "posted-entries"], enabled: open && canWrite, retry: false,
+    queryFn: ({ signal }) => loadPostedEntries(tenantId, signal),
+  })
   // Totaux saisis, pour guider la saisie vers la somme exacte de la ligne :
   // principal saisi / principal attendu (ligne moins frais), frais, et
-  // principal + frais / montant importe.
+  // principal + frais / montant importe. Les lignes ajoutees a la main
+  // comptent comme les lignes suggerees.
   let enteredTotal: string | null = null
   let enteredFee: string | null = null
   let principalTarget: string | null = null
   let enteredGrandTotal: string | null = null
   try {
     const lineAmount = parseXof(line.amount_xof)
-    const total = Object.values(amounts).reduce((sum, value) => {
+    const total = [...Object.values(amounts), ...extraRows.map((row) => row.amount)].reduce((sum, value) => {
       const trimmed = value.trim()
       return trimmed === "" ? sum : sum.plus(parseXof(trimmed))
     }, new Decimal(0))
@@ -89,6 +102,13 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
       feePart = null
     }
   }
+  // Ecritures deja ventilees (suggerees ou ajoutees a la main) : le selecteur
+  // d'ajout ne propose que les autres POSTED.
+  const usedEntryIds = new Set([
+    ...(suggestions.data?.suggestions.map((suggestion) => suggestion.candidate_entry_id) ?? []),
+    ...extraRows.map((row) => row.entryId),
+  ])
+  const entryLabel = (entry: JournalEntryView) => `${entry.entry_date} · ${entry.description} · ${formatXof(entry.total_xof)}`
   const action = useMutation({
     mutationFn: async (change: Action) => {
       const client = api()
@@ -104,7 +124,7 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
     onSuccess: async (_, change) => {
       await queryClient.invalidateQueries({ queryKey: rootKey })
       setNotice(change.kind === "match" ? "Ligne rapprochée." : change.kind === "ignore" ? "Ligne ignorée." : `Montant réparti sur ${change.allocations.length} écriture${change.allocations.length > 1 ? "s" : ""}${change.feeAmount ? ` + ${formatXof(change.feeAmount)} de frais` : ""}. Ligne importée inchangée.`)
-      if (change.kind === "allocate") { setAmounts({}); setFee(""); setAllocError(null) }
+      if (change.kind === "allocate") { setAmounts({}); setFee(""); setAllocError(null); setExtraRows([]); setNewEntryId("") }
     },
   })
   function apply(change: Action) {
@@ -125,20 +145,45 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
           </li>)}
         </ul>}
       {canWrite ? <div className="space-y-3 border-t pt-3">
-        {suggestions.data ? (suggestions.data.suggestions.length >= 2 || (isMobileMoney && suggestions.data.suggestions.length >= 1) ? <form className="space-y-2" onSubmit={(event) => {
+        {suggestions.data ? <form className="space-y-2" onSubmit={(event) => {
           event.preventDefault()
           if (action.isPending) return
-          const inputs = suggestions.data.suggestions.map((suggestion) => ({ entryId: suggestion.candidate_entry_id, amount: amounts[suggestion.id] ?? "" }))
+          const inputs = [
+            ...suggestions.data.suggestions.map((suggestion) => ({ entryId: suggestion.candidate_entry_id, amount: amounts[suggestion.id] ?? "" })),
+            ...extraRows.map((row) => ({ entryId: row.entryId, amount: row.amount })),
+          ]
           const result = validateAllocations(line.amount_xof, inputs, isMobileMoney ? fee : "")
           setAllocError(result.ok ? null : result.error)
           if (result.ok) apply({ kind: "allocate", allocations: result.allocations, feeAmount: result.fee_amount })
         }}>
           <p className="text-sm font-medium">Répartir le montant (Split)</p>
           <p className="text-xs text-muted-foreground">Ventilez {formatXof(line.amount_xof)} sur plusieurs écritures. La ligne importée reste inchangée.</p>
+          {suggestions.data.suggestions.length === 0 && <p className="text-xs text-muted-foreground">Aucune suggestion pour cette ligne : choisissez les écritures à ventiler.</p>}
           {suggestions.data.suggestions.map((suggestion) => <label key={suggestion.id} className="grid gap-1 text-sm">
             <span>{ruleLabel(suggestion.rule_applied)} · {scoreToPercent(suggestion.score)} <span className="block break-all text-xs text-muted-foreground">Écriture {suggestion.candidate_entry_id}</span></span>
             <input className="w-full rounded-md border px-3 py-2" inputMode="numeric" value={amounts[suggestion.id] ?? ""} aria-invalid={Boolean(allocError)} onChange={(event) => { setAmounts((current) => ({ ...current, [suggestion.id]: event.target.value })); setAllocError(null) }} />
           </label>)}
+          {extraRows.map((row) => {
+            const entry = postedEntries.data?.entries.find((item) => item.id === row.entryId)
+            return <label key={row.key} className="grid gap-1 text-sm">
+              <span>Écriture choisie <span className="block break-all text-xs text-muted-foreground">{entry ? entryLabel(entry) : `Écriture ${row.entryId}`}</span></span>
+              <span className="flex gap-2">
+                <input className="w-full rounded-md border px-3 py-2" inputMode="numeric" value={row.amount} aria-invalid={Boolean(allocError)} onChange={(event) => { setExtraRows((current) => current.map((item) => item.key === row.key ? { ...item, amount: event.target.value } : item)); setAllocError(null) }} />
+                <Button type="button" size="sm" variant="ghost" onClick={() => setExtraRows((current) => current.filter((item) => item.key !== row.key))}>Retirer</Button>
+              </span>
+            </label>
+          })}
+          <label className="grid gap-1 text-sm">
+            <span>Ajouter une écriture POSTED</span>
+            <span className="flex gap-2">
+              <select className="w-full rounded-md border bg-background px-3 py-2" value={newEntryId} disabled={postedEntries.isPending} onChange={(event) => setNewEntryId(event.target.value)}>
+                <option value="">{postedEntries.isPending ? "Chargement des écritures…" : "Choisir une écriture"}</option>
+                {postedEntries.data?.entries.filter((entry) => !usedEntryIds.has(entry.id)).map((entry) => <option key={entry.id} value={entry.id}>{entryLabel(entry)}</option>)}
+              </select>
+              <Button type="button" size="sm" variant="outline" disabled={newEntryId === "" || action.isPending} onClick={() => { setExtraRows((current) => [...current, { key: `row-${rowCounter}`, entryId: newEntryId, amount: "" }]); setRowCounter((current) => current + 1); setNewEntryId("") }}>Ajouter</Button>
+            </span>
+          </label>
+          {postedEntries.isError && <p role="alert" className="text-sm text-destructive">{postedEntries.error.message}</p>}
           {isMobileMoney && <><label className="grid gap-1 text-sm">
             <span>{feeLabel}</span>
             <input className="w-full rounded-md border px-3 py-2" inputMode="numeric" value={fee} aria-invalid={Boolean(allocError)} onChange={(event) => { setFee(event.target.value); setAllocError(null) }} />
@@ -147,7 +192,7 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
           <p className="text-xs text-muted-foreground">Principal saisi : {enteredTotal ?? "—"} / {principalTarget ?? "—"}{isMobileMoney && <> · Frais : {enteredFee ?? "—"} · Total : {enteredGrandTotal ?? "—"} / {formatXof(line.amount_xof)}</>}</p>
           {allocError && <p role="alert" className="text-sm text-destructive">{allocError}</p>}
           <Button type="submit" size="sm" variant="outline" disabled={action.isPending}>Répartir</Button>
-        </form> : <p className="text-sm text-muted-foreground">Répartir demande au moins deux écritures candidates, ou une écriture et des frais Mobile Money.</p>) : null}
+        </form> : null}
         <Button type="button" size="sm" variant="ghost" disabled={action.isPending} onClick={() => apply({ kind: "ignore" })}>Ignorer cette ligne</Button>
       </div> : <p className="text-sm text-muted-foreground">Lecture seule : les actions demandent le scope hitl.</p>}
     </> : <div className="space-y-2">

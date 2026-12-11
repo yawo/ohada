@@ -9,6 +9,7 @@
 import Decimal from "decimal.js"
 import { api, callApi, type ApiClient } from "../../api/client.ts"
 import { parseXof } from "../../lib/money.ts"
+import { listJournalEntries } from "../ledger/entries.ts"
 import { validateFeeAmount } from "./split.ts"
 
 export type AllocationInput = { entryId: string; amount: string }
@@ -106,6 +107,17 @@ export function allocateStatementLine(
       signal,
     }),
   )
+}
+
+/** GET /tenants/{tenant_id}/journal-entries?status=POSTED : ecritures
+ * choisies a la main quand la ligne n'a pas de suggestion (#81) — le
+ * chargeur ledger existe deja, on ne fait que le nommer ici. */
+export function loadPostedEntries(
+  tenantId: string,
+  signal?: AbortSignal,
+  client: ApiClient = api(),
+) {
+  return listJournalEntries(tenantId, { status: "POSTED", limit: 50 }, signal, client)
 }
 
 /** GET .../allocations : ventilations enregistrees + montant de la ligne. */
