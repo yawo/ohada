@@ -9,28 +9,46 @@
 import Decimal from "decimal.js"
 import { api, callApi, type ApiClient } from "../../api/client.ts"
 import { parseXof } from "../../lib/money.ts"
+import { validateFeeAmount } from "./split.ts"
 
 export type AllocationInput = { entryId: string; amount: string }
 
 export type AllocationsValidation =
-  | { ok: true; allocations: Array<{ entry_id: string; amount_xof: string }> }
+  | { ok: true; allocations: Array<{ entry_id: string; amount_xof: string }>; fee_amount?: string }
   | { ok: false; error: string }
 
 /**
  * Valide la saisie de repartition pour POST .../allocations.
  * `lineAmountXof` est le montant signe de la ligne de releve.
- * Au moins deux ventilations non nulles, meme sens que la ligne, somme
- * exactement egale au montant de la ligne (i64, 0 decimales).
+ * Au moins deux parties au total (ventilations et/ou frais Wave) : sans frais,
+ * au moins deux ventilations non nulles qui somment exactement au montant de
+ * la ligne ; avec frais, les ventilations somment au principal (ligne moins
+ * frais), chaque ventilation gardant le sens de la ligne (i64, 0 decimales).
+ * `feeInput` est le montant brut des frais saisi ("" = pas de frais) ; sa
+ * validation reprend le contrat de POST .../split (voir split.ts).
  */
 export function validateAllocations(
   lineAmountXof: string,
   inputs: AllocationInput[],
+  feeInput = "",
 ): AllocationsValidation {
   let line: Decimal
   try {
     line = parseXof(lineAmountXof)
   } catch {
     return { ok: false, error: "Montant de ligne invalide" }
+  }
+  let feeAmount: string | undefined
+  let principal = line
+  const trimmedFee = feeInput.trim()
+  if (trimmedFee !== "") {
+    const feeResult = validateFeeAmount(lineAmountXof, trimmedFee)
+    if (!feeResult.ok) return feeResult
+    feeAmount = feeResult.feeAmount
+    const feeSigned = line.isNegative()
+      ? new Decimal(feeAmount).negated()
+      : new Decimal(feeAmount)
+    principal = line.minus(feeSigned)
   }
   const seen = new Set<string>()
   const allocations: Array<{ entry_id: string; amount_xof: string }> = []
@@ -57,13 +75,19 @@ export function validateAllocations(
     total = total.plus(amount)
     allocations.push({ entry_id: input.entryId, amount_xof: amount.toFixed(0) })
   }
-  if (allocations.length < 2) {
+  if (allocations.length + (feeAmount === undefined ? 0 : 1) < 2) {
     return { ok: false, error: "Au moins deux écritures sont nécessaires pour répartir" }
   }
-  if (!total.equals(line)) {
-    return { ok: false, error: "La somme des ventilations doit égaler exactement le montant de la ligne" }
+  if (!total.equals(principal)) {
+    return {
+      ok: false,
+      error:
+        feeAmount === undefined
+          ? "La somme des ventilations doit égaler exactement le montant de la ligne"
+          : "La somme des ventilations + les frais doit égaler exactement le montant de la ligne",
+    }
   }
-  return { ok: true, allocations }
+  return { ok: true, allocations, ...(feeAmount === undefined ? {} : { fee_amount: feeAmount }) }
 }
 
 /** POST .../allocations : ventile le montant de la ligne (scope hitl). */
@@ -71,13 +95,14 @@ export function allocateStatementLine(
   tenantId: string,
   lineId: string,
   allocations: Array<{ entry_id: string; amount_xof: string }>,
+  feeAmount?: string,
   signal?: AbortSignal,
   client: ApiClient = api(),
 ) {
   return callApi(
     client.POST("/tenants/{tenant_id}/statement-lines/{line_id}/allocations", {
       params: { path: { tenant_id: tenantId, line_id: lineId } },
-      body: { allocations },
+      body: { allocations, ...(feeAmount === undefined ? {} : { fee_amount: feeAmount }) },
       signal,
     }),
   )

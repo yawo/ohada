@@ -983,6 +983,10 @@ async fn split_statement_line(
 /// La repartition vit dans `statement_line_allocations` ; la ligne passe a
 /// MATCHED avec `matched_entry_id` = premiere ventilation (pointeur historique
 /// mono-ecriture, exige non nul par le CHECK de `statement_lines`).
+/// Frais Wave optionnels (`fee_amount`, lignes Mobile Money uniquement) : les
+/// frais gardent la representation de POST .../split, une ligne de releve a
+/// part (`is_fee = 1`, a rapprocher ensuite vers 6317) ; le principal est
+/// ventile par les allocations et la ligne d'origine reste intacte.
 #[derive(Deserialize)]
 struct AllocationRequest {
     entry_id: String,
@@ -993,6 +997,8 @@ struct AllocationRequest {
 #[derive(Deserialize)]
 struct AllocateRequest {
     allocations: Vec<AllocationRequest>,
+    #[serde(default, deserialize_with = "de_xof_opt")]
+    fee_amount: Option<i64>,
 }
 
 fn allocation_json(entry_id: &str, amount_xof: i64, position: i64) -> Value {
@@ -1011,11 +1017,6 @@ async fn allocate_statement_line(
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     require_tenant_path(&principal, &tenant_id)?;
-    if request.allocations.len() < 2 {
-        return Err(bad_request(
-            "at least two allocations are required to split a line",
-        ));
-    }
     let mut seen: Vec<&str> = Vec::with_capacity(request.allocations.len());
     for allocation in &request.allocations {
         if seen.contains(&allocation.entry_id.as_str()) {
@@ -1025,7 +1026,7 @@ async fn allocate_statement_line(
     }
     let mut tx = state.pool.begin().await?;
     let row = sqlx::query(
-        "SELECT amount_xof, match_status FROM statement_lines WHERE tenant_id = $1 AND id = $2",
+        "SELECT l.financial_account_id, l.document_id, l.value_date, l.label, l.amount_xof,          l.counterparty, l.match_status, fa.kind FROM statement_lines l          JOIN financial_accounts fa ON fa.id = l.financial_account_id AND fa.tenant_id = l.tenant_id          WHERE l.tenant_id = $1 AND l.id = $2",
     )
     .bind(&tenant_id)
     .bind(&line_id)
@@ -1040,7 +1041,47 @@ async fn allocate_statement_line(
     if !matches!(match_status.as_str(), "UNMATCHED" | "SUGGESTED") {
         return Err(conflict("statement line is not allocatable"));
     }
+    // Frais Wave optionnels : meme contrat que POST .../split (frais positifs,
+    // strictement inferieurs au montant, lignes Mobile Money uniquement). Les
+    // frais gardent le sens de la ligne ; le principal est le montant de la
+    // ligne moins les frais, en i64 verifie.
+    let fee_signed = match request.fee_amount {
+        None => None,
+        Some(fee) => {
+            let kind: String = row.try_get("kind")?;
+            if kind != "MOBILE_MONEY" {
+                return Err(bad_request("split only applies to mobile money lines"));
+            }
+            if fee <= 0 {
+                return Err(bad_request("fee amount must be positive"));
+            }
+            if fee >= line_amount.abs() {
+                return Err(bad_request("fee amount must be below the line amount"));
+            }
+            let sign: i64 = if line_amount < 0 { -1 } else { 1 };
+            Some(sign * fee)
+        }
+    };
+    let principal_target = match fee_signed {
+        Some(fee) => line_amount
+            .checked_sub(fee)
+            .ok_or_else(|| bad_request("allocations overflow"))?,
+        None => line_amount,
+    };
+    // Au moins une ventilation, et au moins deux parties au total (les frais
+    // comptent comme une partie : une ecriture + frais = une repartition).
+    if request.allocations.is_empty() {
+        return Err(bad_request(
+            "at least one allocation is required to split a line",
+        ));
+    }
+    if request.allocations.len() + usize::from(fee_signed.is_some()) < 2 {
+        return Err(bad_request(
+            "at least two allocations are required to split a line",
+        ));
+    }
     // Somme exacte en i64 verifie, chaque ventilation garde le sens de la ligne.
+    // Avec frais, les ventilations somment au principal (ligne moins frais).
     let mut total: i64 = 0;
     for allocation in &request.allocations {
         if allocation.amount_xof == 0 || allocation.amount_xof.signum() != line_amount.signum() {
@@ -1052,10 +1093,12 @@ async fn allocate_statement_line(
             .checked_add(allocation.amount_xof)
             .ok_or_else(|| bad_request("allocations overflow"))?;
     }
-    if total != line_amount {
-        return Err(bad_request(
-            "allocations must sum to the statement line amount",
-        ));
+    if total != principal_target {
+        return Err(if fee_signed.is_some() {
+            bad_request("allocations must sum to the statement line amount minus fees")
+        } else {
+            bad_request("allocations must sum to the statement line amount")
+        });
     }
     for allocation in &request.allocations {
         let entry_status: Option<String> = sqlx::query_scalar(
@@ -1072,6 +1115,42 @@ async fn allocate_statement_line(
         }
     }
     let mut response_allocations: Vec<Value> = Vec::with_capacity(request.allocations.len());
+    // Frais Wave : une ligne de releve a part (is_fee = 1), comme POST .../split,
+    // a rapprocher ensuite vers 6317. La ligne d'origine n'est jamais modifiee.
+    let mut fee_line_id: Option<String> = None;
+    let mut fee_line_json: Option<Value> = None;
+    if let Some(fee) = fee_signed {
+        let document_id: String = row.try_get("document_id")?;
+        let next_line_no: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(line_no), 0) + 1 FROM statement_lines          WHERE tenant_id = $1 AND document_id = $2",
+        )
+        .bind(&tenant_id)
+        .bind(&document_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let fee_id = Uuid::new_v4().to_string();
+        let fee_label = format!("{} (frais)", row.try_get::<String, _>("label")?);
+        sqlx::query(
+            "INSERT INTO statement_lines          (id, tenant_id, financial_account_id, document_id, line_no, value_date, label,           amount_xof, counterparty, is_fee, match_status, created_at)          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, 'UNMATCHED',          CAST(CURRENT_TIMESTAMP AS TEXT))",
+        )
+        .bind(&fee_id)
+        .bind(&tenant_id)
+        .bind(row.try_get::<String, _>("financial_account_id")?)
+        .bind(&document_id)
+        .bind(next_line_no)
+        .bind(row.try_get::<String, _>("value_date")?)
+        .bind(&fee_label)
+        .bind(fee)
+        .bind(row.try_get::<Option<String>, _>("counterparty")?)
+        .execute(&mut *tx)
+        .await?;
+        fee_line_json = Some(json!({
+            "id": fee_id,
+            "amount_xof": fee.to_string(),
+            "is_fee": true,
+        }));
+        fee_line_id = Some(fee_id);
+    }
     for (index, allocation) in request.allocations.iter().enumerate() {
         let position = i64::try_from(index + 1).map_err(|_| ApiError::internal())?;
         sqlx::query(
@@ -1111,22 +1190,33 @@ async fn allocate_statement_line(
     if updated.rows_affected() == 0 {
         return Err(conflict("statement line is not allocatable"));
     }
+    let mut audit_detail = json!({ "allocations": response_allocations });
+    if let Some(fee_id) = &fee_line_id {
+        audit_detail["fee_line_id"] = json!(fee_id);
+    }
+    if let Some(fee) = fee_signed {
+        audit_detail["fee_amount"] = json!(fee.to_string());
+    }
     write_audit(
         &mut tx,
         &principal,
         "SPLIT_ALLOCATIONS",
         "STATEMENT_LINE",
         &line_id,
-        json!({ "allocations": response_allocations }),
+        audit_detail,
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(json!({
+    let mut response = json!({
         "id": line_id,
         "match_status": "MATCHED",
         "matched_entry_id": first_entry_id,
         "allocations": response_allocations,
-    })))
+    });
+    if let Some(fee_line) = fee_line_json {
+        response["fee_line"] = fee_line;
+    }
+    Ok(Json(response))
 }
 
 async fn list_statement_line_allocations(
@@ -5709,6 +5799,130 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allocate_with_wave_fee_keeps_original_line_intact() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        // Ligne Wave : -10000 ("paiement wave"), compte fa-mm-tenant-a (WAVE, 55x).
+        // Principal -9750 ventile sur deux ecritures POSTED + frais 250.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-6000"},{"entry_id":"posted-2-tenant-a","amount_xof":"-3750"}],"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["match_status"], Value::from("MATCHED"));
+        assert_eq!(value["fee_line"]["amount_xof"], Value::from("-250"));
+        assert_eq!(value["fee_line"]["is_fee"], Value::from(true));
+        let fee_line_id = value["fee_line"]["id"].as_str().expect("fee line id");
+
+        // Principal + frais = montant importe : -6000 + -3750 + -250 = -10000.
+        let principal: i64 = value["allocations"]
+            .as_array()
+            .expect("allocations array")
+            .iter()
+            .map(|item| {
+                item["amount_xof"]
+                    .as_str()
+                    .expect("amount string")
+                    .parse::<i64>()
+                    .expect("i64 amount")
+            })
+            .sum();
+        let fee: i64 = value["fee_line"]["amount_xof"]
+            .as_str()
+            .expect("fee string")
+            .parse()
+            .expect("i64 fee");
+        assert_eq!(principal, -9750);
+        assert_eq!(principal + fee, -10000);
+
+        // Ligne de frais creee a part (is_fee = 1), a rapprocher vers 6317.
+        let fee_row: (i64, i64, String) = sqlx::query_as(
+            "SELECT amount_xof, is_fee, label FROM statement_lines          WHERE tenant_id = 'tenant-a' AND id = $1",
+        )
+        .bind(fee_line_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(fee_row, (-250, 1, "paiement wave (frais)".to_owned()));
+
+        // La ligne importee elle-meme est intacte : montant et libelle inchanges.
+        let line: (i64, String) = sqlx::query_as(
+            "SELECT amount_xof, label FROM statement_lines          WHERE tenant_id = 'tenant-a' AND id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line, (-10000, "paiement wave".to_owned()));
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'SPLIT_ALLOCATIONS' AND entity = 'STATEMENT_LINE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+
+        // Une ventilation + frais = une repartition valide (deux parties).
+        let response = request(
+            app,
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-2-tenant-b/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-b","amount_xof":"-9750"}],"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allocate_with_wave_fee_rejects_invalid_fees() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        // Frais sur une ligne bancaire : refuse (Mobile Money uniquement).
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-1-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"30000"},{"entry_id":"posted-2-tenant-a","amount_xof":"23900"}],"fee_amount":"100"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Frais nuls.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-6000"},{"entry_id":"posted-2-tenant-a","amount_xof":"-4000"}],"fee_amount":"0"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Frais superieurs ou egaux au montant de la ligne.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-6000"},{"entry_id":"posted-2-tenant-a","amount_xof":"-4000"}],"fee_amount":"10000"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Ventilations qui somment au montant de la ligne au lieu du principal.
+        let response = request(
+            app,
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-6000"},{"entry_id":"posted-2-tenant-a","amount_xof":"-4000"}],"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         Ok(())
     }
 

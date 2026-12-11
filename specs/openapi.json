@@ -1039,7 +1039,7 @@
       "post": {
         "operationId": "allocateStatementLine",
         "summary": "Repartir le montant d'une ligne sur plusieurs ecritures",
-        "description": "Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux ecritures POSTED ; la somme des ventilations doit egaler exactement le montant de la ligne. La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation.",
+        "description": "Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux parties (ventilations et/ou frais) : la somme des ventilations doit egaler exactement le montant de la ligne, ou le montant de la ligne moins les frais si fee_amount est fourni (lignes Mobile Money uniquement). La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, les frais creent une ligne de releve a part (is_fee) a rapprocher ensuite vers 6317, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation.",
         "security": [
           {
             "bearerAuth": []
@@ -2709,11 +2709,15 @@
         "properties": {
           "allocations": {
             "type": "array",
-            "minItems": 2,
-            "description": "Au moins deux ventilations ; leur somme doit egaler exactement le montant de la ligne, chaque ventilation gardant le sens de la ligne",
+            "minItems": 1,
+            "description": "Au moins une ventilation ; au moins deux parties au total en comptant les frais. Sans frais, la somme des ventilations doit egaler exactement le montant de la ligne ; avec frais, elle doit egaler le montant de la ligne moins les frais. Chaque ventilation garde le sens de la ligne",
             "items": {
               "$ref": "#/components/schemas/StatementLineAllocationInput"
             }
+          },
+          "fee_amount": {
+            "$ref": "#/components/schemas/XofAmount",
+            "description": "Frais Mobile Money optionnels, positifs, strictement inferieurs au montant de la ligne ; lignes Mobile Money uniquement. Les frais creent une ligne de releve a part (is_fee), a rapprocher ensuite vers 6317 ; la ligne d'origine reste intacte"
           }
         }
       },
@@ -2779,6 +2783,26 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/StatementLineAllocation"
+            }
+          },
+          "fee_line": {
+            "type": "object",
+            "description": "Ligne de frais creee quand fee_amount est fourni (is_fee)",
+            "required": [
+              "id",
+              "amount_xof",
+              "is_fee"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "amount_xof": {
+                "$ref": "#/components/schemas/XofAmount"
+              },
+              "is_fee": {
+                "type": "boolean"
+              }
             }
           }
         }
