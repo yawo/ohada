@@ -172,6 +172,7 @@ curl http://127.0.0.1:8080/healthz
 | `PORT` | — | Injectée par Cloud Run (8080) : le serveur écoute alors sur `0.0.0.0:PORT`. |
 | `API_TOKEN_HASH_KEY` | — (obligatoire) | Secret stable d'au moins 32 octets (HMAC-SHA-256 des jetons) ; cf. issue #35. |
 | `API_TENANT_TOKENS` | — | Provisionnement initial des jetons (`tenant-id:actor-id:scopes:token`, `;` entre entrées) ; retirer après. |
+| `CORS_ALLOWED_ORIGINS` | — (aucune origine) | Origines du frontend autorisées en CORS, séparées par des virgules (ex. `https://app.example.com`) ; sans elle, le navigateur bloque les appels quand frontend et API sont sur deux origines (issue #80). Auth par jeton porteur, pas de credentials. |
 | `STORAGE_DIR` | `storage` | Stockage des pièces uploadées (`/var/lib/ohada/storage` dans l'image). |
 | `SQLITE_VEC_PATH` | — | Chemin du `vec0.so` sqlite-vec (migration 0006 SQLite) ; `/usr/local/lib/vec0.so` dans l'image. |
 | `JEV_API_KEY`, `JEV_API_URL` | — | Triage Jev (sans ces clés, `POST /documents` répond 503). |

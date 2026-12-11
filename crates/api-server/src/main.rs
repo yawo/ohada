@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use api_server::{
-    connect_database, parse_tenant_credentials, resolve_bind_address, router, run_migrations,
-    AppState,
+    connect_database, parse_cors_origins, parse_tenant_credentials, resolve_bind_address, router,
+    run_migrations, AppState,
 };
 use std::env;
 
@@ -33,6 +33,22 @@ async fn main() -> Result<()> {
     // starts, but POST /documents answers 503.
     let storage_dir = env::var("STORAGE_DIR").unwrap_or_else(|_| "storage".to_owned());
     state = state.with_storage_dir(storage_dir.clone().into());
+    // CORS : origines du frontend autorisees (`CORS_ALLOWED_ORIGINS`,
+    // separees par des virgules). Vide par defaut : quand le frontend et
+    // l'API sont servis sur deux origines, il faut la renseigner avec
+    // l'origine exacte du frontend, sinon le navigateur bloque les appels.
+    let cors_env = env::var("CORS_ALLOWED_ORIGINS").ok();
+    let cors_origins = parse_cors_origins(cors_env.as_deref());
+    if cors_env
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        && cors_origins.is_empty()
+    {
+        eprintln!(
+            "warning: CORS_ALLOWED_ORIGINS set but no valid origin parsed; cross-origin requests stay blocked"
+        );
+    }
+    state = state.with_cors_origins(cors_origins);
     // reqwest's blocking clients start their own runtime. Construct them
     // outside the async context, just like the calls made by the pipeline.
     let ingestion = tokio::task::spawn_blocking(move || {

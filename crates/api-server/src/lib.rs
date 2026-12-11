@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -18,8 +18,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use sqlx::{any::AnyPoolOptions, Any, AnyPool, Row, Transaction};
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::sync::broadcast;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
 pub(crate) mod files_settings;
@@ -39,6 +46,11 @@ pub struct AppState {
     /// Document storage directory (`STORAGE_DIR`); `None` means the file
     /// endpoint falls back to the ingestion stack's directory, then 503.
     storage_dir: Option<PathBuf>,
+    /// Origines du frontend autorisees en CORS (`CORS_ALLOWED_ORIGINS`,
+    /// separees par des virgules) ; vide = aucune requete cross-origin
+    /// n'est autorisee (defaut : le navigateur bloque tout appel depuis
+    /// une autre origine).
+    cors_origins: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -91,6 +103,7 @@ impl AppState {
             pending_hitl,
             ingestion: None,
             storage_dir: None,
+            cors_origins: Vec::new(),
         })
     }
 
@@ -99,6 +112,13 @@ impl AppState {
     /// working while `POST /documents` answers 503.
     pub fn with_storage_dir(mut self, storage_dir: PathBuf) -> Self {
         self.storage_dir = Some(storage_dir);
+        self
+    }
+
+    /// Origines du frontend autorisees en CORS, deja validees par
+    /// [`parse_cors_origins`]. Vide = aucune requete cross-origin.
+    pub fn with_cors_origins(mut self, cors_origins: Vec<String>) -> Self {
+        self.cors_origins = cors_origins;
         self
     }
 
@@ -485,6 +505,76 @@ pub fn resolve_bind_address(api_bind_addr: Option<&str>, port: Option<&str>) -> 
         return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
     }
     Ok(SocketAddr::from(([127, 0, 0, 1], 3000)))
+}
+
+/// Origines CORS autorisees, lues depuis `CORS_ALLOWED_ORIGINS` : liste
+/// separee par des virgules, ex. `https://app.example.com,
+/// https://admin.example.com`. Chaque entree doit etre une origine exacte
+/// (`scheme://host[:port]`, http/https, sans chemin) ; les entrees
+/// invalides sont ignorees. `None` ou vide = aucune origine autorisee :
+/// le navigateur bloque alors tout appel cross-origin, et les appels
+/// same-origin (ou sans origine, curl) ne sont pas affectes.
+pub fn parse_cors_origins(value: Option<&str>) -> Vec<String> {
+    let mut origins = Vec::new();
+    for raw in value.unwrap_or_default().split(',') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(uri) = raw.parse::<axum::http::Uri>() else {
+            continue;
+        };
+        let Some(scheme) = uri.scheme_str() else {
+            continue;
+        };
+        if scheme != "http" && scheme != "https" {
+            continue;
+        }
+        let Some(authority) = uri.authority() else {
+            continue;
+        };
+        if authority.host().is_empty()
+            || authority.as_str().contains('@')
+            || uri.path() != "/"
+            || uri.query().is_some()
+        {
+            continue;
+        }
+        let canonical = format!(
+            "{}://{}",
+            scheme.to_ascii_lowercase(),
+            authority.as_str().to_ascii_lowercase()
+        );
+        if !origins.contains(&canonical) {
+            origins.push(canonical);
+        }
+    }
+    origins
+}
+
+/// Couche CORS pour les origines autorisees : repond aux preflights
+/// OPTIONS et ajoute `Access-Control-Allow-Origin` aux reponses.
+/// Methodes et en-tetes couverts : ceux qu'utilise le frontend
+/// (GET/POST/PATCH/DELETE, `Authorization: Bearer` + `Content-Type`,
+/// y compris `multipart/form-data` pour l'upload). Pas de
+/// `allow_credentials` : le frontend s'authentifie par jeton porteur,
+/// jamais par cookie, et `fetch` n'envoie pas de credentials.
+fn cors_layer(origins: &[String]) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(
+            origins
+                .iter()
+                .filter_map(|origin| header::HeaderValue::from_str(origin).ok()),
+        ))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(Duration::from_secs(3600))
 }
 
 /// Sondes de vivacite (`GET /healthz`, publique, sans authentification) :
@@ -888,7 +978,8 @@ async fn split_statement_line(
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let cors_origins = state.cors_origins.clone();
+    let router = Router::new()
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))
@@ -948,7 +1039,14 @@ pub fn router(state: AppState) -> Router {
             "/tenants/:tenant_id/statement-lines/:line_id/split",
             post(split_statement_line),
         )
-        .with_state(state)
+        .with_state(state);
+    // Sans origine configuree, aucune couche CORS : les preflights
+    // n'obtiennent pas d'en-tete et le navigateur bloque l'appel.
+    if cors_origins.is_empty() {
+        router
+    } else {
+        router.layer(cors_layer(&cors_origins))
+    }
 }
 
 #[derive(Debug)]
@@ -3235,6 +3333,19 @@ mod tests {
     async fn test_app_with_ingestion(
         ingestion: Option<ingestion::Ingestion>,
     ) -> Result<(Router, AnyPool, TestTokens)> {
+        test_app_with_ingestion_and_cors(ingestion, Vec::new()).await
+    }
+
+    async fn test_app_with_cors(
+        cors_origins: Vec<String>,
+    ) -> Result<(Router, AnyPool, TestTokens)> {
+        test_app_with_ingestion_and_cors(None, cors_origins).await
+    }
+
+    async fn test_app_with_ingestion_and_cors(
+        ingestion: Option<ingestion::Ingestion>,
+        cors_origins: Vec<String>,
+    ) -> Result<(Router, AnyPool, TestTokens)> {
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(1)
@@ -3478,6 +3589,7 @@ mod tests {
         if let Some(ingestion) = ingestion {
             state = state.with_ingestion(ingestion);
         }
+        state = state.with_cors_origins(cors_origins);
         state
             .bootstrap_tokens(vec![
                 TenantCredential {
@@ -6168,6 +6280,137 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(audits, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_cors_origins_keeps_only_exact_http_origins() {
+        assert_eq!(
+            parse_cors_origins(Some(
+                "https://app.example.com, http://127.0.0.1:5173 , https://app.example.com/"
+            )),
+            vec![
+                "https://app.example.com".to_owned(),
+                "http://127.0.0.1:5173".to_owned()
+            ]
+        );
+        assert_eq!(
+            parse_cors_origins(Some(
+                "app.example.com, ftp://files.example.com, https://app.example.com/doc, https://user@app.example.com, https://app.example.com?x=1, *,"
+            )),
+            Vec::<String>::new()
+        );
+        assert_eq!(parse_cors_origins(None), Vec::<String>::new());
+        assert_eq!(parse_cors_origins(Some("  , ")), Vec::<String>::new());
+    }
+
+    async fn preflight(app: Router, origin: &str) -> Response {
+        app.oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/me")
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                .body(Body::empty())
+                .expect("test request is valid"),
+        )
+        .await
+        .expect("router response")
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allowed_origin_gets_headers() -> Result<()> {
+        let (app, _pool, _tokens) = test_app_with_cors(vec![
+            "https://app.example.com".to_owned(),
+            "http://127.0.0.1:5173".to_owned(),
+        ])
+        .await?;
+        let response = preflight(app.clone(), "https://app.example.com").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        let methods = headers
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(methods.contains("GET"), "methods: {methods}");
+        assert!(methods.contains("POST"), "methods: {methods}");
+        assert!(methods.contains("PATCH"), "methods: {methods}");
+        let allowed_headers = headers
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            allowed_headers
+                .to_ascii_lowercase()
+                .contains("authorization"),
+            "headers: {allowed_headers}"
+        );
+        assert!(
+            allowed_headers
+                .to_ascii_lowercase()
+                .contains("content-type"),
+            "headers: {allowed_headers}"
+        );
+        assert!(headers
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_disallowed_origin_gets_no_allow_origin() -> Result<()> {
+        let (app, _pool, _tokens) =
+            test_app_with_cors(vec!["https://app.example.com".to_owned()]).await?;
+        let response = preflight(app.clone(), "https://evil.example.com").await;
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cors_cross_origin_get_carries_allow_origin() -> Result<()> {
+        let (app, _pool, tokens) =
+            test_app_with_cors(vec!["https://app.example.com".to_owned()]).await?;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/me")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .header(header::AUTHORIZATION, ["Bearer ", &tokens.read_a].concat())
+                    .body(Body::empty())
+                    .expect("test request is valid"),
+            )
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cors_disabled_by_default_no_allow_origin() -> Result<()> {
+        let (app, _pool, _tokens) = test_app().await?;
+        let response = preflight(app.clone(), "https://app.example.com").await;
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
         Ok(())
     }
 }
