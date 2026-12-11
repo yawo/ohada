@@ -987,6 +987,9 @@ async fn split_statement_line(
 /// frais gardent la representation de POST .../split, une ligne de releve a
 /// part (`is_fee = 1`, a rapprocher ensuite vers 6317) ; le principal est
 /// ventile par les allocations et la ligne d'origine reste intacte.
+/// Frais seuls (`fee_amount` sans ventilation) : saisir les frais sans
+/// rapprocher le principal — le principal reste entier a rapprocher, la ligne
+/// garde son statut (UNMATCHED) et `matched_entry_id` reste NULL.
 #[derive(Deserialize)]
 struct AllocationRequest {
     entry_id: String,
@@ -996,6 +999,7 @@ struct AllocationRequest {
 
 #[derive(Deserialize)]
 struct AllocateRequest {
+    #[serde(default)]
     allocations: Vec<AllocationRequest>,
     #[serde(default, deserialize_with = "de_xof_opt")]
     fee_amount: Option<i64>,
@@ -1068,37 +1072,46 @@ async fn allocate_statement_line(
             .ok_or_else(|| bad_request("allocations overflow"))?,
         None => line_amount,
     };
+    // Frais seuls : `fee_amount` sans ventilation — saisir les frais sans
+    // rapprocher le principal. La ligne garde alors son statut (ni MATCHED,
+    // ni suggestion) : le principal reste a rapprocher ensuite.
+    let fee_only = request.allocations.is_empty() && fee_signed.is_some();
     // Au moins une ventilation, et au moins deux parties au total (les frais
     // comptent comme une partie : une ecriture + frais = une repartition).
-    if request.allocations.is_empty() {
+    // Exception : les frais seuls (une partie) sont autorises.
+    if request.allocations.is_empty() && !fee_only {
         return Err(bad_request(
             "at least one allocation is required to split a line",
         ));
     }
-    if request.allocations.len() + usize::from(fee_signed.is_some()) < 2 {
+    if !fee_only && request.allocations.len() + usize::from(fee_signed.is_some()) < 2 {
         return Err(bad_request(
             "at least two allocations are required to split a line",
         ));
     }
     // Somme exacte en i64 verifie, chaque ventilation garde le sens de la ligne.
     // Avec frais, les ventilations somment au principal (ligne moins frais).
-    let mut total: i64 = 0;
-    for allocation in &request.allocations {
-        if allocation.amount_xof == 0 || allocation.amount_xof.signum() != line_amount.signum() {
-            return Err(bad_request(
-                "each allocation must be non-zero and keep the line direction",
-            ));
+    // Frais seuls : rien a sommer, le principal reste entier a rapprocher.
+    if !fee_only {
+        let mut total: i64 = 0;
+        for allocation in &request.allocations {
+            if allocation.amount_xof == 0 || allocation.amount_xof.signum() != line_amount.signum()
+            {
+                return Err(bad_request(
+                    "each allocation must be non-zero and keep the line direction",
+                ));
+            }
+            total = total
+                .checked_add(allocation.amount_xof)
+                .ok_or_else(|| bad_request("allocations overflow"))?;
         }
-        total = total
-            .checked_add(allocation.amount_xof)
-            .ok_or_else(|| bad_request("allocations overflow"))?;
-    }
-    if total != principal_target {
-        return Err(if fee_signed.is_some() {
-            bad_request("allocations must sum to the statement line amount minus fees")
-        } else {
-            bad_request("allocations must sum to the statement line amount")
-        });
+        if total != principal_target {
+            return Err(if fee_signed.is_some() {
+                bad_request("allocations must sum to the statement line amount minus fees")
+            } else {
+                bad_request("allocations must sum to the statement line amount")
+            });
+        }
     }
     for allocation in &request.allocations {
         let entry_status: Option<String> = sqlx::query_scalar(
@@ -1171,26 +1184,36 @@ async fn allocate_statement_line(
         ));
     }
     // Meme transition que le rapprochement 1:1 : UNMATCHED -> SUGGESTED -> MATCHED.
-    sqlx::query(
-        "UPDATE statement_lines SET match_status = 'SUGGESTED'          WHERE tenant_id = $1 AND id = $2 AND match_status = 'UNMATCHED'",
-    )
-    .bind(&tenant_id)
-    .bind(&line_id)
-    .execute(&mut *tx)
-    .await?;
-    let first_entry_id = request.allocations[0].entry_id.clone();
-    let updated = sqlx::query(
-        "UPDATE statement_lines SET match_status = 'MATCHED', matched_entry_id = $1          WHERE tenant_id = $2 AND id = $3 AND match_status = 'SUGGESTED'",
-    )
-    .bind(&first_entry_id)
-    .bind(&tenant_id)
-    .bind(&line_id)
-    .execute(&mut *tx)
-    .await?;
-    if updated.rows_affected() == 0 {
-        return Err(conflict("statement line is not allocatable"));
-    }
+    // Frais seuls : aucune ecriture n'est rapprochee, la ligne garde son
+    // statut et `matched_entry_id` reste NULL (MATCHED l'exige non nul).
+    let (match_status, matched_entry_id) = if fee_only {
+        (match_status.clone(), None)
+    } else {
+        sqlx::query(
+            "UPDATE statement_lines SET match_status = 'SUGGESTED'          WHERE tenant_id = $1 AND id = $2 AND match_status = 'UNMATCHED'",
+        )
+        .bind(&tenant_id)
+        .bind(&line_id)
+        .execute(&mut *tx)
+        .await?;
+        let first_entry_id = request.allocations[0].entry_id.clone();
+        let updated = sqlx::query(
+            "UPDATE statement_lines SET match_status = 'MATCHED', matched_entry_id = $1          WHERE tenant_id = $2 AND id = $3 AND match_status = 'SUGGESTED'",
+        )
+        .bind(&first_entry_id)
+        .bind(&tenant_id)
+        .bind(&line_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(conflict("statement line is not allocatable"));
+        }
+        ("MATCHED".to_owned(), Some(first_entry_id))
+    };
     let mut audit_detail = json!({ "allocations": response_allocations });
+    if fee_only {
+        audit_detail["fee_only"] = json!(true);
+    }
     if let Some(fee_id) = &fee_line_id {
         audit_detail["fee_line_id"] = json!(fee_id);
     }
@@ -1209,8 +1232,8 @@ async fn allocate_statement_line(
     tx.commit().await?;
     let mut response = json!({
         "id": line_id,
-        "match_status": "MATCHED",
-        "matched_entry_id": first_entry_id,
+        "match_status": match_status,
+        "matched_entry_id": matched_entry_id,
         "allocations": response_allocations,
     });
     if let Some(fee_line) = fee_line_json {
@@ -6061,6 +6084,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allocate_fee_only_without_posted_entry_on_migrated_database() -> Result<()> {
+        let (app, pool, tokens, path) = test_app_with_real_migrations().await?;
+        // Frais seuls : un tenant SANS AUCUNE ecriture comptabilisee — le
+        // parcours ne doit dependre d'aucune ecriture POSTED. (Les ecritures
+        // POSTED du seed sont immuables par les garde-fous 0002 : on ne peut
+        // pas les supprimer, d'ou un tenant dedie sans ecriture du tout.)
+        let token_c = Uuid::new_v4().simple().to_string();
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-c', 'Cabinet C', 'CI', 'now');
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-c', 'OD', 'Journal des opérations diverses', 'MISC'),
+                    ('tenant-c', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY');
+             INSERT INTO source_documents
+             (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+             VALUES ('doc-tenant-c', 'tenant-c', 'UPLOAD', '', 'sha-migrated-c', 'application/pdf', 'now');
+             INSERT INTO financial_accounts
+             (id, tenant_id, kind, label, mm_operator, ledger_account_code, journal_code, created_at)
+             VALUES ('fa-mm-tenant-c', 'tenant-c', 'MOBILE_MONEY', 'wave test', 'WAVE', '55', 'MM', 'now');
+             INSERT INTO statement_lines
+             (id, tenant_id, financial_account_id, document_id, line_no, value_date, label, amount_xof, bank_ref, created_at)
+             VALUES ('sl-2-tenant-c', 'tenant-c', 'fa-mm-tenant-c', 'doc-tenant-c', 2, '2026-01-03', 'paiement wave', -10000, NULL, 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let token_hash = hash_token(&tokens.hash_key, &token_c)?;
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+             VALUES ($1, $2, $3, $4, $5, CAST(CURRENT_TIMESTAMP AS TEXT))",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind("tenant-c")
+        .bind("reviewer-c")
+        .bind(token_hash)
+        .bind(encode_scopes(&[ApiScope::Admin]))
+        .execute(&pool)
+        .await?;
+        let posted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = 'tenant-c' AND status = 'POSTED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(posted, 0);
+        // Precondition : la ligne Wave sl-2 n'a AUCUNE suggestion.
+        let suggestions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM match_suggestions WHERE tenant_id = 'tenant-c' AND statement_line_id = 'sl-2-tenant-c'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(suggestions, 0);
+
+        // Sans frais et sans ventilation : toujours refuse.
+        let response = request(
+            app.clone(),
+            &token_c,
+            "POST",
+            "/tenants/tenant-c/statement-lines/sl-2-tenant-c/allocations",
+            r#"{"allocations":[]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Frais seuls : seul fee_amount est fourni, allocations omises.
+        let response = request(
+            app.clone(),
+            &token_c,
+            "POST",
+            "/tenants/tenant-c/statement-lines/sl-2-tenant-c/allocations",
+            r#"{"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        // Le principal n'est rapproche d'aucune ecriture : la ligne ne passe
+        // PAS a MATCHED et matched_entry_id reste NULL.
+        assert_eq!(value["match_status"], Value::from("UNMATCHED"));
+        assert!(value["matched_entry_id"].is_null());
+        assert_eq!(value["allocations"].as_array().map(Vec::len), Some(0));
+        assert_eq!(value["fee_line"]["amount_xof"], Value::from("-250"));
+        assert_eq!(value["fee_line"]["is_fee"], Value::from(true));
+        let fee_line_id = value["fee_line"]["id"].as_str().expect("fee line id");
+
+        // Principal + frais = montant importe : -9750 + -250 = -10000.
+        let fee: i64 = value["fee_line"]["amount_xof"]
+            .as_str()
+            .expect("fee string")
+            .parse()
+            .expect("i64 fee");
+        assert_eq!(fee, -250);
+        let line: (i64, String) = sqlx::query_as(
+            "SELECT amount_xof, label FROM statement_lines          WHERE tenant_id = 'tenant-c' AND id = 'sl-2-tenant-c'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line, (-10000, "paiement wave".to_owned()));
+        let principal = line.0 - fee;
+        assert_eq!(principal, -9750);
+        assert_eq!(principal + fee, line.0);
+
+        // La ligne importee elle-meme est intacte : montant et libelle
+        // inchanges, statut UNMATCHED, pas d'ecriture rapprochee.
+        let status: (String, Option<String>) = sqlx::query_as(
+            "SELECT match_status, matched_entry_id FROM statement_lines          WHERE tenant_id = 'tenant-c' AND id = 'sl-2-tenant-c'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(status, ("UNMATCHED".to_owned(), None));
+
+        // Ligne de frais creee a part (is_fee = 1), a rapprocher vers 6317.
+        let fee_row: (i64, i64, String) = sqlx::query_as(
+            "SELECT amount_xof, is_fee, label FROM statement_lines          WHERE tenant_id = 'tenant-c' AND id = $1",
+        )
+        .bind(fee_line_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(fee_row, (-250, 1, "paiement wave (frais)".to_owned()));
+
+        // Audit : une seule entree SPLIT_ALLOCATIONS, marquee frais seuls.
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'SPLIT_ALLOCATIONS' AND entity = 'STATEMENT_LINE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit, 1);
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_log WHERE action = 'SPLIT_ALLOCATIONS' AND entity = 'STATEMENT_LINE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(
+            detail.contains("\"fee_only\":true"),
+            "detail audit : {detail}"
+        );
+
+        std::fs::remove_file(&path).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn allocate_with_wave_fee_rejects_invalid_fees() -> Result<()> {
         let (app, _pool, tokens) = test_app().await?;
         // Frais sur une ligne bancaire : refuse (Mobile Money uniquement).
@@ -6090,6 +6253,35 @@ mod tests {
             "POST",
             "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
             r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-6000"},{"entry_id":"posted-2-tenant-a","amount_xof":"-4000"}],"fee_amount":"10000"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Frais seuls sur une ligne bancaire : refuse (Mobile Money uniquement).
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-1-tenant-a/allocations",
+            r#"{"allocations":[],"fee_amount":"100"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Frais seuls nuls ou superieurs au montant : refuses.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            r#"{"allocations":[],"fee_amount":"0"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            r#"{"allocations":[],"fee_amount":"10000"}"#,
         )
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);

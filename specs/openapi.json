@@ -1039,7 +1039,7 @@
       "post": {
         "operationId": "allocateStatementLine",
         "summary": "Repartir le montant d'une ligne sur plusieurs ecritures",
-        "description": "Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux parties (ventilations et/ou frais) : la somme des ventilations doit egaler exactement le montant de la ligne, ou le montant de la ligne moins les frais si fee_amount est fourni (lignes Mobile Money uniquement). La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, les frais creent une ligne de releve a part (is_fee) a rapprocher ensuite vers 6317, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation.",
+        "description": "Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux parties (ventilations et/ou frais), sauf frais seuls : fee_amount sans ventilation saisit les frais sans rapprocher le principal — la ligne garde alors son statut et matched_entry_id reste null. La somme des ventilations doit egaler exactement le montant de la ligne, ou le montant de la ligne moins les frais si fee_amount est fourni (lignes Mobile Money uniquement). La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, les frais creent une ligne de releve a part (is_fee) a rapprocher ensuite vers 6317, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation, sauf frais seuls.",
         "security": [
           {
             "bearerAuth": []
@@ -2703,14 +2703,11 @@
       },
       "AllocateRequest": {
         "type": "object",
-        "required": [
-          "allocations"
-        ],
+        "required": [],
         "properties": {
           "allocations": {
             "type": "array",
-            "minItems": 1,
-            "description": "Au moins une ventilation ; au moins deux parties au total en comptant les frais. Sans frais, la somme des ventilations doit egaler exactement le montant de la ligne ; avec frais, elle doit egaler le montant de la ligne moins les frais. Chaque ventilation garde le sens de la ligne",
+            "description": "Ventilations (peut etre vide quand fee_amount est fourni : frais seuls, sans rapprocher le principal). Sans frais, au moins deux ventilations qui somment exactement au montant de la ligne ; avec frais, elles somment au montant de la ligne moins les frais. Chaque ventilation garde le sens de la ligne",
             "items": {
               "$ref": "#/components/schemas/StatementLineAllocationInput"
             }
@@ -2772,12 +2769,16 @@
           "match_status": {
             "type": "string",
             "enum": [
+              "UNMATCHED",
+              "SUGGESTED",
               "MATCHED"
-            ]
+            ],
+            "description": "MATCHED quand des ventilations ont ete enregistrees ; UNMATCHED (ou SUGGESTED si la ligne l'etait deja) pour les frais seuls, le principal n'etant rapproche d'aucune ecriture"
           },
           "matched_entry_id": {
             "type": "string",
-            "description": "Premiere ventilation ; pointeur historique mono-ecriture, le detail fait foi dans allocations"
+            "nullable": true,
+            "description": "Premiere ventilation ; pointeur historique mono-ecriture, le detail fait foi dans allocations. Null pour les frais seuls (aucune ecriture rapprochee)"
           },
           "allocations": {
             "type": "array",

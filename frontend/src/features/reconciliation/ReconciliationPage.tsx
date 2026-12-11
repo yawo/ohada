@@ -123,7 +123,7 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
     },
     onSuccess: async (_, change) => {
       await queryClient.invalidateQueries({ queryKey: rootKey })
-      setNotice(change.kind === "match" ? "Ligne rapprochée." : change.kind === "ignore" ? "Ligne ignorée." : `Montant réparti sur ${change.allocations.length} écriture${change.allocations.length > 1 ? "s" : ""}${change.feeAmount ? ` + ${formatXof(change.feeAmount)} de frais` : ""}. Ligne importée inchangée.`)
+      setNotice(change.kind === "match" ? "Ligne rapprochée." : change.kind === "ignore" ? "Ligne ignorée." : change.allocations.length === 0 && change.feeAmount ? `Frais séparés (${formatXof(change.feeAmount)}). Le principal reste à rapprocher. Ligne importée inchangée.` : `Montant réparti sur ${change.allocations.length} écriture${change.allocations.length > 1 ? "s" : ""}${change.feeAmount ? ` + ${formatXof(change.feeAmount)} de frais` : ""}. Ligne importée inchangée.`)
       if (change.kind === "allocate") { setAmounts({}); setFee(""); setAllocError(null); setExtraRows([]); setNewEntryId("") }
     },
   })

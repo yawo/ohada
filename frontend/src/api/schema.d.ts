@@ -399,7 +399,7 @@ export interface paths {
         put?: never;
         /**
          * Repartir le montant d'une ligne sur plusieurs ecritures
-         * @description Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux parties (ventilations et/ou frais) : la somme des ventilations doit egaler exactement le montant de la ligne, ou le montant de la ligne moins les frais si fee_amount est fourni (lignes Mobile Money uniquement). La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, les frais creent une ligne de releve a part (is_fee) a rapprocher ensuite vers 6317, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation.
+         * @description Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux parties (ventilations et/ou frais), sauf frais seuls : fee_amount sans ventilation saisit les frais sans rapprocher le principal — la ligne garde alors son statut et matched_entry_id reste null. La somme des ventilations doit egaler exactement le montant de la ligne, ou le montant de la ligne moins les frais si fee_amount est fourni (lignes Mobile Money uniquement). La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, les frais creent une ligne de releve a part (is_fee) a rapprocher ensuite vers 6317, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation, sauf frais seuls.
          */
         post: operations["allocateStatementLine"];
         delete?: never;
@@ -893,8 +893,8 @@ export interface components {
             };
         };
         AllocateRequest: {
-            /** @description Au moins une ventilation ; au moins deux parties au total en comptant les frais. Sans frais, la somme des ventilations doit egaler exactement le montant de la ligne ; avec frais, elle doit egaler le montant de la ligne moins les frais. Chaque ventilation garde le sens de la ligne */
-            allocations: components["schemas"]["StatementLineAllocationInput"][];
+            /** @description Ventilations (peut etre vide quand fee_amount est fourni : frais seuls, sans rapprocher le principal). Sans frais, au moins deux ventilations qui somment exactement au montant de la ligne ; avec frais, elles somment au montant de la ligne moins les frais. Chaque ventilation garde le sens de la ligne */
+            allocations?: components["schemas"]["StatementLineAllocationInput"][];
             /** @description Frais Mobile Money optionnels, positifs, strictement inferieurs au montant de la ligne ; lignes Mobile Money uniquement. Les frais creent une ligne de releve a part (is_fee), a rapprocher ensuite vers 6317 ; la ligne d'origine reste intacte */
             fee_amount?: components["schemas"]["XofAmount"];
         };
@@ -911,10 +911,13 @@ export interface components {
         };
         AllocateResponse: {
             id: string;
-            /** @enum {string} */
-            match_status: "MATCHED";
-            /** @description Premiere ventilation ; pointeur historique mono-ecriture, le detail fait foi dans allocations */
-            matched_entry_id: string;
+            /**
+             * @description MATCHED quand des ventilations ont ete enregistrees ; UNMATCHED (ou SUGGESTED si la ligne l'etait deja) pour les frais seuls, le principal n'etant rapproche d'aucune ecriture
+             * @enum {string}
+             */
+            match_status: "UNMATCHED" | "SUGGESTED" | "MATCHED";
+            /** @description Premiere ventilation ; pointeur historique mono-ecriture, le detail fait foi dans allocations. Null pour les frais seuls (aucune ecriture rapprochee) */
+            matched_entry_id: string | null;
             allocations: components["schemas"]["StatementLineAllocation"][];
             /** @description Ligne de frais creee quand fee_amount est fourni (is_fee) */
             fee_line?: {

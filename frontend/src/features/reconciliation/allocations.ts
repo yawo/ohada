@@ -2,6 +2,8 @@
 // plusieurs ecritures POSTED via POST .../allocations. La ligne importee
 // n'est jamais modifiee : ni son montant, ni son libelle — la repartition
 // vit dans statement_line_allocations, la ligne passe a MATCHED.
+// Frais seuls : sans ventilation, les frais sont saisis seuls, le principal
+// reste a rapprocher et la ligne garde son statut (UNMATCHED).
 // Ne pas confondre avec POST .../split (frais Mobile Money, #65, voir
 // split.ts), qui lui modifie le montant importe : le bouton Split de
 // l'ecran de rapprochement n'appelle plus cette ancienne route.
@@ -25,8 +27,10 @@ export type AllocationsValidation =
  * au moins deux ventilations non nulles qui somment exactement au montant de
  * la ligne ; avec frais, les ventilations somment au principal (ligne moins
  * frais), chaque ventilation gardant le sens de la ligne (i64, 0 decimales).
- * `feeInput` est le montant brut des frais saisi ("" = pas de frais) ; sa
- * validation reprend le contrat de POST .../split (voir split.ts).
+ * Frais seuls : sans ventilation, `feeInput` suffit — le principal reste a
+ * rapprocher, la ligne garde son statut. `feeInput` est le montant brut des
+ * frais saisi ("" = pas de frais) ; sa validation reprend le contrat de
+ * POST .../split (voir split.ts).
  */
 export function validateAllocations(
   lineAmountXof: string,
@@ -76,10 +80,13 @@ export function validateAllocations(
     total = total.plus(amount)
     allocations.push({ entry_id: input.entryId, amount_xof: amount.toFixed(0) })
   }
-  if (allocations.length + (feeAmount === undefined ? 0 : 1) < 2) {
+  // Frais seuls : sans ventilation, les frais suffisent — le principal
+  // reste a rapprocher ensuite, la ligne garde son statut.
+  const feeOnly = allocations.length === 0 && feeAmount !== undefined
+  if (!feeOnly && allocations.length + (feeAmount === undefined ? 0 : 1) < 2) {
     return { ok: false, error: "Au moins deux écritures sont nécessaires pour répartir" }
   }
-  if (!total.equals(principal)) {
+  if (!feeOnly && !total.equals(principal)) {
     return {
       ok: false,
       error:
