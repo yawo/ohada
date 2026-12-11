@@ -36,6 +36,8 @@ function UploadTracker({ initial, fileName, tenantId }: { initial: Document; fil
     <p className="break-all text-xs text-muted-foreground">Identifiant : {document.id}</p>
     <p role="status" className="text-sm">Triage : {statuses[document.triage_status]}</p>
     {document.status === "ERROR" && <p role="alert" className="text-sm text-destructive">Le traitement du document a échoué. Le fichier reste enregistré.</p>}
+    {document.status === "EXTRACTED" && <p className="text-sm">Extraction terminée.</p>}
+    {document.entry_deferred_reason === "IMPUTATION_UNAVAILABLE" && <p className="text-sm text-muted-foreground">Imputation indisponible : aucune écriture ni tâche de validation n'a été créée.</p>}
     {document.statement_lines_count > 0 && <Link className="text-sm underline" to="/reconciliation" onClick={() => void queryClient.invalidateQueries({ queryKey: ["tenant", tenantId, "reconciliation"] })}>Voir les lignes de relevé ({document.statement_lines_count})</Link>}
     {status.isError && <p role="alert" className="text-sm text-destructive">Suivi interrompu : {status.error.message}</p>}
     {status.isError && <Button type="button" variant="outline" size="sm" disabled={status.isFetching} onClick={() => void status.refetch()}>Reprendre le suivi</Button>}
