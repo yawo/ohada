@@ -180,7 +180,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
       </div>
 
       <div className="flex flex-wrap gap-3 rounded-md border p-3">
-        <label className="flex flex-col gap-1 text-sm">
+        <label className="flex min-w-0 max-w-full flex-col gap-1 text-sm">
           Statut
           <select
             value={statusFilter}
@@ -188,7 +188,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               setStatusFilter(event.target.value as EntryStatus | "")
               setOffset(0)
             }}
-            className="rounded border bg-background px-2 py-1"
+            className="min-w-0 max-w-full rounded border bg-background px-2 py-1"
           >
             <option value="">Tous</option>
             <option value="DRAFT">Brouillon</option>
@@ -197,7 +197,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
             <option value="REJECTED">Rejetée</option>
           </select>
         </label>
-        <label className="flex flex-col gap-1 text-sm">
+        <label className="flex min-w-0 max-w-full flex-col gap-1 text-sm">
           Journal
           <select
             value={journalFilter}
@@ -205,7 +205,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               setJournalFilter(event.target.value)
               setOffset(0)
             }}
-            className="rounded border bg-background px-2 py-1"
+            className="min-w-0 max-w-full rounded border bg-background px-2 py-1"
           >
             <option value="">Tous</option>
             {journals.map((journal) => (
@@ -215,7 +215,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
             ))}
           </select>
         </label>
-        <label className="flex flex-col gap-1 text-sm">
+        <label className="flex min-w-0 max-w-full flex-col gap-1 text-sm">
           Du
           <input
             type="date"
@@ -224,10 +224,10 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               setFromFilter(event.target.value)
               setOffset(0)
             }}
-            className="rounded border bg-background px-2 py-1"
+            className="min-w-0 max-w-full rounded border bg-background px-2 py-1"
           />
         </label>
-        <label className="flex flex-col gap-1 text-sm">
+        <label className="flex min-w-0 max-w-full flex-col gap-1 text-sm">
           Au
           <input
             type="date"
@@ -236,15 +236,15 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               setToFilter(event.target.value)
               setOffset(0)
             }}
-            className="rounded border bg-background px-2 py-1"
+            className="min-w-0 max-w-full rounded border bg-background px-2 py-1"
           />
         </label>
-        <label className="flex flex-col gap-1 text-sm">
+        <label className="flex min-w-0 max-w-full flex-col gap-1 text-sm">
           Compte (ligne)
           <select
             value={accountFilter}
             onChange={(event) => setAccountFilter(event.target.value)}
-            className="rounded border bg-background px-2 py-1"
+            className="min-w-0 max-w-full rounded border bg-background px-2 py-1"
           >
             <option value="">Tous</option>
             {accounts.map((account) => (
@@ -254,12 +254,12 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
             ))}
           </select>
         </label>
-        <label className="flex flex-col gap-1 text-sm">
+        <label className="flex min-w-0 max-w-full flex-col gap-1 text-sm">
           Tiers (ligne)
           <select
             value={thirdPartyFilter}
             onChange={(event) => setThirdPartyFilter(event.target.value)}
-            className="rounded border bg-background px-2 py-1"
+            className="min-w-0 max-w-full rounded border bg-background px-2 py-1"
           >
             <option value="">Tous</option>
             {thirdParties.map((thirdParty) => (
@@ -269,7 +269,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
             ))}
           </select>
         </label>
-        <label className="flex flex-col gap-1 text-sm">
+        <label className="flex min-w-0 max-w-full flex-col gap-1 text-sm">
           Total min. (XOF)
           <input
             type="text"
@@ -280,7 +280,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
             className="w-28 rounded border bg-background px-2 py-1"
           />
         </label>
-        <label className="flex flex-col gap-1 text-sm">
+        <label className="flex min-w-0 max-w-full flex-col gap-1 text-sm">
           Total max. (XOF)
           <input
             type="text"
@@ -339,7 +339,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
             <span className="text-sm text-muted-foreground">{selectedEntry.status}</span>
           </div>
           <p className="text-sm">{selectedEntry.description}</p>
-          <p className="text-sm text-muted-foreground">
+          <p className="break-words text-sm text-muted-foreground">
             Total {formatXof(selectedEntry.total_xof)}
             {selectedEntry.confidence_bp !== null && selectedEntry.confidence_bp !== undefined
               ? ` · Confiance ${selectedEntry.confidence_bp} bp`
@@ -351,7 +351,8 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               ? ` · Comptabilisée le ${selectedEntry.posted_at}`
               : ""}
           </p>
-          <table className="w-full border-collapse text-sm">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-sm">
             <thead>
               <tr className="border-b text-left text-muted-foreground">
                 <th scope="col" className="px-1 py-1 font-medium">Ligne</th>
@@ -376,7 +377,8 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 </tr>
               ))}
             </tbody>
-          </table>
+            </table>
+          </div>
           {selectedEntry.tax_context !== null && selectedEntry.tax_context !== undefined && (
             <details className="text-xs text-muted-foreground">
               <summary>Contexte fiscal (tax_context)</summary>
