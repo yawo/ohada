@@ -33,7 +33,14 @@ async fn main() -> Result<()> {
     // starts, but POST /documents answers 503.
     let storage_dir = env::var("STORAGE_DIR").unwrap_or_else(|_| "storage".to_owned());
     state = state.with_storage_dir(storage_dir.clone().into());
-    match api_server::ingestion::Ingestion::from_env(storage_dir.into()) {
+    // reqwest's blocking clients start their own runtime. Construct them
+    // outside the async context, just like the calls made by the pipeline.
+    let ingestion = tokio::task::spawn_blocking(move || {
+        api_server::ingestion::Ingestion::from_env(storage_dir.into())
+    })
+    .await
+    .context("document ingestion initialization task failed")?;
+    match ingestion {
         Ok(ingestion) => state = state.with_ingestion(ingestion),
         Err(error) => eprintln!("warning: document ingestion disabled: {error}"),
     }
