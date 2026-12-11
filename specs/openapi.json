@@ -984,6 +984,126 @@
         }
       }
     },
+    "/tenants/{tenant_id}/statement-lines/{line_id}/allocations": {
+      "get": {
+        "operationId": "listStatementLineAllocations",
+        "summary": "Ventilations d'une ligne de releve",
+        "description": "Exige le scope read. Liste les ventilations d'une ligne de releve, dans l'ordre de saisie, avec le montant de la ligne pour verifier la somme.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "line_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Succes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementLineAllocationsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "allocateStatementLine",
+        "summary": "Repartir le montant d'une ligne sur plusieurs ecritures",
+        "description": "Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux ecritures POSTED ; la somme des ventilations doit egaler exactement le montant de la ligne. La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "line_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AllocateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Succes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllocateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/journal-entries": {
       "get": {
         "operationId": "listJournalEntries",
@@ -2577,6 +2697,120 @@
               "is_fee": {
                 "type": "boolean"
               }
+            }
+          }
+        }
+      },
+      "AllocateRequest": {
+        "type": "object",
+        "required": [
+          "allocations"
+        ],
+        "properties": {
+          "allocations": {
+            "type": "array",
+            "minItems": 2,
+            "description": "Au moins deux ventilations ; leur somme doit egaler exactement le montant de la ligne, chaque ventilation gardant le sens de la ligne",
+            "items": {
+              "$ref": "#/components/schemas/StatementLineAllocationInput"
+            }
+          }
+        }
+      },
+      "StatementLineAllocationInput": {
+        "type": "object",
+        "required": [
+          "entry_id",
+          "amount_xof"
+        ],
+        "properties": {
+          "entry_id": {
+            "type": "string",
+            "description": "Ecriture POSTED du tenant, cible de la ventilation"
+          },
+          "amount_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          }
+        }
+      },
+      "StatementLineAllocation": {
+        "type": "object",
+        "required": [
+          "entry_id",
+          "amount_xof",
+          "position"
+        ],
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "amount_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "position": {
+            "type": "integer",
+            "description": "Ordre de saisie de la ventilation, a partir de 1"
+          }
+        }
+      },
+      "AllocateResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "match_status",
+          "matched_entry_id",
+          "allocations"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "match_status": {
+            "type": "string",
+            "enum": [
+              "MATCHED"
+            ]
+          },
+          "matched_entry_id": {
+            "type": "string",
+            "description": "Premiere ventilation ; pointeur historique mono-ecriture, le detail fait foi dans allocations"
+          },
+          "allocations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatementLineAllocation"
+            }
+          }
+        }
+      },
+      "StatementLineAllocationsResponse": {
+        "type": "object",
+        "required": [
+          "line_id",
+          "amount_xof",
+          "match_status",
+          "allocations"
+        ],
+        "properties": {
+          "line_id": {
+            "type": "string"
+          },
+          "amount_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "match_status": {
+            "type": "string",
+            "enum": [
+              "UNMATCHED",
+              "SUGGESTED",
+              "MATCHED",
+              "IGNORED"
+            ]
+          },
+          "allocations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatementLineAllocation"
             }
           }
         }

@@ -629,6 +629,7 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/statement-lines/:line_id/match",
     "/tenants/:tenant_id/statement-lines/:line_id/ignore",
     "/tenants/:tenant_id/statement-lines/:line_id/split",
+    "/tenants/:tenant_id/statement-lines/:line_id/allocations",
 ];
 
 async fn openapi_spec() -> impl IntoResponse {
@@ -977,6 +978,199 @@ async fn split_statement_line(
     })))
 }
 
+/// Repartition du montant d'une ligne de releve sur plusieurs ecritures (#81).
+/// La ligne importee n'est jamais modifiee : ni son montant, ni son libelle.
+/// La repartition vit dans `statement_line_allocations` ; la ligne passe a
+/// MATCHED avec `matched_entry_id` = premiere ventilation (pointeur historique
+/// mono-ecriture, exige non nul par le CHECK de `statement_lines`).
+#[derive(Deserialize)]
+struct AllocationRequest {
+    entry_id: String,
+    #[serde(deserialize_with = "de_xof")]
+    amount_xof: i64,
+}
+
+#[derive(Deserialize)]
+struct AllocateRequest {
+    allocations: Vec<AllocationRequest>,
+}
+
+fn allocation_json(entry_id: &str, amount_xof: i64, position: i64) -> Value {
+    json!({
+        "entry_id": entry_id,
+        "amount_xof": amount_xof.to_string(),
+        "position": position,
+    })
+}
+
+async fn allocate_statement_line(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, line_id)): Path<(String, String)>,
+    Json(request): Json<AllocateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    if request.allocations.len() < 2 {
+        return Err(bad_request(
+            "at least two allocations are required to split a line",
+        ));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(request.allocations.len());
+    for allocation in &request.allocations {
+        if seen.contains(&allocation.entry_id.as_str()) {
+            return Err(bad_request("duplicate entry in allocations"));
+        }
+        seen.push(allocation.entry_id.as_str());
+    }
+    let mut tx = state.pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT amount_xof, match_status FROM statement_lines WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = match row {
+        Some(row) => row,
+        None => return Err(not_found()),
+    };
+    let line_amount: i64 = row.try_get("amount_xof")?;
+    let match_status: String = row.try_get("match_status")?;
+    if !matches!(match_status.as_str(), "UNMATCHED" | "SUGGESTED") {
+        return Err(conflict("statement line is not allocatable"));
+    }
+    // Somme exacte en i64 verifie, chaque ventilation garde le sens de la ligne.
+    let mut total: i64 = 0;
+    for allocation in &request.allocations {
+        if allocation.amount_xof == 0 || allocation.amount_xof.signum() != line_amount.signum() {
+            return Err(bad_request(
+                "each allocation must be non-zero and keep the line direction",
+            ));
+        }
+        total = total
+            .checked_add(allocation.amount_xof)
+            .ok_or_else(|| bad_request("allocations overflow"))?;
+    }
+    if total != line_amount {
+        return Err(bad_request(
+            "allocations must sum to the statement line amount",
+        ));
+    }
+    for allocation in &request.allocations {
+        let entry_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM journal_entries WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(&tenant_id)
+        .bind(&allocation.entry_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match entry_status.as_deref() {
+            None => return Err(not_found()),
+            Some("POSTED") => {}
+            Some(_) => return Err(conflict("candidate entry is not posted")),
+        }
+    }
+    let mut response_allocations: Vec<Value> = Vec::with_capacity(request.allocations.len());
+    for (index, allocation) in request.allocations.iter().enumerate() {
+        let position = i64::try_from(index + 1).map_err(|_| ApiError::internal())?;
+        sqlx::query(
+            "INSERT INTO statement_line_allocations          (id, tenant_id, statement_line_id, journal_entry_id, amount_xof, position,           created_at) VALUES ($1, $2, $3, $4, $5, $6, CAST(CURRENT_TIMESTAMP AS TEXT))",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&tenant_id)
+        .bind(&line_id)
+        .bind(&allocation.entry_id)
+        .bind(allocation.amount_xof)
+        .bind(position)
+        .execute(&mut *tx)
+        .await?;
+        response_allocations.push(allocation_json(
+            &allocation.entry_id,
+            allocation.amount_xof,
+            position,
+        ));
+    }
+    // Meme transition que le rapprochement 1:1 : UNMATCHED -> SUGGESTED -> MATCHED.
+    sqlx::query(
+        "UPDATE statement_lines SET match_status = 'SUGGESTED'          WHERE tenant_id = $1 AND id = $2 AND match_status = 'UNMATCHED'",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .execute(&mut *tx)
+    .await?;
+    let first_entry_id = request.allocations[0].entry_id.clone();
+    let updated = sqlx::query(
+        "UPDATE statement_lines SET match_status = 'MATCHED', matched_entry_id = $1          WHERE tenant_id = $2 AND id = $3 AND match_status = 'SUGGESTED'",
+    )
+    .bind(&first_entry_id)
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(conflict("statement line is not allocatable"));
+    }
+    write_audit(
+        &mut tx,
+        &principal,
+        "SPLIT_ALLOCATIONS",
+        "STATEMENT_LINE",
+        &line_id,
+        json!({ "allocations": response_allocations }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "id": line_id,
+        "match_status": "MATCHED",
+        "matched_entry_id": first_entry_id,
+        "allocations": response_allocations,
+    })))
+}
+
+async fn list_statement_line_allocations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, line_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let row = sqlx::query(
+        "SELECT amount_xof, match_status FROM statement_lines WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let row = match row {
+        Some(row) => row,
+        None => return Err(not_found()),
+    };
+    let rows = sqlx::query(
+        "SELECT journal_entry_id, amount_xof, position FROM statement_line_allocations          WHERE tenant_id = $1 AND statement_line_id = $2 ORDER BY position",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let allocations = rows
+        .iter()
+        .map(|row| -> Result<Value, sqlx::Error> {
+            let entry_id = row.try_get::<String, _>("journal_entry_id")?;
+            let amount = row.try_get::<i64, _>("amount_xof")?;
+            let position = row.try_get::<i64, _>("position")?;
+            Ok(allocation_json(&entry_id, amount, position))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(json!({
+        "line_id": line_id,
+        "amount_xof": row.try_get::<i64, _>("amount_xof")?.to_string(),
+        "match_status": row.try_get::<String, _>("match_status")?,
+        "allocations": allocations,
+    })))
+}
+
 pub fn router(state: AppState) -> Router {
     let cors_origins = state.cors_origins.clone();
     let router = Router::new()
@@ -1038,6 +1232,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/statement-lines/:line_id/split",
             post(split_statement_line),
+        )
+        .route(
+            "/tenants/:tenant_id/statement-lines/:line_id/allocations",
+            post(allocate_statement_line).get(list_statement_line_allocations),
         )
         .with_state(state);
     // Sans origine configuree, aucune couche CORS : les preflights
@@ -3452,6 +3650,12 @@ mod tests {
                  statement_line_id TEXT NOT NULL, candidate_entry_id TEXT NOT NULL,
                  score INTEGER NOT NULL, rule_applied TEXT NOT NULL, created_at TEXT NOT NULL
              );
+             CREATE TABLE statement_line_allocations (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+                 statement_line_id TEXT NOT NULL, journal_entry_id TEXT NOT NULL,
+                 amount_xof INTEGER NOT NULL, position INTEGER NOT NULL,
+                 created_at TEXT NOT NULL
+             );
              CREATE TABLE third_parties (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
                  name TEXT NOT NULL, tax_id TEXT, is_resident INTEGER, created_at TEXT NOT NULL
@@ -5417,6 +5621,228 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allocate_splits_amount_across_posted_entries() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-1-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"30000"},{"entry_id":"posted-2-tenant-a","amount_xof":"24000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["match_status"], Value::from("MATCHED"));
+        assert_eq!(value["matched_entry_id"], Value::from("posted-1-tenant-a"));
+        assert_eq!(
+            value["allocations"]
+                .as_array()
+                .expect("allocations array")
+                .len(),
+            2
+        );
+        assert_eq!(value["allocations"][0]["amount_xof"], Value::from("30000"));
+        assert_eq!(value["allocations"][1]["amount_xof"], Value::from("24000"));
+        assert_eq!(value["allocations"][1]["position"], Value::from(2));
+
+        let stored: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT journal_entry_id, amount_xof, position FROM statement_line_allocations          WHERE tenant_id = 'tenant-a' AND statement_line_id = 'sl-1-tenant-a' ORDER BY position",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            stored,
+            vec![
+                ("posted-1-tenant-a".to_owned(), 30000, 1),
+                ("posted-2-tenant-a".to_owned(), 24000, 2),
+            ]
+        );
+        // La ligne importee elle-meme est intacte : montant et libelle inchanges.
+        let line: (i64, String) = sqlx::query_as(
+            "SELECT amount_xof, label FROM statement_lines          WHERE tenant_id = 'tenant-a' AND id = 'sl-1-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line, (54000, "virement client".to_owned()));
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'SPLIT_ALLOCATIONS' AND entity = 'STATEMENT_LINE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+
+        // Lecture des ventilations : ordre et sommes preserves.
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/statement-lines/sl-1-tenant-a/allocations",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["amount_xof"], Value::from("54000"));
+        assert_eq!(value["match_status"], Value::from("MATCHED"));
+        assert_eq!(
+            value["allocations"]
+                .as_array()
+                .expect("allocations array")
+                .len(),
+            2
+        );
+
+        // Une ligne deja rapprochee ne peut pas etre re-ventilee.
+        let response = request(
+            app,
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-1-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"30000"},{"entry_id":"posted-2-tenant-a","amount_xof":"24000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allocate_rejects_invalid_splits() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let uri = "/tenants/tenant-a/statement-lines/sl-1-tenant-a/allocations";
+        // Somme differente du montant de la ligne.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"30000"},{"entry_id":"posted-2-tenant-a","amount_xof":"23000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Une seule ventilation : ce n'est pas une repartition, utiliser /match.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"54000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Meme ecriture deux fois.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"30000"},{"entry_id":"posted-1-tenant-a","amount_xof":"24000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Ventilation de sens oppose au montant de la ligne.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"60000"},{"entry_id":"posted-2-tenant-a","amount_xof":"-6000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Ecriture non POSTED.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"entry-tenant-a","amount_xof":"30000"},{"entry_id":"posted-2-tenant-a","amount_xof":"24000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        // Ecriture inconnue.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"30000"},{"entry_id":"missing","amount_xof":"24000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // Ecriture d'un autre tenant : 404, pas de fuite inter-tenant.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"30000"},{"entry_id":"posted-1-tenant-b","amount_xof":"24000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // Ligne inconnue.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/missing/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"30000"},{"entry_id":"posted-2-tenant-a","amount_xof":"24000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // Ligne ignoree : non ventilable.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/ignore",
+            r#"{"note":"doublon"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-6000"},{"entry_id":"posted-2-tenant-a","amount_xof":"-4000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        // Lecture : ligne sans ventilation -> liste vide ; autre tenant -> 403.
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(
+            value["allocations"]
+                .as_array()
+                .expect("allocations array")
+                .len(),
+            0
+        );
+        let response = request(
+            app,
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         Ok(())
     }
 
