@@ -14,7 +14,7 @@ import { LedgerGrid } from "@/components/grid/LedgerGrid.tsx"
 import { isApiError } from "@/api/client.ts"
 import { useTenant } from "@/api/tenant.ts"
 import { formatXof, parseXof } from "@/lib/money.ts"
-import { loadAccounts, loadJournals, loadThirdParties } from "./catalogues.ts"
+import { loadAccounts, loadJournals, loadTaxRules, loadThirdParties } from "./catalogues.ts"
 import { getJournalEntry, listJournalEntries, reverseEntry, type JournalEntryView, type ReversalResponse } from "./entries.ts"
 import { EntryForm } from "./EntryForm.tsx"
 import {
@@ -104,6 +104,12 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
     retry: false,
   })
 
+  const taxRulesQuery = useQuery({
+    queryKey: ["ledger", tenantId, "tax-rules"],
+    queryFn: ({ signal }) => loadTaxRules(tenantId, signal),
+    retry: false,
+  })
+
   const detailQuery = useQuery({
     queryKey: ["ledger", tenantId, "entry", selectedId],
     queryFn: ({ signal }) =>
@@ -162,6 +168,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
   const accounts = accountsQuery.data?.accounts ?? []
   const journals = journalsQuery.data?.journals ?? []
   const thirdParties = thirdPartiesQuery.data?.third_parties ?? []
+  const taxRules = taxRulesQuery.data?.tax_rules ?? []
 
   return (
     <section className="space-y-4">
@@ -424,6 +431,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
           accounts={accounts}
           journals={journals}
           thirdParties={thirdParties}
+          taxRules={taxRules}
           initialDraft={replacementDraft}
           onSubmitted={handleSubmitted}
         />

@@ -428,6 +428,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/tax-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Catalogue fiscal du tenant
+         * @description Exige le scope read. Règles fiscales du pays du tenant (identifiant, pays, période de validité, état de vérification), lues depuis specs/tax_rules_*.yaml. Une règle verified: false n'est jamais appliquée silencieusement.
+         */
+        get: operations["listTaxRules"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/documents/{doc_id}/file": {
         parameters: {
             query?: never;
@@ -915,7 +935,6 @@ export interface components {
             electronic_invoice_present?: boolean;
             /** Format: date */
             tax_attestation_expires_on?: string | null;
-            unverified_tax_rule_ids?: string[];
             ci_exemption?: {
                 exemption: string;
                 basis?: string | null;
@@ -1009,6 +1028,29 @@ export interface components {
         };
         FinancialAccountListResponse: {
             financial_accounts: components["schemas"]["FinancialAccountView"][];
+        };
+        /** @description Règle fiscale de specs/tax_rules_*.yaml (pays du tenant). */
+        TaxRuleView: {
+            id: string;
+            /** @enum {string} */
+            country: "CI" | "TG";
+            /** @enum {string} */
+            kind: "VAT" | "WITHHOLDING" | "E_INVOICE" | "AIRSI";
+            rate_bp?: number | null;
+            amount_xof?: components["schemas"]["XofAmount"];
+            /** Format: date */
+            effective_from?: string | null;
+            /** Format: date */
+            effective_to?: string | null;
+            source_url?: string | null;
+            verified: boolean;
+            verification_note?: string | null;
+            scope?: string | null;
+        };
+        TaxRuleListResponse: {
+            /** @enum {string} */
+            country: "CI" | "TG";
+            tax_rules: components["schemas"]["TaxRuleView"][];
         };
     };
     responses: {
@@ -1705,6 +1747,28 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AccountListResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    listTaxRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Catalogue fiscal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxRuleListResponse"];
                 };
             };
             401: components["responses"]["Unauthorized"];

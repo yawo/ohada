@@ -151,3 +151,21 @@ export const JournalEntryDraftSchema = z.object({
   confidence_bp: ConfidenceBpSchema.nullable().optional(),
   lines: z.array(JournalLineSchema).min(2),
 })
+
+/** Nature d'une règle fiscale (spec : TaxRuleView.kind). */
+export const TaxRuleKindSchema = z.enum(["VAT", "WITHHOLDING", "E_INVOICE", "AIRSI"])
+
+/** Règle fiscale du catalogue (spec : TaxRuleView, issue #72). */
+export const TaxRuleViewSchema = z.object({
+  id: z.string().min(1),
+  country: CountryCodeSchema,
+  kind: TaxRuleKindSchema,
+  rate_bp: z.number().int().min(0).max(10000).nullable().optional(),
+  amount_xof: XofSchema.nullable().optional(),
+  effective_from: DateSchema.nullable().optional(),
+  effective_to: DateSchema.nullable().optional(),
+  source_url: z.string().nullable().optional(),
+  verified: z.boolean(),
+  verification_note: z.string().nullable().optional(),
+  scope: z.string().nullable().optional(),
+})
