@@ -517,6 +517,7 @@ pub const API_ROUTES: &[&str] = &[
     "/hitl",
     "/hitl/count",
     "/hitl/:task_id",
+    "/hitl/:task_id/audit",
     "/hitl/:task_id/approve",
     "/hitl/:task_id/correct",
     "/hitl/:task_id/reject",
@@ -893,6 +894,7 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl", get(list_tasks))
         .route("/hitl/count", get(count_tasks))
         .route("/hitl/:task_id", get(task_detail))
+        .route("/hitl/:task_id/audit", get(task_audit))
         .route("/hitl/:task_id/approve", post(approve_task))
         .route("/hitl/:task_id/correct", post(correct_task))
         .route("/hitl/:task_id/reject", post(reject_task))
@@ -1130,6 +1132,61 @@ async fn task_detail(
         "reasons": reasons,
         "lines": lines,
     })))
+}
+
+/// Lecture des entrees `audit_log` liees a une tache HITL (issue #73).
+///
+/// Exige le scope read. La tache doit appartenir au tenant du jeton
+/// (404 sinon, comme `task_detail`) : le filtrage tenant est fait cote
+/// serveur, jamais cote client. Renvoie les entrees de resolution
+/// (`HITL_TASK`, `entity_id` = tache) et, pour une correction d'ecriture
+/// deja postee, l'entree `CORRECT_POSTED_VIA_REVERSAL` (`JOURNAL_ENTRY`,
+/// `task_id` dans `detail_json`). Tri chronologique.
+async fn task_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    let _row = task_row(&state.pool, &principal.tenant_id, &task_id)
+        .await?
+        .ok_or_else(not_found)?;
+    // `detail_json` est du TEXT dans les deux bases : la liaison avec une
+    // entree JOURNAL_ENTRY passe par une recherche de sous-chaine sur le
+    // `task_id` serialise. Les caracteres speciaux LIKE du `task_id`
+    // sont echappes pour ne jamais elargir la recherche.
+    let escaped_task_id = task_id
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let detail_pattern = format!("%\"task_id\":\"{escaped_task_id}\"%");
+    let rows = sqlx::query(
+        "SELECT id, actor, action, entity, entity_id, detail_json, at FROM audit_log \
+         WHERE tenant_id = $1 AND ((entity = 'HITL_TASK' AND entity_id = $2) \
+         OR (entity = 'JOURNAL_ENTRY' AND detail_json LIKE $3 ESCAPE '\\')) \
+         ORDER BY at ASC, id ASC",
+    )
+    .bind(&principal.tenant_id)
+    .bind(&task_id)
+    .bind(&detail_pattern)
+    .fetch_all(&state.pool)
+    .await?;
+    let entries = rows
+        .iter()
+        .map(|row| {
+            let detail: Option<String> = row.try_get("detail_json")?;
+            Ok(json!({
+                "id": row.try_get::<String, _>("id")?,
+                "action": row.try_get::<String, _>("action")?,
+                "actor": row.try_get::<String, _>("actor")?,
+                "entity": row.try_get::<String, _>("entity")?,
+                "entity_id": row.try_get::<String, _>("entity_id")?,
+                "detail": detail.and_then(|value| serde_json::from_str::<Value>(&value).ok()),
+                "at": row.try_get::<String, _>("at")?,
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(json!({ "task_id": task_id, "entries": entries })))
 }
 
 async fn task_row(
@@ -3734,6 +3791,197 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(audit_action, "REJECT");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_audit_returns_approval_entry_with_actor_and_time() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let approved = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/hitl/task-tenant-a/approve",
+            r#"{"note":"verified"}"#,
+        )
+        .await;
+        assert_eq!(approved.status(), StatusCode::OK);
+
+        // Lecture avec le scope read seul : l'entree enregistree est lisible.
+        let response = request(app, &tokens.read_a, "GET", "/hitl/task-tenant-a/audit", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["task_id"], "task-tenant-a");
+        let entries = value["entries"].as_array().expect("entries is an array");
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry["action"], "APPROVE");
+        assert_eq!(entry["actor"], "reviewer-a");
+        assert_eq!(entry["entity"], "HITL_TASK");
+        assert_eq!(entry["entity_id"], "task-tenant-a");
+        assert!(!entry["id"].as_str().unwrap_or_default().is_empty());
+        assert!(!entry["at"].as_str().unwrap_or_default().is_empty());
+        assert_eq!(entry["detail"]["entry_id"], "entry-tenant-a");
+        assert_eq!(entry["detail"]["note"], "verified");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_audit_returns_correction_entry() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/hitl/task-tenant-a/correct",
+            r#"{"note":"corrected tax coding","lines":[
+                {"account_code":"6317","debit":90,"credit":0,"line_role":"VAT_INPUT"},
+                {"account_code":"55","debit":0,"credit":90,"line_role":"THIRD_PARTY"}
+            ]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = request(app, &tokens.read_a, "GET", "/hitl/task-tenant-a/audit", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let entries = value["entries"].as_array().expect("entries is an array");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["action"], "CORRECT");
+        assert_eq!(entries[0]["actor"], "reviewer-a");
+        assert_eq!(entries[0]["detail"]["note"], "corrected tax coding");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_audit_returns_rejection_entry() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/hitl/task-tenant-a/reject",
+            r#"{"note":"supporting document missing"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = request(app, &tokens.read_a, "GET", "/hitl/task-tenant-a/audit", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let entries = value["entries"].as_array().expect("entries is an array");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["action"], "REJECT");
+        assert_eq!(entries[0]["actor"], "reviewer-a");
+        assert_eq!(entries[0]["detail"]["entry_id"], "entry-tenant-a");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_audit_is_tenant_isolated_and_empty_before_resolution() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        // Aucune resolution : liste vide, pas d'erreur.
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/hitl/task-tenant-a/audit",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(
+            value["entries"].as_array().map(Vec::len),
+            Some(0),
+            "no audit entry before resolution"
+        );
+
+        // Isolation inter-tenants : 404 des deux cotes, comme task_detail.
+        let cross = request(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/hitl/task-tenant-b/audit",
+            "",
+        )
+        .await;
+        assert_eq!(cross.status(), StatusCode::NOT_FOUND);
+        let cross = request(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/hitl/task-tenant-a/audit",
+            "",
+        )
+        .await;
+        assert_eq!(cross.status(), StatusCode::NOT_FOUND);
+        let unknown = request(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/hitl/no-such-task/audit",
+            "",
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        // Sans jeton : 401.
+        let anonymous = request(app, "", "GET", "/hitl/task-tenant-a/audit", "").await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_audit_includes_posted_correction_reversal_entry() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let approved = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/hitl/task-tenant-a/approve",
+            r#"{}"#,
+        )
+        .await;
+        assert_eq!(approved.status(), StatusCode::OK);
+        let corrected = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/hitl/task-tenant-a/correct",
+            r#"{"lines":[
+                {"account_code":"6317","debit":90,"credit":0},
+                {"account_code":"55","debit":0,"credit":90}
+            ]}"#,
+        )
+        .await;
+        assert_eq!(corrected.status(), StatusCode::OK);
+
+        let response = request(app, &tokens.read_a, "GET", "/hitl/task-tenant-a/audit", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let entries = value["entries"].as_array().expect("entries is an array");
+        assert_eq!(entries.len(), 2);
+        let mut actions: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["action"].as_str().expect("action is a string"))
+            .collect();
+        actions.sort_unstable();
+        assert_eq!(actions, ["APPROVE", "CORRECT_POSTED_VIA_REVERSAL"]);
+        let reversal = entries
+            .iter()
+            .find(|entry| entry["action"] == "CORRECT_POSTED_VIA_REVERSAL")
+            .expect("reversal audit entry");
+        assert_eq!(reversal["entity"], "JOURNAL_ENTRY");
+        assert_eq!(reversal["detail"]["task_id"], "task-tenant-a");
+        assert!(reversal["detail"]["reversal_entry_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
         Ok(())
     }
 

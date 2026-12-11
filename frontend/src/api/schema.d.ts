@@ -204,6 +204,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/hitl/{task_id}/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Entrees d'audit d'une tache HITL
+         * @description Exige le scope read. Renvoie les entrees audit_log enregistrees pour la tache (approbation, correction, rejet, et correction d'ecriture deja postee via extourne), avec l'action, l'acteur, l'heure et l'identifiant de chaque entree. La tache doit appartenir au tenant du jeton (404 sinon) : le filtrage tenant est fait cote serveur.
+         */
+        get: operations["taskAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/hitl/{task_id}/approve": {
         parameters: {
             query?: never;
@@ -689,6 +709,26 @@ export interface components {
             policy_id: string | null;
             /** @description Detail (JSON libre) */
             detail: unknown;
+        };
+        AuditEntry: {
+            /** @description Identifiant TEXT (UUID) de l'entree audit_log */
+            id: string;
+            /** @description Action enregistree (APPROVE, CORRECT, CORRECT_POSTED_VIA_REVERSAL, REJECT, ...) */
+            action: string;
+            /** @description Acteur du jeton qui a effectue l'action */
+            actor: string;
+            /** @description Entite concernee (HITL_TASK ou JOURNAL_ENTRY) */
+            entity: string;
+            /** @description Identifiant de l'entite concernee */
+            entity_id: string;
+            /** @description Detail (JSON libre, par exemple entry_id et note) */
+            detail: unknown;
+            /** @description Heure d'enregistrement (texte, CURRENT_TIMESTAMP) */
+            at: string;
+        };
+        TaskAuditResponse: {
+            task_id: string;
+            entries: components["schemas"]["AuditEntry"][];
         };
         TaskInfo: {
             id: string;
@@ -1384,6 +1424,32 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskDetail"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    taskAudit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT (UUID) de la tache HITL */
+                task_id: components["parameters"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Entrees d'audit de la tache (liste vide si aucune resolution enregistree) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskAuditResponse"];
                 };
             };
             401: components["responses"]["Unauthorized"];

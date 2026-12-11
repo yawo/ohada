@@ -3,9 +3,10 @@
 // OCR valeurs-seules, actions approve / correct / reject.
 //
 // Le backend décide et audite : chaque résolution affiche sa trace
-// (statut, acteur, date, note, extourne éventuelle). Il n'existe pas
-// d'endpoint GET audit-log dans specs/openapi.json : la trace affichée
-// est la réponse de résolution + la tâche relue après résolution.
+// (statut, acteur, date, note, extourne éventuelle). Depuis l'issue #73,
+// l'entrée audit_log enregistrée est lue via GET /hitl/{task_id}/audit
+// et affichée ; si cette lecture échoue, le résumé de la résolution
+// reste affiché mais il est distingué de l'entrée d'audit indisponible.
 // Jamais d'edit/delete sur une écriture POSTED : les actions sont
 // désactivées quand l'écriture est comptabilisée.
 
@@ -23,9 +24,11 @@ import { parseExtraction, parseImputationDecision, topCandidates } from "./extra
 import {
   approveHitlTask,
   correctHitlTask,
+  hitlTaskAuditKey,
   hitlTaskKey,
   hitlTasksKey,
   loadHitlTask,
+  loadHitlTaskAudit,
   rejectHitlTask,
   validateCorrectionLines,
   type CorrectionLineForm,
@@ -216,6 +219,14 @@ export function HitlDetail({
       if (!docId) throw new Error("Aucun document pour cette tâche.")
       return callApi(api().GET("/documents/{id}", { params: { path: { id: docId } }, signal }))
     },
+  })
+  // Entrée d'audit enregistrée (issue #73) : lue seulement une fois la
+  // tâche résolue, pour ne pas interroger une tâche encore ouverte.
+  const audit = useQuery({
+    queryKey: hitlTaskAuditKey(taskId),
+    enabled: detail.data !== undefined && detail.data.task.status !== "OPEN",
+    retry: false,
+    queryFn: ({ signal }) => loadHitlTaskAudit(taskId, signal),
   })
   const resolve = useMutation({
     mutationFn: (action: "approve" | "reject") =>
@@ -519,6 +530,48 @@ export function HitlDetail({
             {resolved.resolution_note ? ` · note : ${resolved.resolution_note}` : ""}
             {tenant.actor ? ` · acteur du jeton : ${tenant.actor}` : ""}
           </p>
+        </section>
+      )}
+      {!isOpen && (
+        <section className="space-y-2 rounded-lg border p-4" aria-labelledby="audit-entry-title">
+          <h2 id="audit-entry-title" className="font-semibold">
+            Entrée d'audit enregistrée
+          </h2>
+          {audit.isPending ? (
+            <p role="status" className="text-sm">
+              Chargement de l'entrée d'audit…
+            </p>
+          ) : audit.isError || !audit.data || audit.data.entries.length === 0 ? (
+            <div className="space-y-1 text-sm">
+              <p role="alert" className="font-medium">
+                Entrée d'audit indisponible.
+              </p>
+              <p className="text-muted-foreground">
+                La lecture de l'entrée enregistrée a échoué : ce qui suit est
+                un résumé de la résolution, pas l'entrée d'audit.
+              </p>
+              <p className="text-muted-foreground">
+                Résolu par {resolved.resolved_by ?? "—"} le{" "}
+                {resolved.resolved_at ?? "—"}
+                {resolved.resolution_note
+                  ? ` · note : ${resolved.resolution_note}`
+                  : ""}
+              </p>
+            </div>
+          ) : (
+            <ul className="space-y-2">
+              {audit.data.entries.map((entry) => (
+                <li key={entry.id} className="rounded-md border p-2 text-sm">
+                  <p className="font-medium">
+                    {entry.action} · {entry.actor} · {entry.at}
+                  </p>
+                  <p className="text-muted-foreground">
+                    Entrée {entry.id} · {entry.entity} {entry.entity_id}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       )}
     </div>
