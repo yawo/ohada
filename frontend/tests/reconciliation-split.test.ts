@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict"
 import test from "node:test"
-import { callApi, createApiClient } from "../src/api/client.ts"
+import { callApi, createApiClient, isApiError } from "../src/api/client.ts"
 import { setApiConfig } from "../src/api/config.ts"
 import {
   allocateStatementLine,
@@ -567,4 +567,189 @@ test("split Wave : frais seuls, principal + frais = montant importé, ligne inta
     allocations: [],
     fee_amount: "250",
   })
+})
+
+test("split : après frais séparés, le principal visé est le net", () => {
+  // Frais déjà séparés (-250) sur une ligne Wave de -10000 : le principal
+  // net est -9750. Une seule ventilation suffit, les frais séparés comptant
+  // comme la seconde partie.
+  assert.deepEqual(
+    validateAllocations(
+      WAVE_LINE_AMOUNT,
+      [{ entryId: "posted-1", amount: "-9750" }],
+      "",
+      "-250",
+    ),
+    {
+      ok: true,
+      allocations: [{ entry_id: "posted-1", amount_xof: "-9750" }],
+    },
+  )
+  // Le montant complet (-10000) ne vise plus le principal net : refusé.
+  assert.equal(
+    validateAllocations(
+      WAVE_LINE_AMOUNT,
+      [{ entryId: "posted-1", amount: "-10000" }],
+      "",
+      "-250",
+    ).ok,
+    false,
+  )
+  // De nouveaux frais après des frais séparés : refusés.
+  assert.equal(validateAllocations(WAVE_LINE_AMOUNT, [], "100", "-250").ok, false)
+  assert.equal(
+    validateAllocations(
+      WAVE_LINE_AMOUNT,
+      [{ entryId: "posted-1", amount: "-9750" }],
+      "100",
+      "-250",
+    ).ok,
+    false,
+  )
+  // Sans frais séparés, le comportement est inchangé : une seule ventilation
+  // du montant complet reste refusée.
+  assert.equal(
+    validateAllocations(WAVE_LINE_AMOUNT, [{ entryId: "posted-1", amount: "-10000" }])
+      .ok,
+    false,
+  )
+})
+
+test("split Wave : double soumission des frais seuls → 409, une seule ligne de frais", async () => {
+  setApiConfig("ohada_test", "https://ledger.invalid")
+  const seen: string[] = []
+  const bodies: string[] = []
+  let posts = 0
+  const client = createApiClient(async (request) => {
+    const url = new URL(request.url)
+    seen.push(`${request.method} ${url.pathname}`)
+    if (request.method === "POST") bodies.push(await request.text())
+    if (
+      request.method === "POST" &&
+      url.pathname === "/tenants/tenant-a/statement-lines/line-1/allocations"
+    ) {
+      posts += 1
+      if (posts === 1) {
+        return Response.json({
+          id: "line-1",
+          match_status: "UNMATCHED",
+          matched_entry_id: null,
+          allocations: [],
+          fees_xof: "-250",
+          fee_line: { id: "fee-1", amount_xof: "-250", is_fee: true },
+        })
+      }
+      // Double soumission : le serveur refuse, la ligne de frais existe déjà.
+      return new Response(
+        JSON.stringify({ error: "fees already separated for this line" }),
+        { status: 409 },
+      )
+    }
+    if (
+      request.method === "GET" &&
+      url.pathname === "/tenants/tenant-a/statement-lines/line-1/allocations"
+    ) {
+      return Response.json({
+        line_id: "line-1",
+        amount_xof: WAVE_LINE_AMOUNT,
+        match_status: "UNMATCHED",
+        allocations: [],
+        fees_xof: "-250",
+        fee_lines: [{ id: "fee-1", amount_xof: "-250", is_fee: true }],
+      })
+    }
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404 })
+  })
+
+  // Première soumission des frais seuls : 200, une ligne de frais.
+  const first = await allocateStatementLine(
+    "tenant-a",
+    "line-1",
+    [],
+    "250",
+    undefined,
+    client,
+  )
+  assert.equal(first.fee_line?.id, "fee-1")
+  assert.equal(first.fees_xof, "-250")
+  // Seconde soumission identique : 409, pas de seconde ligne de frais.
+  await assert.rejects(
+    allocateStatementLine("tenant-a", "line-1", [], "250", undefined, client),
+    (error: unknown) => isApiError(error) && error.status === 409,
+  )
+  // Relecture : une seule ligne de frais, montant importé inchangé.
+  const reloaded = await loadStatementLineAllocations("tenant-a", "line-1", undefined, client)
+  assert.equal(reloaded.fee_lines.length, 1)
+  assert.equal(reloaded.fee_lines[0]?.id, "fee-1")
+  assert.equal(reloaded.fees_xof, "-250")
+  assert.equal(reloaded.amount_xof, WAVE_LINE_AMOUNT)
+  // L'ancienne route .../split n'a jamais été appelée.
+  assert.ok(!seen.some((entry) => entry.includes("/split")))
+  assert.equal(posts, 2)
+  assert.equal(bodies.length, 2)
+  assert.deepEqual(JSON.parse(bodies[1]!), { allocations: [], fee_amount: "250" })
+})
+
+test("split Wave : après frais séparés, la répartition vise le principal net", async () => {
+  setApiConfig("ohada_test", "https://ledger.invalid")
+  const seen: string[] = []
+  const client = createApiClient(async (request) => {
+    const url = new URL(request.url)
+    seen.push(`${request.method} ${url.pathname}`)
+    if (
+      request.method === "GET" &&
+      url.pathname === "/tenants/tenant-a/statement-lines/line-1/allocations"
+    ) {
+      // Frais déjà séparés : -250, aucune ventilation pour l'instant.
+      return Response.json({
+        line_id: "line-1",
+        amount_xof: WAVE_LINE_AMOUNT,
+        match_status: "UNMATCHED",
+        allocations: [],
+        fees_xof: "-250",
+        fee_lines: [{ id: "fee-1", amount_xof: "-250", is_fee: true }],
+      })
+    }
+    if (
+      request.method === "POST" &&
+      url.pathname === "/tenants/tenant-a/statement-lines/line-1/allocations"
+    ) {
+      return Response.json({
+        id: "line-1",
+        match_status: "MATCHED",
+        matched_entry_id: "posted-1",
+        allocations: [{ entry_id: "posted-1", amount_xof: "-9750", position: 1 }],
+        fees_xof: "-250",
+      })
+    }
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404 })
+  })
+
+  // La relecture expose les frais séparés : le formulaire vise le net.
+  const reloaded = await loadStatementLineAllocations("tenant-a", "line-1", undefined, client)
+  assert.equal(reloaded.fees_xof, "-250")
+  const validated = validateAllocations(
+    WAVE_LINE_AMOUNT,
+    [{ entryId: "posted-1", amount: "-9750" }],
+    "",
+    reloaded.fees_xof,
+  )
+  assert.equal(validated.ok, true)
+  if (!validated.ok) return
+  const allocated = await allocateStatementLine(
+    "tenant-a",
+    "line-1",
+    validated.allocations,
+    validated.fee_amount,
+    undefined,
+    client,
+  )
+  assert.equal(allocated.match_status, "MATCHED")
+  assert.equal(allocated.matched_entry_id, "posted-1")
+  assert.equal(allocated.fees_xof, "-250")
+  // Principal + frais = montant importé : -9750 + -250 = -10000.
+  const principal = Number(allocated.allocations[0]?.amount_xof)
+  assert.equal(principal + Number(reloaded.fees_xof), Number(WAVE_LINE_AMOUNT))
+  // L'ancienne route .../split n'a jamais été appelée.
+  assert.ok(!seen.some((entry) => entry.includes("/split")))
 })

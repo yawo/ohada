@@ -795,6 +795,37 @@ async fn match_statement_line(
     if entry_status.as_deref() != Some("POSTED") {
         return Err(conflict("candidate entry is not posted"));
     }
+    // Principal net des frais : apres une separation de frais, l'ecriture
+    // candidate doit egaler le montant de la ligne moins les frais deja
+    // separes, pas le montant complet (sinon les frais seraient comptes
+    // deux fois). Sans frais separes, le comportement est inchange (aucun
+    // controle de montant sur le rapprochement 1:1).
+    let line_amount: i64 = sqlx::query_scalar(
+        "SELECT amount_xof FROM statement_lines WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(not_found)?;
+    let separated = separated_fees(&mut *tx, &tenant_id, &line_id).await?;
+    if separated != 0 {
+        let net_principal = line_amount
+            .checked_sub(separated)
+            .ok_or_else(|| bad_request("allocations overflow"))?;
+        let entry_total: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(debit), 0) FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2",
+        )
+        .bind(&tenant_id)
+        .bind(&candidate_entry_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if entry_total != net_principal.abs() {
+            return Err(conflict(
+                "candidate entry does not match the principal net of separated fees",
+            ));
+        }
+    }
     // Both SQL engines require UNMATCHED → SUGGESTED → MATCHED.
     // A persisted suggestion can exist while the imported line is UNMATCHED.
     sqlx::query(
@@ -978,6 +1009,38 @@ async fn split_statement_line(
     })))
 }
 
+/// Violation d'unicite (SQLite 2067, PostgreSQL 23505) : la contrainte
+/// `uq_statement_lines_fee_source` est le garde-fou anti-doublon des frais
+/// (double soumission), pas un test applicatif.
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Database(database) => matches!(
+            database.code().as_deref(),
+            Some("2067") | Some("1555") | Some("23505")
+        ),
+        _ => false,
+    }
+}
+
+/// Frais deja separes pour une ligne : somme signee des lignes de frais
+/// liees (`fee_source_line_id`), 0 si aucun. Les lignes de frais de
+/// l'ancien POST .../split (lien NULL) ne comptent pas : leur montant a
+/// deja ete deduit de la ligne source.
+async fn separated_fees<'e>(
+    executor: impl sqlx::Executor<'e, Database = Any>,
+    tenant_id: &str,
+    line_id: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount_xof), 0) FROM statement_lines \
+         WHERE tenant_id = $1 AND fee_source_line_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(line_id)
+    .fetch_one(executor)
+    .await
+}
+
 /// Repartition du montant d'une ligne de releve sur plusieurs ecritures (#81).
 /// La ligne importee n'est jamais modifiee : ni son montant, ni son libelle.
 /// La repartition vit dans `statement_line_allocations` ; la ligne passe a
@@ -990,6 +1053,13 @@ async fn split_statement_line(
 /// Frais seuls (`fee_amount` sans ventilation) : saisir les frais sans
 /// rapprocher le principal — le principal reste entier a rapprocher, la ligne
 /// garde son statut (UNMATCHED) et `matched_entry_id` reste NULL.
+/// Anti-doublon : la ligne de frais est liee a sa source
+/// (`fee_source_line_id`) et l'index unique partiel
+/// `uq_statement_lines_fee_source` garantit au plus une ligne de frais par
+/// ligne source — une seconde soumission des frais echoue en 409, meme en
+/// concurrence. Principal net : apres des frais separes, les ventilations
+/// (et le rapprochement 1:1) visent le montant de la ligne moins les frais
+/// deja separes, pas le montant complet.
 #[derive(Deserialize)]
 struct AllocationRequest {
     entry_id: String,
@@ -1045,6 +1115,14 @@ async fn allocate_statement_line(
     if !matches!(match_status.as_str(), "UNMATCHED" | "SUGGESTED") {
         return Err(conflict("statement line is not allocatable"));
     }
+    // Frais deja separes pour cette ligne (frais seuls suivis d'une
+    // repartition du principal, ou double soumission) : le principal a
+    // rapprocher est le montant de la ligne moins ces frais, pas le
+    // montant complet.
+    let separated = separated_fees(&mut *tx, &tenant_id, &line_id).await?;
+    if request.fee_amount.is_some() && separated != 0 {
+        return Err(conflict("fees already separated for this line"));
+    }
     // Frais Wave optionnels : meme contrat que POST .../split (frais positifs,
     // strictement inferieurs au montant, lignes Mobile Money uniquement). Les
     // frais gardent le sens de la ligne ; le principal est le montant de la
@@ -1066,25 +1144,36 @@ async fn allocate_statement_line(
             Some(sign * fee)
         }
     };
-    let principal_target = match fee_signed {
-        Some(fee) => line_amount
-            .checked_sub(fee)
-            .ok_or_else(|| bad_request("allocations overflow"))?,
-        None => line_amount,
-    };
+    // Principal net : montant de la ligne moins les frais deja separes,
+    // moins les frais de cette requete (i64 verifie). Une repartition du
+    // principal apres des frais seuls vise ce net, pas le montant complet.
+    let principal_target = line_amount
+        .checked_sub(separated)
+        .and_then(|net| match fee_signed {
+            Some(fee) => net.checked_sub(fee),
+            None => Some(net),
+        })
+        .ok_or_else(|| bad_request("allocations overflow"))?;
     // Frais seuls : `fee_amount` sans ventilation — saisir les frais sans
     // rapprocher le principal. La ligne garde alors son statut (ni MATCHED,
     // ni suggestion) : le principal reste a rapprocher ensuite.
     let fee_only = request.allocations.is_empty() && fee_signed.is_some();
     // Au moins une ventilation, et au moins deux parties au total (les frais
     // comptent comme une partie : une ecriture + frais = une repartition).
-    // Exception : les frais seuls (une partie) sont autorises.
+    // Exception : les frais seuls (une partie) sont autorises. Des frais
+    // deja separes comptent aussi comme une partie : une seule ventilation
+    // du principal net suffit alors.
     if request.allocations.is_empty() && !fee_only {
         return Err(bad_request(
             "at least one allocation is required to split a line",
         ));
     }
-    if !fee_only && request.allocations.len() + usize::from(fee_signed.is_some()) < 2 {
+    if !fee_only
+        && request.allocations.len()
+            + usize::from(fee_signed.is_some())
+            + usize::from(separated != 0)
+            < 2
+    {
         return Err(bad_request(
             "at least two allocations are required to split a line",
         ));
@@ -1108,6 +1197,8 @@ async fn allocate_statement_line(
         if total != principal_target {
             return Err(if fee_signed.is_some() {
                 bad_request("allocations must sum to the statement line amount minus fees")
+            } else if separated != 0 {
+                bad_request("allocations must sum to the principal net of separated fees")
             } else {
                 bad_request("allocations must sum to the statement line amount")
             });
@@ -1143,8 +1234,11 @@ async fn allocate_statement_line(
         .await?;
         let fee_id = Uuid::new_v4().to_string();
         let fee_label = format!("{} (frais)", row.try_get::<String, _>("label")?);
+        // Lien vers la ligne source + index unique partiel
+        // (uq_statement_lines_fee_source) : une double soumission ne cree
+        // qu'une seule ligne de frais, la seconde echoue en 409.
         sqlx::query(
-            "INSERT INTO statement_lines          (id, tenant_id, financial_account_id, document_id, line_no, value_date, label,           amount_xof, counterparty, is_fee, match_status, created_at)          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, 'UNMATCHED',          CAST(CURRENT_TIMESTAMP AS TEXT))",
+            "INSERT INTO statement_lines          (id, tenant_id, financial_account_id, document_id, line_no, value_date, label,           amount_xof, counterparty, is_fee, fee_source_line_id, match_status, created_at)          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10, 'UNMATCHED',          CAST(CURRENT_TIMESTAMP AS TEXT))",
         )
         .bind(&fee_id)
         .bind(&tenant_id)
@@ -1155,8 +1249,16 @@ async fn allocate_statement_line(
         .bind(&fee_label)
         .bind(fee)
         .bind(row.try_get::<Option<String>, _>("counterparty")?)
+        .bind(&line_id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| {
+            if is_unique_violation(&error) {
+                conflict("fees already separated for this line")
+            } else {
+                error.into()
+            }
+        })?;
         fee_line_json = Some(json!({
             "id": fee_id,
             "amount_xof": fee.to_string(),
@@ -1230,11 +1332,18 @@ async fn allocate_statement_line(
     )
     .await?;
     tx.commit().await?;
+    // Frais separes au total pour cette ligne (deja separes + cette requete),
+    // en XOF signe : le principal restant a rapprocher est le montant de la
+    // ligne moins ce total.
+    let fees_total = separated
+        .checked_add(fee_signed.unwrap_or(0))
+        .ok_or_else(|| bad_request("allocations overflow"))?;
     let mut response = json!({
         "id": line_id,
         "match_status": match_status,
         "matched_entry_id": matched_entry_id,
         "allocations": response_allocations,
+        "fees_xof": fees_total.to_string(),
     });
     if let Some(fee_line) = fee_line_json {
         response["fee_line"] = fee_line;
@@ -1276,11 +1385,40 @@ async fn list_statement_line_allocations(
             Ok(allocation_json(&entry_id, amount, position))
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    // Frais deja separes pour cette ligne (lignes is_fee liees) : le
+    // principal restant a rapprocher est le montant de la ligne moins ce
+    // total, pas le montant complet.
+    let fee_rows = sqlx::query(
+        "SELECT id, amount_xof FROM statement_lines WHERE tenant_id = $1 AND fee_source_line_id = $2 ORDER BY created_at, id",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let fees_total: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount_xof), 0) FROM statement_lines WHERE tenant_id = $1 AND fee_source_line_id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .fetch_one(&state.pool)
+    .await?;
+    let fee_lines = fee_rows
+        .iter()
+        .map(|row| -> Result<Value, sqlx::Error> {
+            Ok(json!({
+                "id": row.try_get::<String, _>("id")?,
+                "amount_xof": row.try_get::<i64, _>("amount_xof")?.to_string(),
+                "is_fee": true,
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
     Ok(Json(json!({
         "line_id": line_id,
         "amount_xof": row.try_get::<i64, _>("amount_xof")?.to_string(),
         "match_status": row.try_get::<String, _>("match_status")?,
         "allocations": allocations,
+        "fees_xof": fees_total.to_string(),
+        "fee_lines": fee_lines,
     })))
 }
 
@@ -3755,9 +3893,13 @@ mod tests {
                  line_no INTEGER NOT NULL, value_date TEXT NOT NULL, label TEXT NOT NULL,
                  amount_xof INTEGER NOT NULL, balance_after_xof INTEGER,
                  counterparty TEXT, bank_ref TEXT, is_fee INTEGER NOT NULL DEFAULT 0,
+                 fee_source_line_id TEXT,
                  match_status TEXT NOT NULL DEFAULT 'UNMATCHED',
                  matched_entry_id TEXT, created_at TEXT NOT NULL
              );
+             CREATE UNIQUE INDEX uq_statement_lines_fee_source
+               ON statement_lines (tenant_id, fee_source_line_id)
+               WHERE fee_source_line_id IS NOT NULL;
              CREATE TABLE match_suggestions (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
                  statement_line_id TEXT NOT NULL, candidate_entry_id TEXT NOT NULL,
@@ -6218,6 +6360,243 @@ mod tests {
             detail.contains("\"fee_only\":true"),
             "detail audit : {detail}"
         );
+
+        std::fs::remove_file(&path).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allocate_fee_twice_creates_only_one_fee_line_on_migrated_database() -> Result<()> {
+        let (app, pool, tokens, path) = test_app_with_real_migrations().await?;
+        // Ligne Wave sl-2 (-10000), 0 suggestion, 2 ecritures POSTED.
+        let uri = "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations";
+        // Premiere soumission des frais seuls : 200, une ligne de frais.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let fee_line_id = value["fee_line"]["id"]
+            .as_str()
+            .expect("fee line id")
+            .to_owned();
+        assert_eq!(value["fee_line"]["amount_xof"], Value::from("-250"));
+        // Seconde soumission des memes frais : 409, pas de seconde ligne.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        let error: Value = serde_json::from_slice(&body)?;
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fees already separated"),
+            "erreur 409 : {error}"
+        );
+        // Une seule ligne de frais liee a la ligne source.
+        let fee_lines: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statement_lines WHERE tenant_id = 'tenant-a' AND fee_source_line_id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(fee_lines, 1);
+        let fee_row: (String, i64, i64, String) = sqlx::query_as(
+            "SELECT id, amount_xof, is_fee, label FROM statement_lines WHERE tenant_id = 'tenant-a' AND fee_source_line_id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            fee_row,
+            (fee_line_id, -250, 1, "paiement wave (frais)".to_owned())
+        );
+        // La ligne importee est intacte et l'audit n'a qu'une entree.
+        let line: (i64, String, String, Option<String>) = sqlx::query_as(
+            "SELECT amount_xof, label, match_status, matched_entry_id FROM statement_lines WHERE tenant_id = 'tenant-a' AND id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            line,
+            (
+                -10000,
+                "paiement wave".to_owned(),
+                "UNMATCHED".to_owned(),
+                None
+            )
+        );
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'SPLIT_ALLOCATIONS' AND entity = 'STATEMENT_LINE' AND entity_id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit, 1);
+
+        std::fs::remove_file(&path).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allocate_after_fee_split_targets_net_principal_on_migrated_database() -> Result<()> {
+        let (app, pool, tokens, path) = test_app_with_real_migrations().await?;
+        // Ecriture de 9750 (principal net de -10000 apres frais de 250) et
+        // seconde ligne Wave (-5000) avec son ecriture nette de 4900, pour
+        // le rapprochement 1:1. Les ecritures naissent PENDING_HITL puis
+        // passent a POSTED (garde-fou 0002), comme dans le seed.
+        sqlx::raw_sql(
+            "INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('posted-net-tenant-a', 'tenant-a', 'OD', '2026-01-04', 'principal net', 'PENDING_HITL', 'now'),
+                    ('posted-net2-tenant-a', 'tenant-a', 'OD', '2026-01-05', 'principal net 2', 'PENDING_HITL', 'now');
+             INSERT INTO journal_lines
+             (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+             VALUES ('jl-net-a', 'posted-net-tenant-a', 1, '601', 9750, 0, 'OTHER', 'tenant-a'),
+                    ('jl-net-b', 'posted-net-tenant-a', 2, '701', 0, 9750, 'OTHER', 'tenant-a'),
+                    ('jl-net2-a', 'posted-net2-tenant-a', 1, '601', 4900, 0, 'OTHER', 'tenant-a'),
+                    ('jl-net2-b', 'posted-net2-tenant-a', 2, '701', 0, 4900, 'OTHER', 'tenant-a');
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-04'
+             WHERE id = 'posted-net-tenant-a';
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-05'
+             WHERE id = 'posted-net2-tenant-a';
+             INSERT INTO statement_lines
+             (id, tenant_id, financial_account_id, document_id, line_no, value_date, label, amount_xof, bank_ref, created_at)
+             VALUES ('sl-3-tenant-a', 'tenant-a', 'fa-mm-tenant-a', 'doc-tenant-a', 3, '2026-01-04', 'paiement wave 2', -5000, NULL, 'now');
+             INSERT INTO match_suggestions
+             (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+             VALUES ('sug-full-tenant-a', 'tenant-a', 'sl-3-tenant-a', 'posted-2-tenant-a', 9000, 'AMOUNT_DATE', 'now'),
+                    ('sug-net-tenant-a', 'tenant-a', 'sl-3-tenant-a', 'posted-net2-tenant-a', 9000, 'AMOUNT_DATE', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+
+        // Frais seuls sur sl-2 (-10000, frais 250) : principal net -9750.
+        let uri = "/tenants/tenant-a/statement-lines/sl-2-tenant-a/allocations";
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"fee_amount":"250"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // GET .../allocations expose les frais separes et le net a rapprocher.
+        let response = request(app.clone(), &tokens.a, "GET", uri, "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["amount_xof"], Value::from("-10000"));
+        assert_eq!(value["fees_xof"], Value::from("-250"));
+        assert_eq!(value["fee_lines"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["fee_lines"][0]["amount_xof"], Value::from("-250"));
+        // Ventiler le montant COMPLET (-10000) apres les frais : refuse,
+        // les frais seraient comptes deux fois.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-10000"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Ventiler le principal NET (-9750) en une seule ecriture : les
+        // frais deja separes comptent comme la seconde partie.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri,
+            r#"{"allocations":[{"entry_id":"posted-1-tenant-a","amount_xof":"-9750"}]}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["match_status"], Value::from("MATCHED"));
+        assert_eq!(value["matched_entry_id"], Value::from("posted-1-tenant-a"));
+        assert_eq!(value["fees_xof"], Value::from("-250"));
+        assert_eq!(value["allocations"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["allocations"][0]["amount_xof"], Value::from("-9750"));
+        // Ligne importee intacte : montant et libelle inchanges.
+        let line: (i64, String) = sqlx::query_as(
+            "SELECT amount_xof, label FROM statement_lines WHERE tenant_id = 'tenant-a' AND id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line, (-10000, "paiement wave".to_owned()));
+        // Principal + frais = montant importe : -9750 + -250 = -10000.
+        let allocated: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount_xof), 0) FROM statement_line_allocations WHERE tenant_id = 'tenant-a' AND statement_line_id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let fees: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount_xof), 0) FROM statement_lines WHERE tenant_id = 'tenant-a' AND fee_source_line_id = 'sl-2-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(allocated, -9750);
+        assert_eq!(fees, -250);
+        assert_eq!(allocated + fees, line.0);
+
+        // Rapprochement 1:1 apres frais seuls sur sl-3 (-5000, frais 100).
+        let uri3 = "/tenants/tenant-a/statement-lines/sl-3-tenant-a/allocations";
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            uri3,
+            r#"{"fee_amount":"100"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // L'ecriture du montant complet (10000) ne correspond plus au
+        // principal net (4900) : refuse.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-3-tenant-a/match",
+            r#"{"suggestion_id":"sug-full-tenant-a"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        // L'ecriture du principal net (4900) rapproche la ligne.
+        let response = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/statement-lines/sl-3-tenant-a/match",
+            r#"{"suggestion_id":"sug-net-tenant-a"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["match_status"], Value::from("MATCHED"));
+        assert_eq!(
+            value["matched_entry_id"],
+            Value::from("posted-net2-tenant-a")
+        );
+        let line3: (i64, String) = sqlx::query_as(
+            "SELECT amount_xof, label FROM statement_lines WHERE tenant_id = 'tenant-a' AND id = 'sl-3-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line3, (-5000, "paiement wave 2".to_owned()));
 
         std::fs::remove_file(&path).ok();
         Ok(())

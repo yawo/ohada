@@ -23,6 +23,7 @@ MIGRATIONS = {
         ROOT / "migrations/sqlite/0009_authentication.sql",
         ROOT / "migrations/0010_document_ingestion.sql",
         ROOT / "migrations/0011_statement_line_allocations.sql",
+        ROOT / "migrations/0012_statement_line_fee_source.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -37,6 +38,7 @@ MIGRATIONS = {
         ROOT / "migrations/pg/0009_authentication.sql",
         ROOT / "migrations/0010_document_ingestion.sql",
         ROOT / "migrations/0011_statement_line_allocations.sql",
+        ROOT / "migrations/0012_statement_line_fee_source.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

@@ -49,7 +49,7 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
     })),
   })
   const allocations = useQuery({
-    queryKey: [...rootKey, "allocations", line.id], enabled: line.match_status === "MATCHED", retry: false,
+    queryKey: [...rootKey, "allocations", line.id], retry: false,
     queryFn: ({ signal }) => loadStatementLineAllocations(tenantId, line.id, signal),
   })
   // Ecritures POSTED choisies a la main : la repartition ne depend plus des
@@ -58,16 +58,22 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
     queryKey: [...rootKey, "posted-entries"], enabled: open && canWrite, retry: false,
     queryFn: ({ signal }) => loadPostedEntries(tenantId, signal),
   })
-  // Totaux saisis, pour guider la saisie vers la somme exacte de la ligne :
-  // principal saisi / principal attendu (ligne moins frais), frais, et
-  // principal + frais / montant importe. Les lignes ajoutees a la main
-  // comptent comme les lignes suggerees.
+  // Totaux saisis, pour guider la saisie vers la somme exacte : principal
+  // saisi / principal attendu, frais, et principal + frais / montant
+  // importe. Apres des frais deja separes (GET .../allocations, `fees_xof`),
+  // le principal attendu est le montant de la ligne moins ces frais, pas le
+  // montant complet. Les lignes ajoutees a la main comptent comme les
+  // lignes suggerees.
   let enteredTotal: string | null = null
   let enteredFee: string | null = null
   let principalTarget: string | null = null
   let enteredGrandTotal: string | null = null
+  let separatedFeesFormatted: string | null = null
   try {
     const lineAmount = parseXof(line.amount_xof)
+    const separated = parseXof(allocations.data?.fees_xof ?? "0")
+    const netLine = lineAmount.minus(separated)
+    if (!separated.isZero()) separatedFeesFormatted = formatXof(separated)
     const total = [...Object.values(amounts), ...extraRows.map((row) => row.amount)].reduce((sum, value) => {
       const trimmed = value.trim()
       return trimmed === "" ? sum : sum.plus(parseXof(trimmed))
@@ -78,17 +84,18 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
       const feeAmount = parseXof(trimmedFee)
       enteredFee = formatXof(feeAmount)
       const signedFee = lineAmount.isNegative() ? feeAmount.negated() : feeAmount
-      principalTarget = formatXof(lineAmount.minus(signedFee))
-      enteredGrandTotal = formatXof(total.plus(signedFee))
+      principalTarget = formatXof(netLine.minus(signedFee))
+      enteredGrandTotal = formatXof(total.plus(signedFee).plus(separated))
     } else {
-      principalTarget = formatXof(lineAmount)
-      enteredGrandTotal = enteredTotal
+      principalTarget = formatXof(netLine)
+      enteredGrandTotal = formatXof(total.plus(separated))
     }
   } catch {
     enteredTotal = null
     enteredFee = null
     principalTarget = null
     enteredGrandTotal = null
+    separatedFeesFormatted = null
   }
   // Ecart entre le montant importe et la somme ventilee sur une ligne
   // rapprochee : par construction, c'est les frais Wave separes.
@@ -152,7 +159,7 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
             ...suggestions.data.suggestions.map((suggestion) => ({ entryId: suggestion.candidate_entry_id, amount: amounts[suggestion.id] ?? "" })),
             ...extraRows.map((row) => ({ entryId: row.entryId, amount: row.amount })),
           ]
-          const result = validateAllocations(line.amount_xof, inputs, isMobileMoney ? fee : "")
+          const result = validateAllocations(line.amount_xof, inputs, isMobileMoney ? fee : "", allocations.data?.fees_xof ?? "0")
           setAllocError(result.ok ? null : result.error)
           if (result.ok) apply({ kind: "allocate", allocations: result.allocations, feeAmount: result.fee_amount })
         }}>
@@ -184,12 +191,13 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
             </span>
           </label>
           {postedEntries.isError && <p role="alert" className="text-sm text-destructive">{postedEntries.error.message}</p>}
-          {isMobileMoney && <><label className="grid gap-1 text-sm">
+          {isMobileMoney && separatedFeesFormatted !== null && <p className="text-xs text-muted-foreground">Frais déjà séparés : {separatedFeesFormatted} — le principal restant est de {principalTarget ?? "—"} ; une seconde séparation des frais est refusée.</p>}
+          {isMobileMoney && separatedFeesFormatted === null && <><label className="grid gap-1 text-sm">
             <span>{feeLabel}</span>
             <input className="w-full rounded-md border px-3 py-2" inputMode="numeric" value={fee} aria-invalid={Boolean(allocError)} onChange={(event) => { setFee(event.target.value); setAllocError(null) }} />
           </label>
           <p className="text-xs text-muted-foreground">Le principal (55x) et les frais (6317) restent séparés : les frais créent une ligne à rapprocher. Principal + frais = montant importé.</p></>}
-          <p className="text-xs text-muted-foreground">Principal saisi : {enteredTotal ?? "—"} / {principalTarget ?? "—"}{isMobileMoney && <> · Frais : {enteredFee ?? "—"} · Total : {enteredGrandTotal ?? "—"} / {formatXof(line.amount_xof)}</>}</p>
+          <p className="text-xs text-muted-foreground">Principal saisi : {enteredTotal ?? "—"} / {principalTarget ?? "—"}{isMobileMoney && <> · Frais : {enteredFee ?? "—"}{separatedFeesFormatted !== null && <> · Déjà séparés : {separatedFeesFormatted}</>} · Total : {enteredGrandTotal ?? "—"} / {formatXof(line.amount_xof)}</>}</p>
           {allocError && <p role="alert" className="text-sm text-destructive">{allocError}</p>}
           <Button type="submit" size="sm" variant="outline" disabled={action.isPending}>Répartir</Button>
         </form> : null}

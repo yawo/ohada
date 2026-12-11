@@ -4,6 +4,9 @@
 // vit dans statement_line_allocations, la ligne passe a MATCHED.
 // Frais seuls : sans ventilation, les frais sont saisis seuls, le principal
 // reste a rapprocher et la ligne garde son statut (UNMATCHED).
+// Frais deja separes : au plus une ligne de frais par ligne source (409 cote
+// serveur) ; le principal a rapprocher est alors le montant de la ligne moins
+// les frais separes, pas le montant complet.
 // Ne pas confondre avec POST .../split (frais Mobile Money, #65, voir
 // split.ts), qui lui modifie le montant importe : le bouton Split de
 // l'ecran de rapprochement n'appelle plus cette ancienne route.
@@ -23,6 +26,10 @@ export type AllocationsValidation =
 /**
  * Valide la saisie de repartition pour POST .../allocations.
  * `lineAmountXof` est le montant signe de la ligne de releve.
+ * `separatedFeesXof` est le total signe des frais deja separes pour cette
+ * ligne (GET .../allocations, `fees_xof`, "0" si aucun) : le principal a
+ * rapprocher est alors le montant de la ligne moins ces frais, et de
+ * nouveaux frais sont refuses.
  * Au moins deux parties au total (ventilations et/ou frais Wave) : sans frais,
  * au moins deux ventilations non nulles qui somment exactement au montant de
  * la ligne ; avec frais, les ventilations somment au principal (ligne moins
@@ -36,6 +43,7 @@ export function validateAllocations(
   lineAmountXof: string,
   inputs: AllocationInput[],
   feeInput = "",
+  separatedFeesXof = "0",
 ): AllocationsValidation {
   let line: Decimal
   try {
@@ -44,16 +52,28 @@ export function validateAllocations(
     return { ok: false, error: "Montant de ligne invalide" }
   }
   let feeAmount: string | undefined
-  let principal = line
+  let separated: Decimal
+  try {
+    separated = parseXof(separatedFeesXof)
+  } catch {
+    return { ok: false, error: "Frais déjà séparés invalides" }
+  }
+  if (!separated.isZero() && separated.isNegative() !== line.isNegative()) {
+    return { ok: false, error: "Frais déjà séparés invalides" }
+  }
+  let principal = line.minus(separated)
   const trimmedFee = feeInput.trim()
   if (trimmedFee !== "") {
+    if (!separated.isZero()) {
+      return { ok: false, error: "Frais déjà séparés pour cette ligne" }
+    }
     const feeResult = validateFeeAmount(lineAmountXof, trimmedFee)
     if (!feeResult.ok) return feeResult
     feeAmount = feeResult.feeAmount
     const feeSigned = line.isNegative()
       ? new Decimal(feeAmount).negated()
       : new Decimal(feeAmount)
-    principal = line.minus(feeSigned)
+    principal = principal.minus(feeSigned)
   }
   const seen = new Set<string>()
   const allocations: Array<{ entry_id: string; amount_xof: string }> = []
@@ -83,16 +103,21 @@ export function validateAllocations(
   // Frais seuls : sans ventilation, les frais suffisent — le principal
   // reste a rapprocher ensuite, la ligne garde son statut.
   const feeOnly = allocations.length === 0 && feeAmount !== undefined
-  if (!feeOnly && allocations.length + (feeAmount === undefined ? 0 : 1) < 2) {
+  // Des frais deja separes comptent comme une partie : une seule ventilation
+  // du principal net suffit alors.
+  const parts = allocations.length + (feeAmount === undefined ? 0 : 1) + (separated.isZero() ? 0 : 1)
+  if (!feeOnly && parts < 2) {
     return { ok: false, error: "Au moins deux écritures sont nécessaires pour répartir" }
   }
   if (!feeOnly && !total.equals(principal)) {
     return {
       ok: false,
       error:
-        feeAmount === undefined
-          ? "La somme des ventilations doit égaler exactement le montant de la ligne"
-          : "La somme des ventilations + les frais doit égaler exactement le montant de la ligne",
+        !separated.isZero()
+          ? "La somme des ventilations doit égaler exactement le principal net des frais déjà séparés"
+          : feeAmount === undefined
+            ? "La somme des ventilations doit égaler exactement le montant de la ligne"
+            : "La somme des ventilations + les frais doit égaler exactement le montant de la ligne",
     }
   }
   return { ok: true, allocations, ...(feeAmount === undefined ? {} : { fee_amount: feeAmount }) }
