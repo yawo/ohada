@@ -704,8 +704,18 @@ async fn match_statement_line(
     if entry_status.as_deref() != Some("POSTED") {
         return Err(conflict("candidate entry is not posted"));
     }
+    // Both SQL engines require UNMATCHED → SUGGESTED → MATCHED.
+    // A persisted suggestion can exist while the imported line is UNMATCHED.
+    sqlx::query(
+        "UPDATE statement_lines SET match_status = 'SUGGESTED' \
+         WHERE tenant_id = $1 AND id = $2 AND match_status = 'UNMATCHED'",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .execute(&mut *tx)
+    .await?;
     let updated = sqlx::query(
-        "UPDATE statement_lines SET match_status = 'MATCHED', matched_entry_id = $1          WHERE tenant_id = $2 AND id = $3 AND match_status IN ('UNMATCHED', 'SUGGESTED')",
+        "UPDATE statement_lines SET match_status = 'MATCHED', matched_entry_id = $1          WHERE tenant_id = $2 AND id = $3 AND match_status = 'SUGGESTED'",
     )
     .bind(&candidate_entry_id)
     .bind(&tenant_id)
