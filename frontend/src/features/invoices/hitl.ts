@@ -24,6 +24,8 @@ export type CorrectionRequest = components["schemas"]["CorrectionRequest"]
 export type CorrectionLineInput = components["schemas"]["CorrectionLineInput"]
 export type CorrectionResponse = components["schemas"]["CorrectionResponse"]
 export type ResolutionResponse = components["schemas"]["ResolutionResponse"]
+export type AuditEntry = components["schemas"]["AuditEntry"]
+export type TaskAuditResponse = components["schemas"]["TaskAuditResponse"]
 
 /** Seuil de confiance du tenant par défaut (FRONTEND.md 5.C : 8500 bp). */
 export const DEFAULT_CONFIDENCE_THRESHOLD_BP = 8500
@@ -32,6 +34,8 @@ export const hitlCountKey = ["hitl", "count"] as const
 export const hitlTasksKey = ["hitl", "tasks"] as const
 export const hitlTaskKey = (taskId: string) =>
   ["hitl", "tasks", taskId] as const
+export const hitlTaskAuditKey = (taskId: string) =>
+  ["hitl", "tasks", taskId, "audit"] as const
 
 /** GET /hitl/count : point de comptage pour le polling de la file. */
 export function loadHitlCount(
@@ -57,6 +61,25 @@ export function loadHitlTask(
 ) {
   return callApi(
     client.GET("/hitl/{task_id}", { params: { path: { task_id: taskId } }, signal }),
+  )
+}
+
+/**
+ * GET /hitl/{task_id}/audit (issue #73) : entrees audit_log enregistrees
+ * pour la tache (approbation, correction, rejet, correction d'ecriture
+ * deja postee). Vide avant resolution ; 404 si la tache n'appartient pas
+ * au tenant du jeton.
+ */
+export function loadHitlTaskAudit(
+  taskId: string,
+  signal?: AbortSignal,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.GET("/hitl/{task_id}/audit", {
+      params: { path: { task_id: taskId } },
+      signal,
+    }),
   )
 }
 

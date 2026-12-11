@@ -450,6 +450,44 @@
         }
       }
     },
+    "/hitl/{task_id}/audit": {
+      "get": {
+        "operationId": "taskAudit",
+        "summary": "Entrees d'audit d'une tache HITL",
+        "description": "Exige le scope read. Renvoie les entrees audit_log enregistrees pour la tache (approbation, correction, rejet, et correction d'ecriture deja postee via extourne), avec l'action, l'acteur, l'heure et l'identifiant de chaque entree. La tache doit appartenir au tenant du jeton (404 sinon) : le filtrage tenant est fait cote serveur.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Entrees d'audit de la tache (liste vide si aucune resolution enregistree)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskAuditResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/hitl/{task_id}/approve": {
       "post": {
         "operationId": "approveTask",
@@ -1954,6 +1992,66 @@
           "detail": {
             "description": "Detail (JSON libre)",
             "nullable": true
+          }
+        }
+      },
+      "AuditEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "action",
+          "actor",
+          "entity",
+          "entity_id",
+          "detail",
+          "at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant TEXT (UUID) de l'entree audit_log"
+          },
+          "action": {
+            "type": "string",
+            "description": "Action enregistree (APPROVE, CORRECT, CORRECT_POSTED_VIA_REVERSAL, REJECT, ...)"
+          },
+          "actor": {
+            "type": "string",
+            "description": "Acteur du jeton qui a effectue l'action"
+          },
+          "entity": {
+            "type": "string",
+            "description": "Entite concernee (HITL_TASK ou JOURNAL_ENTRY)"
+          },
+          "entity_id": {
+            "type": "string",
+            "description": "Identifiant de l'entite concernee"
+          },
+          "detail": {
+            "description": "Detail (JSON libre, par exemple entry_id et note)",
+            "nullable": true
+          },
+          "at": {
+            "type": "string",
+            "description": "Heure d'enregistrement (texte, CURRENT_TIMESTAMP)"
+          }
+        }
+      },
+      "TaskAuditResponse": {
+        "type": "object",
+        "required": [
+          "task_id",
+          "entries"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            }
           }
         }
       },
