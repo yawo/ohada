@@ -1,0 +1,99 @@
+// Repartition d'une ligne (#81) : le montant importe est ventile sur
+// plusieurs ecritures POSTED via POST .../allocations. La ligne importee
+// n'est jamais modifiee : ni son montant, ni son libelle — la repartition
+// vit dans statement_line_allocations, la ligne passe a MATCHED.
+// Ne pas confondre avec POST .../split (frais Mobile Money, #65, voir
+// split.ts), qui lui modifie le montant importe : le bouton Split de
+// l'ecran de rapprochement n'appelle plus cette ancienne route.
+
+import Decimal from "decimal.js"
+import { api, callApi, type ApiClient } from "../../api/client.ts"
+import { parseXof } from "../../lib/money.ts"
+
+export type AllocationInput = { entryId: string; amount: string }
+
+export type AllocationsValidation =
+  | { ok: true; allocations: Array<{ entry_id: string; amount_xof: string }> }
+  | { ok: false; error: string }
+
+/**
+ * Valide la saisie de repartition pour POST .../allocations.
+ * `lineAmountXof` est le montant signe de la ligne de releve.
+ * Au moins deux ventilations non nulles, meme sens que la ligne, somme
+ * exactement egale au montant de la ligne (i64, 0 decimales).
+ */
+export function validateAllocations(
+  lineAmountXof: string,
+  inputs: AllocationInput[],
+): AllocationsValidation {
+  let line: Decimal
+  try {
+    line = parseXof(lineAmountXof)
+  } catch {
+    return { ok: false, error: "Montant de ligne invalide" }
+  }
+  const seen = new Set<string>()
+  const allocations: Array<{ entry_id: string; amount_xof: string }> = []
+  let total = new Decimal(0)
+  for (const input of inputs) {
+    const trimmed = input.amount.trim()
+    if (trimmed === "") continue
+    if (seen.has(input.entryId)) {
+      return { ok: false, error: "Une écriture ne peut pas être ventilée deux fois" }
+    }
+    seen.add(input.entryId)
+    let amount: Decimal
+    try {
+      amount = parseXof(trimmed)
+    } catch {
+      return { ok: false, error: "Les montants doivent être des entiers XOF" }
+    }
+    if (amount.isZero()) {
+      return { ok: false, error: "Les ventilations doivent être non nulles" }
+    }
+    if (amount.isNegative() !== line.isNegative()) {
+      return { ok: false, error: "Les ventilations doivent garder le sens de la ligne" }
+    }
+    total = total.plus(amount)
+    allocations.push({ entry_id: input.entryId, amount_xof: amount.toFixed(0) })
+  }
+  if (allocations.length < 2) {
+    return { ok: false, error: "Au moins deux écritures sont nécessaires pour répartir" }
+  }
+  if (!total.equals(line)) {
+    return { ok: false, error: "La somme des ventilations doit égaler exactement le montant de la ligne" }
+  }
+  return { ok: true, allocations }
+}
+
+/** POST .../allocations : ventile le montant de la ligne (scope hitl). */
+export function allocateStatementLine(
+  tenantId: string,
+  lineId: string,
+  allocations: Array<{ entry_id: string; amount_xof: string }>,
+  signal?: AbortSignal,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.POST("/tenants/{tenant_id}/statement-lines/{line_id}/allocations", {
+      params: { path: { tenant_id: tenantId, line_id: lineId } },
+      body: { allocations },
+      signal,
+    }),
+  )
+}
+
+/** GET .../allocations : ventilations enregistrees + montant de la ligne. */
+export function loadStatementLineAllocations(
+  tenantId: string,
+  lineId: string,
+  signal?: AbortSignal,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.GET("/tenants/{tenant_id}/statement-lines/{line_id}/allocations", {
+      params: { path: { tenant_id: tenantId, line_id: lineId } },
+      signal,
+    }),
+  )
+}

@@ -1,27 +1,27 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "react-router-dom"
+import Decimal from "decimal.js"
 import { api, callApi } from "@/api/client"
 import { useTenant } from "@/api/tenant"
 import type { components } from "@/api/schema.d.ts"
 import { Button } from "@/components/ui/button"
-import { formatXof } from "@/lib/money"
+import { formatXof, parseXof } from "@/lib/money"
 import { loadTenantSettings, tenantSettingsKey } from "../settings/settingsQuery"
 import { loadFinancialAccounts } from "./accounts"
+import { allocateStatementLine, loadStatementLineAllocations, validateAllocations } from "./allocations"
 import { ruleLabel, scoreToPercent } from "./rules"
-import { validateFeeAmount } from "./split"
 
 type Line = components["schemas"]["StatementLineView"]
-type Account = components["schemas"]["FinancialAccountView"]
-type Action = { kind: "match"; suggestionId: string } | { kind: "ignore" } | { kind: "split"; feeAmount: string }
+type Action = { kind: "match"; suggestionId: string } | { kind: "ignore" } | { kind: "allocate"; allocations: Array<{ entry_id: string; amount_xof: string }> }
 const statusLabels: Record<Line["match_status"], string> = {
   UNMATCHED: "À rapprocher", SUGGESTED: "Suggestion", MATCHED: "Rapprochée", IGNORED: "Ignorée",
 }
 
-function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; line: Line; account: Account; canWrite: boolean }) {
+function LineActions({ tenantId, line, canWrite }: { tenantId: string; line: Line; canWrite: boolean }) {
   const queryClient = useQueryClient()
-  const [fee, setFee] = useState("")
-  const [feeError, setFeeError] = useState<string | null>(null)
+  const [amounts, setAmounts] = useState<Record<string, string>>({})
+  const [allocError, setAllocError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const rootKey = ["tenant", tenantId, "reconciliation"] as const
   const open = line.match_status === "UNMATCHED" || line.match_status === "SUGGESTED"
@@ -31,6 +31,21 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
       params: { path: { tenant_id: tenantId }, query: { statement_line_id: line.id } }, signal,
     })),
   })
+  const allocations = useQuery({
+    queryKey: [...rootKey, "allocations", line.id], enabled: line.match_status === "MATCHED", retry: false,
+    queryFn: ({ signal }) => loadStatementLineAllocations(tenantId, line.id, signal),
+  })
+  // Total saisi, pour guider la saisie vers la somme exacte de la ligne.
+  let enteredTotal: string | null = null
+  try {
+    const total = Object.values(amounts).reduce((sum, value) => {
+      const trimmed = value.trim()
+      return trimmed === "" ? sum : sum.plus(parseXof(trimmed))
+    }, new Decimal(0))
+    enteredTotal = formatXof(total)
+  } catch {
+    enteredTotal = null
+  }
   const action = useMutation({
     mutationFn: async (change: Action) => {
       const client = api()
@@ -40,13 +55,13 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
       } else if (change.kind === "ignore") {
         await callApi(client.POST("/tenants/{tenant_id}/statement-lines/{line_id}/ignore", { params, body: {} }))
       } else {
-        await callApi(client.POST("/tenants/{tenant_id}/statement-lines/{line_id}/split", { params, body: { fee_amount: change.feeAmount } }))
+        await allocateStatementLine(tenantId, line.id, change.allocations)
       }
     },
     onSuccess: async (_, change) => {
       await queryClient.invalidateQueries({ queryKey: rootKey })
-      setNotice(change.kind === "match" ? "Ligne rapprochée." : change.kind === "ignore" ? "Ligne ignorée." : "Frais séparés du principal.")
-      if (change.kind === "split") setFee("")
+      setNotice(change.kind === "match" ? "Ligne rapprochée." : change.kind === "ignore" ? "Ligne ignorée." : `Montant réparti sur ${change.allocations.length} écritures. Ligne importée inchangée.`)
+      if (change.kind === "allocate") { setAmounts({}); setAllocError(null) }
     },
   })
   function apply(change: Action) {
@@ -67,23 +82,36 @@ function LineActions({ tenantId, line, account, canWrite }: { tenantId: string; 
           </li>)}
         </ul>}
       {canWrite ? <div className="space-y-3 border-t pt-3">
-        {account.kind === "MOBILE_MONEY" && !line.is_fee && <form className="space-y-2" onSubmit={(event) => {
+        {suggestions.data ? suggestions.data.suggestions.length < 2 ? <p className="text-sm text-muted-foreground">Répartir demande au moins deux écritures candidates.</p> : <form className="space-y-2" onSubmit={(event) => {
           event.preventDefault()
           if (action.isPending) return
-          const result = validateFeeAmount(line.amount_xof, fee)
-          setFeeError(result.ok ? null : result.error)
-          if (result.ok) apply({ kind: "split", feeAmount: result.feeAmount })
+          const inputs = suggestions.data.suggestions.map((suggestion) => ({ entryId: suggestion.candidate_entry_id, amount: amounts[suggestion.id] ?? "" }))
+          const result = validateAllocations(line.amount_xof, inputs)
+          setAllocError(result.ok ? null : result.error)
+          if (result.ok) apply({ kind: "allocate", allocations: result.allocations })
         }}>
-          <label className="grid gap-1 text-sm"><span>Frais Mobile Money (XOF)</span>
-            <input className="w-full rounded-md border px-3 py-2" inputMode="numeric" value={fee} aria-invalid={Boolean(feeError)} onChange={(event) => { setFee(event.target.value); setFeeError(null) }} />
-          </label>
-          <p className="text-xs text-muted-foreground">Le principal (55x) et les frais (6317) restent en deux lignes.</p>
-          {feeError && <p role="alert" className="text-sm text-destructive">{feeError}</p>}
-          <Button type="submit" size="sm" variant="outline" disabled={action.isPending || !fee.trim()}>Séparer les frais</Button>
-        </form>}
+          <p className="text-sm font-medium">Répartir le montant (Split)</p>
+          <p className="text-xs text-muted-foreground">Ventilez {formatXof(line.amount_xof)} sur plusieurs écritures. La ligne importée reste inchangée.</p>
+          {suggestions.data.suggestions.map((suggestion) => <label key={suggestion.id} className="grid gap-1 text-sm">
+            <span>{ruleLabel(suggestion.rule_applied)} · {scoreToPercent(suggestion.score)} <span className="block break-all text-xs text-muted-foreground">Écriture {suggestion.candidate_entry_id}</span></span>
+            <input className="w-full rounded-md border px-3 py-2" inputMode="numeric" value={amounts[suggestion.id] ?? ""} aria-invalid={Boolean(allocError)} onChange={(event) => { setAmounts((current) => ({ ...current, [suggestion.id]: event.target.value })); setAllocError(null) }} />
+          </label>)}
+          <p className="text-xs text-muted-foreground">Total saisi : {enteredTotal ?? "—"} / {formatXof(line.amount_xof)}</p>
+          {allocError && <p role="alert" className="text-sm text-destructive">{allocError}</p>}
+          <Button type="submit" size="sm" variant="outline" disabled={action.isPending}>Répartir</Button>
+        </form> : null}
         <Button type="button" size="sm" variant="ghost" disabled={action.isPending} onClick={() => apply({ kind: "ignore" })}>Ignorer cette ligne</Button>
       </div> : <p className="text-sm text-muted-foreground">Lecture seule : les actions demandent le scope hitl.</p>}
-    </> : <p className="text-sm">{statusLabels[line.match_status]}{line.matched_entry_id && <span className="block break-all text-muted-foreground">Écriture {line.matched_entry_id}</span>}</p>}
+    </> : <div className="space-y-2">
+      <p className="text-sm">{statusLabels[line.match_status]}{line.matched_entry_id && <span className="block break-all text-muted-foreground">Écriture {line.matched_entry_id}</span>}</p>
+      {allocations.data && allocations.data.allocations.length > 1 && <div className="space-y-1">
+        <p className="text-sm font-medium">Répartie sur {allocations.data.allocations.length} écritures :</p>
+        <ul className="space-y-1 text-sm">
+          {allocations.data.allocations.map((allocation) => <li key={allocation.entry_id} className="flex justify-between gap-2"><span className="break-all text-muted-foreground">Écriture {allocation.entry_id}</span><span className="tabular-nums">{formatXof(allocation.amount_xof)}</span></li>)}
+        </ul>
+        <p className="text-xs text-muted-foreground">Ligne importée : {formatXof(line.amount_xof)} (inchangée).</p>
+      </div>}
+    </div>}
     {action.isError && <p role="alert" className="text-sm text-destructive">{action.error.message}</p>}
     {notice && <p role="status" className="text-sm">{notice}</p>}
   </>
@@ -129,7 +157,7 @@ function Reconciliation({ tenantId, canWrite }: { tenantId: string; canWrite: bo
         <section className="min-w-0 rounded-lg border p-4 space-y-3" aria-labelledby="suggestions-title">
           <h2 id="suggestions-title" className="text-lg font-semibold">Suggestions</h2>
           <p className="text-sm text-muted-foreground">Scores des règles de rapprochement.</p>
-          {activeLine ? <LineActions key={activeLine.id} tenantId={tenantId} line={activeLine} account={account} canWrite={canWrite} /> : <p className="text-sm text-muted-foreground">Choisissez une ligne du relevé.</p>}
+          {activeLine ? <LineActions key={activeLine.id} tenantId={tenantId} line={activeLine} canWrite={canWrite} /> : <p className="text-sm text-muted-foreground">Choisissez une ligne du relevé.</p>}
         </section>
       </div>}
   </>

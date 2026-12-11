@@ -384,6 +384,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/statement-lines/{line_id}/allocations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ventilations d'une ligne de releve
+         * @description Exige le scope read. Liste les ventilations d'une ligne de releve, dans l'ordre de saisie, avec le montant de la ligne pour verifier la somme.
+         */
+        get: operations["listStatementLineAllocations"];
+        put?: never;
+        /**
+         * Repartir le montant d'une ligne sur plusieurs ecritures
+         * @description Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux ecritures POSTED ; la somme des ventilations doit egaler exactement le montant de la ligne. La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation.
+         */
+        post: operations["allocateStatementLine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/journal-entries": {
         parameters: {
             query?: never;
@@ -867,6 +891,36 @@ export interface components {
                 amount_xof: components["schemas"]["XofAmount"];
                 is_fee: boolean;
             };
+        };
+        AllocateRequest: {
+            /** @description Au moins deux ventilations ; leur somme doit egaler exactement le montant de la ligne, chaque ventilation gardant le sens de la ligne */
+            allocations: components["schemas"]["StatementLineAllocationInput"][];
+        };
+        StatementLineAllocationInput: {
+            /** @description Ecriture POSTED du tenant, cible de la ventilation */
+            entry_id: string;
+            amount_xof: components["schemas"]["XofAmount"];
+        };
+        StatementLineAllocation: {
+            entry_id: string;
+            amount_xof: components["schemas"]["XofAmount"];
+            /** @description Ordre de saisie de la ventilation, a partir de 1 */
+            position: number;
+        };
+        AllocateResponse: {
+            id: string;
+            /** @enum {string} */
+            match_status: "MATCHED";
+            /** @description Premiere ventilation ; pointeur historique mono-ecriture, le detail fait foi dans allocations */
+            matched_entry_id: string;
+            allocations: components["schemas"]["StatementLineAllocation"][];
+        };
+        StatementLineAllocationsResponse: {
+            line_id: string;
+            amount_xof: components["schemas"]["XofAmount"];
+            /** @enum {string} */
+            match_status: "UNMATCHED" | "SUGGESTED" | "MATCHED" | "IGNORED";
+            allocations: components["schemas"]["StatementLineAllocation"][];
         };
         Document: {
             /** @description Identifiant TEXT (UUID) du document */
@@ -1702,6 +1756,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SplitResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listStatementLineAllocations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du tenant (doit correspondre au jeton, 403 sinon) */
+                tenant_id: string;
+                /** @description Identifiant TEXT (UUID) de la ligne de releve */
+                line_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Succes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatementLineAllocationsResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    allocateStatementLine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du tenant (doit correspondre au jeton, 403 sinon) */
+                tenant_id: string;
+                /** @description Identifiant TEXT (UUID) de la ligne de releve */
+                line_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AllocateRequest"];
+            };
+        };
+        responses: {
+            /** @description Succes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllocateResponse"];
                 };
             };
             400: components["responses"]["BadRequest"];
