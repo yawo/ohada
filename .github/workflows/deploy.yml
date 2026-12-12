@@ -48,8 +48,8 @@ jobs:
             --project "${{ vars.GCP_PROJECT_ID }}" \
             --service-account "ohada-runtime@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com" \
             --add-cloudsql-instances "${{ vars.GCP_PROJECT_ID }}:${{ vars.GCP_REGION }}:ohada-pg" \
-            --set-secrets "DATABASE_URL=DATABASE_URL:latest,API_TOKEN_HASH_KEY=API_TOKEN_HASH_KEY:latest" \
-            --set-env-vars "OHADA_AI_PROVIDER=vertex,GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }}" \
+            --set-secrets "DATABASE_URL=DATABASE_URL:latest,API_TOKEN_HASH_KEY=API_TOKEN_HASH_KEY:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest" \
+            --set-env-vars "OHADA_AI_PROVIDER=vertex,OHADA_DECISIONS_BACKEND=developer,GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }}" \
             --quiet
 
       # 403 = service privé (pas d'accès public) : déploiement OK, smoke HTTP
