@@ -39,13 +39,17 @@ jobs:
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
       # --image seul : les variables d'env / secrets déjà posés sur le service sont préservés.
-      # Si le service n'existe pas encore, il faudra ajouter env + secrets au 1er déploiement.
+      # Premier déploiement : compte runtime, socket Cloud SQL, secrets, provider Vertex.
       - name: Deploy Cloud Run
         run: |
           gcloud run deploy "${{ vars.CLOUD_RUN_SERVICE }}" \
             --image "$IMAGE" \
             --region "${{ vars.GCP_REGION }}" \
             --project "${{ vars.GCP_PROJECT_ID }}" \
+            --service-account "ohada-runtime@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com" \
+            --add-cloudsql-instances "${{ vars.GCP_PROJECT_ID }}:${{ vars.GCP_REGION }}:ohada-pg" \
+            --set-secrets "DATABASE_URL=DATABASE_URL:latest,API_TOKEN_HASH_KEY=API_TOKEN_HASH_KEY:latest" \
+            --set-env-vars "OHADA_AI_PROVIDER=vertex,GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }}" \
             --quiet
 
       # 403 = service privé (pas d'accès public) : déploiement OK, smoke HTTP
