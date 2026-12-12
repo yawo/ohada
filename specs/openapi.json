@@ -2997,7 +2997,32 @@
           "entry_deferred_reason": {
             "type": "string",
             "nullable": true,
-            "description": "IMPUTATION_UNAVAILABLE quand l'extraction existe sans ecriture (imputation non disponible en production)"
+            "description": "SUGGESTION_ONLY en mode Vertex quand une suggestion est enregistrée sans écriture. IMPUTATION_UNAVAILABLE si la facture est extraite sans suggestion ni écriture."
+          },
+          "imputation_suggestion": {
+            "type": "object",
+            "nullable": true,
+            "description": "Suggestion d'imputation pour la dernière extraction. Ne crée ni écriture ni tâche HITL.",
+            "required": ["decision_model", "embedding_model", "embedding_version", "prompt_version", "output", "candidates_by_line", "created_at"],
+            "properties": {
+              "decision_model": { "type": "string" },
+              "embedding_model": { "type": "string" },
+              "embedding_version": { "type": "string" },
+              "prompt_version": { "type": "string" },
+              "output": { "type": "object", "description": "Sortie validée selon imputation.schema.json." },
+              "candidates_by_line": { "type": "array", "items": {
+                "type": "object", "required": ["line_ref", "candidates"], "properties": {
+                  "line_ref": { "type": "string" },
+                  "candidates": { "type": "array", "items": {
+                    "type": "object", "required": ["code", "label", "score_bp"], "properties": {
+                      "code": { "type": "string" }, "label": { "type": "string" },
+                      "score_bp": { "type": "integer", "minimum": 0, "maximum": 10000 }
+                    }
+                  } }
+                }
+              } },
+              "created_at": { "type": "string", "format": "date-time" }
+            }
           },
           "statement_lines_count": {
             "type": "integer",

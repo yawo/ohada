@@ -32,6 +32,8 @@ use uuid::Uuid;
 pub(crate) mod files_settings;
 pub mod ingestion;
 pub mod migrations;
+mod suggestions;
+pub use suggestions::build_vertex_catalog_snapshot;
 
 pub use migrations::run_migrations;
 
@@ -3858,7 +3860,7 @@ mod tests {
              CREATE TABLE extractions (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, document_id TEXT,
                  model TEXT, schema_version TEXT, payload_json TEXT NOT NULL,
-                 confidence_bp INTEGER, created_at TEXT
+                 confidence_bp INTEGER, created_at TEXT, UNIQUE (tenant_id, id)
              );
              CREATE TABLE source_documents (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
@@ -3955,6 +3957,11 @@ mod tests {
              ('601', 'Achats de marchandises', 6, 'DEBIT', 1),
              ('701', 'Ventes de marchandises', 7, 'CREDIT', 1)",
         )
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0013_document_imputation_suggestions.sql"
+        ))
         .execute(&pool)
         .await?;
         for tenant_id in ["tenant-a", "tenant-b"] {
@@ -5244,6 +5251,149 @@ mod tests {
             }),
             entry_stage: Arc::new(FixtureEntryStage),
         }
+    }
+
+    struct FixtureSuggestionProvider(core_accounting::EmbeddingModel);
+
+    impl core_accounting::EmbeddingProvider for FixtureSuggestionProvider {
+        fn model(&self) -> &core_accounting::EmbeddingModel {
+            &self.0
+        }
+        fn embed(&self, _: &str) -> Result<Vec<f32>, core_accounting::EmbeddingError> {
+            Ok(vec![0.125; core_accounting::ACCOUNT_EMBEDDING_DIMENSION])
+        }
+    }
+
+    impl ai_pipeline::imputation::JevImputationClient for FixtureSuggestionProvider {
+        fn model_name(&self) -> &str {
+            "mock-gemini"
+        }
+        fn choice(
+            &self,
+            _: &'static str,
+            _: &str,
+            _: &str,
+            candidates: &[core_accounting::Candidate],
+        ) -> Result<ai_pipeline::imputation::JevChoice, ai_pipeline::imputation::ImputationError>
+        {
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(|c| c.code.as_str())
+                    .collect::<Vec<_>>(),
+                ["601"]
+            );
+            Ok(ai_pipeline::imputation::JevChoice {
+                selected_account: Some("601".into()),
+                rationale: "Choix de test".into(),
+                product_category_hint: None,
+            })
+        }
+        fn score(
+            &self,
+            _: &'static str,
+            extraction: &Value,
+            choices: &[ai_pipeline::imputation::ImputationChoice],
+        ) -> Result<ai_pipeline::imputation::JevScore, ai_pipeline::imputation::ImputationError>
+        {
+            assert!(extraction["supplier"].get("name").is_none());
+            assert_eq!(extraction["tenant_country"], "CI");
+            Ok(ai_pipeline::imputation::JevScore {
+                line_confidence_bp: choices
+                    .iter()
+                    .map(|c| ai_pipeline::imputation::LineConfidence {
+                        line_ref: c.line_ref.clone(),
+                        confidence_bp: 9999,
+                    })
+                    .collect(),
+                overall_confidence_bp: 9999,
+                tax_risk_flags: Vec::new(),
+                needs_human_review: false,
+                review_reason: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_store_tenant_scoped_suggestion_without_creating_ledger_or_hitl_rows(
+    ) -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        let provider = FixtureSuggestionProvider(core_accounting::EmbeddingModel {
+            name: core_accounting::GEMINI_EMBEDDING_MODEL.into(),
+            version: "test".into(),
+        });
+        let catalog = core_accounting::JsonAccountCatalog::from_json(
+            r#"{
+            "schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+            {"code":"601","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}},
+            {"code":"631","label":"Non postable","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":false,"source":{"page":"1"}},
+            {"code":"701","label":"Ventes fictives","class":7,"normal_balance":"CREDIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+            ]}"#,
+        )?;
+        let index = catalog
+            .accounts()
+            .iter()
+            .map(|account| ai_pipeline::imputation::AccountEmbeddingRecord {
+                account_code: account.code.as_str().into(),
+                embedding: vec![0.125; 1024],
+                model: provider.0.clone(),
+            })
+            .collect();
+        let provider = Arc::new(provider);
+        ingestion.entry_stage = Arc::new(crate::suggestions::SuggestionStage::new(
+            provider.clone(),
+            provider,
+            catalog,
+            index,
+        ));
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 synthetic Gemini test".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = &value["document"];
+        assert_eq!(document["status"], "EXTRACTED");
+        assert_eq!(document["entry_deferred_reason"], "SUGGESTION_ONLY");
+        assert!(document["entry_id"].is_null() && document["hitl_task_id"].is_null());
+        let suggestion = &document["imputation_suggestion"];
+        assert_eq!(suggestion["decision_model"], "mock-gemini");
+        assert_eq!(
+            suggestion["output"]["decisions"][0]["selected_account"],
+            "601"
+        );
+        assert_eq!(
+            suggestion["candidates_by_line"][0]["candidates"][0]["code"],
+            "601"
+        );
+        let uri = format!("/documents/{}", document["id"].as_str().unwrap());
+        assert_eq!(
+            fetch_json(app.clone(), &tokens.a, &uri).await.1["document"]["imputation_suggestion"],
+            *suggestion
+        );
+        assert_eq!(
+            fetch_json(app, &tokens.b, &uri).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let joined_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE document_id = $1")
+                .bind(document["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(joined_rows, 0);
+        let hitl_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
+                .bind(document["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(hitl_rows, 0);
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
     }
 
     async fn request_raw(

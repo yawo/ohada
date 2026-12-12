@@ -2,6 +2,7 @@ use thiserror::Error;
 
 pub const ACCOUNT_EMBEDDING_DIMENSION: usize = 1024;
 pub const BGE_M3_MODEL: &str = "BAAI/bge-m3";
+pub const GEMINI_EMBEDDING_MODEL: &str = "gemini-embedding-001";
 pub const BGE_M3_MAX_TOKENS: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,12 +35,15 @@ pub enum EmbeddingError {
     InvalidEmbedding(#[from] AccountSearchError),
 }
 
-/// Produces BGE-M3 vectors. Local implementations may use fastembed/ONNX; hosted
-/// implementations must report the same model name and exact model version.
+/// Produces fixed-dimension vectors. Query and catalog vectors must share a model identity.
 pub trait EmbeddingProvider {
     fn model(&self) -> &EmbeddingModel;
 
     fn embed(&self, text: &str) -> Result<Vec<f32>, EmbeddingError>;
+
+    fn embed_catalog(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        self.embed(text)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +59,8 @@ pub enum AccountSearchError {
     InvalidDimension { expected: usize, actual: usize },
     #[error("account embedding contains a non-finite value")]
     NonFiniteValue,
+    #[error("account embedding has zero norm")]
+    ZeroNorm,
 }
 
 /// Searches the account catalog using fixed-size model embeddings.

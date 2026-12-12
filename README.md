@@ -104,25 +104,102 @@ fichier, `Content-Type` = type MIME) ou un `multipart/form-data` (champ
 PNG, JPEG, WebP ; taille maximale 20 Mio. Le fichier est stocké sous
 `STORAGE_DIR/<tenant_id>/<sha256>` (`STORAGE_DIR` vaut `storage` par défaut),
 son `sha256` est calculé, la pièce est insérée dans `source_documents`, puis
-le pipeline complet s'exécute dans l'ordre triage (Jev) → extraction
-(Gemini) → lignes de relevé (relevés, `financial_account_id` requis) →
-étape d'écriture (factures). `GET /documents/{id}` (scope `read`) renvoie le
-statut : `RECEIVED`, `ACCEPTED`, `IGNORED`, `EXTRACTED`, `PENDING_HITL`,
-`POSTED`, `REJECTED` ou `ERROR` (avec `error_message` persistant). Le même
-fichier (même `sha256`) pour le même tenant est rejeté en `409` sans
-dupliquer ni document ni extraction.
+le pipeline s'exécute dans l'ordre triage → extraction → relevé
+(`financial_account_id` requis) ou suggestions de comptes (factures, mode
+Vertex uniquement). `GET /documents/{id}` (scope `read`) renvoie le statut du
+document. Un fichier identique pour le même tenant est rejeté en `409`.
 
-Les clients HTTP réels Jev et Gemini vivent dans `crates/ai-pipeline/src/clients.rs`
-(`JEV_API_URL`, `JEV_API_KEY`, `GEMINI_API_KEY`, `GEMINI_API_URL`,
-`GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL`, `JEV_TIMEOUT_SECS`,
-`GEMINI_TIMEOUT_SECS`, délai par défaut 30 s ; les clés ne sont jamais
-journalisées). Sans ces clés, le serveur démarre quand même mais
-`POST /documents` répond `503`. Le contrat HTTP Jev est
-[À VÉRIFIER] auprès du fournisseur (voir le module). L'étape d'écriture est
-différée en production (`entry_deferred_reason: "IMPUTATION_UNAVAILABLE"`) :
-l'imputation réelle exige un fournisseur d'embeddings BGE-M3 qui n'existe pas
-encore dans ce dépôt ; les tests injectent une étape de test qui prouve le
-câblage ingestion → `generate_entry` → HITL.
+### Mode Google Cloud / Vertex AI
+
+`OHADA_AI_PROVIDER=vertex` utilise l'identité de service Cloud Run pour le
+triage et l'extraction (Gemini 3.8 Flash par défaut) ainsi que pour la
+décision d'imputation (Gemini Decisions). La clé Jev n'est pas requise dans
+ce mode ; `GEMINI_API_KEY` reste requise pour Gemini Decisions, sauf si le
+projet est sur la liste d'autorisation Vertex de cette API (voir plus bas).
+L'API Vertex AI doit être activée et le compte de service doit disposer de
+l'autorisation de prédiction (`aiplatform.endpoints.predict`, par exemple via
+`roles/aiplatform.user`). Ce mode attend le serveur de métadonnées Google,
+pas un fichier de clé ni le jeton d'un utilisateur. Limiter les premiers
+essais sur un projet approuvé à des pièces fictives. Le triage et
+l'extraction envoient la pièce à Vertex AI. Les passages d'imputation
+utilisent les données extraites, sans renvoyer la pièce originale.
+
+**Décision (Gemini Decisions).** Le choix et l'évaluation des comptes
+passent par l'API Gemini Decisions, un modèle discriminatif qui renvoie des
+probabilités calibrées sans générer de texte. L'étape Choice est une
+question `choice` (les cinq candidats plus une option fourre-tout `AUTRE`,
+qui évite un choix forcé parmi de mauvais candidats) ; l'étape Score regroupe
+en une seule requête des questions binaires `noul` : une par ligne, une
+globale, une pour la revue humaine et une par risque fiscal. Une probabilité
+binaire devient des points de base ; le seuil de décision binaire est 0,5.
+La justification stockée est reconstruite de façon déterministe à partir des
+probabilités, et `product_category_hint` n'est plus produit (le flag
+`REDUCED_VAT_POSSIBLE` couvre ce risque). Le transport se choisit par
+`OHADA_DECISIONS_BACKEND` : `developer` (défaut) appelle `gemini-decision-1`
+sur la Gemini Developer API avec `GEMINI_API_KEY` (niveau sans frais
+disponible, puis facturé au million de jetons d'entrée) ; `vertex` appelle
+`gemini-decision-exp` sur l'emplacement `global` avec l'identité Cloud Run,
+sans clé — mais Google réserve ce transport aux projets sur liste
+d'autorisation (HTTP 404 sinon), donc il reste un opt-in explicite.
+
+**Embeddings.** `gemini-embedding-001` est utilisé en 1 024 dimensions.
+Le catalogue utilise `RETRIEVAL_DOCUMENT`, les lignes `RETRIEVAL_QUERY`.
+La génération est en `eu` et les embeddings en `europe-west4` par défaut.
+La dimension ne change pas, mais les vecteurs BGE-M3 et Gemini ne sont
+pas interchangeables. Le mode Vertex ne lit ni n'écrase la table historique
+`account_embeddings`. Avant de l'activer, utiliser un catalogue SYSCOHADA
+validé (le fichier d'exemple du dépôt n'est pas validé), puis calculer un
+snapshot complet. Ne pas modifier `verified` sur le fichier d'exemple
+pour passer la validation. La commande suivante effectue de vrais appels
+potentiellement facturés : l'exécuter explicitement dans un environnement
+Google Cloud disposant de l'identité et des permissions voulues, après accord.
+
+```sh
+GOOGLE_CLOUD_PROJECT=PROJECT \
+  api-server --build-vertex-catalog /config/accounts.json > /config/gemini-index.new.json
+```
+
+Après un code de sortie 0, monter le catalogue et le snapshot ensemble en
+lecture seule (`OHADA_VERTEX_CATALOG_PATH` et `OHADA_VERTEX_INDEX_PATH`).
+Changer ensemble ces deux fichiers lors d'une nouvelle révision du service.
+L'API vérifie le hash SHA-256 des octets du catalogue, l'identité et la version
+du modèle, les codes, la couverture et chaque dimension avant de servir les
+uploads Vertex. Elle ne recalcule pas l'index au démarrage ni lors d'un upload.
+En cas de changement de catalogue ou d'espace vectoriel, générer un nouveau
+snapshot complet. Aucun backfill des factures déjà extraites n'est déclenché.
+
+**Résultat.** Pour une facture, le serveur compare la ligne aux comptes
+postables éligibles, limite la sélection à cinq candidats, puis demande à
+Gemini Decisions un compte ou `AUTRE` avec leurs probabilités calibrées,
+puis une confiance par ligne et globale. Le code vérifie les références,
+les comptes, les scores et le schéma final.
+Le résultat est visible dans `document.imputation_suggestion` au retour du
+POST et sur `GET /documents/{id}` (tenant courant). Il contient les candidats
+et les versions utilisées. La migration `0013` ajoute une table distincte
+reliée à l'extraction, sans réécrire les vecteurs, pièces ou journaux existants.
+Le document reste `EXTRACTED` avec `entry_deferred_reason: "SUGGESTION_ONLY"`.
+Un avis `needs_human_review` ne crée pas de tâche HITL. Aucun montant fiscal
+n'est calculé par Gemini et aucune écriture n'est créée ou postée. La prochaine
+étape est un générateur déterministe d'écritures (contreparties, taxes,
+contrôle de l'équilibre), puis le routage HITL. La préversion est limitée à
+20 lignes par facture et ne comporte pas d'écran pour les suggestions.
+Les relevés suivent toujours leur parcours de validation existant, sans
+imputation de facture.
+
+Sans `OHADA_AI_PROVIDER=vertex`, le mode historique Jev + Gemini Developer API
+reste disponible. Il ne produit pas de suggestions et garde
+`entry_deferred_reason: "IMPUTATION_UNAVAILABLE"` pour les factures extraites.
+Si la configuration du mode choisi n'est pas valide, `POST /documents`
+répond `503` et le reste de l'API peut continuer à servir.
+
+Sources Google Cloud : [modèles et durée de vie](https://docs.cloud.google.com/gemini/platform/models/model-versions),
+[Gemini 3.8 Flash](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-8-flash),
+[API d'embeddings texte](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/text-embeddings-api),
+[sorties structurées](https://docs.cloud.google.com/gemini/platform/models/capabilities/control-generated-output),
+[Gemini Decisions (référence)](https://aistudio.google.com/api-reference/decisions),
+[Gemini Decisions (guide)](https://aistudio.google.com/docs/decisions-api),
+[résidence des données](https://docs.cloud.google.com/gemini/platform/resources/data-residency),
+[identité Cloud Run](https://docs.cloud.google.com/run/docs/configuring/instances/service-identity).
 
 ## Fichiers et réglages
 
@@ -175,8 +252,15 @@ curl http://127.0.0.1:8080/healthz
 | `CORS_ALLOWED_ORIGINS` | — (aucune origine) | Origines du frontend autorisées en CORS, séparées par des virgules (ex. `https://app.example.com`) ; sans elle, le navigateur bloque les appels quand frontend et API sont sur deux origines (issue #80). Auth par jeton porteur, pas de credentials. |
 | `STORAGE_DIR` | `storage` | Stockage des pièces uploadées (`/var/lib/ohada/storage` dans l'image). |
 | `SQLITE_VEC_PATH` | — | Chemin du `vec0.so` sqlite-vec (migration 0006 SQLite) ; `/usr/local/lib/vec0.so` dans l'image. |
-| `JEV_API_KEY`, `JEV_API_URL` | — | Triage Jev (sans ces clés, `POST /documents` répond 503). |
-| `GEMINI_API_KEY`, `GEMINI_API_URL`, `GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL` | — | Extraction Gemini (sans ces clés, `POST /documents` répond 503). |
+| `OHADA_AI_PROVIDER` | `legacy` | `vertex` pour le parcours Google. |
+| `GOOGLE_CLOUD_PROJECT` | — | Projet Vertex en mode `vertex`. |
+| `OHADA_VERTEX_CATALOG_PATH`, `OHADA_VERTEX_INDEX_PATH` | — | Catalogue JSON validé et snapshot Gemini requis en mode `vertex`. |
+| `OHADA_VERTEX_GENERATION_MODEL` | `gemini-3.8-flash` | Modèle Vertex pour la génération structurée (triage et extraction). |
+| `OHADA_DECISIONS_BACKEND` | `developer` | Transport de l'API Gemini Decisions ; `vertex` (sans clé) exige un projet sur liste d'autorisation Google. |
+| `OHADA_GEMINI_DECISION_MODEL` | `gemini-decision-exp` (Vertex), `gemini-decision-1` (Developer) | Modèle Gemini Decisions pour le choix et le score d'imputation. |
+| `OHADA_VERTEX_GENERATION_LOCATION`, `OHADA_VERTEX_EMBEDDING_LOCATION` | `eu`, `europe-west4` | Emplacements Vertex (vérifier la disponibilité et la résidence avant toute modification). |
+| `JEV_API_KEY`, `JEV_API_URL` | — | Triage du mode historique seulement. |
+| `GEMINI_API_KEY`, `GEMINI_API_URL`, `GEMINI_FLASH_MODEL`, `GEMINI_PRO_MODEL` | — | Extraction Gemini Developer API en mode historique ; `GEMINI_API_KEY` sert aussi au transport `developer` de Gemini Decisions. |
 
 ### Cloud Run
 
@@ -196,11 +280,15 @@ Secrets (jamais en clair, jamais commités) :
 ```sh
 openssl rand -hex 32 | gcloud secrets create api-token-hash-key --data-file=-
 gcloud secrets create database-url --data-file=- <<<"postgres://USER:PASSWORD@/ohada?host=/cloudsql/PROJECT:REGION:ohada-pg"
+# JEV_API_KEY : mode legacy uniquement. GEMINI_API_KEY : mode legacy et, sauf
+# liste d'autorisation Vertex pour Gemini Decisions, mode vertex.
 gcloud secrets create jev-api-key --data-file=- <<<"VOTRE_CLE_JEV"
 gcloud secrets create gemini-api-key --data-file=- <<<"VOTRE_CLE_GEMINI"
 ```
 
-Construction de l'image et déploiement du service :
+Construction de l'image et exemple historique de déploiement. Pour le mode
+Vertex, remplacer les clés Jev/Gemini par l'identité de service et les
+variables/montages décrits ci-dessus :
 
 ```sh
 gcloud builds submit --tag REGION-docker.pkg.dev/PROJECT/ohada/api-server .

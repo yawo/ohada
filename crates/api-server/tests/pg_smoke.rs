@@ -245,3 +245,52 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_suggestion_tenant_fk() -> Result<()> {
+    let database_url = std::env::var("TEST_DATABASE_URL")?;
+    assert!(database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"));
+    // CI runs this test binary with one test thread to serialize migrations on the dedicated DB.
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let mut tx = pool.begin().await?;
+    let id = Uuid::new_v4().simple().to_string();
+    let other = format!("other-{id}");
+    sqlx::query("INSERT INTO tenants (id, name, country_code, created_at) VALUES ($1, 'test', 'CI', 'now'), ($2, 'test', 'TG', 'now')")
+        .bind(&id).bind(&other).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO source_documents (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at) VALUES ($1, $1, 'UPLOAD', '', 'fixture', 'application/pdf', 'now')")
+        .bind(&id).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO extractions (id, tenant_id, document_id, model, schema_version, payload_json, created_at) VALUES ($1,$1,$1,'test','1','{}','now')")
+        .bind(&id).execute(&mut *tx).await?;
+    let insert = "INSERT INTO document_imputation_suggestions (extraction_id, tenant_id, decision_model, embedding_model, embedding_version, prompt_version, output_json, candidates_json, created_at) VALUES ($1,$2,'test','test','test','test','{}','[]','now')";
+    sqlx::query("SAVEPOINT suggestion_fk")
+        .execute(&mut *tx)
+        .await?;
+    let mismatch = sqlx::query(insert)
+        .bind(&id)
+        .bind(&other)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mismatch
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23503")
+    );
+    sqlx::query("ROLLBACK TO SAVEPOINT suggestion_fk")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(insert)
+        .bind(&id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM document_imputation_suggestions WHERE tenant_id = $1 AND extraction_id = $2")
+        .bind(&id).bind(&id).fetch_one(&mut *tx).await?;
+    assert_eq!(rows, 1);
+    tx.rollback().await?;
+    Ok(())
+}

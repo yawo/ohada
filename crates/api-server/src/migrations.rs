@@ -17,8 +17,7 @@
 //! il faut le chemin du `.so` : definir `SQLITE_VEC_PATH` (dans l'image
 //! Docker, `/usr/local/lib/vec0.so`). Sans cette variable, la migration 0006
 //! est ignoree avec un avertissement et le serveur demarre quand meme : la
-//! table `account_embeddings` n'est utilisee par aucun code Rust a ce jour
-//! (l'imputation BGE-M3 n'existe pas encore dans ce depot), et
+//! mode Vertex utilise un snapshot indépendant de `account_embeddings`, et
 //! `make migrate-sqlite` reste disponible pour l'appliquer manuellement.
 
 use anyhow::{bail, Context, Result};
@@ -91,6 +90,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0012_statement_line_fee_source.sql",
         include_str!("../../../migrations/0012_statement_line_fee_source.sql"),
     ),
+    (
+        "0013_document_imputation_suggestions.sql",
+        include_str!("../../../migrations/0013_document_imputation_suggestions.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -147,6 +150,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0012_statement_line_fee_source.sql",
         include_str!("../../../migrations/0012_statement_line_fee_source.sql"),
+    ),
+    (
+        "0013_document_imputation_suggestions.sql",
+        include_str!("../../../migrations/0013_document_imputation_suggestions.sql"),
     ),
 ];
 
