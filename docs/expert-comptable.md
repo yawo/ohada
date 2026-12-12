@@ -1,0 +1,508 @@
+# Guide de l'expert-comptable
+
+Ce guide s'adresse à l'expert-comptable — et à ses collaborateurs — qui utilise
+l'application au quotidien pour tenir la comptabilité de ses clients. Il suit
+votre flux de travail réel : recevoir les pièces, les contrôler, comptabiliser,
+rapprocher, puis justifier. Il dit aussi, sans détour, ce que l'application ne
+fait pas encore et où votre jugement reste irremplaçable.
+
+## 1. Ce qu'est l'application, et ce qu'elle n'est pas
+
+L'application tient une comptabilité conforme au **SYSCOHADA révisé
+(AUDCIF 2017)**, en **francs CFA (XOF)**, pour des entreprises de la zone
+UEMOA. Deux pays sont pris en charge au départ : la **Côte d'Ivoire** et le
+**Togo**. Le pays est attaché à chaque dossier client (le « tenant »), parce
+que les règles fiscales — TVA, facture électronique, retenues à la source —
+dépendent du pays, alors que le plan comptable OHADA est commun.
+
+Le principe est simple : les pièces justificatives arrivent dans
+l'application, une intelligence artificielle les lit et propose une écriture,
+et **vous validez**. Quand la confiance est faible, ou quand une règle fiscale
+l'exige, rien n'est comptabilisé sans votre décision. Quand tout est clair,
+l'écriture peut être validée automatiquement — mais elle reste traçable, et
+corrigeable par extourne, comme nous le verrons.
+
+Ce que l'application n'est pas : un substitut à votre signature. Elle prépare,
+propose et trace. La responsabilité de l'écriture comptabilisée reste la
+vôtre, exactement comme avec un collaborateur qui préparerait les saisies.
+
+### Les écrans, en un coup d'œil
+
+La navigation compte six entrées, qui correspondent à vos gestes :
+
+- **Accueil** — point d'entrée.
+- **Upload** — envoyer une pièce justificative ou un relevé.
+- **Factures / HITL** — la file des pièces qui attendent votre décision.
+  « HITL » signifie *human in the loop* : un humain dans la boucle.
+- **Ledger** — le journal : consulter les écritures, en saisir, extourner.
+- **Rapprochement** — rapprocher les lignes de relevés bancaires et Mobile
+  Money des écritures comptabilisées.
+- **Réglages** — les seuils qui décident de ce qui remonte jusqu'à vous.
+
+### Qui peut faire quoi
+
+L'accès se fait par jeton, avec trois niveaux de droits :
+
+- **Lecture seule** (`read`) : consulter, sans rien modifier.
+- **Validation** (`hitl`) : envoyer des pièces, approuver, corriger, rejeter,
+  extourner, rapprocher. C'est le droit de travail quotidien.
+- **Administration** (`admin`) : tout ce qui précède, plus le réglage des
+  seuils et la rotation des jetons.
+
+Chaque dossier client est isolé des autres : un jeton ne voit que son dossier.
+Une tentative d'accès au dossier d'un autre client est refusée, et l'écran le
+dit clairement plutôt que d'afficher des données partielles.
+
+## 2. Recevoir les pièces
+
+### Envoyer un document
+
+Dans **Upload**, vous déposez un fichier : **PDF, PNG, JPEG ou WebP, 20 Mio
+maximum**. Pour un relevé bancaire ou Mobile Money, vous indiquez en plus le
+compte financier concerné, pour que les lignes du relevé soient rattachées au
+bon compte.
+
+L'application calcule l'empreinte du fichier dès sa réception. **Le même
+fichier envoyé deux fois pour le même client est refusé** : pas de doublon de
+document, pas de double extraction, pas de double écriture. C'est une
+protection simple, mais elle évite l'erreur la plus fréquente en saisie
+décentralisée — la facture envoyée par le client, puis renvoyée par son
+assistant.
+
+### Ce qui se passe ensuite
+
+Le traitement suit toujours le même ordre :
+
+1. **Triage** : le document est-il une pièce comptable ? De quel type :
+   facture d'achat, facture de vente, relevé bancaire, relevé Mobile Money ?
+   Un document qui n'est pas une pièce comptable est écarté, avec le statut
+   « ignoré ».
+2. **Extraction** : les informations sont lues sur la pièce — fournisseur,
+   date, lignes hors taxes, TVA, total TTC, présence du QR code de la facture
+   électronique, et ainsi de suite.
+3. **Imputation** : l'application propose les comptes les plus plausibles et
+   évalue sa propre confiance, ainsi que le risque fiscal.
+4. **Décision** : si tout est clair, l'écriture est comptabilisée. Sinon, elle
+   part dans votre file HITL, en attente de validation.
+
+Vous pouvez suivre l'avancement de chaque document dans l'écran d'envoi : reçu,
+extrait, en attente de validation, comptabilisé, rejeté, ou en erreur. En cas
+d'échec de traitement, **le fichier reste enregistré** et le message d'erreur
+est conservé : rien ne se perd en silence.
+
+### Une limite à connaître dès maintenant
+
+À ce jour, l'étape qui transforme une facture extraite en écriture proposée
+est **différée en production** : elle attend un composant d'imputation qui
+n'est pas encore en place. Concrètement, l'envoi, le triage et l'extraction
+fonctionnent, les relevés produisent leurs lignes de rapprochement, et les
+écritures déjà proposées se valident dans la file HITL — mais ne comptez pas
+encore sur une comptabilisation automatique de bout en bout à partir d'un
+simple envoi de facture. Nous préférons vous le dire ici plutôt que vous le
+découvriez en production.
+
+De même, l'ingestion directe depuis WhatsApp ou par e-mail fait partie de la
+vision du produit, mais **n'est pas encore disponible** : aujourd'hui, la
+pièce entre par l'écran Upload.
+
+## 3. Contrôler et valider : la file HITL
+
+C'est le cœur de votre travail dans l'application. La file **Factures / HITL**
+liste les tâches ouvertes ; un compteur vous indique combien attendent, et il
+se rafraîchit tout seul. Vous n'avez pas à recharger la page pour savoir si
+une pièce vient d'arriver.
+
+### Pourquoi une pièce arrive jusqu'à vous
+
+Une pièce remonte dans votre file pour l'une de ces raisons :
+
+- **Confiance insuffisante** : l'application n'est pas assez sûre de sa
+  lecture ou de son imputation (par défaut, en dessous de 85 %).
+- **Montant élevé** : le total TTC dépasse le seuil que vous avez réglé pour
+  le dossier (1 000 000 XOF par défaut ; vous pouvez le changer, ou le
+  désactiver).
+- **Règle fiscale bloquante** : par exemple, en Côte d'Ivoire, une facture
+  d'achat soumise à TVA sans facture normalisée électronique (FNE) ni reçu
+  normalisé (RNE), alors que le fournisseur n'est pas dans une catégorie
+  dispensée ; au Togo, un fournisseur inconnu sans numéro d'identification
+  fiscale, ou une attestation de régularité fiscale périmée — auquel cas le
+  taux de retenue réduit ne doit pas être appliqué.
+- **Règle fiscale non vérifiée** : si la règle applicable n'a pas encore été
+  confirmée sur une source officielle, l'application ne l'applique pas en
+  silence ; elle vous demande de trancher.
+
+Chaque tâche affiche ses motifs, avec leur gravité : **bloquant** ou simple
+**avertissement**. Vous savez donc pourquoi on vous sollicite avant même
+d'ouvrir la pièce.
+
+### Relire la pièce
+
+Le détail d'une tâche met côte à côte le document et les valeurs extraites.
+Quelques repères pour votre relecture :
+
+- Les champs dont la confiance est **en dessous de votre seuil** sont signalés
+  en ambre. C'est là que votre œil doit aller en premier.
+- Les **totaux sont contrôlés** : si HT + TVA ne donne pas le TTC lu,
+  l'incohérence arithmétique est signalée.
+- La présence de la **facture électronique** (QR code FNE en Côte d'Ivoire,
+  attestation au Togo) et les **alertes qualité** de l'extraction sont
+  affichées explicitement.
+- L'imputation proposée montre les **cinq comptes candidats** les plus
+  plausibles, leur rang et leur niveau de confiance. Une suggestion de l'IA
+  se distingue visuellement d'une écriture confirmée : vous ne confondrez pas
+  une proposition avec un fait comptable.
+
+Une limite honnête : la relecture est **en valeurs seules**. L'application
+affiche le document et les valeurs lues, mais ne surligne pas encore, sur
+l'image, l'endroit exact où chaque valeur a été lue. Votre contrôle se fait
+donc en comparant la pièce et les valeurs, comme vous le feriez avec une
+saisie d'un collaborateur — sans l'aide d'un surlignage. Si un montant vous
+paraît douteux, c'est le document qui fait foi, pas l'extraction.
+
+### Approuver, corriger, rejeter
+
+Trois décisions possibles, et trois seulement :
+
+- **Approuver** : l'écriture proposée est comptabilisée telle quelle.
+- **Corriger** : vous modifiez les lignes — compte, montant, tiers, règle
+  fiscale — puis validez. La correction est contrôlée avant envoi : montants
+  négatifs refusés, équilibre débit/crédit exigé, et le tiers comme la règle
+  fiscale d'origine sont préservés si vous ne les touchez pas.
+- **Rejeter** : la proposition est écartée. Rien n'est comptabilisé.
+
+Vous pouvez joindre une note à votre décision. Après résolution, l'écran
+affiche **l'entrée d'audit enregistrée** : l'action, l'acteur, l'heure et
+l'identifiant de l'écriture. Si cette lecture échoue, l'écran le dit et
+distingue le résumé de résolution de l'entrée d'audit indisponible — il ne
+fait pas semblant.
+
+Point important : si l'écriture est **déjà comptabilisée**, les actions
+d'édition et de suppression n'existent pas. On ne modifie pas une écriture
+postée ; on la corrige par extourne (voir §4). Même une correction dans la
+file HITL, lorsqu'elle porte sur une écriture déjà postée, conserve
+l'originale et passe par une extourne suivie d'une nouvelle écriture.
+
+## 4. Le journal : saisir, consulter, extourner
+
+L'écran **Ledger** est votre journal. Vous y consultez les écritures du
+dossier, avec leur statut : brouillon, en attente de validation,
+comptabilisée, rejetée. Les journaux usuels sont présents dès la création du
+dossier — achats (HA), ventes (VE), banque (BQ), caisse (CA), opérations
+diverses (OD), à-nouveaux (AN) et Mobile Money (MM) — et restent modifiables
+par le cabinet.
+
+### Saisir une écriture
+
+La saisie manuelle suit les règles que vous connaissez :
+
+- **Partie double stricte** : au moins deux lignes, et la somme des débits
+  égale exactement la somme des crédits. Une écriture déséquilibrée ne peut
+  pas être enregistrée ; le message d'erreur vous dit de combien.
+- **Comptes du plan SYSCOHADA uniquement** : un numéro de compte qui n'existe
+  pas dans le plan est refusé.
+- **Montants en francs CFA entiers** : le XOF n'a pas de décimales, et
+  l'application ne manipule que des entiers. Il n'y a donc pas d'erreur
+  d'arrondi cachée, pas de centime perdu dans un calcul en virgule flottante.
+- **Règle fiscale choisie dans le catalogue** du pays du dossier : les règles
+  proposées sont celles en vigueur à la date de l'écriture, et une règle
+  **non vérifiée est signalée comme telle** — son usage envoie l'écriture en
+  validation humaine plutôt que de l'appliquer en silence. Le contrôle se
+  fait côté serveur : ce n'est pas l'écran qui décide si une règle exige votre
+  validation, vous ne pouvez pas le contourner par inadvertance.
+
+### Corriger une écriture comptabilisée : l'extourne
+
+C'est la règle que vous attendez, et elle est absolue : **une écriture
+comptabilisée (POSTED) ne peut être ni modifiée ni supprimée**. Ni par vous,
+ni par l'IA, ni par un administrateur. C'est l'intangibilité des écritures,
+appliquée par la base de données elle-même, pas seulement par l'interface.
+
+La correction se fait comme en cabinet : par **extourne**. Le bouton
+« Extourner (correction) » crée une écriture exactement inverse — mêmes
+lignes, débits et crédits échangés, libellé préfixé `EXT-` — née
+comptabilisée, datée du jour, avec une trace dans le journal d'audit.
+L'écriture d'origine reste intacte, lisible, et reliée à son extourne. Vous
+saisissez ensuite l'écriture de remplacement correcte.
+
+Garde-fous : on n'extourne qu'une écriture comptabilisée ; une écriture déjà
+extournée ne peut pas l'être une seconde fois ; une extourne ne peut pas être
+extournée à son tour. Ces cas sont refusés avec un message clair, plutôt que
+de produire une chaîne d'écritures incohérente.
+
+## 5. Rapprocher : banque et Mobile Money
+
+L'écran **Rapprochement** confronte les lignes des relevés — bancaires et
+Mobile Money — aux écritures comptabilisées. C'est là que se joue une grande
+partie de la fiabilité du dossier, et c'est là aussi que les opérateurs
+Mobile Money compliquent la vie : un paiement Wave, Orange Money ou MTN MoMo
+arrive souvent **frais déduits**, et le montant du relevé ne correspond alors
+à aucune écriture prise isolément.
+
+### Le parcours d'une ligne de relevé
+
+Chaque ligne importée suit un parcours simple :
+
+- **Non rapprochée** : elle attend.
+- **Suggérée** : l'application propose des écritures candidates, classées par
+  un score de règles déterministe — montant, date, libellé. Ce n'est pas une
+  « confiance IA » vague : ce sont des règles de rapprochement, et la fenêtre
+  de dates est réglable par dossier.
+- **Rapprochée** : vous avez confirmé le lien avec une écriture comptabilisée.
+
+Vous pouvez aussi **ignorer** une ligne qui ne doit pas être rapprochée.
+Seules les écritures **comptabilisées** peuvent être rapprochées : un
+brouillon ne suffit pas, et l'application le refuse.
+
+### Répartir un montant : le cas Mobile Money
+
+Quand une ligne de relevé correspond à plusieurs écritures — ou à une
+écriture plus des frais d'opérateur — le bouton **« Répartir le montant
+(Split) »** ouvre un formulaire de répartition :
+
+- Vous ventilez le montant entre les écritures concernées, choisies parmi les
+  suggestions ou ajoutées à la main depuis les écritures comptabilisées. Le
+  formulaire est disponible **même si aucune suggestion n'existe** : une
+  ligne sans candidat n'est pas une ligne bloquée.
+- Sur une ligne Mobile Money, un champ **frais** apparaît (« Frais Wave
+  (XOF) » pour Wave). Vous saisissez les frais de l'opérateur séparément du
+  principal, comme il se doit : le principal relève des instruments de
+  monnaie électronique (comptes 55x), les frais sont des charges de services
+  bancaires et assimilés (6317 pour les frais d'instruments de monnaie
+  électronique). **Les deux ne sont jamais mélangés.**
+- Vous pouvez **séparer les frais seuls**, sans rapprocher le principal tout
+  de suite — par exemple si l'écriture correspondante n'est pas encore
+  comptabilisée. La ligne reste alors en attente pour le principal, et les
+  frais forment leur propre ligne, à rapprocher ensuite vers le compte de
+  frais.
+- Les totaux sont affichés en direct, et la validation est bloquée tant que
+  **principal + frais ≠ montant importé**, au franc près.
+
+Trois garanties méritent d'être soulignées, parce qu'elles répondent à des
+craintes légitimes :
+
+1. **La ligne importée n'est jamais modifiée.** Son montant et son libellé
+   restent ceux du relevé, quoi que vous fassiez. La répartition vit dans des
+   enregistrements séparés ; l'écran affiche d'ailleurs « Ligne importée :
+   … (inchangée) » sur les lignes rapprochées. Ce que la banque ou
+   l'opérateur a écrit reste ce qu'ils ont écrit.
+2. **Une double soumission ne crée pas deux lignes de frais.** Un double-clic,
+   un renvoi du formulaire, deux onglets ouverts : la deuxième tentative est
+   refusée. La garantie est portée par la base de données, pas seulement par
+   un bouton désactivé.
+3. **Le rapprochement reprend le principal net des frais.** Après avoir
+   séparé 250 XOF de frais sur une ligne de −10 000, c'est −9 750 qu'il reste
+   à rapprocher — et l'application refuse une ventilation ou un rapprochement
+   de −10 000, qui compterait les frais deux fois.
+
+Un mot sur l'ancien mécanisme : il existait une fonction de séparation des
+frais qui réécrivait le montant de la ligne importée. Elle n'est plus utilisée
+par l'écran de rapprochement. Si vous tombez sur sa trace dans d'anciennes
+données, sachez que ses lignes de frais ne sont pas comptées comme des frais
+« déjà séparés » au sens ci-dessus, puisque leur montant avait déjà été déduit
+de la ligne source.
+
+## 6. Régler les seuils : décider de ce qui remonte jusqu'à vous
+
+Dans **Réglages**, l'administrateur du dossier ajuste trois seuils :
+
+- **Seuil de montant TTC** : au-delà, la pièce passe par votre file. `0`
+  désactive ce seuil.
+- **Seuil de confiance** : en dessous, la pièce passe par votre file. Il
+  s'exprime en points de base : 8 500 = 85 %.
+- **Fenêtre de rapprochement** : le nombre de jours autour de la date d'une
+  ligne de relevé dans lequel les suggestions sont cherchées.
+
+Chaque changement de seuil est écrit dans le journal d'audit. Seul le rôle
+administrateur peut les modifier ; les autres rôles voient les valeurs sans
+pouvoir les changer.
+
+Notre conseil : commencez prudent. Un seuil de confiance élevé et un seuil de
+montant bas font remonter beaucoup de pièces — c'est le prix de la confiance
+dans l'outil. Vous desserrerez ensuite, dossier par dossier, en connaissance
+de cause. L'inverse — découvrir après coup qu'une pièce douteuse a été
+comptabilisée sans vous — est le scénario que ces réglages existent pour
+éviter.
+
+## 7. Justifier : la piste d'audit
+
+Chaque action significative est consignée dans un **journal d'audit** :
+approbation, correction, rejet, extourne, répartition, séparation de frais,
+changement de seuil, rotation de jeton, échecs d'authentification,
+verrouillages. Chaque entrée dit **qui** a agi, **quand**, sur **quoi**, et
+avec quel détail.
+
+Après la résolution d'une tâche HITL, l'écran vous montre l'entrée d'audit
+enregistrée. C'est votre réponse à la question que tout réviseur posera :
+« qui a validé cette écriture, et sur la base de quoi ? » La pièce d'origine
+reste consultable, servie depuis le stockage du dossier, avec vérification de
+son empreinte à la lecture : si le fichier stocké ne correspond plus à
+l'empreinte calculée à la réception, il n'est pas servi comme si de rien
+n'était.
+
+## 8. Vos craintes, et nos réponses
+
+### « Et si l'IA se trompe de compte ? »
+
+Elle se trompera, parfois. La question est de savoir où l'erreur s'arrête.
+Trois mécanismes la contiennent : l'IA ne choisit jamais librement un numéro
+de compte — elle sélectionne parmi cinq candidats issus du plan SYSCOHADA et
+de l'historique du fournisseur ; en dessous de votre seuil de confiance,
+l'écriture attend votre décision ; et les suggestions sont visuellement
+distinctes des écritures confirmées, avec leur niveau de confiance affiché.
+Une erreur qui passerait malgré tout se corrige par extourne, avec trace.
+
+### « Et si la lecture de la facture est fausse ? »
+
+Un montant mal lu est le risque le plus concret. Les défenses : les champs
+peu confiants sont signalés en ambre, les totaux incohérents (HT + TVA ≠ TTC)
+sont détectés, et le document reste affiché à côté des valeurs pour votre
+comparaison. La limite, déjà dite : pas encore de surlignage sur l'image de
+l'endroit où la valeur a été lue. Sur les pièces à enjeu, relisez le document,
+pas seulement les champs.
+
+### « Les règles fiscales sont-elles fiables ? »
+
+C'est le point de vigilance majeur, et nous serons francs : **une partie des
+règles fiscales n'est pas encore vérifiée** sur les sources officielles (DGI
+pour la Côte d'Ivoire, OTR pour le Togo). Le dossier de validation fiscale
+(`docs/fiscal-validation.md`) liste chaque point en attente de confirmation :
+conséquence exacte de l'absence de FNE sur la déduction de TVA, liste complète
+des produits au taux réduit, calendrier et mentions de la facture électronique
+certifiée togolaise, base de calcul de certaines retenues, et ainsi de suite.
+
+Le comportement de l'application face à cette incertitude est le suivant :
+les règles vivent dans des fichiers versionnés, datés et sourcés — jamais
+codées en dur en silence ; une règle non vérifiée est **signalée dans
+l'écran** et son application **envoie l'écriture en validation humaine**. Vous
+tranchez, en connaissance de cause. Mais comprenez bien ce que cela signifie :
+sur ces points, l'application vous alerte, elle ne vous couvre pas. La
+validation des règles par un expert et par l'administration reste un chantier
+ouvert, et votre revue du dossier de validation fiscale y a toute sa place.
+
+### « Mes données clients sont-elles en sécurité ? »
+
+Chaque dossier est isolé : un jeton ne donne accès qu'à son dossier, et les
+tentatives d'accès croisé sont refusées. Les jetons sont stockés hachés, avec
+limitation de débit et verrouillage temporaire après des échecs répétés
+d'authentification ; la rotation d'un jeton révoque immédiatement les anciens.
+Les pièces sont stockées par dossier et relues avec vérification d'empreinte.
+Quand le frontend et l'API sont servis sur deux adresses différentes, seules
+les origines explicitement autorisées peuvent appeler l'API depuis un
+navigateur.
+
+Ce que nous ne prétendons pas : l'application ne remplace ni votre politique
+de sauvegarde, ni la gestion des accès dans votre cabinet. Qui détient un
+jeton de validation peut valider. Distribuez les droits comme vous
+distribueriez des clés.
+
+### « Que se passe-t-il si je rejette une tâche ? »
+
+Rien n'est comptabilisé, et la décision est tracée. Le rejet écarte la
+proposition ; il ne supprime ni la pièce ni l'historique. Si la pièce doit
+finalement être comptabilisée, elle peut être retraitée ou saisie
+manuellement dans le journal.
+
+### « Puis-je faire confiance aux montants ? »
+
+Les montants sont des **entiers en francs CFA**, du premier calcul au dernier
+affichage. Pas de décimales, pas de virgule flottante, pas d'arrondi
+silencieux. Une répartition doit sommer exactement au montant importé, une
+écriture doit équilibrer exactement, et les dépassements de capacité sont
+détectés plutôt que tronqués. Quand un total ne tombe pas juste, l'application
+refuse et vous dit de combien — elle ne « force » jamais l'équilibre.
+
+### « Qu'est-ce que l'application ne fait pas encore ? »
+
+Pour éviter toute mauvaise surprise, voici les limites connues à ce jour :
+
+- La comptabilisation automatique d'une facture depuis son envoi est différée
+  (voir §2) : extraction oui, écriture proposée en production, pas encore.
+- Pas d'ingestion directe WhatsApp ou e-mail : la pièce entre par Upload.
+- Pas de surlignage des valeurs lues sur l'image du document (relecture en
+  valeurs seules).
+- Pas d'assistant conversationnel dans l'application.
+- Une partie des règles fiscales reste à vérifier (voir ci-dessus).
+- Deux pays (CI, TG) et une devise (XOF) : pas de multi-devises, pas encore
+  d'autres pays UEMOA.
+
+## 9. Questions fréquentes
+
+**Puis-je modifier une écriture comptabilisée ?**
+Non. Ni modifier, ni supprimer. Vous l'extournez, puis vous saisissez
+l'écriture correcte. L'originale, l'extourne et le remplacement restent
+lisibles et reliés.
+
+**Que se passe-t-il si j'envoie deux fois la même facture ?**
+Le second envoi est refusé : même empreinte de fichier, même dossier, pas de
+doublon. Si le fichier a été rescanné — donc différent — il sera traité comme
+une nouvelle pièce ; votre relecture reste le dernier rempart.
+
+**Comment sont traités les frais Wave, Orange Money, MTN MoMo ?**
+Séparément du principal, toujours. Le principal relève des comptes 55x, les
+frais du compte 6317. Dans le rapprochement, vous saisissez les frais dans
+leur champ dédié ; principal + frais doit égaler le montant importé, et la
+ligne du relevé n'est jamais réécrite.
+
+**Je n'ai pas encore l'écriture correspondante. Puis-je quand même séparer
+les frais ?**
+Oui. Séparez les frais seuls ; le principal reste à rapprocher plus tard, et
+le rapprochement visera alors le principal net des frais déjà séparés.
+
+**J'ai cliqué deux fois. Ai-je créé deux lignes de frais ?**
+Non. La deuxième soumission est refusée ; une seule ligne de frais existe par
+opération, garantie par la base de données.
+
+**Une ligne de relevé n'a aucune suggestion. Suis-je bloqué ?**
+Non. Le formulaire de répartition s'ouvre quand même : vous ajoutez les
+écritures comptabilisées à la main, ou vous séparez les frais seuls.
+
+**Que faire si une écriture ne s'équilibre pas ?**
+La corriger : l'application refuse l'enregistrement et indique l'écart. Elle
+ne crée jamais de ligne d'équilibrage automatique à votre insu.
+
+**Puis-je voir qui a validé quoi ?**
+Oui. Chaque décision est dans le journal d'audit — acteur, heure, action,
+détail — et l'entrée correspondante s'affiche après la résolution d'une
+tâche.
+
+**Quels pays et quelles devises ?**
+Côte d'Ivoire et Togo, en francs CFA (XOF) uniquement, montants entiers sans
+décimales.
+
+**Une règle fiscale marquée « non vérifiée », je fais quoi ?**
+Vous tranchez en connaissance de cause : l'écriture vous est soumise en
+validation au lieu d'être appliquée en silence. Si le point engage la
+déclaration, référez-vous au dossier de validation fiscale et, au besoin, à
+l'administration. Votre décision est tracée.
+
+**Qui est responsable en cas d'erreur comptabilisée ?**
+Vous, comme avec tout outil de production comptable. L'application est conçue
+pour que les erreurs remontent jusqu'à vous plutôt que de passer en silence —
+seuils, alertes, piste d'audit — mais la validation finale vous appartient.
+
+## 10. Glossaire
+
+- **HITL** (*human in the loop*) : validation humaine. La file des pièces qui
+  attendent votre décision.
+- **Imputation** : le choix des comptes sur lesquels une pièce est
+  comptabilisée.
+- **Extourne** : écriture inverse qui annule comptablement une écriture
+  postée, sans la modifier.
+- **Rapprochement** : mise en correspondance d'une ligne de relevé (bancaire
+  ou Mobile Money) avec une ou plusieurs écritures comptabilisées.
+- **Répartition (split)** : ventilation du montant d'une ligne de relevé entre
+  plusieurs écritures, et éventuellement des frais d'opérateur, sans modifier
+  la ligne importée.
+- **Principal net** : montant de la ligne de relevé diminué des frais déjà
+  séparés ; c'est lui qu'il reste à rapprocher.
+- **Tenant** : un dossier client, isolé des autres dossiers.
+- **FNE / RNE** : facture / reçu normalisé électronique (Côte d'Ivoire).
+- **FEC** : facture électronique certifiée (Togo).
+- **Points de base (bp)** : centièmes de pour cent. 8 500 bp = 85 %.
+
+---
+
+*Ce guide décrit l'application telle qu'elle fonctionne aujourd'hui. Les
+limites signalées — imputation automatique différée, règles fiscales en cours
+de vérification — font partie du produit actuel : elles sont écrites ici pour
+que vous puissiez organiser votre contrôle en conséquence.*
