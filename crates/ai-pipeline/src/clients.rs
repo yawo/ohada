@@ -383,7 +383,7 @@ impl fmt::Debug for HttpGeminiClient {
 /// Gemini `responseSchema` (which does not accept `$ref`/`$defs`).
 /// Returns `None` when a reference cannot be resolved; the caller then
 /// omits `responseSchema` and relies on the pipeline's own validation.
-fn inline_refs(schema: &Value) -> Option<Value> {
+pub(crate) fn inline_refs(schema: &Value) -> Option<Value> {
     let defs = schema.get("$defs")?.as_object()?;
     fn resolve(value: &Value, defs: &serde_json::Map<String, Value>) -> Option<Value> {
         match value {

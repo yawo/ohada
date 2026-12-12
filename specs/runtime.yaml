@@ -3,16 +3,39 @@ database:
   local: "SQLite + sqlite-vec"
   prod:  "PostgreSQL + pgvector"
 embeddings:
-  model: "BAAI/bge-m3"
-  dimension: 1024
-  max_tokens: 8192
-  license: MIT
-  rationale: "Multilingue (100+ langues dont le francais), 1024 dimensions, meme modele en local (ONNX, ex. crate fastembed) et en prod."
+  vertex:
+    model: "gemini-embedding-001"
+    dimension: 1024
+    max_tokens: 2048
+    location: "europe-west4"
+    index: "Snapshot complet du catalogue validé, créé explicitement et vérifié au démarrage"
+    sources:
+      - https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/text-embeddings-api
+      - https://docs.cloud.google.com/gemini/platform/resources/data-residency
+  legacy:
+    prior_contract: "BAAI/bge-m3"
+    dimension: 1024
+    note: "Pas de fournisseur BGE-M3 en production. Les vecteurs BGE-M3 ne sont pas réutilisables avec Gemini."
+decision:
+  api: "Gemini Decisions : questions choice/noul, probabilites calibrees, aucun texte genere"
+  default: "developer (documente, GEMINI_API_KEY) ; vertex en opt-in (liste d'autorisation, sans cle)"
+  vertex:
+    model: "gemini-decision-exp"
+    location: "global"
+    access: "Projets sur liste d'autorisation uniquement (HTTP 404 sinon)."
+  developer:
+    model: "gemini-decision-1"
+    auth: "GEMINI_API_KEY (Gemini Developer API, niveau sans frais puis au million de jetons)"
+  generation:
+    vertex:
+      model: "gemini-3.8-flash"
+      location: "eu"
+      usage: "triage et extraction uniquement"
+  mode: "Suggestions uniquement, aucune ecriture automatique ni creation de tache HITL."
   sources:
-    - https://huggingface.co/BAAI/bge-m3
-    - https://huggingface.co/api/models/BAAI/bge-m3
-    - https://docs.rs/fastembed/latest/fastembed/struct.Bgem3Embedding.html
-  note: "Pour changer de modele, suspendre la recherche et les écritures d'embeddings, recalculer tous les vecteurs du catalogue canonique avec le nouveau modèle/version, puis remplacer les vecteurs en une seule bascule. Ne jamais mélanger des versions de modèles dans la recherche. Si la dimension change, modifier les migrations PostgreSQL et SQLite dédiées aux embeddings, reconstruire l'index, et vérifier que chaque vecteur a la nouvelle dimension avant la bascule."
+    - https://aistudio.google.com/api-reference/decisions
+    - https://aistudio.google.com/docs/decisions-api
+    - https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-8-flash
 queue:
   abstraction: "trait JobQueue (crates/core-accounting/src/ports.rs)"
   local: "tokio (canaux mpsc en memoire, pas de persistance)"

@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! upload -> sha256 -> idempotence (tenant_id, sha256) -> store file
-//!   -> insert source_documents (RECEIVED) -> Jev triage -> update triage
+//!   -> insert source_documents (RECEIVED) -> triage -> update triage
 //!   -> Gemini extraction -> insert extraction
 //!   -> statements: insert statement_lines (needs financial_account_id)
 //!   -> invoices: entry stage (generate_entry -> PENDING_HITL / POSTED)
@@ -18,18 +18,9 @@
 //! production code.
 //!
 //! # Why the entry stage is pluggable
-//! Turning an extraction into a balanced journal entry needs account
-//! imputation (`ImputationEngine`): BGE-M3 embeddings, a vector search over
-//! the account catalog, and a Jev `choice` / `score` call. No real
-//! embedding provider exists in this codebase yet (only the trait and
-//! test doubles), and the seeded SYSCOHADA catalog has only 6 accounts, so
-//! a production draft cannot be built correctly today. The entry stage is
-//! therefore a trait: production uses [`DeferredEntryStage`] (extraction is
-//! persisted, the entry is deferred, `GET /documents/:id` reports
-//! `entry_deferred_reason: "IMPUTATION_UNAVAILABLE"`), and tests inject a
-//! fixture stage that proves the `generate_entry` -> HITL wiring end to
-//! end. Wiring real imputation is a follow-up issue, not silently faked
-//! here: inventing accounts would post wrong entries.
+//! Vertex mode saves suggestions for invoices separately from the ledger. It does
+//! not construct drafts or HITL tasks; the existing test entry stage still
+//! exercises that independent path. Legacy mode defers imputation.
 //!
 //! # Upload formats
 //!
@@ -51,6 +42,8 @@
 use crate::{authenticate, bad_request, write_audit, ApiError, ApiScope, AppState};
 use ai_pipeline::{
     clients::{HttpGeminiClient, HttpJevClient},
+    decisions::GeminiDecisions,
+    vertex::VertexGemini,
     DocumentInput, DocumentTriage, GeminiClient, JevClient, OcrExtractor, PipelineError,
     ProviderApiKeys,
 };
@@ -81,6 +74,10 @@ use uuid::Uuid;
 pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 
 const ALLOWED_MIME_TYPES: [&str; 4] = ["application/pdf", "image/png", "image/jpeg", "image/webp"];
+
+pub(crate) type EntryStageFuture<'a> = Pin<
+    Box<dyn std::future::Future<Output = Result<Option<EntryStageOutcome>, ApiError>> + Send + 'a>,
+>;
 
 /// The entry stage: turns a persisted extraction into a journal entry
 /// (`generate_entry` -> `PENDING_HITL` or `POSTED`) or defers it.
@@ -153,11 +150,25 @@ pub struct Ingestion {
 
 impl Ingestion {
     /// Build the production ingestion stack from the environment:
-    /// `JEV_API_KEY` / `GEMINI_API_KEY` (via [`ProviderApiKeys`]),
-    /// `JEV_API_URL`, `GEMINI_API_URL`, model/timeout overrides (see
-    /// `ai_pipeline::clients`). Fails when a provider credential is missing;
-    /// `main` treats that as "ingestion disabled" with a warning.
+    /// `OHADA_AI_PROVIDER=vertex` uses Cloud Run identity and a validated catalog snapshot.
+    /// Legacy mode retains its Jev and Gemini Developer API configuration.
     pub fn from_env(storage_dir: PathBuf) -> Result<Self, PipelineError> {
+        match std::env::var("OHADA_AI_PROVIDER").as_deref() {
+            Ok("vertex") => {
+                let vertex = Arc::new(VertexGemini::from_env()?);
+                let decisions = Arc::new(GeminiDecisions::from_env()?);
+                let stage =
+                    crate::suggestions::SuggestionStage::from_env(vertex.clone(), decisions)?;
+                return Ok(Self {
+                    storage_dir,
+                    jev: vertex.clone(),
+                    gemini: vertex,
+                    entry_stage: Arc::new(stage),
+                });
+            }
+            Ok("legacy") | Err(std::env::VarError::NotPresent) => {}
+            _ => return Err(PipelineError::VertexConfig("OHADA_AI_PROVIDER")),
+        }
         let _keys = ProviderApiKeys::from_env()?;
         Ok(Self {
             storage_dir,
@@ -515,6 +526,7 @@ struct DocumentView {
     triage_status: String,
     error_message: Option<String>,
     extraction_id: Option<String>,
+    imputation_suggestion: Option<Value>,
     confidence_bp: Option<i32>,
     entry_id: Option<String>,
     entry_status: Option<String>,
@@ -551,7 +563,11 @@ fn entry_deferred_reason(view: &DocumentView) -> Option<&'static str> {
             Some("PURCHASE_INVOICE") | Some("SALES_INVOICE")
         )
     {
-        Some("IMPUTATION_UNAVAILABLE")
+        Some(if view.imputation_suggestion.is_some() {
+            "SUGGESTION_ONLY"
+        } else {
+            "IMPUTATION_UNAVAILABLE"
+        })
     } else {
         None
     }
@@ -589,6 +605,10 @@ async fn load_document_view(
             extraction.try_get::<Option<i32>, _>("confidence_bp")?,
         ),
         None => (None, None),
+    };
+    let imputation_suggestion = match extraction_id.as_deref() {
+        Some(id) => crate::suggestions::load(pool, tenant_id, id).await?,
+        None => None,
     };
     let entry = sqlx::query(
         "SELECT id, status FROM journal_entries \
@@ -639,6 +659,7 @@ async fn load_document_view(
         triage_status: row.try_get("triage_status")?,
         error_message: row.try_get("error_message")?,
         extraction_id,
+        imputation_suggestion,
         confidence_bp,
         entry_id,
         entry_status,
@@ -662,6 +683,7 @@ fn document_json(view: &DocumentView) -> Value {
             "status": derive_status(view),
             "error_message": view.error_message,
             "extraction_id": view.extraction_id,
+            "imputation_suggestion": view.imputation_suggestion,
             "confidence_bp": view.confidence_bp,
             "entry_id": view.entry_id,
             "entry_status": view.entry_status,
@@ -1011,10 +1033,7 @@ async fn run_pipeline(
     .await
     .map_err(|_| "pipeline task failed".to_owned())?
     .map_err(|error| pipeline_error_message(&error))?;
-    let model_name = match model {
-        ai_pipeline::GeminiModel::Flash => "GEMINI_FLASH",
-        ai_pipeline::GeminiModel::Pro => "GEMINI_PRO",
-    };
+    let model_name = ingestion.gemini.model_name(model);
     let payload_json =
         serde_json::to_string(&payload).map_err(|_| "serialization failed".to_owned())?;
     let now = now_iso();
@@ -1118,6 +1137,7 @@ mod tests {
             document_type: Some("PURCHASE_INVOICE".to_owned()),
             triage_status: "ACCEPTED".to_owned(),
             error_message: None,
+            imputation_suggestion: None,
             extraction_id: None,
             confidence_bp: None,
             entry_id: None,
@@ -1127,6 +1147,7 @@ mod tests {
         };
         assert_eq!(derive_status(&base), "ACCEPTED");
         let extracted = DocumentView {
+            imputation_suggestion: None,
             extraction_id: Some("ext-1".to_owned()),
             ..DocumentView {
                 id: base.id.clone(),
@@ -1139,6 +1160,7 @@ mod tests {
                 document_type: base.document_type.clone(),
                 triage_status: base.triage_status.clone(),
                 error_message: None,
+                imputation_suggestion: None,
                 extraction_id: None,
                 confidence_bp: None,
                 entry_id: None,
@@ -1165,6 +1187,7 @@ mod tests {
                 document_type: base.document_type.clone(),
                 triage_status: base.triage_status.clone(),
                 error_message: None,
+                imputation_suggestion: None,
                 extraction_id: Some("ext-1".to_owned()),
                 confidence_bp: None,
                 entry_id: None,

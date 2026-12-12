@@ -36,4 +36,4 @@ jobs:
       TEST_DATABASE_URL: postgres://postgres@localhost:5432/ohada_test
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test -p api-server --test pg_smoke -- --ignored pg_smoke
+      - run: cargo test -p api-server --test pg_smoke -- --ignored pg_smoke --test-threads=1

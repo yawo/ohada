@@ -7,6 +7,20 @@ use std::env;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        anyhow::ensure!(
+            args.len() == 2 && args[0] == "--build-vertex-catalog",
+            "usage: api-server [--build-vertex-catalog CATALOG.json]"
+        );
+        let catalog = std::path::PathBuf::from(&args[1]);
+        let snapshot = tokio::task::spawn_blocking(move || {
+            api_server::build_vertex_catalog_snapshot(&catalog)
+        })
+        .await??;
+        println!("{snapshot}");
+        return Ok(());
+    }
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
     let address = resolve_bind_address(
         env::var("API_BIND_ADDR").ok().as_deref(),
@@ -28,9 +42,8 @@ async fn main() -> Result<()> {
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
     }
-    // Document ingestion needs both provider keys (JEV_API_KEY,
-    // GEMINI_API_KEY, plus JEV_API_URL). Without them the server still
-    // starts, but POST /documents answers 503.
+    // Without a valid AI provider configuration, the server still starts,
+    // but POST /documents answers 503.
     let storage_dir = env::var("STORAGE_DIR").unwrap_or_else(|_| "storage".to_owned());
     state = state.with_storage_dir(storage_dir.clone().into());
     // CORS : origines du frontend autorisees (`CORS_ALLOWED_ORIGINS`,

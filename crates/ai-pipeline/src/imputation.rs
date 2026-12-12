@@ -1,6 +1,6 @@
 use core_accounting::{
     validate_embedding, AccountSearch, AccountSearchError, Candidate, EmbeddingError,
-    EmbeddingModel, EmbeddingProvider, JsonAccountCatalog, BGE_M3_MODEL,
+    EmbeddingModel, EmbeddingProvider, JsonAccountCatalog, BGE_M3_MODEL, GEMINI_EMBEDDING_MODEL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,7 +28,9 @@ pub enum ImputationError {
     SelectedAccountNotCandidate,
     #[error("Jev imputation request failed")]
     JevClient,
-    #[error("Jev returned invalid imputation scores")]
+    #[error("Gemini imputation request failed")]
+    GeminiClient,
+    #[error("provider returned invalid imputation scores")]
     InvalidScores,
     #[error("imputation schema validation failed at {0}")]
     SchemaValidation(String),
@@ -36,7 +38,7 @@ pub enum ImputationError {
     Serialization,
     #[error("imputation persistence failed")]
     Persistence,
-    #[error("embedding provider model does not match the BGE-M3 contract")]
+    #[error("embedding provider model does not match the configured catalog")]
     InvalidEmbeddingModel,
     #[error("embedding model version must not be empty")]
     EmptyEmbeddingModelVersion,
@@ -83,7 +85,7 @@ impl<E: EmbeddingProvider, R: AccountEmbeddingRepository> CatalogEmbeddingIndexe
         let mut embeddings = Vec::with_capacity(catalog.accounts().len());
         for account in catalog.accounts() {
             let text = format!("{} {}", account.code.as_str(), account.label);
-            let vector = self.provider.embed(&text)?;
+            let vector = self.provider.embed_catalog(&text)?;
             if self.provider.model() != &model {
                 return Err(ImputationError::InvalidEmbeddingModel);
             }
@@ -100,7 +102,7 @@ impl<E: EmbeddingProvider, R: AccountEmbeddingRepository> CatalogEmbeddingIndexe
 }
 
 fn validate_model(model: &EmbeddingModel) -> Result<(), ImputationError> {
-    if model.name != BGE_M3_MODEL {
+    if !matches!(model.name.as_str(), BGE_M3_MODEL | GEMINI_EMBEDDING_MODEL) {
         return Err(ImputationError::InvalidEmbeddingModel);
     }
     if model.version.trim().is_empty() {
@@ -202,6 +204,10 @@ impl<T: JevImputationClient + ?Sized> JevImputationClient for std::sync::Arc<T> 
         (**self).model_name()
     }
 
+    fn prompt_version(&self) -> &str {
+        (**self).prompt_version()
+    }
+
     fn choice(
         &self,
         system_prompt: &'static str,
@@ -224,6 +230,10 @@ impl<T: JevImputationClient + ?Sized> JevImputationClient for std::sync::Arc<T> 
 
 pub trait JevImputationClient {
     fn model_name(&self) -> &str;
+
+    fn prompt_version(&self) -> &str {
+        IMPUTATION_PROMPT_VERSION
+    }
 
     fn choice(
         &self,
@@ -298,6 +308,26 @@ where
     }
 
     pub fn impute(&self, request: &ImputationRequest) -> Result<ImputationResult, ImputationError> {
+        let result = self.suggest(request)?;
+        self.repository
+            .insert_imputation_runs(&result.records)
+            .map_err(|_| ImputationError::Persistence)?;
+        Ok(result)
+    }
+
+    /// Validates and returns suggestions without writing to the ledger.
+    pub fn suggest(
+        &self,
+        request: &ImputationRequest,
+    ) -> Result<ImputationResult, ImputationError> {
+        self.suggest_with_review(request, false)
+    }
+
+    pub fn suggest_with_review(
+        &self,
+        request: &ImputationRequest,
+        force_review: bool,
+    ) -> Result<ImputationResult, ImputationError> {
         let model = self.embeddings.model().clone();
         validate_model(&model)?;
         if self.search.model() != &model {
@@ -427,17 +457,24 @@ where
             })
             .collect::<Result<Vec<_>, ImputationError>>()?;
 
-        let forced_review = decisions.iter().any(|decision| {
-            decision.selected_account.is_none()
-                || decision.confidence_bp < self.confidence_threshold_bp
-        }) || score.overall_confidence_bp < self.confidence_threshold_bp;
+        let forced_review = force_review
+            || decisions.iter().any(|decision| {
+                decision.selected_account.is_none()
+                    || decision.confidence_bp < self.confidence_threshold_bp
+            })
+            || score.overall_confidence_bp < self.confidence_threshold_bp;
         let output = ImputationOutput {
             schema_version: "1".to_owned(),
             decisions,
             overall_confidence_bp: score.overall_confidence_bp,
             tax_risk_flags: score.tax_risk_flags,
             needs_human_review: score.needs_human_review || forced_review,
-            review_reason: if forced_review && score.review_reason.is_none() {
+            review_reason: if force_review {
+                Some(
+                    "Vérification de l’extraction nécessaire : devise, montants ou qualité."
+                        .to_owned(),
+                )
+            } else if forced_review && score.review_reason.is_none() {
                 Some("Compte non sélectionné ou confiance sous le seuil.".to_owned())
             } else {
                 score.review_reason
@@ -475,16 +512,12 @@ where
                     selected_code: decision.selected_account.clone(),
                     confidence_bp: decision.confidence_bp,
                     model: self.jev.model_name().to_owned(),
-                    prompt_version: IMPUTATION_PROMPT_VERSION.to_owned(),
+                    prompt_version: self.jev.prompt_version().to_owned(),
                     output_json: output_json.clone(),
                     created_at: request.created_at.clone(),
                 })
             })
             .collect::<Result<Vec<_>, ImputationError>>()?;
-        self.repository
-            .insert_imputation_runs(&records)
-            .map_err(|_| ImputationError::Persistence)?;
-
         Ok(ImputationResult { output, records })
     }
 }

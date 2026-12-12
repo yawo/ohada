@@ -5,7 +5,9 @@ use std::fmt;
 use thiserror::Error;
 
 pub mod clients;
+pub mod decisions;
 pub mod imputation;
+pub mod vertex;
 
 use std::sync::Arc;
 
@@ -18,6 +20,10 @@ impl<T: JevClient + ?Sized> JevClient for Arc<T> {
 impl<T: GeminiClient + ?Sized> GeminiClient for Arc<T> {
     fn extract(&self, request: GeminiRequest<'_>) -> Result<String, PipelineError> {
         (**self).extract(request)
+    }
+
+    fn model_name(&self, model: GeminiModel) -> &str {
+        (**self).model_name(model)
     }
 }
 
@@ -33,6 +39,10 @@ pub enum PipelineError {
     MissingCredential(&'static str),
     #[error("Jev triage request failed")]
     JevClient,
+    #[error("invalid Vertex AI configuration: {0}")]
+    VertexConfig(&'static str),
+    #[error("Gemini triage request failed")]
+    GeminiTriage,
     #[error("Gemini extraction request failed")]
     GeminiClient,
     #[error("persistence operation failed")]
@@ -221,6 +231,10 @@ pub struct GeminiRequest<'a> {
 
 pub trait GeminiClient {
     fn extract(&self, request: GeminiRequest<'_>) -> Result<String, PipelineError>;
+
+    fn model_name(&self, model: GeminiModel) -> &str {
+        model.as_database_value()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
