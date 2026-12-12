@@ -49,7 +49,11 @@ jobs:
             --service-account "ohada-runtime@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com" \
             --add-cloudsql-instances "${{ vars.GCP_PROJECT_ID }}:${{ vars.GCP_REGION }}:ohada-pg" \
             --set-secrets "DATABASE_URL=DATABASE_URL:latest,API_TOKEN_HASH_KEY=API_TOKEN_HASH_KEY:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest" \
-            --set-env-vars "OHADA_AI_PROVIDER=vertex,OHADA_DECISIONS_BACKEND=developer,GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }}" \
+            --set-env-vars "OHADA_AI_PROVIDER=vertex,OHADA_DECISIONS_BACKEND=developer,GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }},OHADA_VERTEX_INDEX_PATH=/config/index.json,STORAGE_DIR=/var/lib/ohada/storage" \
+            --add-volume "name=config,type=cloud-storage,bucket=${{ vars.GCP_PROJECT_ID }}-ohada-config,readonly=true" \
+            --add-volume-mount "volume=config,mount-path=/config" \
+            --add-volume "name=storage,type=cloud-storage,bucket=${{ vars.GCP_PROJECT_ID }}-ohada-storage" \
+            --add-volume-mount "volume=storage,mount-path=/var/lib/ohada/storage" \
             --quiet
 
       # 403 = service privé (pas d'accès public) : déploiement OK, smoke HTTP
