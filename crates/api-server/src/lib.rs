@@ -814,7 +814,7 @@ async fn match_statement_line(
             .checked_sub(separated)
             .ok_or_else(|| bad_request("allocations overflow"))?;
         let entry_total: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(debit), 0) FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2",
+            "SELECT CAST(COALESCE(SUM(debit), 0) AS BIGINT) FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2",
         )
         .bind(&tenant_id)
         .bind(&candidate_entry_id)
@@ -1025,14 +1025,15 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
 /// Frais deja separes pour une ligne : somme signee des lignes de frais
 /// liees (`fee_source_line_id`), 0 si aucun. Les lignes de frais de
 /// l'ancien POST .../split (lien NULL) ne comptent pas : leur montant a
-/// deja ete deduit de la ligne source.
+/// deja ete deduit de la ligne source. CAST AS BIGINT : PostgreSQL renvoie
+/// NUMERIC pour SUM(BIGINT), illisible en i64 (SQLite renvoie un entier).
 async fn separated_fees<'e>(
     executor: impl sqlx::Executor<'e, Database = Any>,
     tenant_id: &str,
     line_id: &str,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT COALESCE(SUM(amount_xof), 0) FROM statement_lines \
+        "SELECT CAST(COALESCE(SUM(amount_xof), 0) AS BIGINT) FROM statement_lines \
          WHERE tenant_id = $1 AND fee_source_line_id = $2",
     )
     .bind(tenant_id)
@@ -1396,7 +1397,7 @@ async fn list_statement_line_allocations(
     .fetch_all(&state.pool)
     .await?;
     let fees_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(amount_xof), 0) FROM statement_lines WHERE tenant_id = $1 AND fee_source_line_id = $2",
+        "SELECT CAST(COALESCE(SUM(amount_xof), 0) AS BIGINT) FROM statement_lines WHERE tenant_id = $1 AND fee_source_line_id = $2",
     )
     .bind(&tenant_id)
     .bind(&line_id)
@@ -6539,12 +6540,12 @@ mod tests {
         assert_eq!(line, (-10000, "paiement wave".to_owned()));
         // Principal + frais = montant importe : -9750 + -250 = -10000.
         let allocated: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(amount_xof), 0) FROM statement_line_allocations WHERE tenant_id = 'tenant-a' AND statement_line_id = 'sl-2-tenant-a'",
+            "SELECT CAST(COALESCE(SUM(amount_xof), 0) AS BIGINT) FROM statement_line_allocations WHERE tenant_id = 'tenant-a' AND statement_line_id = 'sl-2-tenant-a'",
         )
         .fetch_one(&pool)
         .await?;
         let fees: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(amount_xof), 0) FROM statement_lines WHERE tenant_id = 'tenant-a' AND fee_source_line_id = 'sl-2-tenant-a'",
+            "SELECT CAST(COALESCE(SUM(amount_xof), 0) AS BIGINT) FROM statement_lines WHERE tenant_id = 'tenant-a' AND fee_source_line_id = 'sl-2-tenant-a'",
         )
         .fetch_one(&pool)
         .await?;
