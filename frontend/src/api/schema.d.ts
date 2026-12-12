@@ -335,7 +335,7 @@ export interface paths {
         put?: never;
         /**
          * Accepter une suggestion de rapprochement
-         * @description Exige le scope hitl. La ligne passe a MATCHED avec matched_entry_id.
+         * @description Exige le scope hitl. La ligne passe a MATCHED avec matched_entry_id. Apres des frais deja separes pour la ligne, l'ecriture candidate doit egaler le principal net (montant de la ligne moins les frais separes), sinon 409.
          */
         post: operations["matchStatementLine"];
         delete?: never;
@@ -378,6 +378,30 @@ export interface paths {
          * @description Exige le scope hitl. Cree une ligne de frais distincte (is_fee, compte 6317) ; les frais ne sont jamais fusionnes au principal (55x).
          */
         post: operations["splitStatementLine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/statement-lines/{line_id}/allocations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ventilations d'une ligne de releve
+         * @description Exige le scope read. Liste les ventilations d'une ligne de releve, dans l'ordre de saisie, avec le montant de la ligne pour verifier la somme, les frais deja separes (fees_xof, fee_lines) et le principal restant a rapprocher (montant de la ligne moins les frais separes).
+         */
+        get: operations["listStatementLineAllocations"];
+        put?: never;
+        /**
+         * Repartir le montant d'une ligne sur plusieurs ecritures
+         * @description Exige le scope hitl. Ventile le montant d'une ligne de releve sur au moins deux parties (ventilations et/ou frais), sauf frais seuls : fee_amount sans ventilation saisit les frais sans rapprocher le principal — la ligne garde alors son statut et matched_entry_id reste null. La somme des ventilations doit egaler exactement le montant de la ligne, ou le montant de la ligne moins les frais si fee_amount est fourni (lignes Mobile Money uniquement). Apres des frais deja separes, les ventilations somment au principal net (montant de la ligne moins les frais separes) et une seule ventilation suffit. Au plus une ligne de frais par ligne source : une seconde soumission des frais echoue en 409 (contrainte uq_statement_lines_fee_source). La ligne importee n'est pas modifiee : la repartition est stockee dans statement_line_allocations, les frais creent une ligne de releve a part (is_fee) a rapprocher ensuite vers 6317, la ligne passe a MATCHED avec matched_entry_id = premiere ventilation, sauf frais seuls.
+         */
+        post: operations["allocateStatementLine"];
         delete?: never;
         options?: never;
         head?: never;
@@ -867,6 +891,58 @@ export interface components {
                 amount_xof: components["schemas"]["XofAmount"];
                 is_fee: boolean;
             };
+        };
+        AllocateRequest: {
+            /** @description Ventilations (peut etre vide quand fee_amount est fourni : frais seuls, sans rapprocher le principal). Sans frais, au moins deux ventilations qui somment exactement au montant de la ligne ; avec frais, elles somment au montant de la ligne moins les frais. Apres des frais deja separes, elles somment au principal net (montant de la ligne moins les frais separes) ; une seule ventilation suffit alors, les frais separes comptant comme une partie. Chaque ventilation garde le sens de la ligne */
+            allocations?: components["schemas"]["StatementLineAllocationInput"][];
+            /** @description Frais Mobile Money optionnels, positifs, strictement inferieurs au montant de la ligne ; lignes Mobile Money uniquement. Les frais creent une ligne de releve a part (is_fee), a rapprocher ensuite vers 6317 ; la ligne d'origine reste intacte. Au plus une ligne de frais par ligne source : une seconde soumission des frais echoue en 409 */
+            fee_amount?: components["schemas"]["XofAmount"];
+        };
+        StatementLineAllocationInput: {
+            /** @description Ecriture POSTED du tenant, cible de la ventilation */
+            entry_id: string;
+            amount_xof: components["schemas"]["XofAmount"];
+        };
+        StatementLineAllocation: {
+            entry_id: string;
+            amount_xof: components["schemas"]["XofAmount"];
+            /** @description Ordre de saisie de la ventilation, a partir de 1 */
+            position: number;
+        };
+        AllocateResponse: {
+            id: string;
+            /**
+             * @description MATCHED quand des ventilations ont ete enregistrees ; UNMATCHED (ou SUGGESTED si la ligne l'etait deja) pour les frais seuls, le principal n'etant rapproche d'aucune ecriture
+             * @enum {string}
+             */
+            match_status: "UNMATCHED" | "SUGGESTED" | "MATCHED";
+            /** @description Premiere ventilation ; pointeur historique mono-ecriture, le detail fait foi dans allocations. Null pour les frais seuls (aucune ecriture rapprochee) */
+            matched_entry_id: string | null;
+            allocations: components["schemas"]["StatementLineAllocation"][];
+            /** @description Ligne de frais creee quand fee_amount est fourni (is_fee) */
+            fee_line?: {
+                id: string;
+                amount_xof: components["schemas"]["XofAmount"];
+                is_fee: boolean;
+            };
+            /** @description Frais separes au total pour cette ligne (deja separes + cette requete), en XOF signe ; le principal restant a rapprocher est le montant de la ligne moins ce total */
+            fees_xof: components["schemas"]["XofAmount"];
+        };
+        StatementLineAllocationsResponse: {
+            line_id: string;
+            amount_xof: components["schemas"]["XofAmount"];
+            /** @enum {string} */
+            match_status: "UNMATCHED" | "SUGGESTED" | "MATCHED" | "IGNORED";
+            /** @description Ventilations enregistrees, dans l'ordre de saisie */
+            allocations: components["schemas"]["StatementLineAllocation"][];
+            /** @description Frais separes au total pour cette ligne, en XOF signe ; le principal restant a rapprocher est le montant de la ligne moins ce total */
+            fees_xof: components["schemas"]["XofAmount"];
+            /** @description Lignes de frais separees pour cette ligne (is_fee), a rapprocher ensuite vers 6317 */
+            fee_lines: {
+                id: string;
+                amount_xof: components["schemas"]["XofAmount"];
+                is_fee: boolean;
+            }[];
         };
         Document: {
             /** @description Identifiant TEXT (UUID) du document */
@@ -1702,6 +1778,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SplitResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listStatementLineAllocations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du tenant (doit correspondre au jeton, 403 sinon) */
+                tenant_id: string;
+                /** @description Identifiant TEXT (UUID) de la ligne de releve */
+                line_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Succes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatementLineAllocationsResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    allocateStatementLine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant du tenant (doit correspondre au jeton, 403 sinon) */
+                tenant_id: string;
+                /** @description Identifiant TEXT (UUID) de la ligne de releve */
+                line_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AllocateRequest"];
+            };
+        };
+        responses: {
+            /** @description Succes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllocateResponse"];
                 };
             };
             400: components["responses"]["BadRequest"];

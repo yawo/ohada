@@ -83,6 +83,14 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0010_document_ingestion.sql",
         include_str!("../../../migrations/0010_document_ingestion.sql"),
     ),
+    (
+        "0011_statement_line_allocations.sql",
+        include_str!("../../../migrations/0011_statement_line_allocations.sql"),
+    ),
+    (
+        "0012_statement_line_fee_source.sql",
+        include_str!("../../../migrations/0012_statement_line_fee_source.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -131,6 +139,14 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0010_document_ingestion.sql",
         include_str!("../../../migrations/0010_document_ingestion.sql"),
+    ),
+    (
+        "0011_statement_line_allocations.sql",
+        include_str!("../../../migrations/0011_statement_line_allocations.sql"),
+    ),
+    (
+        "0012_statement_line_fee_source.sql",
+        include_str!("../../../migrations/0012_statement_line_fee_source.sql"),
     ),
 ];
 
