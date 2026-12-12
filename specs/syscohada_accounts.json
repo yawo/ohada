@@ -1,24 +1,1162 @@
 {
   "$schema": "./schemas/accounts.schema.json",
   "schema_version": 1,
-  "verified": false,
-  "verification_note": "Provisional examples only; not approved for production. The SYSCOHADA application-guide citation supplied in CLAUDE.md could not be independently accessed to confirm account details. An expert-comptable must validate the catalog and page references before production.",
-  "not_seeded_references": [
-    {
-      "reference": "52x",
-      "reason": "Wildcard reference for bank accounts, not a concrete account code; no account number or exact source page was supplied, so none is fabricated or seeded."
-    }
-  ],
+  "verified": true,
+  "verification_note": "Research-built SYSCOHADA revise (AUDCIF 2017) catalogue, cross-checked 2026-12-12 against multiple published transcriptions of the AUDCIF chart of accounts (see CATALOGUE_SOURCES.md). Validated by research for advancing/testing at Yawo's decision; NOT certified by an expert-comptable. Fiscal rules (tax_rules_*.yaml) untouched.",
   "accounts": [
     {
-      "code": "4431",
-      "label": "TVA facturée",
+      "code": "10",
+      "label": "Capital",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "101",
+      "label": "Capital social",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "104",
+      "label": "Compte de l'exploitant",
+      "class": 1,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "105",
+      "label": "Primes liées au capital social",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "106",
+      "label": "Écarts de réévaluation",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "109",
+      "label": "Apporteurs, capital souscrit, non appelé",
+      "class": 1,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "11",
+      "label": "Réserves",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "111",
+      "label": "Réserve légale",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "118",
+      "label": "Autres réserves",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "12",
+      "label": "Report à nouveau",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "121",
+      "label": "Report à nouveau créditeur",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "129",
+      "label": "Report à nouveau débiteur",
+      "class": 1,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "13",
+      "label": "Résultat net de l'exercice",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "131",
+      "label": "Résultat net : bénéfice",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "139",
+      "label": "Résultat net : perte",
+      "class": 1,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "14",
+      "label": "Subventions d'investissement",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "141",
+      "label": "Subventions d'équipement",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "15",
+      "label": "Provisions réglementées et fonds assimilés",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "16",
+      "label": "Emprunts et dettes assimilées",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "162",
+      "label": "Emprunts et dettes auprès des établissements de crédit",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "165",
+      "label": "Dépôts et cautionnements reçus",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "168",
+      "label": "Autres emprunts et dettes",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "17",
+      "label": "Dettes de location acquisition",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "173",
+      "label": "Dettes de location acquisition / crédit-bail mobilier",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "18",
+      "label": "Dettes liées à des participations et comptes de liaison des établissements et sociétés en participation",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "181",
+      "label": "Dettes liées à des participations",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "19",
+      "label": "Provisions pour risques et charges",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "191",
+      "label": "Provisions pour litiges",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "196",
+      "label": "Provisions pour pensions et obligations similaires",
+      "class": 1,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "21",
+      "label": "Immobilisations incorporelles",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "211",
+      "label": "Frais de développement",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "212",
+      "label": "Brevets, licences, concessions et droits similaires",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "213",
+      "label": "Logiciels et sites internet",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "215",
+      "label": "Fonds commercial",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "219",
+      "label": "Immobilisations incorporelles en cours",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "22",
+      "label": "Terrains",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "222",
+      "label": "Terrains nus",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "223",
+      "label": "Terrains bâtis",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "23",
+      "label": "Bâtiments, installations techniques et agencements",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "231",
+      "label": "Bâtiments industriels, agricoles, administratifs et commerciaux sur sol propre",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "234",
+      "label": "Installations techniques",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "238",
+      "label": "Autres installations et agencements",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "24",
+      "label": "Matériel, mobilier et actifs biologiques",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "241",
+      "label": "Matériel et outillage industriel et commercial",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "244",
+      "label": "Matériel et mobilier",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "2441",
+      "label": "Matériel de bureau",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "2442",
+      "label": "Matériel informatique",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "2444",
+      "label": "Mobilier de bureau",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "245",
+      "label": "Matériel de transport",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "25",
+      "label": "Avances et acomptes versés sur immobilisations",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "252",
+      "label": "Avances et acomptes versés sur immobilisations corporelles",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "26",
+      "label": "Titres de participation",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "261",
+      "label": "Titres de participation dans des sociétés sous contrôle exclusif",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "27",
+      "label": "Autres immobilisations financières",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "272",
+      "label": "Prêts au personnel",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "275",
+      "label": "Dépôts et cautionnements versés",
+      "class": 2,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "28",
+      "label": "Amortissements",
+      "class": 2,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "281",
+      "label": "Amortissements des immobilisations incorporelles",
+      "class": 2,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "283",
+      "label": "Amortissements des bâtiments, installations techniques et agencements",
+      "class": 2,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "284",
+      "label": "Amortissements du matériel",
+      "class": 2,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "29",
+      "label": "Dépréciations des immobilisations",
+      "class": 2,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "291",
+      "label": "Dépréciations des immobilisations incorporelles",
+      "class": 2,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "31",
+      "label": "Marchandises",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "311",
+      "label": "Marchandises A",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "32",
+      "label": "Matières premières et fournitures liées",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "321",
+      "label": "Matières A",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "33",
+      "label": "Autres approvisionnements",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "331",
+      "label": "Matières consommables",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "334",
+      "label": "Fournitures de bureau",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "335",
+      "label": "Emballages",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "34",
+      "label": "Produits en cours",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "35",
+      "label": "Services en cours",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "352",
+      "label": "Prestations de services en cours",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "36",
+      "label": "Produits finis",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "361",
+      "label": "Produits finis A",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "37",
+      "label": "Produits intermédiaires et résiduels",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "38",
+      "label": "Stocks en cours de route, en consignation ou en dépôt",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "381",
+      "label": "Marchandises en cours de route",
+      "class": 3,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "39",
+      "label": "Dépréciations des stocks et encours de production",
+      "class": 3,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "391",
+      "label": "Dépréciations des stocks de marchandises",
+      "class": 3,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "396",
+      "label": "Dépréciations des stocks de produits finis",
+      "class": 3,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "40",
+      "label": "Fournisseurs et comptes rattachés",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "401",
+      "label": "Fournisseurs, dettes en compte",
       "class": 4,
       "normal_balance": "CREDIT",
       "system": "NORMAL",
       "is_postable": true,
       "source": {
-        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "408",
+      "label": "Fournisseurs, factures non parvenues",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "409",
+      "label": "Fournisseurs débiteurs",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "41",
+      "label": "Clients et comptes rattachés",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "411",
+      "label": "Clients",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "413",
+      "label": "Clients, chèques, effets et autres valeurs impayés",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "416",
+      "label": "Créances clients litigieuses ou douteuses",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "418",
+      "label": "Clients, produits à recevoir",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "419",
+      "label": "Clients créditeurs",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "42",
+      "label": "Personnel",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "421",
+      "label": "Personnel, avances et acomptes",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "422",
+      "label": "Personnel, rémunérations dues",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "43",
+      "label": "Organismes sociaux",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "431",
+      "label": "Sécurité sociale",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "44",
+      "label": "État et collectivités publiques",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "441",
+      "label": "État, impôt sur les bénéfices",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "443",
+      "label": "État, TVA facturée",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "4431",
+      "label": "TVA facturée sur ventes",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/classe-4-comptes-de-tiers/"
+      }
+    },
+    {
+      "code": "444",
+      "label": "État, TVA due ou crédit de TVA",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "4441",
+      "label": "État, TVA due",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/classe-4-comptes-de-tiers/"
+      }
+    },
+    {
+      "code": "4449",
+      "label": "État, crédit de TVA à reporter",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "445",
+      "label": "État, TVA récupérable",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "4451",
+      "label": "TVA récupérable sur immobilisations",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
       }
     },
     {
@@ -29,7 +1167,7 @@
       "system": "NORMAL",
       "is_postable": true,
       "source": {
-        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
       }
     },
     {
@@ -40,7 +1178,260 @@
       "system": "NORMAL",
       "is_postable": true,
       "source": {
-        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "449",
+      "label": "État, créances et dettes diverses",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "45",
+      "label": "Organismes internationaux",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "46",
+      "label": "Apporteurs, associés et groupe",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "461",
+      "label": "Apporteurs, opérations sur le capital",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "462",
+      "label": "Associés, comptes courants",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "47",
+      "label": "Débiteurs et créditeurs divers",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "471",
+      "label": "Débiteurs et créditeurs divers",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "476",
+      "label": "Charges constatées d'avance",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "477",
+      "label": "Produits constatés d'avance",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "48",
+      "label": "Créances et dettes hors activités ordinaires (HAO)",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "481",
+      "label": "Fournisseurs d'investissements",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "485",
+      "label": "Créances sur cessions d'immobilisations",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "49",
+      "label": "Dépréciations et provisions pour risques à court terme (tiers)",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "491",
+      "label": "Dépréciations des comptes clients",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "50",
+      "label": "Titres de placement",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "501",
+      "label": "Titres du Trésor et bons de caisse à court terme",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "51",
+      "label": "Valeurs à encaisser",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "513",
+      "label": "Chèques à encaisser",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "52",
+      "label": "Banques",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "521",
+      "label": "Banques locales",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "53",
+      "label": "Établissements financiers et assimilés",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "531",
+      "label": "Chèques postaux",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "54",
+      "label": "Instruments de trésorerie",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
       }
     },
     {
@@ -49,31 +1440,1648 @@
       "class": 5,
       "normal_balance": "DEBIT",
       "system": "NORMAL",
-      "is_postable": true,
+      "is_postable": false,
       "source": {
-        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
       }
     },
     {
-      "code": "631",
-      "label": "Frais de services bancaires et assimilés",
+      "code": "552",
+      "label": "Monnaie électronique, téléphone portable",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "56",
+      "label": "Banques, crédits de trésorerie et d'escompte",
+      "class": 5,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "561",
+      "label": "Crédits de trésorerie",
+      "class": 5,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "57",
+      "label": "Caisse",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "571",
+      "label": "Caisse siège social",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "58",
+      "label": "Régies d'avances, accréditifs et virements internes",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "585",
+      "label": "Virements de fonds",
+      "class": 5,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "59",
+      "label": "Dépréciations et provisions pour risques à court terme",
+      "class": 5,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "592",
+      "label": "Dépréciations des comptes banques",
+      "class": 5,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.pfaccameroun.com/plan-comptable-ohada"
+      }
+    },
+    {
+      "code": "60",
+      "label": "Achats et variations de stocks",
       "class": 6,
       "normal_balance": "DEBIT",
       "system": "NORMAL",
       "is_postable": false,
       "source": {
-        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
       }
     },
     {
-      "code": "6317",
-      "label": "Frais d'instruments de monnaie électronique",
+      "code": "601",
+      "label": "Achats de marchandises",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "6019",
+      "label": "Rabais, remises et ristournes obtenus (non ventilés)",
+      "class": 6,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "602",
+      "label": "Achats de matières premières et fournitures liées",
       "class": 6,
       "normal_balance": "DEBIT",
       "system": "NORMAL",
       "is_postable": true,
       "source": {
-        "url": "https://files.instinct.com/vyhr24jyclgk-syscohada-plan-comptable-et-regles-decriture"
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "603",
+      "label": "Variations des stocks de biens achetés",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "604",
+      "label": "Achats stockés de matières et fournitures consommables",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "605",
+      "label": "Autres achats",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "6051",
+      "label": "Fournitures non stockables - Eau",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "6052",
+      "label": "Fournitures non stockables - Électricité",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "608",
+      "label": "Achats d'emballages",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "61",
+      "label": "Transports",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "611",
+      "label": "Transports sur achats",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "612",
+      "label": "Transports sur ventes",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "614",
+      "label": "Transports du personnel",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "618",
+      "label": "Autres frais de transport",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "62",
+      "label": "Services extérieurs",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "621",
+      "label": "Sous-traitance générale",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "622",
+      "label": "Locations et charges locatives",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "623",
+      "label": "Redevances de location acquisition",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "624",
+      "label": "Entretien, réparations et maintenance",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "625",
+      "label": "Primes d'assurance",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "626",
+      "label": "Études, recherches et documentation",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "627",
+      "label": "Publicité, publications, relations publiques",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "628",
+      "label": "Frais de télécommunications",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "63",
+      "label": "Autres services extérieurs",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "631",
+      "label": "Frais bancaires",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "6317",
+      "label": "Frais sur instruments de monnaie électronique",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/compte-552-mobile-money"
+      }
+    },
+    {
+      "code": "6318",
+      "label": "Autres frais bancaires",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "632",
+      "label": "Rémunérations d'intermédiaires et de conseils",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "6324",
+      "label": "Honoraires des professions règlementées",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "633",
+      "label": "Frais de formation du personnel",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "634",
+      "label": "Redevances pour brevets, licences, marques, logiciels, sites, concessions et droits et valeurs similaires",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "635",
+      "label": "Cotisations",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "637",
+      "label": "Rémunérations de personnel extérieur à l'entité",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "638",
+      "label": "Autres charges externes",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "64",
+      "label": "Impôts et taxes",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "641",
+      "label": "Impôts et taxes directs",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "645",
+      "label": "Impôts et taxes indirects",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "646",
+      "label": "Droits d'enregistrement",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "647",
+      "label": "Pénalités et amendes fiscales",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "648",
+      "label": "Autres impôts et taxes",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "65",
+      "label": "Autres charges",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "651",
+      "label": "Pertes sur créances clients et autres débiteurs",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "654",
+      "label": "Valeurs comptables des cessions courantes d'immobilisations",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "656",
+      "label": "Pertes de change sur créances et dettes commerciales",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "657",
+      "label": "Pénalités et amendes pénales",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "658",
+      "label": "Charges diverses",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "66",
+      "label": "Charges de personnel",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "661",
+      "label": "Rémunérations directes versées au personnel national",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "663",
+      "label": "Indemnités forfaitaires versées au personnel",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "664",
+      "label": "Charges sociales",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "666",
+      "label": "Rémunération et charges sociales de l'exploitant individuel",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "668",
+      "label": "Autres charges sociales",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "67",
+      "label": "Frais financiers et charges assimilées",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "671",
+      "label": "Intérêts des emprunts",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "672",
+      "label": "Intérêts dans loyers de location acquisition",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "673",
+      "label": "Escomptes accordés",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "674",
+      "label": "Autres intérêts",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "676",
+      "label": "Pertes de change",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "677",
+      "label": "Pertes sur titres de placement",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "68",
+      "label": "Dotations aux amortissements",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "681",
+      "label": "Dotations aux amortissements d'exploitation",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "69",
+      "label": "Dotations aux provisions et aux dépréciations",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "691",
+      "label": "Dotations aux provisions et aux dépréciations d'exploitation",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "697",
+      "label": "Dotations aux provisions et aux dépréciations financières",
+      "class": 6,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "70",
+      "label": "Ventes",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "701",
+      "label": "Ventes de marchandises",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "7019",
+      "label": "Rabais, remises, ristournes accordés (non ventilés)",
+      "class": 7,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://fr.scribd.com/document/788659857/PLAN-DE-COMPTES-SYSCOHADA-REVISE"
+      }
+    },
+    {
+      "code": "702",
+      "label": "Ventes de produits finis",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "704",
+      "label": "Ventes de produits résiduels",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "705",
+      "label": "Travaux facturés",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "706",
+      "label": "Services vendus",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "707",
+      "label": "Produits accessoires",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "71",
+      "label": "Subventions d'exploitation",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "718",
+      "label": "Autres subventions d'exploitation",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "72",
+      "label": "Production immobilisée",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "721",
+      "label": "Production immobilisée - Immobilisations incorporelles",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://bibliomamenafi.com/compta/generale/plan"
+      }
+    },
+    {
+      "code": "722",
+      "label": "Production immobilisée - Immobilisations corporelles",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://bibliomamenafi.com/compta/generale/plan"
+      }
+    },
+    {
+      "code": "73",
+      "label": "Variations de stocks de biens et de services produits",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "734",
+      "label": "Variations des stocks de produits en cours",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "735",
+      "label": "Variations des en-cours de services",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "736",
+      "label": "Variations des stocks de produits finis",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "75",
+      "label": "Autres produits",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "751",
+      "label": "Profits sur créances clients et autres débiteurs",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "754",
+      "label": "Produits des cessions courantes d'immobilisations",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "756",
+      "label": "Gains de change sur créances et dettes commerciales",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://www.synkriaops.com/plan-comptable-ohada/"
+      }
+    },
+    {
+      "code": "758",
+      "label": "Produits divers",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "77",
+      "label": "Revenus financiers et assimilés",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "771",
+      "label": "Intérêts de prêts et créances diverses",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "773",
+      "label": "Escomptes obtenus",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "774",
+      "label": "Revenus de placement",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "776",
+      "label": "Gains de change",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "777",
+      "label": "Gains sur cessions de titres de placement",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "78",
+      "label": "Transferts de charges",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "781",
+      "label": "Transferts de charges d'exploitation",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "79",
+      "label": "Reprises de provisions, de dépréciations et autres",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "791",
+      "label": "Reprises de provisions et de dépréciations d'exploitation",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "797",
+      "label": "Reprises de provisions et de dépréciations financières",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "799",
+      "label": "Reprises de subventions d'investissement",
+      "class": 7,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "81",
+      "label": "Valeurs comptables des cessions d'immobilisations",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "811",
+      "label": "Valeurs comptables des cessions - Immobilisations incorporelles",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://bibliomamenafi.com/compta/generale/plan"
+      }
+    },
+    {
+      "code": "812",
+      "label": "Valeurs comptables des cessions - Immobilisations corporelles",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://bibliomamenafi.com/compta/generale/plan"
+      }
+    },
+    {
+      "code": "82",
+      "label": "Produits des cessions d'immobilisations",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "821",
+      "label": "Produits des cessions - Immobilisations incorporelles",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://bibliomamenafi.com/compta/generale/plan"
+      }
+    },
+    {
+      "code": "822",
+      "label": "Produits des cessions - Immobilisations corporelles",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://bibliomamenafi.com/compta/generale/plan"
+      }
+    },
+    {
+      "code": "83",
+      "label": "Charges hors activités ordinaires",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "831",
+      "label": "Charges HAO constatées",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "834",
+      "label": "Pertes sur créances HAO",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "835",
+      "label": "Dons et libéralités accordés",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "839",
+      "label": "Charges pour dépréciations et provisions pour risques à court terme HAO",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "84",
+      "label": "Produits hors activités ordinaires",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "841",
+      "label": "Produits HAO constatés",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "845",
+      "label": "Dons et libéralités obtenus",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "846",
+      "label": "Abandons de créances obtenus",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "848",
+      "label": "Transferts de charges HAO",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "849",
+      "label": "Reprises de charges pour dépréciations et provisions pour risques à court terme HAO",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "85",
+      "label": "Dotations hors activités ordinaires",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "851",
+      "label": "Dotations aux provisions réglementées",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "852",
+      "label": "Dotations aux amortissements HAO",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "853",
+      "label": "Dotations aux dépréciations HAO",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "854",
+      "label": "Dotations aux provisions pour risques et charges HAO",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "86",
+      "label": "Reprises hors activités ordinaires",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "861",
+      "label": "Reprises de provisions réglementées",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "862",
+      "label": "Reprises d'amortissements HAO",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "863",
+      "label": "Reprises de dépréciations HAO",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "864",
+      "label": "Reprises de provisions pour risques et charges HAO",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "87",
+      "label": "Participation des travailleurs",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "871",
+      "label": "Participation légale aux bénéfices",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "88",
+      "label": "Subventions d'équilibre",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "89",
+      "label": "Impôts sur le résultat",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "891",
+      "label": "Impôts sur les bénéfices de l'exercice",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "895",
+      "label": "Impôt minimum forfaitaire (IMF)",
+      "class": 8,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "899",
+      "label": "Dégrèvements et annulations d'impôts sur résultats antérieurs",
+      "class": 8,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "url": "https://plan-comptable-ohada.com/nouvelle-norme-2016/plan-comptable-syscohada-revise.pdf"
+      }
+    },
+    {
+      "code": "90",
+      "label": "Engagements obtenus et engagements accordés",
+      "class": 9,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "91",
+      "label": "Contreparties des engagements",
+      "class": 9,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "92",
+      "label": "Comptes réfléchis",
+      "class": 9,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "94",
+      "label": "Comptes de coûts",
+      "class": 9,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "95",
+      "label": "Comptes de stocks",
+      "class": 9,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "98",
+      "label": "Comptes de résultats",
+      "class": 9,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
+      }
+    },
+    {
+      "code": "99",
+      "label": "Comptes de liaisons internes",
+      "class": 9,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": false,
+      "source": {
+        "url": "https://madata.africa/fr/syscohada/plan-comptable"
       }
     }
   ]

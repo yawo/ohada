@@ -50,6 +50,10 @@ RUN groupadd -r ohada && useradd -r -g ohada -u 10001 ohada \
 
 COPY --from=build /app/target/release/api-server /usr/local/bin/api-server
 COPY --from=build /usr/local/lib/vec0.so /usr/local/lib/vec0.so
+# Catalogue SYSCOHADA embarque (research-validated, voir docs/catalogue-sources.md).
+# Le snapshot embeddings (index.json) est genere par le job Cloud Run
+# ohada-build-index et monte depuis GCS ; son hash doit correspondre a ce fichier.
+COPY specs/syscohada_accounts.json /app/specs/syscohada_accounts.json
 
 USER ohada
 
@@ -57,7 +61,8 @@ USER ohada
 # 0.0.0.0:PORT. API_BIND_ADDR reste prioritaire si definie.
 ENV PORT=8080 \
     SQLITE_VEC_PATH=/usr/local/lib/vec0.so \
-    STORAGE_DIR=/var/lib/ohada/storage
+    STORAGE_DIR=/var/lib/ohada/storage \
+    OHADA_VERTEX_CATALOG_PATH=/app/specs/syscohada_accounts.json
 
 EXPOSE 8080
 
