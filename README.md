@@ -1,5 +1,10 @@
 # ohada
 
+## Documentation
+
+- [Guide expert-comptable](docs/expert-comptable.md) — flux de travail, contrôles HITL, rapprochement banque / Mobile Money, craintes et FAQ.
+- [Validation fiscale](docs/fiscal-validation.md) — règles fiscales CI/TG et leur état de vérification.
+
 ## Migrations
 
 Les migrations communes restent dans `migrations/` et sont appliquées dans l'ordre
