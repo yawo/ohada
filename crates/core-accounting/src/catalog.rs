@@ -208,8 +208,17 @@ mod tests {
     fn loads_repository_catalog() -> Result<(), CatalogError> {
         let loaded =
             JsonAccountCatalog::from_json(include_str!("../../../specs/syscohada_accounts.json"))?;
-        assert_eq!(loaded.accounts().len(), 6);
-        assert!(!loaded.is_verified());
+        assert!(loaded.is_verified());
+        assert!(loaded.accounts().len() >= 200);
+        for anchor in ["401", "411", "521", "6317", "7019"] {
+            assert!(
+                loaded
+                    .accounts()
+                    .iter()
+                    .any(|account| account.code.as_str() == anchor),
+                "anchor account {anchor} missing from repository catalog"
+            );
+        }
         Ok(())
     }
 
