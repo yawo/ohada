@@ -1,0 +1,247 @@
+//! Smoke test PostgreSQL des parcours argent du rapprochement.
+//!
+//! Pourquoi : la CI Rust ne tourne que sur SQLite (`test_app()` code
+//! `sqlite::memory:` en dur), alors que la production est PostgreSQL 17.
+//! #83 l'a montré : 9/9 checks verts sur SQLite, cassé sur PostgreSQL
+//! (`SUM(BIGINT)` renvoie NUMERIC, lu en i64). Ce test rejoue le scénario
+//! de #83 sur les vraies migrations PostgreSQL, via les vrais handlers.
+//!
+//! Activation : `#[ignore]` par défaut, donc `cargo test --workspace`
+//! reste vert sans PostgreSQL. Pour l'exécuter :
+//!
+//! ```text
+//! TEST_DATABASE_URL=postgres://postgres@localhost:5432/ohada_test \
+//!   cargo test -p api-server --test pg_smoke -- --ignored pg_smoke
+//! ```
+//!
+//! La base doit être dédiée (éphémère en CI) : les migrations réelles y
+//! sont appliquées. Les identifiants seedés portent un suffixe unique par
+//! exécution, donc un rerun sur la même base ne collisionne pas.
+//!
+//! Extension prévue : ajouter ici les prochains endpoints argent et les
+//! lectures d'agrégats (`SUM`/`COUNT`/`MAX`) plutôt que paramétrer tout
+//! `test_app()` (schéma inline + seeds partagés = collisions en parallèle).
+
+use anyhow::Result;
+use api_server::{connect_database, router, run_migrations, ApiScope, AppState, TenantCredential};
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Request, StatusCode},
+    Router,
+};
+use serde_json::Value;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn request(
+    app: Router,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> Result<(StatusCode, Value)> {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, ["Bearer ", token].concat())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned()))?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Ok((status, value))
+}
+
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+
+    // Migrations réelles (13, variante pg/), pas le schéma inline des tests.
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _schema_migrations")
+        .fetch_one(&pool)
+        .await?;
+    assert!(applied >= 13, "migrations appliquées : {applied}");
+
+    // Seeds minimaux, suffixe unique par run (reruns sans collision).
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-pg-{s}");
+    let doc = format!("doc-{s}");
+    let account = format!("fa-mm-{s}");
+    let line_split = format!("sl-split-{s}");
+    let line_net = format!("sl-net-{s}");
+    let entry1 = format!("posted-1-{s}");
+    let entry2 = format!("posted-2-{s}");
+    let entry_net = format!("posted-net-{s}");
+    let suggestion_net = format!("sug-net-{s}");
+
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet PG smoke', 'CI', 'now');
+         INSERT INTO accounts (code, label, class, normal_balance, is_postable)
+         VALUES ('55', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
+                ('601', 'Achats de marchandises', 6, 'DEBIT', 1),
+                ('701', 'Ventes de marchandises', 7, 'CREDIT', 1)
+         ON CONFLICT (code) DO NOTHING;
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'OD', 'Journal des opérations diverses', 'MISC'),
+                ('{tenant}', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY');
+         INSERT INTO source_documents
+         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+         VALUES ('{doc}', '{tenant}', 'UPLOAD', '', 'sha-pg-smoke-{s}', 'application/pdf', 'now');
+         INSERT INTO financial_accounts
+         (id, tenant_id, kind, label, mm_operator, ledger_account_code, journal_code, created_at)
+         VALUES ('{account}', '{tenant}', 'MOBILE_MONEY', 'wave smoke', 'WAVE', '55', 'MM', 'now');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('{entry1}', '{tenant}', 'OD', '2026-01-01', 'posted entry', 'PENDING_HITL', 'now'),
+                ('{entry2}', '{tenant}', 'OD', '2026-01-02', 'posted entry 2', 'PENDING_HITL', 'now'),
+                ('{entry_net}', '{tenant}', 'OD', '2026-01-05', 'principal net', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+         VALUES ('jl-1a-{s}', '{entry1}', 1, '601', 10000, 0, 'OTHER', '{tenant}'),
+                ('jl-1b-{s}', '{entry1}', 2, '701', 0, 10000, 'OTHER', '{tenant}'),
+                ('jl-2a-{s}', '{entry2}', 1, '601', 10000, 0, 'OTHER', '{tenant}'),
+                ('jl-2b-{s}', '{entry2}', 2, '701', 0, 10000, 'OTHER', '{tenant}'),
+                ('jl-net-a-{s}', '{entry_net}', 1, '601', 4900, 0, 'OTHER', '{tenant}'),
+                ('jl-net-b-{s}', '{entry_net}', 2, '701', 0, 4900, 'OTHER', '{tenant}');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-01'
+         WHERE id = '{entry1}';
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-02'
+         WHERE id = '{entry2}';
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-05'
+         WHERE id = '{entry_net}';
+         INSERT INTO statement_lines
+         (id, tenant_id, financial_account_id, document_id, line_no, value_date, label, amount_xof, bank_ref, created_at)
+         VALUES ('{line_split}', '{tenant}', '{account}', '{doc}', 1, '2026-01-03', 'paiement wave', -10000, NULL, 'now'),
+                ('{line_net}', '{tenant}', '{account}', '{doc}', 2, '2026-01-04', 'paiement wave 2', -5000, NULL, 'now');
+         INSERT INTO match_suggestions
+         (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+         VALUES ('{suggestion_net}', '{tenant}', '{line_net}', '{entry_net}', 9000, 'AMOUNT_DATE', 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let token = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "pg-smoke".to_owned(),
+            token: token.clone(),
+            scopes: vec![ApiScope::Admin],
+        }])
+        .await?;
+    let app = router(state);
+
+    // 1. Split frais + ventilation : principal -9750 (-6000 + -3750),
+    //    frais 250, total importé -10000. Exerce les lectures SUM des
+    //    allocations (la classe de bug #83 : NUMERIC lu en i64).
+    let uri_split = format!("/tenants/{tenant}/statement-lines/{line_split}/allocations");
+    let body_split = format!(
+        r#"{{"allocations":[{{"entry_id":"{entry1}","amount_xof":"-6000"}},{{"entry_id":"{entry2}","amount_xof":"-3750"}}],"fee_amount":"250"}}"#
+    );
+    let (status, value) = request(app.clone(), &token, "POST", &uri_split, &body_split).await?;
+    assert_eq!(status, StatusCode::OK, "POST allocations split : {value}");
+    assert_eq!(value["match_status"], Value::from("MATCHED"));
+    assert_eq!(value["fee_line"]["amount_xof"], Value::from("-250"));
+
+    // 2. Second envoi identique : 409, pas de doublon.
+    let (status, value) = request(app.clone(), &token, "POST", &uri_split, &body_split).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "second envoi split : {value}");
+
+    // 3. GET allocations : frais séparés exposés, somme relue en BIGINT.
+    let (status, value) = request(app.clone(), &token, "GET", &uri_split, "").await?;
+    assert_eq!(status, StatusCode::OK, "GET allocations : {value}");
+    assert_eq!(value["amount_xof"], Value::from("-10000"));
+    assert_eq!(value["fees_xof"], Value::from("-250"));
+    assert_eq!(value["allocations"].as_array().map(Vec::len), Some(2));
+
+    // 4. Frais seuls sur la seconde ligne (-5000, frais 100) : 200,
+    //    principal non rapproché ; second envoi des frais : 409.
+    let uri_net = format!("/tenants/{tenant}/statement-lines/{line_net}/allocations");
+    let (status, value) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &uri_net,
+        r#"{"fee_amount":"100"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "POST frais seuls : {value}");
+    assert_eq!(value["match_status"], Value::from("UNMATCHED"));
+    assert_eq!(value["fee_line"]["amount_xof"], Value::from("-100"));
+    let (status, value) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &uri_net,
+        r#"{"fee_amount":"100"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "second envoi frais : {value}");
+
+    // 5. Rapprochement 1:1 sur le principal net (4900) : exerce la
+    //    lecture SUM(debit) du POST match.
+    let uri_match = format!("/tenants/{tenant}/statement-lines/{line_net}/match");
+    let body_match = format!(r#"{{"suggestion_id":"{suggestion_net}"}}"#);
+    let (status, value) = request(app, &token, "POST", &uri_match, &body_match).await?;
+    assert_eq!(status, StatusCode::OK, "POST match principal net : {value}");
+    assert_eq!(value["match_status"], Value::from("MATCHED"));
+    assert_eq!(value["matched_entry_id"], Value::from(entry_net.as_str()));
+
+    // 6. Agrégats relus en i64 (extension SUM/COUNT/MAX) : principal
+    //    ventilé + frais = montant importé, ligne d'origine intacte.
+    let allocated: i64 = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(SUM(amount_xof), 0) AS BIGINT) \
+         FROM statement_line_allocations WHERE tenant_id = $1 AND statement_line_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&line_split)
+    .fetch_one(&pool)
+    .await?;
+    let fees: i64 = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(SUM(amount_xof), 0) AS BIGINT) \
+         FROM statement_lines WHERE tenant_id = $1 AND fee_source_line_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&line_split)
+    .fetch_one(&pool)
+    .await?;
+    let fee_lines: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statement_lines \
+         WHERE tenant_id = $1 AND fee_source_line_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&line_split)
+    .fetch_one(&pool)
+    .await?;
+    let max_line_no: i64 = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(MAX(line_no), 0) AS BIGINT) \
+         FROM statement_lines WHERE tenant_id = $1",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(allocated, -9750);
+    assert_eq!(fees, -250);
+    assert_eq!(allocated + fees, -10000);
+    assert_eq!(fee_lines, 1);
+    // Les lignes de frais créées prolongent la numérotation du tenant.
+    assert!(max_line_no >= 2, "max line_no : {max_line_no}");
+
+    Ok(())
+}
