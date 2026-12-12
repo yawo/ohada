@@ -1,0 +1,68 @@
+# ohada — génération du snapshot embeddings du catalogue SYSCOHADA via job Cloud Run
+# Destination : .github/workflows/build-catalog-index.yml
+# Déclenchement manuel : à relancer après chaque changement de
+# specs/syscohada_accounts.json (le hash du catalogue est vérifié au démarrage).
+# Écrit gs://<projet>-ohada-config/index.json, monté en lecture par le service.
+name: build-catalog-index
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # requis pour Workload Identity Federation
+
+concurrency:
+  group: build-catalog-index
+  cancel-in-progress: false
+
+jobs:
+  build-index:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build + push image
+        env:
+          IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REGISTRY_REPO }}/api:${{ github.sha }}
+        run: |
+          gcloud auth configure-docker "${{ vars.GCP_REGION }}-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      # Le binaire imprime le snapshot JSON sur stdout ; le bucket config est
+      # monté en écriture sur /config (GCS FUSE), écriture atomique via .tmp + mv.
+      # Identité runtime : appels Vertex embeddings (aiplatform.user).
+      - name: Create/update Cloud Run job
+        run: |
+          gcloud run jobs deploy ohada-build-index \
+            --image "$IMAGE" \
+            --region "${{ vars.GCP_REGION }}" \
+            --project "${{ vars.GCP_PROJECT_ID }}" \
+            --service-account "ohada-runtime@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com" \
+            --set-env-vars "GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }}" \
+            --add-volume "name=config,type=cloud-storage,bucket=${{ vars.GCP_PROJECT_ID }}-ohada-config" \
+            --add-volume-mount "volume=config,mount-path=/config" \
+            --command /bin/sh \
+            --args "^@^-c@/usr/local/bin/api-server --build-vertex-catalog /app/specs/syscohada_accounts.json > /config/index.json.tmp && mv /config/index.json.tmp /config/index.json && ls -l /config/index.json" \
+            --max-retries 0 \
+            --task-timeout 30m \
+            --quiet
+
+      - name: Execute job and wait
+        run: |
+          gcloud run jobs execute ohada-build-index \
+            --region "${{ vars.GCP_REGION }}" \
+            --project "${{ vars.GCP_PROJECT_ID }}" \
+            --wait
+          echo "Snapshot écrit : gs://${{ vars.GCP_PROJECT_ID }}-ohada-config/index.json"
+          echo "Logs : https://console.cloud.google.com/run/jobs/details/${{ vars.GCP_REGION }}/ohada-build-index/logs?project=${{ vars.GCP_PROJECT_ID }}"
