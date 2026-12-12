@@ -1,0 +1,65 @@
+# ohada — déploiement Cloud Run depuis GitHub Actions (Workload Identity, 0 clé stockée)
+# Déclenchement manuel pour commencer ; décommenter push/main quand le 1er déploiement est validé.
+name: deploy
+
+on:
+  workflow_dispatch:
+  # push:
+  #   branches: [main]
+
+permissions:
+  contents: read
+  id-token: write # requis pour Workload Identity Federation
+
+concurrency:
+  group: deploy-cloud-run
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build + push image
+        env:
+          IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REGISTRY_REPO }}/api:${{ github.sha }}
+        run: |
+          gcloud auth configure-docker "${{ vars.GCP_REGION }}-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      # --image seul : les variables d'env / secrets déjà posés sur le service sont préservés.
+      # Si le service n'existe pas encore, il faudra ajouter env + secrets au 1er déploiement.
+      - name: Deploy Cloud Run
+        run: |
+          gcloud run deploy "${{ vars.CLOUD_RUN_SERVICE }}" \
+            --image "$IMAGE" \
+            --region "${{ vars.GCP_REGION }}" \
+            --project "${{ vars.GCP_PROJECT_ID }}" \
+            --quiet
+
+      # 403 = service privé (pas d'accès public) : déploiement OK, smoke HTTP
+      # non concluant — on avertit sans faire échouer le workflow.
+      - name: Smoke /healthz
+        run: |
+          URL="$(gcloud run services describe "${{ vars.CLOUD_RUN_SERVICE }}" \
+            --region "${{ vars.GCP_REGION }}" --project "${{ vars.GCP_PROJECT_ID }}" \
+            --format='value(status.url)')"
+          CODE="$(curl -sS -o /tmp/healthz.out -w '%{http_code}' \
+            --retry 5 --retry-delay 5 --retry-all-errors "$URL/healthz" || echo 000)"
+          echo "GET $URL/healthz -> $CODE $(cat /tmp/healthz.out 2>/dev/null)"
+          case "$CODE" in
+            200) ;;
+            403) echo "::warning::Service privé : smoke /healthz non concluant (403), révision déployée." ;;
+            *) exit 1 ;;
+          esac
