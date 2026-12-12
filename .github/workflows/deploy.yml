@@ -54,6 +54,7 @@ jobs:
             --add-volume-mount "volume=config,mount-path=/config" \
             --add-volume "name=storage,type=cloud-storage,bucket=${{ vars.GCP_PROJECT_ID }}-ohada-storage" \
             --add-volume-mount "volume=storage,mount-path=/var/lib/ohada/storage" \
+            --allow-unauthenticated \
             --quiet
 
       # 403 = service privé (pas d'accès public) : déploiement OK, smoke HTTP
