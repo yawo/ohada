@@ -59,16 +59,16 @@ jobs:
 
       # 403 = service privé (pas d'accès public) : déploiement OK, smoke HTTP
       # non concluant — on avertit sans faire échouer le workflow.
-      - name: Smoke /healthz
+      - name: Smoke /health
         run: |
           URL="$(gcloud run services describe "${{ vars.CLOUD_RUN_SERVICE }}" \
             --region "${{ vars.GCP_REGION }}" --project "${{ vars.GCP_PROJECT_ID }}" \
             --format='value(status.url)')"
-          CODE="$(curl -sS -o /tmp/healthz.out -w '%{http_code}' \
-            --retry 5 --retry-delay 5 --retry-all-errors "$URL/healthz" || echo 000)"
-          echo "GET $URL/healthz -> $CODE $(cat /tmp/healthz.out 2>/dev/null)"
+          CODE="$(curl -sS -o /tmp/health.out -w '%{http_code}' \
+            --retry 5 --retry-delay 5 --retry-all-errors "$URL/health" || echo 000)"
+          echo "GET $URL/health -> $CODE $(cat /tmp/health.out 2>/dev/null)"
           case "$CODE" in
             200) ;;
-            403) echo "::warning::Service privé : smoke /healthz non concluant (403), révision déployée." ;;
+            403) echo "::warning::Service privé : smoke /health non concluant (403), révision déployée." ;;
             *) exit 1 ;;
           esac
