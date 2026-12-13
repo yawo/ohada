@@ -23,7 +23,9 @@
 //! `test_app()` (schéma inline + seeds partagés = collisions en parallèle).
 
 use anyhow::Result;
-use api_server::{connect_database, router, run_migrations, ApiScope, AppState, TenantCredential};
+use api_server::{
+    connect_database, router, run_migrations, seed_accounts, ApiScope, AppState, TenantCredential,
+};
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
@@ -76,6 +78,18 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
         .await?;
     assert!(applied >= 13, "migrations appliquées : {applied}");
 
+    // Seed des comptes au démarrage (régression prod : table vide,
+    // `unknown account`) : upsert idempotent sur PostgreSQL aussi,
+    // second passage sans doublon.
+    assert_eq!(seed_accounts(&pool).await?, 280);
+    assert_eq!(seed_accounts(&pool).await?, 280);
+    let seeded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM accounts WHERE code IN ('2442', '4451', '401') AND is_postable = 1",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(seeded, 3, "comptes d'ancrage seedés et imputables");
+
     // Seeds minimaux, suffixe unique par run (reruns sans collision).
     let s = &Uuid::new_v4().simple().to_string()[..12];
     let tenant = format!("tenant-pg-{s}");
@@ -91,11 +105,9 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
     sqlx::raw_sql(&format!(
         "INSERT INTO tenants (id, name, country_code, created_at)
          VALUES ('{tenant}', 'Cabinet PG smoke', 'CI', 'now');
-         INSERT INTO accounts (code, label, class, normal_balance, is_postable)
-         VALUES ('55', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
-                ('601', 'Achats de marchandises', 6, 'DEBIT', 1),
-                ('701', 'Ventes de marchandises', 7, 'CREDIT', 1)
-         ON CONFLICT (code) DO NOTHING;
+         -- Comptes : ceux du catalogue seedé ci-dessus. 55/601/701 sont
+         -- des comptes parents non imputables (is_postable = 0) ; le
+         -- scénario utilise leurs enfants imputables 552/602/702.
          INSERT INTO journal_codes (tenant_id, code, label, kind)
          VALUES ('{tenant}', 'OD', 'Journal des opérations diverses', 'MISC'),
                 ('{tenant}', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY');
@@ -104,7 +116,7 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
          VALUES ('{doc}', '{tenant}', 'UPLOAD', '', 'sha-pg-smoke-{s}', 'application/pdf', 'now');
          INSERT INTO financial_accounts
          (id, tenant_id, kind, label, mm_operator, ledger_account_code, journal_code, created_at)
-         VALUES ('{account}', '{tenant}', 'MOBILE_MONEY', 'wave smoke', 'WAVE', '55', 'MM', 'now');
+         VALUES ('{account}', '{tenant}', 'MOBILE_MONEY', 'wave smoke', 'WAVE', '552', 'MM', 'now');
          INSERT INTO journal_entries
          (id, tenant_id, journal_code, entry_date, description, status, created_at)
          VALUES ('{entry1}', '{tenant}', 'OD', '2026-01-01', 'posted entry', 'PENDING_HITL', 'now'),
@@ -112,12 +124,12 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
                 ('{entry_net}', '{tenant}', 'OD', '2026-01-05', 'principal net', 'PENDING_HITL', 'now');
          INSERT INTO journal_lines
          (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
-         VALUES ('jl-1a-{s}', '{entry1}', 1, '601', 10000, 0, 'OTHER', '{tenant}'),
-                ('jl-1b-{s}', '{entry1}', 2, '701', 0, 10000, 'OTHER', '{tenant}'),
-                ('jl-2a-{s}', '{entry2}', 1, '601', 10000, 0, 'OTHER', '{tenant}'),
-                ('jl-2b-{s}', '{entry2}', 2, '701', 0, 10000, 'OTHER', '{tenant}'),
-                ('jl-net-a-{s}', '{entry_net}', 1, '601', 4900, 0, 'OTHER', '{tenant}'),
-                ('jl-net-b-{s}', '{entry_net}', 2, '701', 0, 4900, 'OTHER', '{tenant}');
+         VALUES ('jl-1a-{s}', '{entry1}', 1, '602', 10000, 0, 'OTHER', '{tenant}'),
+                ('jl-1b-{s}', '{entry1}', 2, '702', 0, 10000, 'OTHER', '{tenant}'),
+                ('jl-2a-{s}', '{entry2}', 1, '602', 10000, 0, 'OTHER', '{tenant}'),
+                ('jl-2b-{s}', '{entry2}', 2, '702', 0, 10000, 'OTHER', '{tenant}'),
+                ('jl-net-a-{s}', '{entry_net}', 1, '602', 4900, 0, 'OTHER', '{tenant}'),
+                ('jl-net-b-{s}', '{entry_net}', 2, '702', 0, 4900, 'OTHER', '{tenant}');
          UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-01'
          WHERE id = '{entry1}';
          UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-02'

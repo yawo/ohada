@@ -8,10 +8,10 @@ use axum::{
 };
 use core_accounting::tax::{TaxError, TaxRuleBook};
 use core_accounting::{
-    generate_entry, seed_default_journals, AccountCode, ConfidenceBp, CountryCode,
+    generate_entry, seed_default_journals, AccountCode, AccountSystem, ConfidenceBp, CountryCode,
     EntryGenerationError, EntryIdGenerator, EntryKind, EntryPolicyContext, EntryStatus,
     ExemptionEvidence, FinancialAccountKind, JournalEntryDraft, JournalKind, JournalLine,
-    JournalRoute, LineRole, Side, TenantHitlSettings, Xof,
+    JournalRoute, JsonAccountCatalog, LineRole, NormalBalance, Side, TenantHitlSettings, Xof,
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use sqlx::{any::AnyPoolOptions, Any, AnyPool, Row, Transaction};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
@@ -661,6 +662,66 @@ pub async fn connect_database(database_url: &str) -> Result<AnyPool> {
         .max_connections(10)
         .connect(database_url)
         .await?)
+}
+
+/// Catalogue SYSCOHADA embarqué, source unique du seed des comptes et
+/// des suggestions d'imputation.
+const ACCOUNTS_CATALOG: &str = include_str!("../../../specs/syscohada_accounts.json");
+
+/// Seede la table `accounts` depuis le catalogue SYSCOHADA embarqué
+/// (`specs/syscohada_accounts.json`, 280 comptes), en upsert idempotent
+/// portable SQLite/PostgreSQL (`ON CONFLICT ... DO UPDATE`, syntaxe
+/// commune aux deux moteurs via sqlx Any).
+///
+/// Appelé au démarrage après les migrations, avant le bind : sans
+/// comptes, toute écriture est rejetée (`unknown account`) alors que les
+/// suggestions d'imputation, elles, lisent le fichier JSON — divergence
+/// constatée en production (table vide, jamais seedée). Échec = démarrage
+/// avorté : un ledger sans plan comptable est inutilisable, mieux vaut
+/// échouer bruyamment que servir des 400. Remplace le seed manuel
+/// `scripts/seed_accounts.py` (conservé pour les bases hors serveur).
+///
+/// Les comptes absents du catalogue ne sont pas supprimés : des écritures
+/// existantes peuvent les référencer.
+pub async fn seed_accounts(pool: &AnyPool) -> Result<usize> {
+    let catalog = JsonAccountCatalog::from_json(ACCOUNTS_CATALOG)
+        .context("embedded SYSCOHADA accounts catalog is invalid")?;
+    anyhow::ensure!(
+        catalog.is_verified(),
+        "embedded SYSCOHADA accounts catalog is not verified; refusing to seed"
+    );
+    let mut tx = pool.begin().await?;
+    for account in catalog.accounts() {
+        let normal_balance = match account.normal_balance {
+            NormalBalance::Debit => "DEBIT",
+            NormalBalance::Credit => "CREDIT",
+        };
+        let system = match account.system {
+            AccountSystem::Normal => "NORMAL",
+            AccountSystem::Smt => "SMT",
+        };
+        sqlx::query(
+            "INSERT INTO accounts (code, label, class, normal_balance, system, is_postable)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (code) DO UPDATE SET
+               label = excluded.label,
+               class = excluded.class,
+               normal_balance = excluded.normal_balance,
+               system = excluded.system,
+               is_postable = excluded.is_postable",
+        )
+        .bind(account.code.as_str())
+        .bind(&account.label)
+        .bind(i32::from(account.class))
+        .bind(normal_balance)
+        .bind(system)
+        .bind(i32::from(account.is_postable))
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("seeding account {}", account.code.as_str()))?;
+    }
+    tx.commit().await?;
+    Ok(catalog.accounts().len())
 }
 
 /// Spec OpenAPI commitee, servie telle quelle par `GET /openapi.json`.
@@ -1577,12 +1638,15 @@ pub fn router(state: AppState) -> Router {
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: &'static str) -> Self {
-        Self { status, message }
+    fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
     }
 
     fn internal() -> Self {
@@ -1598,7 +1662,7 @@ impl From<sqlx::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        (self.status, Json(json!({ "error": self.message.as_ref() }))).into_response()
     }
 }
 
@@ -3339,11 +3403,11 @@ impl EntryIdGenerator for UuidEntryIds {
 fn entry_generation_error(error: EntryGenerationError) -> ApiError {
     use core_accounting::AccountingError;
     match error {
-        EntryGenerationError::Accounting(AccountingError::UnknownAccount(_)) => {
-            bad_request("unknown account")
+        EntryGenerationError::Accounting(AccountingError::UnknownAccount(code)) => {
+            bad_request(format!("unknown account: {code}"))
         }
-        EntryGenerationError::Accounting(AccountingError::NonPostableAccount(_)) => {
-            bad_request("non-postable account")
+        EntryGenerationError::Accounting(AccountingError::NonPostableAccount(code)) => {
+            bad_request(format!("non-postable account: {code}"))
         }
         EntryGenerationError::Accounting(AccountingError::Unbalanced { .. }) => {
             bad_request("journal lines are not balanced")
@@ -3826,7 +3890,7 @@ async fn submit_journal_entry(
     ))
 }
 
-fn bad_request(message: &'static str) -> ApiError {
+fn bad_request(message: impl Into<Cow<'static, str>>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
 }
 
@@ -7471,13 +7535,13 @@ mod tests {
                 r#"{"journal_code":"HA","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
                     "lines":[{"account_code":"601","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"},
                              {"account_code":"9999","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
-                "unknown account",
+                "unknown account: 9999",
             ),
             (
                 r#"{"journal_code":"HA","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
                     "lines":[{"account_code":"631","side":"DEBIT","amount_xof":"1000","line_role":"PRINCIPAL"},
                              {"account_code":"401","side":"CREDIT","amount_xof":"1000","line_role":"THIRD_PARTY"}]}"#,
-                "non-postable account",
+                "non-postable account: 631",
             ),
             (
                 r#"{"journal_code":"HA","entry_date":"2026-01-05","description":"d","confidence_bp":9900,
@@ -7509,6 +7573,95 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
             assert_eq!(value["error"], expected_error, "body: {body}");
         }
+        Ok(())
+    }
+
+    /// Régression prod 2026-12-13 : `accounts` vide (jamais seedée),
+    /// écriture rejetée `unknown account` alors que la suggestion
+    /// d'imputation lisait le catalogue JSON. Le seed de démarrage doit
+    /// peupler les 280 comptes sur base vierge (vraies migrations),
+    /// être idempotent, restaurer un libellé altéré, et laisser passer
+    /// l'écriture HA 2442/4451/401 du parcours réel.
+    #[tokio::test]
+    async fn seed_accounts_populates_fresh_database_idempotently() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("ohada-seed-{}.db", Uuid::new_v4().simple()));
+        let database_url = format!("sqlite://{}?mode=rwc", path.display());
+        run_migrations(&database_url).await?;
+        let pool = connect_database(&database_url).await?;
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 0, "base vierge : aucun compte avant seed");
+
+        assert_eq!(seed_accounts(&pool).await?, 280);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 280);
+        for code in ["2442", "4451", "401"] {
+            let postable: i32 =
+                sqlx::query_scalar("SELECT is_postable FROM accounts WHERE code = $1")
+                    .bind(code)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(postable, 1, "compte {code} imputable");
+        }
+
+        // Idempotence + upsert : un libellé altéré est restauré, aucun
+        // doublon au second passage (redémarrages du serveur).
+        sqlx::query("UPDATE accounts SET label = 'altéré' WHERE code = '2442'")
+            .execute(&pool)
+            .await?;
+        assert_eq!(seed_accounts(&pool).await?, 280);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 280);
+        let label: String = sqlx::query_scalar("SELECT label FROM accounts WHERE code = '2442'")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(label, "Matériel informatique");
+
+        // L'écriture du parcours réel passe le contrôle des comptes.
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-seed', 'Seed', 'TG', 'now');
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-seed', 'HA', 'Achats', 'PURCHASES');",
+        )
+        .execute(&pool)
+        .await?;
+        let token = Uuid::new_v4().simple().to_string();
+        let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+        state
+            .bootstrap_tokens(vec![TenantCredential {
+                tenant_id: "tenant-seed".to_owned(),
+                actor_id: "reviewer".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            }])
+            .await?;
+        let (status, value) = fetch_json_req(
+            router(state),
+            &token,
+            "POST",
+            "/tenants/tenant-seed/journal-entries",
+            r#"{"journal_code":"HA","entry_date":"2026-12-12",
+                "description":"Facture FAC-2026-1053","confidence_bp":9900,
+                "entry_kind":"PURCHASE_INVOICE","decision_amount_xof":"118000",
+                "lines":[
+                  {"account_code":"2442","side":"DEBIT","amount_xof":"100000","line_role":"PRINCIPAL"},
+                  {"account_code":"4451","side":"DEBIT","amount_xof":"18000","line_role":"VAT_INPUT","tax_rule_id":"TG_VAT_STANDARD"},
+                  {"account_code":"401","side":"CREDIT","amount_xof":"118000","line_role":"THIRD_PARTY"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        assert_eq!(value["total_xof"], "118000");
+
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
         Ok(())
     }
 
