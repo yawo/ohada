@@ -5,6 +5,175 @@
 - [Guide expert-comptable](docs/expert-comptable.md) — flux de travail, contrôles HITL, rapprochement banque / Mobile Money, craintes et FAQ.
 - [Validation fiscale](docs/fiscal-validation.md) — règles fiscales CI/TG et leur état de vérification.
 
+## Lancement local
+
+Parcours vérifié de bout en bout sur une base vierge (backend SQLite +
+frontend Vite, sans aucune clé IA) : le serveur démarre, crée le premier
+tenant, émet un jeton, et le frontend s'y connecte. L'ingestion de
+documents est la seule fonction inactive sans configuration IA (voir
+« Limites en local »).
+
+### Prérequis
+
+- Rust stable (le fichier `rust-toolchain.toml` le sélectionne via rustup ;
+  `rust-version = "1.75"` minimum déclaré). Première compilation :
+  quelques minutes.
+- Node.js 22 (version CI ; testé aussi en 24) et npm, pour le frontend.
+- Python 3, uniquement pour `scripts/migrate.py` (optionnel, voir plus bas).
+- Aucun PostgreSQL requis en local : SQLite suffit. PostgreSQL 17 +
+  pgvector ne sert qu'en production/CI.
+- `curl` et `openssl` pour les exemples ci-dessous.
+
+### 1. Backend (API, port 3000)
+
+Le serveur applique les migrations automatiquement au démarrage : il n'y a
+rien à préparer, une base SQLite vide est créée au premier lancement.
+Deux variables sont obligatoires : `DATABASE_URL` et `API_TOKEN_HASH_KEY`
+(secret stable d'au moins 32 octets, qui hache les jetons — le changer
+invalide tous les jetons existants). Au tout premier démarrage, ajoutez
+`API_TENANT_TOKENS` pour provisionner un jeton d'amorçage (bootstrap) :
+format `tenant-id:actor-id:scopes:token`, ici un tenant jetable
+`bootstrap` avec le scope `admin`. `CORS_ALLOWED_ORIGINS` autorise le
+frontend Vite (origine exacte `http://localhost:5173` — attention,
+`http://127.0.0.1:5173` est une autre origine) :
+
+```sh
+export API_TOKEN_HASH_KEY="$(openssl rand -hex 32)"  # à conserver : stable entre redémarrages
+DATABASE_URL=sqlite:dev.db \
+API_TENANT_TOKENS='bootstrap@CI:dev:admin:jeton-bootstrap-local' \
+CORS_ALLOWED_ORIGINS='http://localhost:5173' \
+cargo run -p api-server
+```
+
+Au démarrage, les migrations s'appliquent une à une (`applied migration
+...`), puis deux avertissements normaux en local sans configuration
+supplémentaire :
+
+- `warning: skipping migration 0006...` : l'extension sqlite-vec n'est pas
+  configurée (`SQLITE_VEC_PATH`). Sans effet : la table
+  `account_embeddings` n'est utilisée par aucun code à ce jour.
+- `warning: document ingestion disabled: missing provider credential...
+  JEV_API_KEY` : sans clé IA, `POST /documents` répondra `503`, le reste
+  de l'API fonctionne.
+
+Vérification rapide (autre terminal) :
+
+```sh
+curl http://127.0.0.1:3000/healthz
+# {"status":"ok"}
+curl -H 'Authorization: Bearer jeton-bootstrap-local' http://127.0.0.1:3000/me
+# {"actor":"dev","scopes":["admin"],"tenant_id":"bootstrap","tenants":["bootstrap"]}
+```
+
+Le serveur écoute par défaut sur `127.0.0.1:3000` (`API_BIND_ADDR` pour
+changer). Le contrat OpenAPI est servi publiquement sur
+`GET /openapi.json`.
+
+### 2. Créer le vrai tenant et son jeton
+
+Le tenant `bootstrap` n'a aucun journal seedé : il ne sert qu'à créer le
+vrai tenant via `POST /tenants` (scope `admin`), qui seede les journaux
+(HA, VE, BQ, CA, OD, AN, MM) et renvoie le premier jeton admin du tenant,
+une seule fois :
+
+```sh
+curl -X POST -H 'Authorization: Bearer jeton-bootstrap-local' \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"mon-entreprise","name":"Mon Entreprise","country_code":"CI"}' \
+  http://127.0.0.1:3000/tenants
+# {"id":"mon-entreprise","country_code":"CI","journals":["HA","VE","BQ","CA","OD","AN","MM"],
+#  "token":"ohada_...","token_scopes":["admin"], ...}
+```
+
+Notez le `token` renvoyé : c'est celui à utiliser partout ensuite (API et
+frontend). `country_code` vaut `CI` ou `TG`.
+
+Ensuite, redémarrez le serveur **sans** `API_TENANT_TOKENS` : le
+provisionnement n'a lieu qu'une fois et la variable ne doit pas rester.
+Attention : retirer la variable ne révoque pas le jeton bootstrap, qui
+reste valide. Pour le neutraliser, faites-le tourner une fois (l'ancien
+jeton devient invalide immédiatement) et jetez le nouveau :
+
+```sh
+curl -X POST -H 'Authorization: Bearer jeton-bootstrap-local' \
+  http://127.0.0.1:3000/auth/rotate
+curl -H 'Authorization: Bearer jeton-bootstrap-local' http://127.0.0.1:3000/me
+# 401
+```
+
+### 3. Frontend (port 5173)
+
+```sh
+cd frontend
+npm ci
+npm run dev
+# VITE ready — Local: http://localhost:5173/
+```
+
+Ouvrez `http://localhost:5173`, puis dans l'écran Réglages collez le jeton
+du tenant (celui renvoyé par `POST /tenants`) et enregistrez : le frontend
+le vérifie via `GET /me`. Par défaut, le frontend appelle
+`http://127.0.0.1:3000` ; pour une autre adresse d'API, définissez
+`VITE_API_URL` avant `npm run dev` (ou changez l'URL dans Réglages), et
+ajoutez l'origine du frontend à `CORS_ALLOWED_ORIGINS` côté serveur.
+
+### Variables d'environnement (local)
+
+| Variable | Obligatoire | Défaut | Rôle |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | oui | — | `sqlite:dev.db` en local (fichier créé au démarrage). |
+| `API_TOKEN_HASH_KEY` | oui | — | Secret stable ≥ 32 octets ; le changer invalide tous les jetons. |
+| `API_TENANT_TOKENS` | premier démarrage | — | Jeton bootstrap (`tenant:acteur:scopes:token`) ; retirer après création du tenant. |
+| `CORS_ALLOWED_ORIGINS` | pour le frontend | aucune origine | Origines autorisées, séparées par des virgules ; `http://localhost:5173` pour Vite. |
+| `API_BIND_ADDR` | non | `127.0.0.1:3000` | Adresse d'écoute de l'API. |
+| `STORAGE_DIR` | non | `storage` | Pièces uploadées (`STORAGE_DIR/<tenant>/<sha256>`). |
+| `SQLITE_VEC_PATH` | non | — | `vec0.so` sqlite-vec pour la migration 0006 ; ignorée sans elle. |
+| `JEV_API_KEY`, `GEMINI_API_KEY` | non | — | Mode IA historique : active l'ingestion de documents. |
+| `VITE_API_URL` (frontend) | non | `http://127.0.0.1:3000` | Adresse de l'API vue par le navigateur. |
+
+La liste complète (Vertex, Cloud Run) est dans « Variables
+d'environnement » plus bas.
+
+### Limites en local
+
+- Sans clé IA (`JEV_API_KEY`/`GEMINI_API_KEY`) ni mode Vertex,
+  `POST /documents` répond `503 {"error":"ingestion not configured"}` ;
+  tout le reste (journal, HITL, rapprochement, réglages) fonctionne.
+- Même avec les clés du mode historique, l'imputation des factures reste
+  différée (`IMPUTATION_UNAVAILABLE`) ; les suggestions d'imputation
+  exigent le mode Vertex (voir « Mode Google Cloud / Vertex AI »), qui
+  attend l'identité Cloud Run et ne se teste pas tel quel en local.
+- `make migrate-sqlite` n'est **pas** nécessaire (le serveur migre au
+  démarrage) et échoue si le paquet Python `sqlite-vec` n'est pas installé
+  (`pip install sqlite-vec`) : c'est la migration 0006, que le serveur,
+  lui, saute proprement sans `SQLITE_VEC_PATH`.
+- Base locale = fichier `dev.db` (ignoré par git, comme `storage/` n'est
+  pas ignoré : pensez à ne pas le commiter). Repartir de zéro : arrêter le
+  serveur, supprimer `dev.db`, relancer avec `API_TENANT_TOKENS`.
+
+### Dépannage
+
+- `API_TOKEN_HASH_KEY must be set...` au démarrage : variable absente ou
+  trop courte (< 32 octets).
+- `401` sur `/me` : jeton absent, révoqué, ou `API_TOKEN_HASH_KEY`
+  différente de celle du provisionnement.
+- Le navigateur bloque les appels API (erreur CORS dans la console) :
+  `CORS_ALLOWED_ORIGINS` absente ou origine différente — `localhost` et
+  `127.0.0.1` ne sont pas interchangeables.
+- `503 ingestion not configured` sur `POST /documents` : aucune clé IA
+  configurée, comportement attendu (voir « Limites en local »).
+- Port déjà pris : `API_BIND_ADDR=127.0.0.1:3001 cargo run -p api-server`
+  côté API (et `VITE_API_URL=http://127.0.0.1:3001` côté frontend) ;
+  Vite choisit lui-même un autre port si 5173 est occupé — pensez alors à
+  mettre à jour `CORS_ALLOWED_ORIGINS`.
+
+### Tests
+
+```sh
+cargo test --workspace   # backend
+cd frontend && npm test && npm run typecheck && npm run build
+```
+
 ## Migrations
 
 Les migrations communes restent dans `migrations/` et sont appliquées dans l'ordre
