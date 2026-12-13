@@ -25,7 +25,7 @@ use core_accounting::Candidate;
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const DECISION_PROMPT_VERSION: &str = "imputation-decisions-v1";
 pub const DEVELOPER_DECISION_MODEL: &str = "gemini-decision-1";
@@ -80,6 +80,64 @@ fn identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
+
+/// Decisions question IDs must match `[A-Za-z0-9_-]{1,64}` (live 400
+/// otherwise); internal IDs use `:` separators (`flag:…`, `line_ok:…`).
+/// Sanitize at the client boundary, shared by both transports, and map
+/// answer IDs back to the internal ones. Collisions after sanitizing get a
+/// deterministic numeric suffix.
+fn sanitize_question_id(id: &str, taken: &mut HashSet<String>) -> String {
+    let mut base: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if base.is_empty() {
+        base = "question".to_owned();
+    }
+    base.truncate(64);
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while !taken.insert(candidate.clone()) {
+        let tail = format!("_{suffix}");
+        candidate = format!(
+            "{}{tail}",
+            &base[..64usize.saturating_sub(tail.len()).min(base.len())]
+        );
+        suffix += 1;
+    }
+    candidate
+}
+
+fn sanitize_questions(questions: Value) -> (Value, HashMap<String, String>) {
+    let Value::Object(map) = questions else {
+        return (questions, HashMap::new());
+    };
+    let mut taken = HashSet::new();
+    let mut back = HashMap::new();
+    let mut out = Map::new();
+    for (id, question) in map {
+        let clean = sanitize_question_id(&id, &mut taken);
+        back.insert(clean.clone(), id);
+        out.insert(clean, question);
+    }
+    (Value::Object(out), back)
+}
+
+fn restore_answer_ids(value: &mut Value, back: &HashMap<String, String>) {
+    if let Some(answers) = value.get_mut("answers").and_then(Value::as_object_mut) {
+        let restored: Map<String, Value> = std::mem::take(answers)
+            .into_iter()
+            .map(|(id, answer)| (back.get(&id).cloned().unwrap_or(id), answer))
+            .collect();
+        *answers = restored;
+    }
 }
 
 enum Transport {
@@ -198,6 +256,7 @@ impl GeminiDecisions {
 
     /// One Decisions request: shared input plus every question of the step.
     fn decide(&self, input: String, questions: Value) -> Result<Value, ImputationError> {
+        let (questions, back) = sanitize_questions(questions);
         let body = json!({"model": self.model, "input": input, "questions": questions});
         let url = match &self.transport {
             Transport::Developer { url, .. } => url,
@@ -223,10 +282,11 @@ impl GeminiDecisions {
             log_http_failure("gemini decisions", status, &body);
             return Err(ImputationError::GeminiClient);
         }
-        let value: Value = response.json().map_err(|error| {
+        let mut value: Value = response.json().map_err(|error| {
             log_transport_failure("gemini decisions", &error);
             ImputationError::GeminiClient
         })?;
+        restore_answer_ids(&mut value, &back);
         if value.pointer("/promptFeedback/blockReason").is_some()
             || value.pointer("/prompt_feedback/block_reason").is_some()
         {
@@ -536,7 +596,7 @@ mod tests {
         let mut answers = Map::new();
         for (line_ref, probability) in lines {
             answers.insert(
-                format!("line_ok:{line_ref}"),
+                format!("line_ok_{line_ref}"),
                 json!({"type":"noul","noul":probability,"confidence":probability}),
             );
         }
@@ -554,7 +614,7 @@ mod tests {
                 .find(|(name, _)| name == &tag)
                 .map_or(0.05, |(_, p)| *p);
             answers.insert(
-                format!("flag:{tag}"),
+                format!("flag_{tag}"),
                 json!({"type":"noul","noul":probability,"confidence":0.9}),
             );
         }
@@ -668,8 +728,8 @@ mod tests {
         let questions = calls[0].body["questions"].as_object().unwrap();
         assert_eq!(questions.len(), 2 + 2 + TAX_RISK_FLAGS.len());
         assert!(
-            questions.contains_key("line_ok:L1")
-                && questions.contains_key("flag:WITHHOLDING_POSSIBLE")
+            questions.contains_key("line_ok_L1")
+                && questions.contains_key("flag_WITHHOLDING_POSSIBLE")
         );
         let body = calls[0].body.to_string();
         assert!(!body.contains("private-name"));
@@ -741,6 +801,42 @@ mod tests {
             .request
             .contains("authorization: bearer test-token"));
         assert_eq!(calls[1].body["model"], "gemini-decision-exp");
+    }
+
+    #[test]
+    fn question_ids_are_sanitized_and_answers_mapped_back() {
+        let questions = json!({
+            "flag:E_INVOICE_MISSING_OR_UNCERTAIN": {"type": "noul"},
+            "line_ok:L2": {"type": "noul"},
+            "line_ok_L2": {"type": "noul"},
+            "overall_ok": {"type": "noul"},
+        });
+        let (clean, back) = sanitize_questions(questions);
+        let keys: Vec<&String> = clean.as_object().unwrap().keys().collect();
+        assert!(keys.iter().all(|k| !k.is_empty()
+            && k.len() <= 64
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')));
+        assert!(clean.get("flag_E_INVOICE_MISSING_OR_UNCERTAIN").is_some());
+        assert!(clean.get("line_ok_L2").is_some());
+        assert!(clean.get("line_ok_L2_2").is_some(), "collision gets suffix");
+        let mut value = json!({"answers": {
+            "flag_E_INVOICE_MISSING_OR_UNCERTAIN": {"type": "noul", "noul": 0.9},
+            "line_ok_L2": {"type": "noul", "noul": 0.8},
+            "line_ok_L2_2": {"type": "noul", "noul": 0.7},
+            "overall_ok": {"type": "noul", "noul": 0.6},
+        }});
+        restore_answer_ids(&mut value, &back);
+        let answers = value["answers"].as_object().unwrap();
+        assert!(answers.contains_key("flag:E_INVOICE_MISSING_OR_UNCERTAIN"));
+        assert!(answers.contains_key("line_ok:L2"));
+        assert!(answers.contains_key("line_ok_L2"));
+        assert!(answers.contains_key("overall_ok"));
+        // Overlong and empty IDs stay within bounds.
+        let mut taken = HashSet::new();
+        assert_eq!(sanitize_question_id(&"x".repeat(100), &mut taken).len(), 64);
+        assert_eq!(sanitize_question_id("", &mut taken), "question");
+        assert_eq!(sanitize_question_id("a b.c/d", &mut taken), "a_b_c_d");
     }
 
     #[test]
