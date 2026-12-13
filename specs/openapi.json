@@ -3049,10 +3049,55 @@
               "created_at": { "type": "string", "format": "date-time" }
             }
           },
+          "entry_proposal": {
+            "$ref": "#/components/schemas/EntryProposal",
+            "nullable": true,
+            "description": "Proposition d'écriture équilibrée (#91) calculée depuis l'extraction et la suggestion de comptes, ou motifs de refus. Ne crée ni écriture ni tâche HITL. Null sans suggestion ou hors facture fournisseur."
+          },
           "statement_lines_count": {
             "type": "integer",
             "minimum": 0
           }
+        }
+      },
+      "EntryProposal": {
+        "type": "object",
+        "required": ["status", "lines", "refusals"],
+        "description": "PROPOSED : lignes d'achat HT, TVA récupérable si applicable, contrepartie fournisseur 401, débit = crédit. REFUSED : motifs affichables, aucune écriture créée. Montants XOF en chaînes.",
+        "properties": {
+          "status": { "type": "string", "enum": ["PROPOSED", "REFUSED"] },
+          "lines": { "type": "array", "items": { "$ref": "#/components/schemas/EntryProposalLine" } },
+          "total_ht_xof": { "type": "string", "nullable": true },
+          "total_vat_xof": { "type": "string", "nullable": true },
+          "total_ttc_xof": { "type": "string", "nullable": true },
+          "total_debit_xof": { "type": "string", "nullable": true },
+          "total_credit_xof": { "type": "string", "nullable": true },
+          "refusals": { "type": "array", "items": { "$ref": "#/components/schemas/EntryProposalRefusal" } }
+        }
+      },
+      "EntryProposalLine": {
+        "type": "object",
+        "required": ["line_no", "account_code", "side", "amount_xof", "role"],
+        "properties": {
+          "line_no": { "type": "integer" },
+          "line_ref": { "type": "string", "nullable": true, "description": "Référence de la ligne extraite, pour les lignes d'achat suggérées." },
+          "account_code": { "type": "string" },
+          "side": { "type": "string", "enum": ["DEBIT", "CREDIT"] },
+          "amount_xof": { "type": "string" },
+          "role": { "type": "string", "enum": ["PRINCIPAL", "VAT_INPUT", "VAT_OUTPUT", "WITHHOLDING", "MOBILE_MONEY_FEE", "THIRD_PARTY", "OTHER"] },
+          "label": { "type": "string", "nullable": true },
+          "tax_rule_id": { "type": "string", "nullable": true },
+          "confidence_bp": { "type": "integer", "nullable": true, "description": "Confiance du modèle sur le compte suggéré, lignes d'achat uniquement." },
+          "candidate_rank": { "type": "integer", "nullable": true }
+        }
+      },
+      "EntryProposalRefusal": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": { "type": "string", "enum": ["CURRENCY_NOT_XOF", "QUALITY_FLAGS_PRESENT", "ISSUE_DATE_MISSING", "NO_LINES", "DUPLICATE_LINE_REF", "LINE_AMOUNT_MISSING", "LINE_AMOUNT_NOT_POSITIVE", "TOTALS_MISSING", "TOTALS_INCONSISTENT", "VAT_NOT_VALIDATED", "ACCOUNT_SUGGESTION_MISSING", "ACCOUNT_NOT_SELECTED", "ACCOUNT_UNKNOWN", "ACCOUNT_NOT_POSTABLE", "ACCOUNT_CLASS_NOT_ALLOWED", "OVERFLOW"] },
+          "message": { "type": "string" },
+          "line_ref": { "type": "string", "nullable": true }
         }
       },
       "DocumentResponse": {

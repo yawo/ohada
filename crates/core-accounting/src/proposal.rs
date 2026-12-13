@@ -1,0 +1,943 @@
+//! Proposition d'écriture équilibrée pour une facture fournisseur XOF (#91).
+//!
+//! Le modèle (Gemini Decisions) suggère uniquement les comptes d'achat, un
+//! par ligne extraite. Les montants viennent de l'extraction, jamais du
+//! modèle : ce module les revalide de façon déterministe (arithmétique
+//! i64 vérifiée, TVA recalculée depuis les règles fiscales versionnées)
+//! et construit les lignes d'achat, de TVA récupérable si applicable et
+//! la contrepartie fournisseur (401). Si le compte, la TVA ou les totaux
+//! ne peuvent pas être validés, le résultat est un refus motivé et aucune
+//! écriture n'est créée : la proposition n'est pas une écriture, elle ne
+//! touche pas le grand livre (l'envoi en validation humaine est #92).
+
+use crate::model::{AccountCatalog, AccountCode, CountryCode, LineRole, Side, Xof};
+use crate::tax::{TaxRuleBook, TaxRuleKind};
+use serde::Serialize;
+
+/// Compte fournisseur, contrepartie créditrice d'une facture d'achat.
+pub const SUPPLIER_ACCOUNT: &str = "401";
+/// TVA récupérable sur achats (charges et stocks).
+pub const VAT_INPUT_ACCOUNT: &str = "4452";
+/// TVA récupérable sur immobilisations (comptes de classe 2).
+pub const VAT_INPUT_FIXED_ASSET_ACCOUNT: &str = "4451";
+
+/// Une ligne de facture telle qu'extraite de la pièce (montants XOF entiers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedPurchaseLine {
+    pub line_ref: String,
+    pub description: String,
+    pub amount_ht: Option<i64>,
+    /// Taux de TVA imprimé sur la pièce, converti en points de base
+    /// (18 % = 1800). Information lue sur la pièce, pas une décision :
+    /// il doit correspondre à une règle fiscale vérifiée pour être retenu.
+    pub vat_rate_printed_bp: Option<u32>,
+    pub vat_amount: Option<i64>,
+    pub amount_ttc: Option<i64>,
+}
+
+/// Compte d'achat suggéré par le modèle pour une ligne. Jamais un montant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedPurchaseAccount {
+    pub line_ref: String,
+    pub account_code: Option<String>,
+    pub confidence_bp: u16,
+    pub candidate_rank: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurchaseProposalInput {
+    pub country: CountryCode,
+    /// Date d'émission de la facture (YYYY-MM-DD), pour résoudre les
+    /// règles fiscales applicables. `None` si illisible.
+    pub issue_date: Option<String>,
+    pub currency_is_xof: bool,
+    /// Drapeaux qualité de l'extraction (flou, tronqué, etc.).
+    pub quality_flags: Vec<String>,
+    pub supplier_name: Option<String>,
+    pub lines: Vec<ExtractedPurchaseLine>,
+    pub total_ht: Option<i64>,
+    pub total_vat: Option<i64>,
+    pub total_ttc: Option<i64>,
+    pub suggestions: Vec<SuggestedPurchaseAccount>,
+}
+
+/// Motif de refus, affichable tel quel. Aucune écriture n'est créée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProposalRefusalCode {
+    CurrencyNotXof,
+    QualityFlagsPresent,
+    IssueDateMissing,
+    NoLines,
+    DuplicateLineRef,
+    LineAmountMissing,
+    LineAmountNotPositive,
+    TotalsMissing,
+    TotalsInconsistent,
+    VatNotValidated,
+    AccountSuggestionMissing,
+    AccountNotSelected,
+    AccountUnknown,
+    AccountNotPostable,
+    AccountClassNotAllowed,
+    Overflow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProposalRefusal {
+    pub code: ProposalRefusalCode,
+    pub message: String,
+    pub line_ref: Option<String>,
+}
+
+impl ProposalRefusal {
+    fn new(code: ProposalRefusalCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            line_ref: None,
+        }
+    }
+
+    fn for_line(code: ProposalRefusalCode, message: impl Into<String>, line_ref: &str) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            line_ref: Some(line_ref.to_owned()),
+        }
+    }
+}
+
+/// Une ligne de l'écriture proposée. Montant strictement positif, le sens
+/// est dans `side`. `confidence_bp` / `candidate_rank` ne sont présents
+/// que sur les lignes d'achat suggérées par le modèle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProposedEntryLine {
+    pub line_no: u32,
+    pub line_ref: Option<String>,
+    pub account_code: String,
+    pub side: Side,
+    pub amount_xof: i64,
+    pub role: LineRole,
+    pub label: Option<String>,
+    pub tax_rule_id: Option<String>,
+    pub confidence_bp: Option<u16>,
+    pub candidate_rank: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PurchaseEntryProposal {
+    pub lines: Vec<ProposedEntryLine>,
+    pub total_ht_xof: i64,
+    pub total_vat_xof: i64,
+    pub total_ttc_xof: i64,
+    pub total_debit_xof: i64,
+    pub total_credit_xof: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposalOutcome {
+    Proposed(PurchaseEntryProposal),
+    Refused(Vec<ProposalRefusal>),
+}
+
+/// Construit la proposition, ou les motifs de refus. Fonction pure :
+/// aucun accès base, aucune écriture créée dans les deux cas.
+pub fn propose_purchase_entry(
+    input: &PurchaseProposalInput,
+    catalog: &dyn AccountCatalog,
+    tax_book: &TaxRuleBook,
+) -> ProposalOutcome {
+    let mut refusals: Vec<ProposalRefusal> = Vec::new();
+
+    if !input.currency_is_xof {
+        refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::CurrencyNotXof,
+            "Devise non XOF ou illisible : aucune écriture proposée.",
+        ));
+    }
+    if !input.quality_flags.is_empty() {
+        refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::QualityFlagsPresent,
+            format!(
+                "Qualité d'extraction insuffisante ({}) : montants non validables.",
+                input.quality_flags.join(", ")
+            ),
+        ));
+    }
+    if input.lines.is_empty() {
+        refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::NoLines,
+            "Aucune ligne extraite : aucune écriture proposée.",
+        ));
+    }
+    for (index, line) in input.lines.iter().enumerate() {
+        if input.lines[..index]
+            .iter()
+            .any(|previous| previous.line_ref == line.line_ref)
+        {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::DuplicateLineRef,
+                "Référence de ligne en double dans l'extraction.",
+                &line.line_ref,
+            ));
+        }
+    }
+    if !refusals.is_empty() {
+        return ProposalOutcome::Refused(refusals);
+    }
+
+    // --- Comptes d'achat suggérés (le modèle ne propose que des comptes) ---
+    let mut purchase_lines: Vec<ProposedEntryLine> = Vec::new();
+    for line in &input.lines {
+        let Some(suggestion) = input
+            .suggestions
+            .iter()
+            .find(|suggestion| suggestion.line_ref == line.line_ref)
+        else {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AccountSuggestionMissing,
+                "Aucune suggestion de compte pour cette ligne.",
+                &line.line_ref,
+            ));
+            continue;
+        };
+        let Some(code) = suggestion.account_code.as_deref() else {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AccountNotSelected,
+                "Le modèle n'a sélectionné aucun compte pour cette ligne.",
+                &line.line_ref,
+            ));
+            continue;
+        };
+        let account = match AccountCode::new(code) {
+            Ok(account) => account,
+            Err(_) => {
+                refusals.push(ProposalRefusal::for_line(
+                    ProposalRefusalCode::AccountUnknown,
+                    format!("Compte suggéré invalide : {code}."),
+                    &line.line_ref,
+                ));
+                continue;
+            }
+        };
+        if !catalog.contains(&account) {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AccountUnknown,
+                format!("Compte suggéré absent du plan comptable : {code}."),
+                &line.line_ref,
+            ));
+            continue;
+        }
+        if !catalog.is_postable(&account) {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AccountNotPostable,
+                format!("Compte suggéré non imputable : {code}."),
+                &line.line_ref,
+            ));
+            continue;
+        }
+        // Même périmètre que la recherche de candidats : immobilisations,
+        // stocks et charges. Jamais la TVA (445x), le fournisseur (401)
+        // ou un compte de produits.
+        if !matches!(account.class(), 2 | 3 | 6) {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AccountClassNotAllowed,
+                format!("Compte suggéré hors classes d'achat (2, 3, 6) : {code}."),
+                &line.line_ref,
+            ));
+            continue;
+        }
+        let Some(amount_ht) = line.amount_ht else {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::LineAmountMissing,
+                "Montant HT illisible pour cette ligne.",
+                &line.line_ref,
+            ));
+            continue;
+        };
+        if amount_ht <= 0 {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::LineAmountNotPositive,
+                "Montant HT nul ou négatif : avoirs et lignes nulles non proposés.",
+                &line.line_ref,
+            ));
+            continue;
+        }
+        purchase_lines.push(ProposedEntryLine {
+            line_no: 0, // renuméroté à la fin
+            line_ref: Some(line.line_ref.clone()),
+            account_code: code.to_owned(),
+            side: Side::Debit,
+            amount_xof: amount_ht,
+            role: LineRole::Principal,
+            label: Some(line.description.clone()),
+            tax_rule_id: None,
+            confidence_bp: Some(suggestion.confidence_bp),
+            candidate_rank: suggestion.candidate_rank,
+        });
+    }
+
+    // --- TVA : recalculée depuis les règles vérifiées, jamais reprise
+    // telle quelle sans contrôle. ---
+    // (compte TVA, règle) -> montant, dans l'ordre d'apparition.
+    let mut vat_groups: Vec<(String, String, i64)> = Vec::new();
+    let mut line_vat_total: i64 = 0;
+    for line in &input.lines {
+        let Some(amount_ht) = line.amount_ht.filter(|amount| *amount > 0) else {
+            continue; // déjà refusé ci-dessus
+        };
+        let printed_rate = line.vat_rate_printed_bp;
+        let printed_amount = line.vat_amount;
+        if printed_amount.is_some_and(|amount| amount < 0) {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::VatNotValidated,
+                "Montant de TVA négatif sur la ligne.",
+                &line.line_ref,
+            ));
+            continue;
+        }
+        let vat_applies = printed_rate.is_some_and(|rate| rate > 0)
+            || printed_amount.is_some_and(|amount| amount > 0);
+        if !vat_applies {
+            // Sans TVA : le TTC de ligne, s'il est lisible, doit égaler le HT.
+            if line.amount_ttc.is_some_and(|ttc| ttc != amount_ht) {
+                refusals.push(ProposalRefusal::for_line(
+                    ProposalRefusalCode::TotalsInconsistent,
+                    "TTC de ligne différent du HT alors qu'aucune TVA n'est indiquée.",
+                    &line.line_ref,
+                ));
+            }
+            continue;
+        }
+        let Some(rate_bp) = printed_rate.filter(|rate| *rate > 0) else {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::VatNotValidated,
+                "Montant de TVA présent sans taux imprimé lisible : TVA non validable.",
+                &line.line_ref,
+            ));
+            continue;
+        };
+        let Some(issue_date) = input.issue_date.as_deref() else {
+            refusals.push(ProposalRefusal::new(
+                ProposalRefusalCode::IssueDateMissing,
+                "Date d'émission illisible : règle de TVA applicable non déterminable.",
+            ));
+            break;
+        };
+        let resolution = match tax_book.resolve(input.country, TaxRuleKind::Vat, issue_date) {
+            Ok(resolution) => resolution,
+            Err(_) => {
+                refusals.push(ProposalRefusal::new(
+                    ProposalRefusalCode::IssueDateMissing,
+                    "Date d'émission invalide : règle de TVA applicable non déterminable.",
+                ));
+                break;
+            }
+        };
+        let Some(rule) = resolution
+            .rules
+            .iter()
+            .find(|rule| rule.rate_bp == Some(rate_bp))
+        else {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::VatNotValidated,
+                format!(
+                    "Taux de TVA imprimé ({} bp) sans règle fiscale applicable.",
+                    rate_bp
+                ),
+                &line.line_ref,
+            ));
+            continue;
+        };
+        if !rule.verified {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::VatNotValidated,
+                format!(
+                    "Règle de TVA {} non vérifiée : TVA non validable sans validation.",
+                    rule.id
+                ),
+                &line.line_ref,
+            ));
+            continue;
+        }
+        let expected_vat = match rule.calculate_tax(Xof(amount_ht)) {
+            Ok(amount) => amount.0,
+            Err(_) => {
+                refusals.push(ProposalRefusal::for_line(
+                    ProposalRefusalCode::VatNotValidated,
+                    "Recalcul de la TVA impossible pour cette ligne.",
+                    &line.line_ref,
+                ));
+                continue;
+            }
+        };
+        if let Some(printed) = printed_amount {
+            if printed != expected_vat {
+                refusals.push(ProposalRefusal::for_line(
+                    ProposalRefusalCode::VatNotValidated,
+                    format!(
+                        "TVA imprimée ({printed}) différente de la TVA recalculée ({expected_vat}) selon {}.",
+                        rule.id
+                    ),
+                    &line.line_ref,
+                ));
+                continue;
+            }
+        }
+        if let Some(ttc) = line.amount_ttc {
+            let expected_ttc = match amount_ht.checked_add(expected_vat) {
+                Some(total) => total,
+                None => {
+                    refusals.push(ProposalRefusal::new(
+                        ProposalRefusalCode::Overflow,
+                        "Dépassement de capacité i64 sur les montants.",
+                    ));
+                    continue;
+                }
+            };
+            if ttc != expected_ttc {
+                refusals.push(ProposalRefusal::for_line(
+                    ProposalRefusalCode::TotalsInconsistent,
+                    "TTC de ligne différent de HT + TVA recalculée.",
+                    &line.line_ref,
+                ));
+                continue;
+            }
+        }
+        line_vat_total = match line_vat_total.checked_add(expected_vat) {
+            Some(total) => total,
+            None => {
+                refusals.push(ProposalRefusal::new(
+                    ProposalRefusalCode::Overflow,
+                    "Dépassement de capacité i64 sur les montants.",
+                ));
+                continue;
+            }
+        };
+        // Le compte TVA suit la nature de l'achat suggéré : immobilisation
+        // (classe 2) -> 4451, sinon 4452.
+        let purchase_account = purchase_lines
+            .iter()
+            .find(|proposed| proposed.line_ref.as_deref() == Some(line.line_ref.as_str()))
+            .map(|proposed| proposed.account_code.clone());
+        let vat_account = match purchase_account
+            .as_deref()
+            .and_then(|code| AccountCode::new(code).ok())
+        {
+            Some(account) if account.class() == 2 => VAT_INPUT_FIXED_ASSET_ACCOUNT,
+            _ => VAT_INPUT_ACCOUNT,
+        };
+        if let Some(group) = vat_groups
+            .iter_mut()
+            .find(|(account, rule_id, _)| account == vat_account && rule_id == &rule.id)
+        {
+            match group.2.checked_add(expected_vat) {
+                Some(total) => group.2 = total,
+                None => refusals.push(ProposalRefusal::new(
+                    ProposalRefusalCode::Overflow,
+                    "Dépassement de capacité i64 sur les montants.",
+                )),
+            }
+        } else {
+            vat_groups.push((vat_account.to_owned(), rule.id.clone(), expected_vat));
+        }
+    }
+
+    // --- Totaux : recalculés par le code, qui fait foi (le drapeau
+    // arithmetic_consistent du modèle n'est pas repris). ---
+    let (total_ht, total_vat, total_ttc) = match (input.total_ht, input.total_vat, input.total_ttc)
+    {
+        (Some(ht), Some(vat), Some(ttc)) => (ht, vat, ttc),
+        _ => {
+            refusals.push(ProposalRefusal::new(
+                ProposalRefusalCode::TotalsMissing,
+                "Totaux HT, TVA ou TTC illisibles : aucune écriture proposée.",
+            ));
+            return ProposalOutcome::Refused(refusals);
+        }
+    };
+    let lines_ht: Option<i64> = input
+        .lines
+        .iter()
+        .filter_map(|line| line.amount_ht)
+        .try_fold(0i64, |sum, amount| sum.checked_add(amount));
+    match lines_ht {
+        Some(sum) if sum == total_ht => {}
+        Some(_) => refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::TotalsInconsistent,
+            "Somme des lignes HT différente du total HT imprimé.",
+        )),
+        None => refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::Overflow,
+            "Dépassement de capacité i64 sur les montants.",
+        )),
+    }
+    if line_vat_total != total_vat {
+        refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::TotalsInconsistent,
+            "TVA recalculée différente du total TVA imprimé.",
+        ));
+    }
+    match total_ht.checked_add(total_vat) {
+        Some(sum) if sum == total_ttc && total_ttc > 0 => {}
+        _ => refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::TotalsInconsistent,
+            "Total HT + TVA différent du total TTC imprimé.",
+        )),
+    }
+
+    // Comptes TVA et fournisseur : présents et imputables dans le catalogue.
+    for (account, _, _) in &vat_groups {
+        check_counterpart_account(catalog, account, "TVA récupérable", &mut refusals);
+    }
+    check_counterpart_account(catalog, SUPPLIER_ACCOUNT, "fournisseur", &mut refusals);
+
+    if !refusals.is_empty() {
+        return ProposalOutcome::Refused(refusals);
+    }
+
+    // --- Assemblage équilibré : achats HT + TVA = fournisseur TTC. ---
+    let mut lines = purchase_lines;
+    for (account, rule_id, amount) in vat_groups {
+        if amount == 0 {
+            continue;
+        }
+        lines.push(ProposedEntryLine {
+            line_no: 0,
+            line_ref: None,
+            account_code: account,
+            side: Side::Debit,
+            amount_xof: amount,
+            role: LineRole::VatInput,
+            label: Some("TVA récupérable".to_owned()),
+            tax_rule_id: Some(rule_id),
+            confidence_bp: None,
+            candidate_rank: None,
+        });
+    }
+    lines.push(ProposedEntryLine {
+        line_no: 0,
+        line_ref: None,
+        account_code: SUPPLIER_ACCOUNT.to_owned(),
+        side: Side::Credit,
+        amount_xof: total_ttc,
+        role: LineRole::ThirdParty,
+        label: input.supplier_name.clone(),
+        tax_rule_id: None,
+        confidence_bp: None,
+        candidate_rank: None,
+    });
+    for (index, line) in lines.iter_mut().enumerate() {
+        line.line_no = (index + 1) as u32;
+    }
+    let total_debit: i64 = lines
+        .iter()
+        .filter(|line| line.side == Side::Debit)
+        .map(|line| line.amount_xof)
+        .sum();
+    debug_assert_eq!(total_debit, total_ttc);
+    ProposalOutcome::Proposed(PurchaseEntryProposal {
+        lines,
+        total_ht_xof: total_ht,
+        total_vat_xof: total_vat,
+        total_ttc_xof: total_ttc,
+        total_debit_xof: total_debit,
+        total_credit_xof: total_ttc,
+    })
+}
+
+fn check_counterpart_account(
+    catalog: &dyn AccountCatalog,
+    code: &str,
+    label: &str,
+    refusals: &mut Vec<ProposalRefusal>,
+) {
+    let Ok(account) = AccountCode::new(code) else {
+        return;
+    };
+    if !catalog.contains(&account) || !catalog.is_postable(&account) {
+        refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::AccountNotPostable,
+            format!("Compte {label} {code} absent ou non imputable dans le catalogue."),
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JsonAccountCatalog;
+
+    fn catalog() -> JsonAccountCatalog {
+        JsonAccountCatalog::from_json(include_str!("../../../specs/syscohada_accounts.json"))
+            .expect("repository catalog")
+    }
+
+    fn line(
+        line_ref: &str,
+        amount_ht: Option<i64>,
+        rate_bp: Option<u32>,
+        vat: Option<i64>,
+        ttc: Option<i64>,
+    ) -> ExtractedPurchaseLine {
+        ExtractedPurchaseLine {
+            line_ref: line_ref.to_owned(),
+            description: format!("Achat {line_ref}"),
+            amount_ht,
+            vat_rate_printed_bp: rate_bp,
+            vat_amount: vat,
+            amount_ttc: ttc,
+        }
+    }
+
+    fn suggestion(line_ref: &str, account: Option<&str>) -> SuggestedPurchaseAccount {
+        SuggestedPurchaseAccount {
+            line_ref: line_ref.to_owned(),
+            account_code: account.map(str::to_owned),
+            confidence_bp: 9_500,
+            candidate_rank: Some(1),
+        }
+    }
+
+    fn input(
+        lines: Vec<ExtractedPurchaseLine>,
+        suggestions: Vec<SuggestedPurchaseAccount>,
+        totals: (Option<i64>, Option<i64>, Option<i64>),
+    ) -> PurchaseProposalInput {
+        PurchaseProposalInput {
+            country: CountryCode::Ci,
+            issue_date: Some("2026-01-05".to_owned()),
+            currency_is_xof: true,
+            quality_flags: Vec::new(),
+            supplier_name: Some("Fournisseur Test".to_owned()),
+            lines,
+            total_ht: totals.0,
+            total_vat: totals.1,
+            total_ttc: totals.2,
+            suggestions,
+        }
+    }
+
+    fn propose(input: &PurchaseProposalInput) -> ProposalOutcome {
+        let book = TaxRuleBook::for_country(input.country).expect("tax book");
+        propose_purchase_entry(input, &catalog(), &book)
+    }
+
+    fn refusal_codes(outcome: &ProposalOutcome) -> Vec<ProposalRefusalCode> {
+        match outcome {
+            ProposalOutcome::Refused(refusals) => {
+                refusals.iter().map(|refusal| refusal.code).collect()
+            }
+            ProposalOutcome::Proposed(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn with_vat_builds_balanced_purchase_vat_supplier_lines() {
+        let outcome = propose(&input(
+            vec![
+                line("L1", Some(100_000), Some(1800), Some(18_000), Some(118_000)),
+                line("L2", Some(50_000), Some(1800), Some(9_000), Some(59_000)),
+            ],
+            vec![
+                suggestion("L1", Some("604")),
+                suggestion("L2", Some("6051")),
+            ],
+            (Some(150_000), Some(27_000), Some(177_000)),
+        ));
+        let ProposalOutcome::Proposed(proposal) = outcome else {
+            panic!("expected proposal, got {outcome:?}");
+        };
+        assert_eq!(proposal.lines.len(), 4);
+        assert_eq!(proposal.lines[0].account_code, "604");
+        assert_eq!(proposal.lines[0].amount_xof, 100_000);
+        assert_eq!(proposal.lines[0].confidence_bp, Some(9_500));
+        assert_eq!(proposal.lines[2].account_code, VAT_INPUT_ACCOUNT);
+        assert_eq!(proposal.lines[2].amount_xof, 27_000);
+        assert_eq!(proposal.lines[2].role, LineRole::VatInput);
+        assert_eq!(
+            proposal.lines[2].tax_rule_id.as_deref(),
+            Some("CI_VAT_STANDARD")
+        );
+        assert_eq!(proposal.lines[3].account_code, SUPPLIER_ACCOUNT);
+        assert_eq!(proposal.lines[3].side, Side::Credit);
+        assert_eq!(proposal.lines[3].amount_xof, 177_000);
+        assert_eq!(proposal.total_debit_xof, proposal.total_credit_xof);
+    }
+
+    #[test]
+    fn without_vat_has_no_vat_line() {
+        let outcome = propose(&input(
+            vec![line("L1", Some(80_000), None, None, Some(80_000))],
+            vec![suggestion("L1", Some("622"))],
+            (Some(80_000), Some(0), Some(80_000)),
+        ));
+        let ProposalOutcome::Proposed(proposal) = outcome else {
+            panic!("expected proposal, got {outcome:?}");
+        };
+        assert_eq!(proposal.lines.len(), 2);
+        assert!(proposal
+            .lines
+            .iter()
+            .all(|line| line.role != LineRole::VatInput));
+        assert_eq!(proposal.total_vat_xof, 0);
+        assert_eq!(proposal.total_debit_xof, 80_000);
+        assert_eq!(proposal.total_credit_xof, 80_000);
+    }
+
+    #[test]
+    fn mixed_taxed_and_exempt_lines() {
+        let outcome = propose(&input(
+            vec![
+                line("L1", Some(100_000), Some(1800), Some(18_000), Some(118_000)),
+                line("L2", Some(20_000), Some(0), Some(0), Some(20_000)),
+            ],
+            vec![suggestion("L1", Some("604")), suggestion("L2", Some("622"))],
+            (Some(120_000), Some(18_000), Some(138_000)),
+        ));
+        let ProposalOutcome::Proposed(proposal) = outcome else {
+            panic!("expected proposal, got {outcome:?}");
+        };
+        assert_eq!(proposal.lines.len(), 4);
+        assert_eq!(proposal.total_debit_xof, 138_000);
+    }
+
+    #[test]
+    fn fixed_asset_purchase_uses_4451() {
+        // Compte de classe 2 postable du catalogue.
+        let catalog = catalog();
+        let fixed = catalog
+            .accounts()
+            .iter()
+            .find(|account| account.class == 2 && account.is_postable)
+            .expect("class 2 postable account")
+            .code
+            .as_str()
+            .to_owned();
+        let outcome = propose(&input(
+            vec![line(
+                "L1",
+                Some(100_000),
+                Some(1800),
+                Some(18_000),
+                Some(118_000),
+            )],
+            vec![suggestion("L1", Some(&fixed))],
+            (Some(100_000), Some(18_000), Some(118_000)),
+        ));
+        let ProposalOutcome::Proposed(proposal) = outcome else {
+            panic!("expected proposal, got {outcome:?}");
+        };
+        assert_eq!(
+            proposal.lines[1].account_code,
+            VAT_INPUT_FIXED_ASSET_ACCOUNT
+        );
+    }
+
+    #[test]
+    fn tg_standard_vat() {
+        let mut input = input(
+            vec![line(
+                "L1",
+                Some(10_000),
+                Some(1800),
+                Some(1_800),
+                Some(11_800),
+            )],
+            vec![suggestion("L1", Some("604"))],
+            (Some(10_000), Some(1_800), Some(11_800)),
+        );
+        input.country = CountryCode::Tg;
+        let ProposalOutcome::Proposed(proposal) = propose(&input) else {
+            panic!("expected proposal");
+        };
+        assert_eq!(
+            proposal.lines[1].tax_rule_id.as_deref(),
+            Some("TG_VAT_STANDARD")
+        );
+    }
+
+    #[test]
+    fn refuses_unselected_or_missing_account() {
+        let outcome = propose(&input(
+            vec![line(
+                "L1",
+                Some(100_000),
+                Some(1800),
+                Some(18_000),
+                Some(118_000),
+            )],
+            vec![suggestion("L1", None)],
+            (Some(100_000), Some(18_000), Some(118_000)),
+        ));
+        assert_eq!(
+            refusal_codes(&outcome),
+            vec![ProposalRefusalCode::AccountNotSelected]
+        );
+
+        let outcome = propose(&input(
+            vec![line("L1", Some(100_000), None, None, Some(100_000))],
+            Vec::new(),
+            (Some(100_000), Some(0), Some(100_000)),
+        ));
+        assert_eq!(
+            refusal_codes(&outcome),
+            vec![ProposalRefusalCode::AccountSuggestionMissing]
+        );
+    }
+
+    #[test]
+    fn refuses_unknown_non_postable_and_wrong_class_accounts() {
+        for (account, code) in [
+            ("9999", ProposalRefusalCode::AccountUnknown),
+            // 601 est dans le catalogue mais non imputable.
+            ("601", ProposalRefusalCode::AccountNotPostable),
+            // TVA et fournisseur ne sont pas des comptes d'achat.
+            ("4452", ProposalRefusalCode::AccountClassNotAllowed),
+            ("401", ProposalRefusalCode::AccountClassNotAllowed),
+            ("7019", ProposalRefusalCode::AccountClassNotAllowed),
+        ] {
+            let outcome = propose(&input(
+                vec![line("L1", Some(100_000), None, None, Some(100_000))],
+                vec![suggestion("L1", Some(account))],
+                (Some(100_000), Some(0), Some(100_000)),
+            ));
+            assert_eq!(refusal_codes(&outcome), vec![code], "account {account}");
+        }
+    }
+
+    #[test]
+    fn refuses_inconsistent_totals() {
+        // HT + TVA != TTC
+        let outcome = propose(&input(
+            vec![line(
+                "L1",
+                Some(100_000),
+                Some(1800),
+                Some(18_000),
+                Some(118_000),
+            )],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(18_000), Some(120_000)),
+        ));
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::TotalsInconsistent));
+
+        // Somme des lignes != total HT
+        let outcome = propose(&input(
+            vec![line("L1", Some(90_000), None, None, Some(90_000))],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(0), Some(100_000)),
+        ));
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::TotalsInconsistent));
+
+        // Totaux illisibles
+        let outcome = propose(&input(
+            vec![line("L1", Some(100_000), None, None, Some(100_000))],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), None, Some(100_000)),
+        ));
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::TotalsMissing));
+    }
+
+    #[test]
+    fn refuses_unvalidated_vat() {
+        // TVA imprimée différente du recalcul (18 % de 100 000 = 18 000)
+        let outcome = propose(&input(
+            vec![line(
+                "L1",
+                Some(100_000),
+                Some(1800),
+                Some(17_000),
+                Some(117_000),
+            )],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(17_000), Some(117_000)),
+        ));
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::VatNotValidated));
+
+        // Taux réduit CI 9 % : règle non vérifiée
+        let mut reduced = input(
+            vec![line(
+                "L1",
+                Some(100_000),
+                Some(900),
+                Some(9_000),
+                Some(109_000),
+            )],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(9_000), Some(109_000)),
+        );
+        reduced.issue_date = Some("2026-02-01".to_owned());
+        let outcome = propose(&reduced);
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::VatNotValidated));
+
+        // Taux sans règle applicable
+        let outcome = propose(&input(
+            vec![line(
+                "L1",
+                Some(100_000),
+                Some(1000),
+                Some(10_000),
+                Some(110_000),
+            )],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(10_000), Some(110_000)),
+        ));
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::VatNotValidated));
+
+        // Montant de TVA sans taux lisible
+        let outcome = propose(&input(
+            vec![line("L1", Some(100_000), None, Some(18_000), Some(118_000))],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(18_000), Some(118_000)),
+        ));
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::VatNotValidated));
+    }
+
+    #[test]
+    fn refuses_currency_quality_and_missing_amounts() {
+        let mut foreign = input(
+            vec![line("L1", Some(100_000), None, None, Some(100_000))],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(0), Some(100_000)),
+        );
+        foreign.currency_is_xof = false;
+        assert_eq!(
+            refusal_codes(&propose(&foreign)),
+            vec![ProposalRefusalCode::CurrencyNotXof]
+        );
+
+        let mut blurry = input(
+            vec![line("L1", Some(100_000), None, None, Some(100_000))],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(0), Some(100_000)),
+        );
+        blurry.quality_flags = vec!["BLURRY".to_owned()];
+        assert_eq!(
+            refusal_codes(&propose(&blurry)),
+            vec![ProposalRefusalCode::QualityFlagsPresent]
+        );
+
+        let outcome = propose(&input(
+            vec![line("L1", None, None, None, None)],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(0), Some(100_000)),
+        ));
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::LineAmountMissing));
+
+        // Avoir (montants négatifs) : refus motivé, pas d'écriture inversée.
+        let outcome = propose(&input(
+            vec![line(
+                "L1",
+                Some(-100_000),
+                Some(1800),
+                Some(-18_000),
+                Some(-118_000),
+            )],
+            vec![suggestion("L1", Some("604"))],
+            (Some(-100_000), Some(-18_000), Some(-118_000)),
+        ));
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::LineAmountNotPositive));
+    }
+}
