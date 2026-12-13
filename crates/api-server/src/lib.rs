@@ -1733,7 +1733,37 @@ async fn task_detail(
         .await?
         .ok_or_else(not_found)?;
     let entry_id: String = row.try_get("entry_id")?;
+    let extraction_id: Option<String> = row.try_get("extraction_id")?;
     let extraction_json: Option<String> = row.try_get("payload_json")?;
+    let extraction = extraction_json
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok());
+    let tax_context = row
+        .try_get::<Option<String>, _>("tax_context_json")?
+        .and_then(|value| serde_json::from_str::<Value>(&value).ok());
+    // Proposition #92 : le detail HITL expose la suggestion persistee et
+    // la proposition recalculee depuis l'extraction immuable, pour que
+    // l'ecran #93 affiche piece, candidats, ecriture et totaux sans
+    // repasser par le suivi d'upload. Les taches historiques sans
+    // suggestion Vertex gardent leurs imputation_runs et des champs null.
+    let imputation_suggestion = match extraction_id.as_deref() {
+        Some(id) => suggestions::load(&state.pool, &principal.tenant_id, id).await?,
+        None => None,
+    };
+    let entry_proposal = match (
+        tax_context.as_ref(),
+        extraction.as_ref(),
+        imputation_suggestion.as_ref(),
+    ) {
+        (Some(context), Some(payload), Some(suggestion)) if context["source"] == "AI_PROPOSAL" => {
+            match context["country"].as_str() {
+                Some("CI") => ingestion::entry_proposal_json(payload, suggestion, CountryCode::Ci),
+                Some("TG") => ingestion::entry_proposal_json(payload, suggestion, CountryCode::Tg),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     let line_rows = sqlx::query(
         "SELECT l.line_no, l.account_code, l.debit, l.credit, l.line_role, \
          l.third_party_id, l.label, l.tax_rule_id \
@@ -1820,12 +1850,12 @@ async fn task_detail(
             "entry_date": row.try_get::<String, _>("entry_date")?,
             "description": row.try_get::<String, _>("description")?,
             "confidence_bp": row.try_get::<Option<i32>, _>("confidence_bp")?,
-            "tax_context": row.try_get::<Option<String>, _>("tax_context_json")?
-                .and_then(|value| serde_json::from_str::<Value>(&value).ok()),
+            "tax_context": tax_context,
         },
-        "extraction": extraction_json
-            .and_then(|value| serde_json::from_str::<Value>(&value).ok()),
+        "extraction": extraction,
         "imputation": imputation,
+        "imputation_suggestion": imputation_suggestion,
+        "entry_proposal": entry_proposal,
         "reasons": reasons,
         "lines": lines,
     })))
@@ -5706,6 +5736,22 @@ mod tests {
         assert_eq!(detail["lines"][0]["account_code"], "604");
         assert_eq!(detail["lines"][2]["account_code"], "401");
         assert_eq!(detail["lines"][2]["credit"], "1180");
+        // #93 : le detail porte la proposition et les candidats persistes,
+        // pas seulement les lignes de l'ecriture en validation.
+        assert_eq!(detail["entry_proposal"]["status"], "PROPOSED");
+        assert_eq!(detail["entry_proposal"]["lines"][0]["confidence_bp"], 9999);
+        assert_eq!(detail["entry_proposal"]["lines"][0]["candidate_rank"], 1);
+        assert_eq!(detail["entry_proposal"]["total_ht_xof"], "1000");
+        assert_eq!(detail["entry_proposal"]["total_vat_xof"], "180");
+        assert_eq!(detail["entry_proposal"]["total_ttc_xof"], "1180");
+        assert_eq!(
+            detail["imputation_suggestion"]["candidates_by_line"][0]["candidates"][0]["code"],
+            "604"
+        );
+        assert_eq!(
+            detail["imputation_suggestion"]["output"]["decisions"][0]["selected_account"],
+            "604"
+        );
 
         let (status, approved) = fetch_json_req(
             app.clone(),

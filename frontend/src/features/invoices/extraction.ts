@@ -265,3 +265,98 @@ export function topCandidates(run: {
   }
   return []
 }
+
+const SuggestionCandidateSchema = z.object({
+  code: z.string(),
+  label: z.string(),
+  score_bp: Bp,
+})
+
+const ImputationSuggestionSchema = z.object({
+  decision_model: z.string().optional(),
+  output: ImputationDecisionSchema,
+  candidates_by_line: z.array(
+    z.object({
+      line_ref: z.string(),
+      candidates: z.array(SuggestionCandidateSchema).max(5),
+    }),
+  ),
+})
+
+export type ProposalSuggestionCandidate = {
+  rank: number
+  accountCode: string
+  label: string
+  scoreBp: number
+  selected: boolean
+}
+
+export type ProposalSuggestionLine = {
+  lineRef: string
+  selectedAccount: string | null
+  candidateRank: number | null
+  confidenceBp: number
+  rationale: string
+  candidates: ProposalSuggestionCandidate[]
+}
+
+export type ProposalSuggestion = {
+  model: string | null
+  overallConfidenceBp: number
+  taxRiskFlags: string[]
+  lines: ProposalSuggestionLine[]
+}
+
+export type ProposalSuggestionParse =
+  | { ok: true; data: ProposalSuggestion }
+  | { ok: false; errors: string[] }
+
+/**
+ * Suggestion Vertex persistée (#92), exposée dans le détail HITL (#93).
+ * Les candidats sont le Top-5 de recherche par ligne ; la décision porte
+ * le compte retenu, son rang, sa confiance et sa justification. Un payload
+ * absent ou invalide n'est jamais transformé en suggestion inventée.
+ */
+export function parseImputationSuggestion(
+  payload: unknown,
+): ProposalSuggestionParse {
+  if (payload === null || payload === undefined) {
+    return { ok: false, errors: ["Aucune suggestion d'imputation disponible."] }
+  }
+  const parsed = ImputationSuggestionSchema.safeParse(payload)
+  if (!parsed.success) {
+    return {
+      ok: false,
+      errors: parsed.error.issues.map(
+        (issue) => `${issue.path.join(".") || "suggestion"} : ${issue.message}`,
+      ),
+    }
+  }
+  const candidatesByLine = new Map(
+    parsed.data.candidates_by_line.map((line) => [line.line_ref, line.candidates]),
+  )
+  return {
+    ok: true,
+    data: {
+      model: parsed.data.decision_model ?? null,
+      overallConfidenceBp: parsed.data.output.overall_confidence_bp,
+      taxRiskFlags: parsed.data.output.tax_risk_flags,
+      lines: parsed.data.output.decisions.map((decision) => ({
+        lineRef: decision.line_ref,
+        selectedAccount: decision.selected_account,
+        candidateRank: decision.candidate_rank,
+        confidenceBp: decision.confidence_bp,
+        rationale: decision.rationale,
+        candidates: (candidatesByLine.get(decision.line_ref) ?? []).map(
+          (candidate, index) => ({
+            rank: index + 1,
+            accountCode: candidate.code,
+            label: candidate.label,
+            scoreBp: candidate.score_bp,
+            selected: candidate.code === decision.selected_account,
+          }),
+        ),
+      })),
+    },
+  }
+}

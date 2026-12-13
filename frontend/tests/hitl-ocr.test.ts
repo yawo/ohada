@@ -103,6 +103,8 @@ const TASK_DETAIL = {
       created_at: "2026-12-10T10:00:00Z",
     },
   ],
+  imputation_suggestion: null,
+  entry_proposal: null,
   reasons: [
     {
       reason_code: "LOW_CONFIDENCE",

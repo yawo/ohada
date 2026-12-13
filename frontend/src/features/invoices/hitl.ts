@@ -26,6 +26,7 @@ export type CorrectionResponse = components["schemas"]["CorrectionResponse"]
 export type ResolutionResponse = components["schemas"]["ResolutionResponse"]
 export type AuditEntry = components["schemas"]["AuditEntry"]
 export type TaskAuditResponse = components["schemas"]["TaskAuditResponse"]
+export type EntryProposal = components["schemas"]["EntryProposal"]
 
 /** Seuil de confiance du tenant par défaut (FRONTEND.md 5.C : 8500 bp). */
 export const DEFAULT_CONFIDENCE_THRESHOLD_BP = 8500
@@ -239,5 +240,100 @@ export function validateCorrectionLines(
   return {
     ok: true,
     body: { note: note?.trim() ? note.trim() : null, lines: bodyLines },
+  }
+}
+
+export type JournalLinesSummary = {
+  totalDebit: string
+  totalCredit: string
+  balanced: boolean
+}
+
+/** Totaux exacts (Decimal, jamais float) des lignes affichées. */
+export function summarizeJournalLines(
+  lines: Pick<JournalLineView, "debit" | "credit">[],
+): JournalLinesSummary {
+  let totalDebit = parseXof("0")
+  let totalCredit = parseXof("0")
+  for (const line of lines) {
+    totalDebit = totalDebit.plus(parseXof(line.debit))
+    totalCredit = totalCredit.plus(parseXof(line.credit))
+  }
+  return {
+    totalDebit: serializeXof(totalDebit),
+    totalCredit: serializeXof(totalCredit),
+    balanced: totalDebit.equals(totalCredit),
+  }
+}
+
+export type CorrectionLinesSummary = JournalLinesSummary & {
+  /** Faux dès qu'un montant saisi n'est pas un XOF entier >= 0. */
+  amountsValid: boolean
+}
+
+/**
+ * Totaux en direct du formulaire de correction : le bouton de soumission
+ * reste bloqué tant que les lignes ne sont pas équilibrées. Les montants
+ * invalides comptent pour 0 dans l'affichage et marquent amountsValid
+ * faux ; validateCorrectionLines reste l'autorité des messages d'erreur.
+ */
+export function summarizeCorrectionLines(
+  lines: CorrectionLineForm[],
+): CorrectionLinesSummary {
+  let totalDebit = parseXof("0")
+  let totalCredit = parseXof("0")
+  let amountsValid = true
+  for (const line of lines) {
+    for (const [value, side] of [
+      [line.debit, "debit"],
+      [line.credit, "credit"],
+    ] as const) {
+      try {
+        const amount = XofSchema.parse(value.trim())
+        if (amount.isNegative()) amountsValid = false
+        else if (side === "debit") totalDebit = totalDebit.plus(amount)
+        else totalCredit = totalCredit.plus(amount)
+      } catch {
+        amountsValid = false
+      }
+    }
+  }
+  return {
+    totalDebit: serializeXof(totalDebit),
+    totalCredit: serializeXof(totalCredit),
+    balanced: amountsValid && totalDebit.equals(totalCredit) && !totalDebit.isZero(),
+    amountsValid,
+  }
+}
+
+/**
+ * Badge IA d'une ligne d'écriture, seulement si elle est encore exactement
+ * la ligne proposée (même numéro, compte, rôle et montant) : après une
+ * correction, une ligne modifiée ne doit pas hériter de la confiance du
+ * compte suggéré d'origine.
+ */
+export function proposalBadgeForLine(
+  proposal: EntryProposal | null | undefined,
+  line: JournalLineView,
+): { confidenceBp: number; candidateRank: number | null } | null {
+  if (!proposal || proposal.status !== "PROPOSED") return null
+  const proposed = proposal.lines.find(
+    (candidate) => candidate.line_no === line.line_no,
+  )
+  if (
+    !proposed ||
+    proposed.account_code !== line.account_code ||
+    proposed.role !== line.line_role ||
+    proposed.confidence_bp === null ||
+    proposed.confidence_bp === undefined
+  ) {
+    return null
+  }
+  const amount = proposed.side === "DEBIT" ? line.debit : line.credit
+  const other = proposed.side === "DEBIT" ? line.credit : line.debit
+  if (amount !== proposed.amount_xof || other !== "0") return null
+  return {
+    confidenceBp: proposed.confidence_bp,
+    candidateRank: proposed.candidate_rank ?? null,
   }
 }
