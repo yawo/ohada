@@ -22,6 +22,48 @@ pub const GENERATION_MODEL: &str = "gemini-3.8-flash";
 pub const EMBEDDING_VERSION: &str = "1024d-retrieval-v1";
 const METADATA_TOKEN_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
+/// Generation (triage/extraction, thinking model + inline document) can
+/// exceed 30 s; observed live 2026-12-13 (31 s triage, client aborted).
+pub(crate) const GENERATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Embeddings are single short texts; keep the previous bound.
+pub(crate) const EMBEDDING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Truncate a provider error body for stderr logging (chars, not bytes).
+pub(crate) fn truncate_for_log(body: &str) -> String {
+    const MAX_CHARS: usize = 500;
+    if body.chars().count() <= MAX_CHARS {
+        body.to_owned()
+    } else {
+        let truncated: String = body.chars().take(MAX_CHARS).collect();
+        format!("{truncated}…[truncated]")
+    }
+}
+
+/// Log a non-2xx provider response. Never logs request headers or secrets.
+pub(crate) fn log_http_failure(label: &str, status: reqwest::StatusCode, body: &str) {
+    eprintln!(
+        "warning: {label} request failed: status {status}: {}",
+        truncate_for_log(body)
+    );
+}
+
+/// Log a transport failure kind (timeout/connect/other), no URL secrets.
+pub(crate) fn log_transport_failure(label: &str, error: &reqwest::Error) {
+    let kind = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_request() {
+        "request"
+    } else if error.is_body() {
+        "body"
+    } else if error.is_decode() {
+        "decode"
+    } else {
+        "transport"
+    };
+    eprintln!("warning: {label} request failed: {kind} error");
+}
 
 struct AccessToken {
     value: String,
@@ -166,9 +208,10 @@ impl VertexGemini {
         generation_model: String,
         metadata_url: String,
     ) -> Result<Self, PipelineError> {
+        // No client-wide timeout: generation and embeddings have very
+        // different latencies, so each call sets its own (see post()).
         let client = Client::builder()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(30))
             .build()
             .map_err(|_| PipelineError::VertexConfig("HTTP client"))?;
         Ok(Self {
@@ -188,18 +231,24 @@ impl VertexGemini {
         self.identity.token()
     }
 
-    fn post(&self, url: &str, body: &Value) -> Result<Value, ()> {
+    fn post(&self, label: &str, url: &str, body: &Value, timeout: Duration) -> Result<Value, ()> {
         let response = self
             .client
             .post(url)
+            .timeout(timeout)
             .bearer_auth(self.token()?)
             .json(body)
             .send()
-            .map_err(|_| ())?;
+            .map_err(|error| log_transport_failure(label, &error))?;
         if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().unwrap_or_default();
+            log_http_failure(label, status, &body);
             return Err(());
         }
-        response.json().map_err(|_| ())
+        response.json().map_err(|error| {
+            log_transport_failure(label, &error);
+        })
     }
 
     fn generate(
@@ -213,6 +262,7 @@ impl VertexGemini {
             self.generation_base, self.generation_model
         );
         let response = self.post(
+            "vertex generation",
             &url,
             &json!({
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -220,6 +270,7 @@ impl VertexGemini {
                 "generationConfig": { "candidateCount": 1, "responseMimeType": "application/json",
                     "responseSchema": response_schema },
             }),
+            GENERATION_TIMEOUT,
         )?;
         if response.pointer("/promptFeedback/blockReason").is_some() {
             return Err(());
@@ -248,10 +299,17 @@ impl VertexGemini {
             "{}/{}:predict",
             self.embedding_base, self.embedding_model.name
         );
-        let body = self.post(&url, &json!({
-            "instances": [{"content": text, "task_type": task}],
-            "parameters": {"outputDimensionality": ACCOUNT_EMBEDDING_DIMENSION, "autoTruncate": false},
-        })).map_err(|_| EmbeddingError::Provider)?;
+        let body = self
+            .post(
+                "vertex embedding",
+                &url,
+                &json!({
+                    "instances": [{"content": text, "task_type": task}],
+                    "parameters": {"outputDimensionality": ACCOUNT_EMBEDDING_DIMENSION, "autoTruncate": false},
+                }),
+                EMBEDDING_TIMEOUT,
+            )
+            .map_err(|_| EmbeddingError::Provider)?;
         let [prediction] = body["predictions"]
             .as_array()
             .map(Vec::as_slice)
@@ -528,6 +586,20 @@ mod tests {
             format!("{base}/token"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn generation_timeout_exceeds_embedding_and_log_truncation_is_bounded() {
+        assert_eq!(GENERATION_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(EMBEDDING_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(truncate_for_log("short"), "short");
+        let long = "é".repeat(600);
+        let truncated = truncate_for_log(&long);
+        assert_eq!(
+            truncated.chars().count(),
+            500 + "…[truncated]".chars().count()
+        );
+        assert!(truncated.ends_with("…[truncated]"));
     }
 
     #[test]
