@@ -17,13 +17,15 @@
 use crate::imputation::{
     ImputationChoice, ImputationError, JevChoice, JevImputationClient, JevScore, LineConfidence,
 };
-use crate::vertex::MetadataIdentity;
+use crate::vertex::{
+    log_http_failure, log_transport_failure, MetadataIdentity, GENERATION_TIMEOUT,
+};
 use crate::PipelineError;
 use core_accounting::Candidate;
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 pub const DECISION_PROMPT_VERSION: &str = "imputation-decisions-v1";
 pub const DEVELOPER_DECISION_MODEL: &str = "gemini-decision-1";
@@ -156,9 +158,11 @@ impl GeminiDecisions {
     }
 
     fn build(transport: Transport, model: String) -> Result<Self, PipelineError> {
+        // Same bound as Vertex generation: a Decisions call batches every
+        // question of a step and must not abort at the old 30 s limit.
         let client = Client::builder()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(30))
+            .timeout(GENERATION_TIMEOUT)
             .build()
             .map_err(|_| PipelineError::VertexConfig("HTTP client"))?;
         Ok(Self {
@@ -209,14 +213,20 @@ impl GeminiDecisions {
                 request.bearer_auth(token)
             }
         };
-        let response = request
-            .json(&body)
-            .send()
-            .map_err(|_| ImputationError::GeminiClient)?;
+        let response = request.json(&body).send().map_err(|error| {
+            log_transport_failure("gemini decisions", &error);
+            ImputationError::GeminiClient
+        })?;
         if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().unwrap_or_default();
+            log_http_failure("gemini decisions", status, &body);
             return Err(ImputationError::GeminiClient);
         }
-        let value: Value = response.json().map_err(|_| ImputationError::GeminiClient)?;
+        let value: Value = response.json().map_err(|error| {
+            log_transport_failure("gemini decisions", &error);
+            ImputationError::GeminiClient
+        })?;
         if value.pointer("/promptFeedback/blockReason").is_some()
             || value.pointer("/prompt_feedback/block_reason").is_some()
         {
@@ -458,6 +468,7 @@ mod tests {
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         thread,
+        time::Duration,
     };
 
     struct Call {
