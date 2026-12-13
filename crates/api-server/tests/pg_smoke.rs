@@ -137,14 +137,33 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
 
     let token = Uuid::new_v4().simple().to_string();
     let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    // Tenant bootstrap absent de `tenants` : le provisionnement doit le
+    // creer (FK api_tokens.tenant_id), sinon premier demarrage impossible.
+    let bootstrap_tenant = format!("bootstrap-pg-{s}");
     state
-        .bootstrap_tokens(vec![TenantCredential {
-            tenant_id: tenant.clone(),
-            actor_id: "pg-smoke".to_owned(),
-            token: token.clone(),
-            scopes: vec![ApiScope::Admin],
-        }])
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-smoke".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: bootstrap_tenant.clone(),
+                actor_id: "pg-smoke".to_owned(),
+                token: Uuid::new_v4().simple().to_string(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+        ])
         .await?;
+    let bootstrap_country: String =
+        sqlx::query_scalar("SELECT country_code FROM tenants WHERE id = $1")
+            .bind(&bootstrap_tenant)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(bootstrap_country, "TG", "defaut bootstrap sans suffixe");
     let app = router(state);
 
     // 1. Split frais + ventilation : principal -9750 (-6000 + -3750),
