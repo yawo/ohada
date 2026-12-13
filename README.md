@@ -50,7 +50,14 @@ temporairement `API_TENANT_TOKENS` dans le format
 `tenant-id:actor-id:scopes:token`, avec des entrées séparées par `;` et des
 scopes séparés par `,` (`read`, `hitl`, `admin`). L'ancien format
 `tenant-id:actor-id:token` reste accepté en lecture seule ; ajoutez un scope
-explicite pour les opérations HITL ou admin. Les jetons sont
+explicite pour les opérations HITL ou admin. Si le tenant n'existe pas
+encore (premier démarrage), sa ligne est créée au provisionnement
+(`name` = tenant-id, aucun journal seedé) : pays via le suffixe optionnel
+`tenant-id@CI` ou `tenant-id@TG`, défaut `TG` sans suffixe. Ce tenant
+bootstrap est un porteur d'admin jetable, pas un tenant fiscal : créez le
+vrai tenant via `POST /tenants` (pays explicite, journaux seedés), retirez
+`API_TENANT_TOKENS`, puis supprimez jeton et tenant bootstrap. Un tenant
+existant n'est jamais modifié par le bootstrap. Les jetons sont
 hachés par HMAC-SHA-256 avec cette clé avant insertion et ne sont provisionnés
 que si le tenant n'a pas encore d'historique de jetons ; retirez donc cette
 variable après le provisionnement initial. Le jeton porteur doit être transmis dans

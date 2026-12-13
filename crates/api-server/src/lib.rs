@@ -68,6 +68,17 @@ pub struct TenantCredential {
     pub actor_id: String,
     pub token: String,
     pub scopes: Vec<ApiScope>,
+    /// Pays du tenant si le bootstrap doit le creer (suffixe `@CI`/`@TG`
+    /// dans `API_TENANT_TOKENS`). `None` = defaut `TG` a la creation ;
+    /// sans effet si le tenant existe deja.
+    pub country_code: Option<CountryCode>,
+}
+
+fn country_code_str(country: CountryCode) -> &'static str {
+    match country {
+        CountryCode::Ci => "CI",
+        CountryCode::Tg => "TG",
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,12 +150,24 @@ impl AppState {
         self.ingestion.clone()
     }
 
+    /// Provisionne les premiers jetons (`API_TENANT_TOKENS`), uniquement
+    /// pour les tenants sans historique de jetons. Si le tenant n'existe
+    /// pas encore (premier demarrage : `POST /tenants` exige un admin,
+    /// l'admin exige un jeton, le jeton exige un tenant via la FK
+    /// `api_tokens.tenant_id`), sa ligne est creee dans la meme
+    /// transaction : `name` = id, pays = suffixe `@CI`/`@TG` ou defaut
+    /// `TG`, aucun journal seede. Ce tenant bootstrap est un porteur
+    /// d'admin jetable, pas un tenant fiscal : creer le vrai tenant via
+    /// `POST /tenants` (pays explicite, journaux seedes), retirer
+    /// `API_TENANT_TOKENS`, puis supprimer jeton et tenant bootstrap.
+    /// Un tenant existant n'est jamais modifie (`ON CONFLICT DO NOTHING`).
     pub async fn bootstrap_tokens(&self, credentials: Vec<TenantCredential>) -> Result<()> {
         if credentials.is_empty() {
             bail!("at least one tenant credential is required");
         }
         let mut hashes = HashMap::new();
         let mut seed_tenant = HashMap::new();
+        let mut tenant_country: HashMap<String, Option<CountryCode>> = HashMap::new();
         let mut tx = self.pool.begin().await?;
         for credential in &credentials {
             if credential.tenant_id.trim().is_empty()
@@ -158,6 +181,22 @@ impl AppState {
             if hashes.insert(token_hash.clone(), ()).is_some() {
                 bail!("tenant credentials must use unique tokens");
             }
+            match tenant_country.get(&credential.tenant_id) {
+                Some(existing)
+                    if existing.is_some()
+                        && credential.country_code.is_some()
+                        && *existing != credential.country_code =>
+                {
+                    bail!("conflicting country codes for bootstrap tenant");
+                }
+                Some(existing) if existing.is_none() && credential.country_code.is_some() => {
+                    tenant_country.insert(credential.tenant_id.clone(), credential.country_code);
+                }
+                Some(_) => {}
+                None => {
+                    tenant_country.insert(credential.tenant_id.clone(), credential.country_code);
+                }
+            }
             if !seed_tenant.contains_key(&credential.tenant_id) {
                 let existing: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE tenant_id = $1")
@@ -166,6 +205,27 @@ impl AppState {
                         .await?;
                 seed_tenant.insert(credential.tenant_id.clone(), existing == 0);
             }
+        }
+        // Ligne tenant avant tout INSERT api_tokens (FK tenant_id), une
+        // seule fois par tenant a seeder, meme transaction.
+        for (tenant_id, seed) in &seed_tenant {
+            if !seed {
+                continue;
+            }
+            let country = tenant_country
+                .get(tenant_id)
+                .copied()
+                .flatten()
+                .unwrap_or(CountryCode::Tg);
+            sqlx::query(
+                "INSERT INTO tenants (id, name, country_code, created_at) \
+                 VALUES ($1, $1, $2, CAST(CURRENT_TIMESTAMP AS TEXT)) \
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(tenant_id)
+            .bind(country_code_str(country))
+            .execute(&mut *tx)
+            .await?;
         }
         for credential in credentials {
             if !seed_tenant
@@ -210,7 +270,15 @@ pub fn parse_tenant_credentials(value: &str) -> Result<Vec<TenantCredential>> {
     let mut credentials = Vec::new();
     for record in value.split(';').filter(|record| !record.trim().is_empty()) {
         let fields = record.splitn(4, ':').collect::<Vec<_>>();
-        let tenant_id = fields.first().copied().unwrap_or_default();
+        // Suffixe pays optionnel : `tenant-id@CI` / `tenant-id@TG`, utilise
+        // seulement si le bootstrap doit creer le tenant. Tout autre `@`
+        // fait partie de l'identifiant (compatibilite).
+        let raw_tenant_id = fields.first().copied().unwrap_or_default();
+        let (tenant_id, country_code) = match raw_tenant_id.rsplit_once('@') {
+            Some((id, "CI")) if !id.is_empty() => (id, Some(CountryCode::Ci)),
+            Some((id, "TG")) if !id.is_empty() => (id, Some(CountryCode::Tg)),
+            _ => (raw_tenant_id, None),
+        };
         let actor_id = fields.get(1).copied().unwrap_or_default();
         let (scopes, token) = if fields.len() == 4 {
             let scopes = parse_scopes(fields[2])
@@ -230,6 +298,7 @@ pub fn parse_tenant_credentials(value: &str) -> Result<Vec<TenantCredential>> {
             actor_id: actor_id.to_owned(),
             token,
             scopes,
+            country_code,
         });
     }
     if credentials.is_empty() {
@@ -4068,18 +4137,21 @@ mod tests {
                     actor_id: "reviewer-a".to_owned(),
                     token: tokens.a.clone(),
                     scopes: vec![ApiScope::Admin],
+                    country_code: None,
                 },
                 TenantCredential {
                     tenant_id: "tenant-b".to_owned(),
                     actor_id: "reviewer-b".to_owned(),
                     token: tokens.b.clone(),
                     scopes: vec![ApiScope::Admin],
+                    country_code: None,
                 },
                 TenantCredential {
                     tenant_id: "tenant-a".to_owned(),
                     actor_id: "reader-a".to_owned(),
                     token: tokens.read_a.clone(),
                     scopes: vec![ApiScope::Read],
+                    country_code: None,
                 },
             ])
             .await?;
@@ -4156,12 +4228,14 @@ mod tests {
                     actor_id: "reviewer-a".to_owned(),
                     token: tokens.a.clone(),
                     scopes: vec![ApiScope::Admin],
+                    country_code: None,
                 },
                 TenantCredential {
                     tenant_id: "tenant-a".to_owned(),
                     actor_id: "reader-a".to_owned(),
                     token: tokens.read_a.clone(),
                     scopes: vec![ApiScope::Read],
+                    country_code: None,
                 },
             ])
             .await?;
@@ -4899,6 +4973,7 @@ mod tests {
                 actor_id: "reviewer-a".to_owned(),
                 token: tokens.a.clone(),
                 scopes: vec![ApiScope::Admin],
+                country_code: None,
             }])
             .await?;
         let old_after_restart = request(restarted, &tokens.a, "GET", "/hitl", "").await;
@@ -5024,6 +5099,70 @@ mod tests {
             values.len() == 1 && values[0].scopes == [ApiScope::Read, ApiScope::Hitl]
         }));
         assert!(parse_tenant_credentials(&format!("tenant:actor:write:{token}")).is_err());
+        // Suffixe pays optionnel, format historique inchange sans suffixe.
+        let with_country = parse_tenant_credentials(&format!("bootstrap@CI:yawo:admin:{token}"));
+        assert!(with_country.as_ref().is_ok_and(|values| {
+            values.len() == 1
+                && values[0].tenant_id == "bootstrap"
+                && values[0].country_code == Some(CountryCode::Ci)
+        }));
+        assert!(scoped
+            .as_ref()
+            .is_ok_and(|values| values[0].country_code.is_none()));
+    }
+
+    /// Premier demarrage sur base reelle (FK `api_tokens.tenant_id`
+    /// active) : le bootstrap cree le tenant absent, son admin cree
+    /// ensuite le vrai tenant ; un tenant existant sans jetons garde
+    /// nom et pays d'origine malgre un suffixe different.
+    #[tokio::test]
+    async fn bootstrap_creates_missing_tenant_then_admin_creates_real_tenant() -> Result<()> {
+        let (app, pool, tokens, path) = test_app_with_real_migrations().await?;
+        sqlx::query(
+            "INSERT INTO tenants (id, name, country_code, created_at) \
+             VALUES ('existing', 'Cabinet Existant', 'CI', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let bootstrap_token = Uuid::new_v4().simple().to_string();
+        let existing_token = Uuid::new_v4().simple().to_string();
+        let credentials = parse_tenant_credentials(&format!(
+            "bootstrap:yawo:admin:{bootstrap_token};existing@TG:yawo:admin:{existing_token}"
+        ))?;
+        AppState::new(pool.clone(), tokens.hash_key.clone())?
+            .bootstrap_tokens(credentials)
+            .await?;
+
+        let bootstrap: (String, String) =
+            sqlx::query_as("SELECT name, country_code FROM tenants WHERE id = 'bootstrap'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(bootstrap, ("bootstrap".to_owned(), "TG".to_owned()));
+        let existing: (String, String) =
+            sqlx::query_as("SELECT name, country_code FROM tenants WHERE id = 'existing'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(existing, ("Cabinet Existant".to_owned(), "CI".to_owned()));
+        let bootstrap_journals: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_codes WHERE tenant_id = 'bootstrap'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(bootstrap_journals, 0, "bootstrap tenant is not seeded");
+
+        let response = request(
+            app,
+            &bootstrap_token,
+            "POST",
+            "/tenants",
+            r#"{"id": "togo-test", "name": "Tenant Togo (test)", "country_code": "TG"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["journals"].as_array().map(Vec::len), Some(7));
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     // --- Document ingestion (#36) ---------------------------------------
