@@ -23,7 +23,9 @@
 //! `test_app()` (schéma inline + seeds partagés = collisions en parallèle).
 
 use anyhow::Result;
-use api_server::{connect_database, router, run_migrations, ApiScope, AppState, TenantCredential};
+use api_server::{
+    connect_database, router, run_migrations, seed_accounts, ApiScope, AppState, TenantCredential,
+};
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
@@ -75,6 +77,18 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
         .fetch_one(&pool)
         .await?;
     assert!(applied >= 13, "migrations appliquées : {applied}");
+
+    // Seed des comptes au démarrage (régression prod : table vide,
+    // `unknown account`) : upsert idempotent sur PostgreSQL aussi,
+    // second passage sans doublon.
+    assert_eq!(seed_accounts(&pool).await?, 280);
+    assert_eq!(seed_accounts(&pool).await?, 280);
+    let seeded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM accounts WHERE code IN ('2442', '4451', '401') AND is_postable = 1",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(seeded, 3, "comptes d'ancrage seedés et imputables");
 
     // Seeds minimaux, suffixe unique par run (reruns sans collision).
     let s = &Uuid::new_v4().simple().to_string()[..12];

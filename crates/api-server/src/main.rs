@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use api_server::{
     connect_database, parse_cors_origins, parse_tenant_credentials, resolve_bind_address, router,
-    run_migrations, AppState,
+    run_migrations, seed_accounts, AppState,
 };
 use std::env;
 
@@ -38,6 +38,12 @@ async fn main() -> Result<()> {
         .map(|value| parse_tenant_credentials(&value))
         .transpose()?;
     let pool = connect_database(&database_url).await?;
+    // Plan comptable : seed idempotent depuis le catalogue embarqué,
+    // après les migrations et avant de servir. Sans comptes, le ledger
+    // rejette toute écriture (`unknown account`) ; un échec ici avorte
+    // le démarrage plutôt que de servir un ledger inutilisable.
+    let seeded = seed_accounts(&pool).await?;
+    eprintln!("seeded {seeded} accounts from embedded SYSCOHADA catalog");
     let mut state = AppState::new(pool, token_hash_key)?;
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
