@@ -725,8 +725,11 @@ fn entry_proposal_json(
 /// HITL existants : seule une approbation ou une correction valide
 /// comptabilise, un rejet ne comptabilise rien. Proposition refusée :
 /// ni écriture ni tâche. Idempotent par extraction (double soumission :
-/// l'écriture/tâche existantes sont renvoyées ; index uniques 0014 en
-/// garde-fou contre les envois concurrents).
+/// l'écriture/tâche existantes sont renvoyées). L'anti-doublon est
+/// limité à cette proposition initiale : la ligne `proposal_hitl_entries`
+/// (PK tenant+extraction, migration 0014) n'est écrite qu'ici, jamais
+/// par l'extourne ni par l'écriture de remplacement d'une correction,
+/// qui reprennent pourtant le même `extraction_id`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_proposal_to_hitl(
     pool: &AnyPool,
@@ -865,6 +868,21 @@ pub(crate) async fn send_proposal_to_hitl(
         .execute(&mut *tx)
         .await
         .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+        // Marqueur d'unicité de la proposition initiale (0014) : seule
+        // cette insertion le crée. Extourne et remplacement copient
+        // extraction_id sans passer ici, ils restent donc possibles.
+        sqlx::query(
+            "INSERT INTO proposal_hitl_entries \
+             (tenant_id, extraction_id, entry_id, created_at) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(tenant_id)
+        .bind(extraction_id)
+        .bind(&entry_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
         write_audit_for_tenant(
             &mut tx,
             tenant_id,
@@ -896,8 +914,9 @@ pub(crate) async fn send_proposal_to_hitl(
         }
         Err((unique_violation, error)) => {
             let _ = tx.rollback().await;
-            // Envoi concurrent de la même proposition : l'index unique
-            // 0014 a tranché, on renvoie l'écriture/tâche gagnantes.
+            // Envoi concurrent de la même proposition : la PK
+            // proposal_hitl_entries (0014) a tranché, on renvoie
+            // l'écriture/tâche gagnantes.
             if unique_violation {
                 if let Some(existing) =
                     existing_proposal_outcome(pool, tenant_id, extraction_id).await?
@@ -915,11 +934,15 @@ async fn existing_proposal_outcome(
     tenant_id: &str,
     extraction_id: &str,
 ) -> Result<Option<EntryStageOutcome>, ApiError> {
+    // Proposition initiale uniquement, via le marqueur 0014 : une
+    // extourne ou un remplacement partageant l'extraction_id ne doit
+    // jamais être confondu avec elle.
     let row = sqlx::query(
         "SELECT e.id AS entry_id, e.status AS entry_status, t.id AS task_id \
-         FROM journal_entries e \
+         FROM proposal_hitl_entries p \
+         JOIN journal_entries e ON e.tenant_id = p.tenant_id AND e.id = p.entry_id \
          LEFT JOIN hitl_tasks t ON t.tenant_id = e.tenant_id AND t.entry_id = e.id \
-         WHERE e.tenant_id = $1 AND e.extraction_id = $2",
+         WHERE p.tenant_id = $1 AND p.extraction_id = $2",
     )
     .bind(tenant_id)
     .bind(extraction_id)

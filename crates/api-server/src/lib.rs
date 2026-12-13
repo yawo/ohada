@@ -3909,6 +3909,8 @@ mod tests {
                  document_id TEXT, extraction_id TEXT, reverses_entry_id TEXT, confidence_bp INTEGER,
                  tax_context_json TEXT, created_at TEXT NOT NULL, posted_at TEXT
              );
+             CREATE UNIQUE INDEX uq_journal_entries_tenant_id
+                 ON journal_entries (tenant_id, id);
              CREATE TABLE journal_lines (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, entry_id TEXT NOT NULL,
                  line_no INTEGER NOT NULL, account_code TEXT NOT NULL, debit INTEGER NOT NULL,
@@ -5959,6 +5961,295 @@ mod tests {
         .await?;
         assert_eq!(status, StatusCode::OK, "{approved}");
         assert_eq!(approved["status"], "POSTED");
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    /// Revue #100 : l'anti-doublon 0014 ne vise que la proposition
+    /// initiale. Cycle complet sur SQLite migrée : envoi (x2) ->
+    /// approve -> correction de l'écriture POSTED (extourne +
+    /// remplacement, même extraction_id) -> extourne du remplacement.
+    /// Un seul marqueur proposal_hitl_entries, une seule tâche.
+    #[tokio::test]
+    async fn proposal_extourne_and_correction_not_blocked_on_real_sqlite_migrations() -> Result<()>
+    {
+        let (app, pool, tokens, path) = test_app_with_real_migrations().await?;
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('604', 'Achats', 6, 'DEBIT', 1),
+                    ('4452', 'TVA recuperable', 4, 'DEBIT', 1),
+                    ('401', 'Fournisseurs', 4, 'CREDIT', 1);
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-a', 'HA', 'Journal des achats', 'PURCHASES');
+             INSERT INTO extractions
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at)
+             VALUES ('ext-cycle', 'tenant-a', 'doc-tenant-a', 'test', '1', '{}', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let payload: Value = serde_json::from_str(INVOICE_EXTRACTION)?;
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "604",
+                           "confidence_bp": 9999, "candidate_rank": 1}]
+        }});
+        let send = |pool: AnyPool| {
+            let payload = payload.clone();
+            let suggestion = suggestion.clone();
+            async move {
+                ingestion::send_proposal_to_hitl(
+                    &pool,
+                    "tenant-a",
+                    "doc-tenant-a",
+                    "ext-cycle",
+                    &payload,
+                    &suggestion,
+                    core_accounting::CountryCode::Ci,
+                    9500,
+                    "2026-01-01T00:00:00Z",
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))
+            }
+        };
+        let first = send(pool.clone()).await?.unwrap();
+        let second = send(pool.clone()).await?.unwrap();
+        assert_eq!(first.entry_id, second.entry_id, "double soumission");
+        assert_eq!(first.hitl_task_id, second.hitl_task_id);
+        let task_id = first.hitl_task_id.clone().unwrap();
+
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Suggestion validée"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+
+        // Correction d'une facture déjà comptabilisée : extourne +
+        // remplacement reprennent le même extraction_id, sans être
+        // bloqués par l'anti-doublon de la proposition initiale.
+        let (status, corrected) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/correct"),
+            r#"{"note":"montant corrigé","lines":[
+                {"account_code":"604","debit":"900","credit":"0","line_role":"PRINCIPAL"},
+                {"account_code":"4452","debit":"162","credit":"0","line_role":"VAT_INPUT"},
+                {"account_code":"401","debit":"0","credit":"1062","line_role":"THIRD_PARTY"}
+            ]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        let reversal_id = corrected["reversal_entry_id"].as_str().unwrap().to_owned();
+        let replacement_id = corrected["replacement_entry_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let shared: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries \
+             WHERE tenant_id = 'tenant-a' AND extraction_id = 'ext-cycle' AND status = 'POSTED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(shared, 3, "initiale + extourne + remplacement");
+        let markers: Vec<String> = sqlx::query_scalar(
+            "SELECT entry_id FROM proposal_hitl_entries \
+             WHERE tenant_id = 'tenant-a' AND extraction_id = 'ext-cycle'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            markers,
+            std::slice::from_ref(&first.entry_id),
+            "marqueur initial seul"
+        );
+        assert_ne!(reversal_id, first.entry_id);
+        assert_ne!(replacement_id, first.entry_id);
+
+        // Second cycle : extourne du remplacement, toujours même
+        // extraction_id, toujours pas bloquée.
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/entries/{replacement_id}/reverse"),
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        assert_eq!(reversed["status"], "POSTED");
+
+        // Ré-envoi après tout le cycle : la proposition initiale est
+        // renvoyée, aucune nouvelle écriture ni tâche.
+        let third = send(pool.clone()).await?.unwrap();
+        assert_eq!(third.entry_id, first.entry_id);
+        assert_eq!(third.hitl_task_id, first.hitl_task_id);
+        let counts: (i64, i64, i64) = (
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM journal_entries \
+                 WHERE tenant_id = 'tenant-a' AND extraction_id = 'ext-cycle'",
+            )
+            .fetch_one(&pool)
+            .await?,
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM hitl_tasks WHERE tenant_id = 'tenant-a' \
+                 AND document_id = 'doc-tenant-a'",
+            )
+            .fetch_one(&pool)
+            .await?,
+            sqlx::query_scalar("SELECT COUNT(*) FROM proposal_hitl_entries")
+                .fetch_one(&pool)
+                .await?,
+        );
+        assert_eq!(counts, (4, 1, 1));
+        // Le marqueur lui-même refuse un doublon, même sur une autre
+        // écriture de la même extraction.
+        let duplicate = sqlx::query(
+            "INSERT INTO proposal_hitl_entries (tenant_id, extraction_id, entry_id, created_at) \
+             VALUES ('tenant-a', 'ext-cycle', $1, 'now')",
+        )
+        .bind(&replacement_id)
+        .execute(&pool)
+        .await;
+        assert!(duplicate.is_err(), "PK proposition initiale");
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    /// Revue #100 : appliquer 0014 sur une base contenant déjà
+    /// l'historique complet (proposition POSTED + tâche approuvée,
+    /// extourne, remplacement, tous même extraction_id) ne casse rien,
+    /// ne détruit rien, et le backfill ne marque que l'initiale.
+    /// Simulé en retirant les artefacts 0014 puis en relançant les
+    /// migrations réelles.
+    #[tokio::test]
+    async fn proposal_uniqueness_migration_with_existing_history() -> Result<()> {
+        let (app, pool, tokens, path) = test_app_with_real_migrations().await?;
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('604', 'Achats', 6, 'DEBIT', 1),
+                    ('4452', 'TVA recuperable', 4, 'DEBIT', 1),
+                    ('401', 'Fournisseurs', 4, 'CREDIT', 1);
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-a', 'HA', 'Journal des achats', 'PURCHASES');
+             INSERT INTO extractions
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at)
+             VALUES ('ext-hist', 'tenant-a', 'doc-tenant-a', 'test', '1', '{}', 'now');
+             -- Proposition initiale, approuvée puis POSTED.
+             INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, document_id,
+              extraction_id, confidence_bp, created_at)
+             VALUES ('hist-initial', 'tenant-a', 'HA', '2026-01-01', 'Facture',
+                     'PENDING_HITL', 'doc-tenant-a', 'ext-hist', 9999, '2026-01-01T00:00:00Z');
+             INSERT INTO journal_lines
+             (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+             VALUES ('hist-jl-1', 'hist-initial', 1, '604', 1000, 0, 'PRINCIPAL', 'tenant-a'),
+                    ('hist-jl-2', 'hist-initial', 2, '4452', 180, 0, 'VAT_INPUT', 'tenant-a'),
+                    ('hist-jl-3', 'hist-initial', 3, '401', 0, 1180, 'THIRD_PARTY', 'tenant-a');
+             INSERT INTO hitl_tasks (id, tenant_id, entry_id, document_id, status, created_at)
+             VALUES ('hist-task', 'tenant-a', 'hist-initial', 'doc-tenant-a', 'OPEN', 'now');
+             UPDATE hitl_tasks SET status = 'APPROVED', resolved_at = '2026-01-01' WHERE id = 'hist-task';
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-01'
+             WHERE id = 'hist-initial';
+             -- Extourne de l'initiale, même extraction.
+             INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, document_id,
+              extraction_id, reverses_entry_id, created_at)
+             VALUES ('hist-reversal', 'tenant-a', 'HA', '2026-01-02', 'EXT- Facture',
+                     'DRAFT', 'doc-tenant-a', 'ext-hist', 'hist-initial', '2026-01-02T00:00:00Z');
+             INSERT INTO journal_lines
+             (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+             VALUES ('hist-jl-4', 'hist-reversal', 1, '604', 0, 1000, 'PRINCIPAL', 'tenant-a'),
+                    ('hist-jl-5', 'hist-reversal', 2, '4452', 0, 180, 'VAT_INPUT', 'tenant-a'),
+                    ('hist-jl-6', 'hist-reversal', 3, '401', 1180, 0, 'THIRD_PARTY', 'tenant-a');
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-02'
+             WHERE id = 'hist-reversal';
+             -- Remplacement corrigé, même extraction, sans tâche propre.
+             INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, document_id,
+              extraction_id, created_at)
+             VALUES ('hist-replacement', 'tenant-a', 'HA', '2026-01-01', 'Correction',
+                     'DRAFT', 'doc-tenant-a', 'ext-hist', '2026-01-02T00:00:01Z');
+             INSERT INTO journal_lines
+             (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+             VALUES ('hist-jl-7', 'hist-replacement', 1, '604', 900, 0, 'PRINCIPAL', 'tenant-a'),
+                    ('hist-jl-8', 'hist-replacement', 2, '4452', 162, 0, 'VAT_INPUT', 'tenant-a'),
+                    ('hist-jl-9', 'hist-replacement', 3, '401', 0, 1062, 'THIRD_PARTY', 'tenant-a');
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-02'
+             WHERE id = 'hist-replacement';",
+        )
+        .execute(&pool)
+        .await?;
+        // Retour à l'état pré-0014, puis vraie migration sur l'historique.
+        sqlx::raw_sql(
+            "DROP TABLE proposal_hitl_entries;
+             DROP INDEX uq_hitl_tasks_tenant_entry;
+             DELETE FROM _schema_migrations
+             WHERE version = '0014_proposal_hitl_uniqueness.sql';",
+        )
+        .execute(&pool)
+        .await?;
+        run_migrations(&format!("sqlite:{}", path.display())).await?;
+
+        let markers: Vec<String> = sqlx::query_scalar(
+            "SELECT entry_id FROM proposal_hitl_entries \
+             WHERE tenant_id = 'tenant-a' AND extraction_id = 'ext-hist'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(markers, ["hist-initial"], "backfill : initiale seule");
+        let intact: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries \
+             WHERE tenant_id = 'tenant-a' AND extraction_id = 'ext-hist' AND status = 'POSTED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(intact, 3, "historique intact après migration");
+        // Les flux restent ouverts après migration : extourne du
+        // remplacement, et ré-envoi = proposition initiale existante.
+        let (status, reversed) = fetch_json_req(
+            app,
+            &tokens.a,
+            "POST",
+            "/entries/hist-replacement/reverse",
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        let payload: Value = serde_json::from_str(INVOICE_EXTRACTION)?;
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "604",
+                           "confidence_bp": 9999, "candidate_rank": 1}]
+        }});
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-a",
+            "doc-tenant-a",
+            "ext-hist",
+            &payload,
+            &suggestion,
+            core_accounting::CountryCode::Ci,
+            9500,
+            "2026-01-03T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .unwrap();
+        assert_eq!(outcome.entry_id, "hist-initial");
+        assert_eq!(outcome.hitl_task_id.as_deref(), Some("hist-task"));
+        let tasks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hitl_tasks WHERE tenant_id = 'tenant-a' \
+             AND document_id = 'doc-tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(tasks, 1, "aucune tâche recréée");
         let _ = std::fs::remove_file(path);
         Ok(())
     }
