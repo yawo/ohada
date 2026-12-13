@@ -25,6 +25,8 @@ MIGRATIONS = {
         ROOT / "migrations/0011_statement_line_allocations.sql",
         ROOT / "migrations/0012_statement_line_fee_source.sql",
         ROOT / "migrations/0013_document_imputation_suggestions.sql",
+        ROOT / "migrations/0014_proposal_hitl_uniqueness.sql",
+        ROOT / "migrations/sqlite/0015_hitl_reason_human_validation_sqlite.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -41,6 +43,8 @@ MIGRATIONS = {
         ROOT / "migrations/0011_statement_line_allocations.sql",
         ROOT / "migrations/0012_statement_line_fee_source.sql",
         ROOT / "migrations/0013_document_imputation_suggestions.sql",
+        ROOT / "migrations/0014_proposal_hitl_uniqueness.sql",
+        ROOT / "migrations/pg/0015_hitl_reason_human_validation_pg.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

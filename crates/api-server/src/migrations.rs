@@ -94,6 +94,14 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0013_document_imputation_suggestions.sql",
         include_str!("../../../migrations/0013_document_imputation_suggestions.sql"),
     ),
+    (
+        "0014_proposal_hitl_uniqueness.sql",
+        include_str!("../../../migrations/0014_proposal_hitl_uniqueness.sql"),
+    ),
+    (
+        "0015_hitl_reason_human_validation_sqlite.sql",
+        include_str!("../../../migrations/sqlite/0015_hitl_reason_human_validation_sqlite.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -154,6 +162,14 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0013_document_imputation_suggestions.sql",
         include_str!("../../../migrations/0013_document_imputation_suggestions.sql"),
+    ),
+    (
+        "0014_proposal_hitl_uniqueness.sql",
+        include_str!("../../../migrations/0014_proposal_hitl_uniqueness.sql"),
+    ),
+    (
+        "0015_hitl_reason_human_validation_pg.sql",
+        include_str!("../../../migrations/pg/0015_hitl_reason_human_validation_pg.sql"),
     ),
 ];
 

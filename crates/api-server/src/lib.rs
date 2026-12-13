@@ -1084,7 +1084,7 @@ async fn split_statement_line(
 /// Violation d'unicite (SQLite 2067, PostgreSQL 23505) : la contrainte
 /// `uq_statement_lines_fee_source` est le garde-fou anti-doublon des frais
 /// (double soumission), pas un test applicatif.
-fn is_unique_violation(error: &sqlx::Error) -> bool {
+pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
     match error {
         sqlx::Error::Database(database) => matches!(
             database.code().as_deref(),
@@ -1797,7 +1797,7 @@ async fn task_audit(
         "SELECT id, actor, action, entity, entity_id, detail_json, at FROM audit_log \
          WHERE tenant_id = $1 AND ((entity = 'HITL_TASK' AND entity_id = $2) \
          OR (entity = 'JOURNAL_ENTRY' AND detail_json LIKE $3 ESCAPE '\\')) \
-         ORDER BY at ASC, id ASC",
+         ORDER BY at ASC, CASE WHEN action = 'SEND_TO_HITL' THEN 0 ELSE 1 END, id ASC",
     )
     .bind(&principal.tenant_id)
     .bind(&task_id)
@@ -2600,7 +2600,7 @@ async fn write_audit(
     .await
 }
 
-async fn write_audit_for_tenant(
+pub(crate) async fn write_audit_for_tenant(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     actor: &str,
@@ -4028,12 +4028,18 @@ mod tests {
              ('521', 'Banques', 5, 'DEBIT', 1),
              ('551', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
              ('601', 'Achats de marchandises', 6, 'DEBIT', 1),
+             ('604', 'Achats fictifs', 6, 'DEBIT', 1),
              ('701', 'Ventes de marchandises', 7, 'CREDIT', 1)",
         )
         .execute(&pool)
         .await?;
         sqlx::raw_sql(include_str!(
             "../../../migrations/0013_document_imputation_suggestions.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0014_proposal_hitl_uniqueness.sql"
         ))
         .execute(&pool)
         .await?;
@@ -4181,6 +4187,7 @@ mod tests {
              INSERT INTO accounts (code, label, class, normal_balance, is_postable)
              VALUES ('55', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
                     ('601', 'Achats de marchandises', 6, 'DEBIT', 1),
+             ('604', 'Achats fictifs', 6, 'DEBIT', 1),
                     ('701', 'Ventes de marchandises', 7, 'CREDIT', 1);
              INSERT INTO journal_codes (tenant_id, code, label, kind)
              VALUES ('tenant-a', 'OD', 'Journal des opérations diverses', 'MISC'),
@@ -5457,11 +5464,18 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn uploads_store_tenant_scoped_suggestion_without_creating_ledger_or_hitl_rows(
-    ) -> Result<()> {
-        let storage_dir = test_storage_dir();
-        let mut ingestion = invoice_ingestion(storage_dir.clone());
+    fn suggestion_ingestion(storage_dir: PathBuf) -> Result<Ingestion> {
+        suggestion_ingestion_with_extraction(storage_dir, INVOICE_EXTRACTION)
+    }
+
+    fn suggestion_ingestion_with_extraction(
+        storage_dir: PathBuf,
+        extraction: &str,
+    ) -> Result<Ingestion> {
+        let mut ingestion = invoice_ingestion(storage_dir);
+        ingestion.gemini = Arc::new(MockGemini {
+            response: extraction.to_owned(),
+        });
         let provider = FixtureSuggestionProvider(core_accounting::EmbeddingModel {
             name: core_accounting::GEMINI_EMBEDDING_MODEL.into(),
             version: "test".into(),
@@ -5490,6 +5504,13 @@ mod tests {
             catalog,
             index,
         ));
+        Ok(ingestion)
+    }
+
+    #[tokio::test]
+    async fn upload_proposal_lands_in_hitl_even_at_high_confidence() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let ingestion = suggestion_ingestion(storage_dir.clone())?;
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         let (status, value) = upload(
             app.clone(),
@@ -5501,9 +5522,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let document = &value["document"];
-        assert_eq!(document["status"], "EXTRACTED");
-        assert_eq!(document["entry_deferred_reason"], "SUGGESTION_ONLY");
-        assert!(document["entry_id"].is_null() && document["hitl_task_id"].is_null());
+        // #92 : meme a confiance 9999, la proposition part en validation
+        // humaine, jamais en POSTED direct.
+        assert_eq!(document["status"], "PENDING_HITL");
+        assert_eq!(document["entry_deferred_reason"], Value::Null);
+        assert!(document["entry_id"].is_string() && document["hitl_task_id"].is_string());
         let suggestion = &document["imputation_suggestion"];
         assert_eq!(suggestion["decision_model"], "mock-gemini");
         assert_eq!(
@@ -5515,7 +5538,7 @@ mod tests {
             "604"
         );
         // Proposition équilibrée (#91) : achat HT, TVA, fournisseur TTC,
-        // montants en chaînes, sans écriture ni tâche HITL (vérifié plus bas).
+        // montants en chaînes ; l'écriture PENDING_HITL la reprend telle quelle.
         let proposal = &document["entry_proposal"];
         assert_eq!(proposal["status"], "PROPOSED");
         assert_eq!(proposal["lines"][0]["account_code"], "604");
@@ -5542,14 +5565,401 @@ mod tests {
                 .bind(document["id"].as_str().unwrap())
                 .fetch_one(&pool)
                 .await?;
-        assert_eq!(joined_rows, 0);
+        assert_eq!(joined_rows, 1);
         let hitl_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
                 .bind(document["id"].as_str().unwrap())
                 .fetch_one(&pool)
                 .await?;
-        assert_eq!(hitl_rows, 0);
+        assert_eq!(hitl_rows, 1);
         std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// Flux de vérification #92 (endpoints HITL existants) : proposition
+    /// -> GET /hitl -> détail -> approve -> POSTED visible au journal HA.
+    #[tokio::test]
+    async fn proposal_hitl_flow_approve_posts_via_existing_endpoints() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(suggestion_ingestion(storage_dir.clone())?)).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 proposition approve".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = value["document"].clone();
+        let task_id = document["hitl_task_id"].as_str().unwrap().to_owned();
+        let entry_id = document["entry_id"].as_str().unwrap().to_owned();
+
+        let (status, list) = fetch_json(app.clone(), &tokens.a, "/hitl").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == task_id && task["confidence_bp"] == 9999));
+        // Isolation tenant : invisible et non résoluble depuis tenant-b.
+        let (_, list_b) = fetch_json(app.clone(), &tokens.b, "/hitl").await;
+        assert!(!list_b["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == task_id));
+        assert_eq!(
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{task_id}/approve"),
+                r#"{"note":"vol"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.a, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        assert_eq!(
+            detail["reasons"][0]["reason_code"],
+            "HUMAN_VALIDATION_REQUIRED"
+        );
+        assert_eq!(detail["lines"][0]["account_code"], "604");
+        assert_eq!(detail["lines"][2]["account_code"], "401");
+        assert_eq!(detail["lines"][2]["credit"], "1180");
+
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Suggestion validée"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(approved["status"], "POSTED");
+        assert_eq!(approved["entry_id"], entry_id);
+        // Double approbation : conflit, pas de double comptabilisation.
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{task_id}/approve"),
+                r#"{"note":"encore"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (status, journal) = fetch_json(
+            app.clone(),
+            &tokens.a,
+            "/tenants/tenant-a/journal-entries?journal_code=HA",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(journal["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["id"] == entry_id && entry["status"] == "POSTED" }));
+        let (status, doc) = fetch_json(
+            app.clone(),
+            &tokens.a,
+            &format!("/documents/{}", document["id"].as_str().unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(doc["document"]["status"], "POSTED");
+        // Audit : envoi (#92) puis approbation, même tâche.
+        let (_, audit) = fetch_json(app, &tokens.a, &format!("/hitl/{task_id}/audit")).await;
+        let actions: Vec<&str> = audit["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert_eq!(actions, ["SEND_TO_HITL", "APPROVE"]);
+        let posted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE document_id = $1 AND status = 'POSTED'",
+        )
+        .bind(document["id"].as_str().unwrap())
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(posted, 1);
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proposal_hitl_correct_posts_balanced_lines_and_reject_posts_nothing() -> Result<()> {
+        // Correction valide -> POSTED avec les lignes corrigées.
+        let storage_dir = test_storage_dir();
+        let (app, _pool, tokens) =
+            test_app_with_ingestion(Some(suggestion_ingestion(storage_dir.clone())?)).await?;
+        let (_, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 proposition correct".to_vec(),
+        )
+        .await;
+        let task_id = value["document"]["hitl_task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (status, corrected) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/correct"),
+            r#"{"note":"compte corrigé","lines":[
+                {"account_code":"601","debit":"1000","credit":"0","line_role":"PRINCIPAL"},
+                {"account_code":"4452","debit":"180","credit":"0","line_role":"VAT_INPUT"},
+                {"account_code":"401","debit":"0","credit":"1180","line_role":"THIRD_PARTY"}
+            ]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        assert_eq!(corrected["status"], "POSTED");
+        let (_, detail) = fetch_json(app, &tokens.a, &format!("/hitl/{task_id}")).await;
+        assert_eq!(detail["lines"][0]["account_code"], "601");
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // Rejet -> REJECTED, rien de comptabilisé, second rejet en conflit.
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(suggestion_ingestion(storage_dir.clone())?)).await?;
+        let (_, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 proposition reject".to_vec(),
+        )
+        .await;
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        let task_id = value["document"]["hitl_task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (status, rejected) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/reject"),
+            r#"{"note":"pièce non conforme"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rejected["status"], "REJECTED");
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{task_id}/reject"),
+                r#"{"note":"encore"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (_, doc) = fetch_json(app, &tokens.a, &format!("/documents/{document_id}")).await;
+        assert_eq!(doc["document"]["status"], "REJECTED");
+        let posted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE document_id = $1 AND status = 'POSTED'",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(posted, 0);
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proposal_double_submission_creates_one_task_and_refusal_creates_none() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let ingestion = suggestion_ingestion(storage_dir.clone())?;
+        let stage = ingestion.entry_stage.clone();
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let bytes = b"%PDF-1.4 proposition double".to_vec();
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            bytes.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = value["document"].clone();
+        // Même fichier ré-envoyé : 409, aucune seconde tâche.
+        let (status, _) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // Re-traitement de la même extraction (retry pipeline) : même
+        // écriture, même tâche, aucun doublon.
+        let payload: Value = serde_json::from_str(INVOICE_EXTRACTION)?;
+        let outcome = stage
+            .process(
+                &pool,
+                "tenant-a",
+                document["id"].as_str().unwrap(),
+                document["extraction_id"].as_str().unwrap(),
+                &payload,
+                9500,
+                core_accounting::CountryCode::Ci,
+                core_accounting::TenantHitlSettings {
+                    amount_threshold_xof: 1_000_000,
+                    confidence_threshold_bp: 8500,
+                },
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("entry stage failed"))?;
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.entry_id, document["entry_id"].as_str().unwrap());
+        assert_eq!(
+            outcome.hitl_task_id.as_deref(),
+            document["hitl_task_id"].as_str()
+        );
+        let counts: (i64, i64) = (
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE document_id = $1")
+                .bind(document["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?,
+            sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
+                .bind(document["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?,
+        );
+        assert_eq!(counts, (1, 1));
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // Proposition refusée (totaux incohérents) : ni écriture ni tâche.
+        let storage_dir = test_storage_dir();
+        let refused = INVOICE_EXTRACTION.replace(r#""total_ttc":1180"#, r#""total_ttc":9999"#);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(
+            suggestion_ingestion_with_extraction(storage_dir.clone(), &refused)?,
+        ))
+        .await?;
+        let (status, value) = upload(
+            app,
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 proposition refused".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = &value["document"];
+        assert_eq!(document["status"], "EXTRACTED");
+        assert_eq!(document["entry_proposal"]["status"], "REFUSED");
+        assert!(document["entry_id"].is_null() && document["hitl_task_id"].is_null());
+        let counts: (i64, i64) = (
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE document_id = $1")
+                .bind(document["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?,
+            sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
+                .bind(document["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await?,
+        );
+        assert_eq!(counts, (0, 0));
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #92 sur les vraies migrations SQLite : CHECK 0015, unicité 0014 et
+    /// garde-fous actifs ; envoi deux fois, approbation via l'API.
+    #[tokio::test]
+    async fn proposal_hitl_on_real_sqlite_migrations() -> Result<()> {
+        let (app, pool, tokens, path) = test_app_with_real_migrations().await?;
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('604', 'Achats', 6, 'DEBIT', 1),
+                    ('4452', 'TVA recuperable', 4, 'DEBIT', 1),
+                    ('401', 'Fournisseurs', 4, 'CREDIT', 1);
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-a', 'HA', 'Journal des achats', 'PURCHASES');
+             INSERT INTO extractions
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at)
+             VALUES ('ext-prop', 'tenant-a', 'doc-tenant-a', 'test', '1', '{}', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let payload: Value = serde_json::from_str(INVOICE_EXTRACTION)?;
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "604",
+                           "confidence_bp": 9999, "candidate_rank": 1}]
+        }});
+        let first = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-a",
+            "doc-tenant-a",
+            "ext-prop",
+            &payload,
+            &suggestion,
+            core_accounting::CountryCode::Ci,
+            9500,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .unwrap();
+        let second = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-a",
+            "doc-tenant-a",
+            "ext-prop",
+            &payload,
+            &suggestion,
+            core_accounting::CountryCode::Ci,
+            9500,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .unwrap();
+        assert_eq!(first.entry_id, second.entry_id);
+        assert_eq!(first.hitl_task_id, second.hitl_task_id);
+        let task_id = first.hitl_task_id.clone().unwrap();
+        let (status, approved) = fetch_json_req(
+            app,
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Suggestion validée"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        let _ = std::fs::remove_file(path);
         Ok(())
     }
 

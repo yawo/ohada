@@ -217,7 +217,7 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
     //    lecture SUM(debit) du POST match.
     let uri_match = format!("/tenants/{tenant}/statement-lines/{line_net}/match");
     let body_match = format!(r#"{{"suggestion_id":"{suggestion_net}"}}"#);
-    let (status, value) = request(app, &token, "POST", &uri_match, &body_match).await?;
+    let (status, value) = request(app.clone(), &token, "POST", &uri_match, &body_match).await?;
     assert_eq!(status, StatusCode::OK, "POST match principal net : {value}");
     assert_eq!(value["match_status"], Value::from("MATCHED"));
     assert_eq!(value["matched_entry_id"], Value::from(entry_net.as_str()));
@@ -255,6 +255,105 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
     .bind(&tenant)
     .fetch_one(&pool)
     .await?;
+    // 7. Proposition IA en validation humaine (#92) sur PostgreSQL :
+    //    raison HUMAN_VALIDATION_REQUIRED acceptee par le CHECK 0015,
+    //    unicite 0014 (une ecriture par extraction, une tache par
+    //    ecriture), approbation -> POSTED, rejet -> REJECTED, via l'API
+    //    HITL existante. L'envoi lui-meme est couvert sur SQLite migree.
+    let prop_doc = format!("doc-prop-{s}");
+    let prop_extraction = format!("ext-prop-{s}");
+    let prop_entry = format!("entry-prop-{s}");
+    let prop_task = format!("task-prop-{s}");
+    let rej_entry = format!("entry-rej-{s}");
+    let rej_task = format!("task-rej-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO accounts (code, label, class, normal_balance, is_postable)
+         VALUES ('604', 'Achats', 6, 'DEBIT', 1),
+                ('4452', 'TVA recuperable', 4, 'DEBIT', 1),
+                ('401', 'Fournisseurs', 4, 'CREDIT', 1)
+         ON CONFLICT (code) DO NOTHING;
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'HA', 'Journal des achats', 'PURCHASES');
+         INSERT INTO source_documents
+         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+         VALUES ('{prop_doc}', '{tenant}', 'UPLOAD', '', 'sha-prop-{s}', 'application/pdf', 'now');
+         INSERT INTO extractions
+         (id, tenant_id, document_id, model, schema_version, payload_json, created_at)
+         VALUES ('{prop_extraction}', '{tenant}', '{prop_doc}', 'test', '1', '{{}}', 'now');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, document_id, extraction_id, confidence_bp, created_at)
+         VALUES ('{prop_entry}', '{tenant}', 'HA', '2026-01-01', 'Facture fournisseur', 'PENDING_HITL', '{prop_doc}', '{prop_extraction}', 9999, 'now'),
+                ('{rej_entry}', '{tenant}', 'HA', '2026-01-01', 'Facture fournisseur', 'PENDING_HITL', '{prop_doc}', NULL, 9999, 'now');
+         INSERT INTO journal_lines
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+         VALUES ('jl-prop-1-{s}', '{prop_entry}', 1, '604', 1000, 0, 'PRINCIPAL', '{tenant}'),
+                ('jl-prop-2-{s}', '{prop_entry}', 2, '4452', 180, 0, 'VAT_INPUT', '{tenant}'),
+                ('jl-prop-3-{s}', '{prop_entry}', 3, '401', 0, 1180, 'THIRD_PARTY', '{tenant}'),
+                ('jl-rej-1-{s}', '{rej_entry}', 1, '604', 1000, 0, 'PRINCIPAL', '{tenant}'),
+                ('jl-rej-2-{s}', '{rej_entry}', 2, '401', 0, 1000, 'THIRD_PARTY', '{tenant}');
+         INSERT INTO hitl_tasks (id, tenant_id, entry_id, document_id, status, created_at)
+         VALUES ('{prop_task}', '{tenant}', '{prop_entry}', '{prop_doc}', 'OPEN', 'now'),
+                ('{rej_task}', '{tenant}', '{rej_entry}', '{prop_doc}', 'OPEN', 'now');
+         INSERT INTO hitl_reasons (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json)
+         VALUES ('reason-prop-{s}', '{tenant}', '{prop_task}', 'HUMAN_VALIDATION_REQUIRED', 'BLOCKING', 'AI_PROPOSAL_HUMAN_VALIDATION', '{{}}');"
+    ))
+    .execute(&pool)
+    .await?;
+    // Double soumission au niveau base : seconde ecriture meme extraction
+    // et seconde tache meme ecriture refusees par les index uniques 0014.
+    let duplicate_entry = sqlx::query(
+        "INSERT INTO journal_entries (id, tenant_id, journal_code, entry_date, description, status, extraction_id, created_at)
+         VALUES ($1, $2, 'HA', '2026-01-01', 'doublon', 'PENDING_HITL', $3, 'now')",
+    )
+    .bind(format!("entry-dup-{s}"))
+    .bind(&tenant)
+    .bind(&prop_extraction)
+    .execute(&pool)
+    .await;
+    assert!(duplicate_entry.is_err(), "unicite extraction (0014)");
+    let duplicate_task = sqlx::query(
+        "INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at)
+         VALUES ($1, $2, $3, 'OPEN', 'now')",
+    )
+    .bind(format!("task-dup-{s}"))
+    .bind(&tenant)
+    .bind(&prop_entry)
+    .execute(&pool)
+    .await;
+    assert!(duplicate_task.is_err(), "unicite tache par ecriture (0014)");
+    let (status, value) = request(app.clone(), &token, "GET", "/hitl", "").await?;
+    assert_eq!(status, StatusCode::OK, "GET /hitl : {value}");
+    assert!(value["tasks"]
+        .as_array()
+        .is_some_and(|tasks| tasks.iter().any(|task| task["id"] == prop_task.as_str())));
+    let (status, value) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{prop_task}/approve"),
+        r#"{"note":"Suggestion validée"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "approve proposition : {value}");
+    assert_eq!(value["status"], Value::from("POSTED"));
+    let (status, value) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{rej_task}/reject"),
+        r#"{"note":"Non conforme"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "reject proposition : {value}");
+    assert_eq!(value["status"], Value::from("REJECTED"));
+    let posted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = $1 AND journal_code = 'HA' AND status = 'POSTED'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(posted, 1, "seule l'approbation comptabilise");
+
     assert_eq!(allocated, -9750);
     assert_eq!(fees, -250);
     assert_eq!(allocated + fees, -10000);

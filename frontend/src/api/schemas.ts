@@ -68,6 +68,7 @@ export const HitlReasonCodeSchema = z.enum([
   "PROPOSAL_UNBALANCED",
   "MOBILE_MONEY_SPLIT_UNCERTAIN",
   "EXTRACTION_INCONSISTENT",
+  "HUMAN_VALIDATION_REQUIRED",
 ])
 
 /** Severite d'une raison HITL. */

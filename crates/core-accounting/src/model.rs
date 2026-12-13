@@ -264,6 +264,8 @@ pub enum HitlReasonCode {
     ProposalUnbalanced,
     MobileMoneySplitUncertain,
     ExtractionInconsistent,
+    /// Proposition IA : validation humaine systematique, meme a confiance elevee (#92).
+    HumanValidationRequired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

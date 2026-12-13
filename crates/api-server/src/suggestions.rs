@@ -387,10 +387,10 @@ impl<
         &'a self,
         pool: &'a AnyPool,
         tenant_id: &'a str,
-        _document_id: &'a str,
+        document_id: &'a str,
         extraction_id: &'a str,
         payload: &'a Value,
-        _confidence_bp: u16,
+        confidence_bp: u16,
         country: core_accounting::CountryCode,
         settings: core_accounting::TenantHitlSettings,
         now: &'a str,
@@ -409,24 +409,58 @@ impl<
                 catalog: self.catalog.clone(),
                 index: self.index.clone(),
             };
-            let payload = payload.clone();
-            let country = match country {
+            let payload_for_suggest = payload.clone();
+            let country_code = match country {
                 core_accounting::CountryCode::Ci => "CI",
                 core_accounting::CountryCode::Tg => "TG",
             };
             let suggestion = tokio::task::spawn_blocking(move || {
-                stage.suggest(&request, payload, country, settings.confidence_threshold_bp)
+                stage.suggest(
+                    &request,
+                    payload_for_suggest,
+                    country_code,
+                    settings.confidence_threshold_bp,
+                )
             })
             .await
             .map_err(|_| crate::ApiError::internal())?
             .map_err(|_| crate::ApiError::internal())?;
-            sqlx::query("INSERT INTO document_imputation_suggestions (extraction_id, tenant_id, decision_model, \
+            let inserted = sqlx::query("INSERT INTO document_imputation_suggestions (extraction_id, tenant_id, decision_model, \
                 embedding_model, embedding_version, prompt_version, output_json, candidates_json, created_at) \
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-                .bind(extraction_id).bind(tenant_id).bind(suggestion.model).bind(suggestion.embedding.name)
-                .bind(suggestion.embedding.version).bind(suggestion.prompt).bind(suggestion.output)
-                .bind(suggestion.candidates).bind(now).execute(pool).await?;
-            Ok(None)
+                .bind(extraction_id).bind(tenant_id).bind(&suggestion.model).bind(&suggestion.embedding.name)
+                .bind(&suggestion.embedding.version).bind(&suggestion.prompt).bind(&suggestion.output)
+                .bind(&suggestion.candidates).bind(now).execute(pool).await;
+            // Double soumission de la même extraction : la suggestion
+            // persistée fait foi, l'envoi HITL ci-dessous est idempotent.
+            let suggestion_value = match inserted {
+                Ok(_) => {
+                    let output: Value = serde_json::from_str(&suggestion.output)
+                        .map_err(|_| crate::ApiError::internal())?;
+                    json!({ "output": output })
+                }
+                Err(error) if crate::is_unique_violation(&error) => {
+                    load(pool, tenant_id, extraction_id)
+                        .await?
+                        .ok_or_else(crate::ApiError::internal)?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if payload["document_type"] != "PURCHASE_INVOICE" {
+                return Ok(None);
+            }
+            crate::ingestion::send_proposal_to_hitl(
+                pool,
+                tenant_id,
+                document_id,
+                extraction_id,
+                payload,
+                &suggestion_value,
+                country,
+                confidence_bp,
+                now,
+            )
+            .await
         })
     }
 }

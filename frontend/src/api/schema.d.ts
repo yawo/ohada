@@ -994,7 +994,7 @@ export interface components {
             /** @enum {string|null} */
             entry_status?: "DRAFT" | "PENDING_HITL" | "POSTED" | "REJECTED" | null;
             hitl_task_id?: string | null;
-            /** @description SUGGESTION_ONLY en mode Vertex quand une suggestion est enregistrée sans écriture. IMPUTATION_UNAVAILABLE si la facture est extraite sans suggestion ni écriture. */
+            /** @description SUGGESTION_ONLY en mode Vertex quand une suggestion est enregistrée sans écriture (proposition refusée ou facture de vente). Une proposition d achat valide part en PENDING_HITL (#92), entry_deferred_reason est alors null. IMPUTATION_UNAVAILABLE si la facture est extraite sans suggestion ni écriture. */
             entry_deferred_reason?: string | null;
             /** @description Suggestion d'imputation pour la dernière extraction. Ne crée ni écriture ni tâche HITL. */
             imputation_suggestion?: {
@@ -1090,7 +1090,7 @@ export interface components {
          * @description Code de raison HITL (crates/core-accounting/src/model.rs, FRONTEND.md 0.3).
          * @enum {string}
          */
-        HitlReasonCode: "LOW_CONFIDENCE" | "MISSING_E_INVOICE" | "SUPPLIER_UNKNOWN_NO_TAX_ID" | "TAX_ATTESTATION_EXPIRED" | "AMOUNT_OVER_THRESHOLD" | "UNVERIFIED_TAX_RULE" | "ACCOUNT_NOT_IN_CANDIDATES" | "PROPOSAL_UNBALANCED" | "MOBILE_MONEY_SPLIT_UNCERTAIN" | "EXTRACTION_INCONSISTENT";
+        HitlReasonCode: "LOW_CONFIDENCE" | "MISSING_E_INVOICE" | "SUPPLIER_UNKNOWN_NO_TAX_ID" | "TAX_ATTESTATION_EXPIRED" | "AMOUNT_OVER_THRESHOLD" | "UNVERIFIED_TAX_RULE" | "ACCOUNT_NOT_IN_CANDIDATES" | "PROPOSAL_UNBALANCED" | "MOBILE_MONEY_SPLIT_UNCERTAIN" | "EXTRACTION_INCONSISTENT" | "HUMAN_VALIDATION_REQUIRED";
         /** @description Raison HITL telle que renvoyee par POST /tenants/{tenant_id}/journal-entries (champ code, pas reason_code). */
         HitlReason: {
             code: components["schemas"]["HitlReasonCode"];

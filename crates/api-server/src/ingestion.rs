@@ -8,7 +8,7 @@
 //!   -> insert source_documents (RECEIVED) -> triage -> update triage
 //!   -> Gemini extraction -> insert extraction
 //!   -> statements: insert statement_lines (needs financial_account_id)
-//!   -> invoices: entry stage (generate_entry -> PENDING_HITL / POSTED)
+//!   -> invoices: entry stage (proposition #91 -> PENDING_HITL + tache HITL, #92)
 //! ```
 //!
 //! Any pipeline error is persisted on the document (`error_message`) and
@@ -18,9 +18,12 @@
 //! production code.
 //!
 //! # Why the entry stage is pluggable
-//! Vertex mode saves suggestions for invoices separately from the ledger. It does
-//! not construct drafts or HITL tasks; the existing test entry stage still
-//! exercises that independent path. Legacy mode defers imputation.
+//! Vertex mode saves the account suggestion, then (#92) sends a valid
+//! purchase proposal to human validation: one `PENDING_HITL` entry and
+//! exactly one HITL task per extraction, whatever the model confidence.
+//! Only approval or a valid correction through the existing HITL API
+//! posts it; rejection posts nothing. A refused proposal creates neither
+//! entry nor task. Legacy mode defers imputation.
 //!
 //! # Upload formats
 //!
@@ -39,7 +42,10 @@
 //! path. Upload requires the `hitl` scope (it creates ledger artifacts);
 //! `admin` also passes, `read` does not.
 
-use crate::{authenticate, bad_request, write_audit, ApiError, ApiScope, AppState};
+use crate::{
+    authenticate, bad_request, is_unique_violation, write_audit, write_audit_for_tenant, ApiError,
+    ApiScope, AppState,
+};
 use ai_pipeline::{
     clients::{HttpGeminiClient, HttpJevClient},
     decisions::GeminiDecisions,
@@ -56,8 +62,8 @@ use axum::{
 };
 use core_accounting::{
     propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode, EntryGeneration,
-    EntryStatus, ExtractedPurchaseLine, JsonAccountCatalog, ProposalOutcome, PurchaseProposalInput,
-    SuggestedPurchaseAccount, TenantHitlSettings,
+    EntryStatus, ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
+    PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -605,13 +611,12 @@ fn printed_rate_bp(value: &Value) -> Option<u32> {
 
 /// Proposition d'écriture équilibrée (#91) ou motifs de refus, calculée
 /// depuis l'extraction persistée et la suggestion de comptes du modèle.
-/// Les montants viennent de l'extraction, jamais du modèle. Aucune
-/// écriture n'est créée, ni en cas de proposition ni en cas de refus.
-fn entry_proposal_json(
+/// Les montants viennent de l'extraction, jamais du modèle.
+pub(crate) fn build_entry_proposal(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
-) -> Option<Value> {
+) -> Option<ProposalOutcome> {
     let catalog = proposal_catalog()?;
     let tax_book = TaxRuleBook::for_country(country).ok()?;
     let lines = payload["lines"]
@@ -671,8 +676,16 @@ fn entry_proposal_json(
         total_ttc: payload["totals"]["total_ttc"].as_i64(),
         suggestions,
     };
-    // Montants XOF sérialisés en chaînes, convention DTO de l'API.
-    Some(match propose_purchase_entry(&input, catalog, &tax_book) {
+    Some(propose_purchase_entry(&input, catalog, &tax_book))
+}
+
+/// Vue JSON de la proposition (#91), montants XOF en chaînes (convention DTO).
+fn entry_proposal_json(
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+) -> Option<Value> {
+    Some(match build_entry_proposal(payload, suggestion, country)? {
         ProposalOutcome::Proposed(proposal) => json!({
             "status": "PROPOSED",
             "lines": proposal.lines.iter().map(|line| json!({
@@ -704,6 +717,222 @@ fn entry_proposal_json(
             })).collect::<Vec<_>>(),
         }),
     })
+}
+
+/// Envoi en validation humaine (#92) : une proposition valide devient une
+/// écriture `PENDING_HITL` (journal HA) + exactement une tâche HITL
+/// `OPEN`, même si Gemini est très confiant. Réutilise l'API et l'audit
+/// HITL existants : seule une approbation ou une correction valide
+/// comptabilise, un rejet ne comptabilise rien. Proposition refusée :
+/// ni écriture ni tâche. Idempotent par extraction (double soumission :
+/// l'écriture/tâche existantes sont renvoyées ; index uniques 0014 en
+/// garde-fou contre les envois concurrents).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_proposal_to_hitl(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    extraction_id: &str,
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    confidence_bp: u16,
+    now: &str,
+) -> Result<Option<EntryStageOutcome>, ApiError> {
+    let Some(ProposalOutcome::Proposed(proposal)) =
+        build_entry_proposal(payload, suggestion, country)
+    else {
+        return Ok(None);
+    };
+    if let Some(existing) = existing_proposal_outcome(pool, tenant_id, extraction_id).await? {
+        return Ok(Some(existing));
+    }
+    let entry_id = Uuid::new_v4().to_string();
+    let task_id = Uuid::new_v4().to_string();
+    let entry_date = payload["document"]["issue_date"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let supplier = payload["supplier"]["name"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    let number = payload["document"]["number"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    let description = match (supplier.is_empty(), number.is_empty()) {
+        (false, false) => format!("Facture fournisseur {supplier} {number}"),
+        (false, true) => format!("Facture fournisseur {supplier}"),
+        (true, false) => format!("Facture fournisseur {number}"),
+        (true, true) => "Facture fournisseur".to_owned(),
+    };
+    let overall_confidence = suggestion["output"]["overall_confidence_bp"]
+        .as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| *value <= 10_000)
+        .unwrap_or(confidence_bp);
+    let tax_context = json!({
+        "country": match country { CoreCountryCode::Ci => "CI", CoreCountryCode::Tg => "TG" },
+        "entry_kind": "PURCHASE_INVOICE",
+        "source": "AI_PROPOSAL",
+        "total_ht_xof": proposal.total_ht_xof.to_string(),
+        "total_vat_xof": proposal.total_vat_xof.to_string(),
+        "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+    })
+    .to_string();
+    let mut tx = pool.begin().await?;
+    let inserted = async {
+        sqlx::query(
+            "INSERT INTO journal_entries \
+             (id, tenant_id, journal_code, entry_date, description, status, document_id, \
+              extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at) \
+             VALUES ($1, $2, 'HA', $3, $4, 'PENDING_HITL', $5, $6, NULL, $7, $8, $9, NULL)",
+        )
+        .bind(&entry_id)
+        .bind(tenant_id)
+        .bind(&entry_date)
+        .bind(&description)
+        .bind(document_id)
+        .bind(extraction_id)
+        .bind(i32::from(overall_confidence))
+        .bind(&tax_context)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+        for line in &proposal.lines {
+            let (debit, credit) = match line.side {
+                Side::Debit => (line.amount_xof, 0i64),
+                Side::Credit => (0i64, line.amount_xof),
+            };
+            sqlx::query(
+                "INSERT INTO journal_lines \
+                 (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, \
+                  third_party_id, label, tax_rule_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(tenant_id)
+            .bind(&entry_id)
+            .bind(i32::try_from(line.line_no).map_err(|_| (false, ApiError::internal()))?)
+            .bind(&line.account_code)
+            .bind(debit)
+            .bind(credit)
+            .bind(serde_name(&line.role))
+            .bind(&line.label)
+            .bind(&line.tax_rule_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+        }
+        sqlx::query(
+            "INSERT INTO hitl_tasks \
+             (id, tenant_id, entry_id, document_id, status, created_at, assigned_to, \
+              resolved_by, resolved_at, resolution_note) \
+             VALUES ($1, $2, $3, $4, 'OPEN', $5, NULL, NULL, NULL, NULL)",
+        )
+        .bind(&task_id)
+        .bind(tenant_id)
+        .bind(&entry_id)
+        .bind(document_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+        sqlx::query(
+            "INSERT INTO hitl_reasons \
+             (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
+             VALUES ($1, $2, $3, $4, 'BLOCKING', 'AI_PROPOSAL_HUMAN_VALIDATION', $5)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(tenant_id)
+        .bind(&task_id)
+        .bind(serde_name(&HitlReasonCode::HumanValidationRequired))
+        .bind(
+            json!({
+                "confidence_bp": overall_confidence,
+                "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+                "lines": proposal.lines.iter().map(|line| json!({
+                    "line_ref": line.line_ref,
+                    "account_code": line.account_code,
+                    "confidence_bp": line.confidence_bp,
+                    "candidate_rank": line.candidate_rank,
+                })).collect::<Vec<_>>(),
+            })
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+        write_audit_for_tenant(
+            &mut tx,
+            tenant_id,
+            "system:ai-proposal",
+            "SEND_TO_HITL",
+            "HITL_TASK",
+            &task_id,
+            json!({
+                "entry_id": entry_id,
+                "document_id": document_id,
+                "extraction_id": extraction_id,
+                "confidence_bp": overall_confidence,
+                "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+            }),
+        )
+        .await
+        .map_err(|error| (false, error))?;
+        Ok::<(), (bool, ApiError)>(())
+    }
+    .await;
+    match inserted {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(Some(EntryStageOutcome {
+                entry_id,
+                entry_status: "PENDING_HITL".to_owned(),
+                hitl_task_id: Some(task_id),
+            }))
+        }
+        Err((unique_violation, error)) => {
+            let _ = tx.rollback().await;
+            // Envoi concurrent de la même proposition : l'index unique
+            // 0014 a tranché, on renvoie l'écriture/tâche gagnantes.
+            if unique_violation {
+                if let Some(existing) =
+                    existing_proposal_outcome(pool, tenant_id, extraction_id).await?
+                {
+                    return Ok(Some(existing));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn existing_proposal_outcome(
+    pool: &AnyPool,
+    tenant_id: &str,
+    extraction_id: &str,
+) -> Result<Option<EntryStageOutcome>, ApiError> {
+    let row = sqlx::query(
+        "SELECT e.id AS entry_id, e.status AS entry_status, t.id AS task_id \
+         FROM journal_entries e \
+         LEFT JOIN hitl_tasks t ON t.tenant_id = e.tenant_id AND t.entry_id = e.id \
+         WHERE e.tenant_id = $1 AND e.extraction_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(extraction_id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|row| {
+        Ok(EntryStageOutcome {
+            entry_id: row.try_get("entry_id")?,
+            entry_status: row.try_get("entry_status")?,
+            hitl_task_id: row.try_get("task_id")?,
+        })
+    })
+    .transpose()
 }
 
 async fn load_document_view(
