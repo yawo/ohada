@@ -1015,7 +1015,43 @@ export interface components {
                 /** Format: date-time */
                 created_at: string;
             } | null;
+            /** @description Proposition d'écriture équilibrée (#91) calculée depuis l'extraction et la suggestion de comptes, ou motifs de refus. Ne crée ni écriture ni tâche HITL. Null sans suggestion ou hors facture fournisseur. */
+            entry_proposal?: components["schemas"]["EntryProposal"];
             statement_lines_count: number;
+        };
+        /** @description PROPOSED : lignes d'achat HT, TVA récupérable si applicable, contrepartie fournisseur 401, débit = crédit. REFUSED : motifs affichables, aucune écriture créée. Montants XOF en chaînes. */
+        EntryProposal: {
+            /** @enum {string} */
+            status: "PROPOSED" | "REFUSED";
+            lines: components["schemas"]["EntryProposalLine"][];
+            total_ht_xof?: string | null;
+            total_vat_xof?: string | null;
+            total_ttc_xof?: string | null;
+            total_debit_xof?: string | null;
+            total_credit_xof?: string | null;
+            refusals: components["schemas"]["EntryProposalRefusal"][];
+        };
+        EntryProposalLine: {
+            line_no: number;
+            /** @description Référence de la ligne extraite, pour les lignes d'achat suggérées. */
+            line_ref?: string | null;
+            account_code: string;
+            /** @enum {string} */
+            side: "DEBIT" | "CREDIT";
+            amount_xof: string;
+            /** @enum {string} */
+            role: "PRINCIPAL" | "VAT_INPUT" | "VAT_OUTPUT" | "WITHHOLDING" | "MOBILE_MONEY_FEE" | "THIRD_PARTY" | "OTHER";
+            label?: string | null;
+            tax_rule_id?: string | null;
+            /** @description Confiance du modèle sur le compte suggéré, lignes d'achat uniquement. */
+            confidence_bp?: number | null;
+            candidate_rank?: number | null;
+        };
+        EntryProposalRefusal: {
+            /** @enum {string} */
+            code: "CURRENCY_NOT_XOF" | "QUALITY_FLAGS_PRESENT" | "ISSUE_DATE_MISSING" | "NO_LINES" | "DUPLICATE_LINE_REF" | "LINE_AMOUNT_MISSING" | "LINE_AMOUNT_NOT_POSITIVE" | "TOTALS_MISSING" | "TOTALS_INCONSISTENT" | "VAT_NOT_VALIDATED" | "ACCOUNT_SUGGESTION_MISSING" | "ACCOUNT_NOT_SELECTED" | "ACCOUNT_UNKNOWN" | "ACCOUNT_NOT_POSTABLE" | "ACCOUNT_CLASS_NOT_ALLOWED" | "OVERFLOW";
+            message: string;
+            line_ref?: string | null;
         };
         DocumentResponse: {
             document: components["schemas"]["Document"];

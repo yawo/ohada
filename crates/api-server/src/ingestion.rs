@@ -55,7 +55,9 @@ use axum::{
     Json,
 };
 use core_accounting::{
-    CountryCode as CoreCountryCode, EntryGeneration, EntryStatus, TenantHitlSettings,
+    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode, EntryGeneration,
+    EntryStatus, ExtractedPurchaseLine, JsonAccountCatalog, ProposalOutcome, PurchaseProposalInput,
+    SuggestedPurchaseAccount, TenantHitlSettings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -527,6 +529,7 @@ struct DocumentView {
     error_message: Option<String>,
     extraction_id: Option<String>,
     imputation_suggestion: Option<Value>,
+    entry_proposal: Option<Value>,
     confidence_bp: Option<i32>,
     entry_id: Option<String>,
     entry_status: Option<String>,
@@ -573,6 +576,136 @@ fn entry_deferred_reason(view: &DocumentView) -> Option<&'static str> {
     }
 }
 
+/// Catalogue SYSCOHADA embarqué, pour valider les comptes suggérés et les
+/// comptes TVA/fournisseur de la proposition (#91).
+fn proposal_catalog() -> Option<&'static JsonAccountCatalog> {
+    static CATALOG: std::sync::OnceLock<Option<JsonAccountCatalog>> = std::sync::OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            JsonAccountCatalog::from_json(include_str!("../../../specs/syscohada_accounts.json"))
+                .ok()
+                .filter(|catalog| catalog.is_verified())
+        })
+        .as_ref()
+}
+
+/// Taux imprimé en pourcentage (18, 9, 18.0) vers points de base.
+/// `None` si illisible ou non exact au point de base.
+fn printed_rate_bp(value: &Value) -> Option<u32> {
+    let pct = value.as_f64()?;
+    if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+        return None;
+    }
+    let bp = pct * 100.0;
+    if (bp - bp.round()).abs() > 1e-9 {
+        return None;
+    }
+    u32::try_from(bp.round() as i64).ok()
+}
+
+/// Proposition d'écriture équilibrée (#91) ou motifs de refus, calculée
+/// depuis l'extraction persistée et la suggestion de comptes du modèle.
+/// Les montants viennent de l'extraction, jamais du modèle. Aucune
+/// écriture n'est créée, ni en cas de proposition ni en cas de refus.
+fn entry_proposal_json(
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+) -> Option<Value> {
+    let catalog = proposal_catalog()?;
+    let tax_book = TaxRuleBook::for_country(country).ok()?;
+    let lines = payload["lines"]
+        .as_array()
+        .map(|lines| {
+            lines
+                .iter()
+                .map(|line| ExtractedPurchaseLine {
+                    line_ref: line["line_ref"].as_str().unwrap_or_default().to_owned(),
+                    description: line["description"].as_str().unwrap_or_default().to_owned(),
+                    amount_ht: line["amount_ht"].as_i64(),
+                    vat_rate_printed_bp: printed_rate_bp(&line["vat_rate_printed_pct"]),
+                    vat_amount: line["vat_amount"].as_i64(),
+                    amount_ttc: line["amount_ttc"].as_i64(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let suggestions = suggestion["output"]["decisions"]
+        .as_array()
+        .map(|decisions| {
+            decisions
+                .iter()
+                .map(|decision| SuggestedPurchaseAccount {
+                    line_ref: decision["line_ref"].as_str().unwrap_or_default().to_owned(),
+                    account_code: decision["selected_account"].as_str().map(str::to_owned),
+                    confidence_bp: decision["confidence_bp"]
+                        .as_u64()
+                        .and_then(|value| u16::try_from(value).ok())
+                        .unwrap_or(0),
+                    candidate_rank: decision["candidate_rank"]
+                        .as_u64()
+                        .and_then(|value| u8::try_from(value).ok()),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let input = PurchaseProposalInput {
+        country,
+        issue_date: payload["document"]["issue_date"]
+            .as_str()
+            .map(str::to_owned),
+        currency_is_xof: payload["currency"] == "XOF",
+        quality_flags: payload["quality"]["flags"]
+            .as_array()
+            .map(|flags| {
+                flags
+                    .iter()
+                    .filter_map(|flag| flag.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        supplier_name: payload["supplier"]["name"].as_str().map(str::to_owned),
+        lines,
+        total_ht: payload["totals"]["total_ht"].as_i64(),
+        total_vat: payload["totals"]["total_vat"].as_i64(),
+        total_ttc: payload["totals"]["total_ttc"].as_i64(),
+        suggestions,
+    };
+    // Montants XOF sérialisés en chaînes, convention DTO de l'API.
+    Some(match propose_purchase_entry(&input, catalog, &tax_book) {
+        ProposalOutcome::Proposed(proposal) => json!({
+            "status": "PROPOSED",
+            "lines": proposal.lines.iter().map(|line| json!({
+                "line_no": line.line_no,
+                "line_ref": line.line_ref,
+                "account_code": line.account_code,
+                "side": serde_name(&line.side),
+                "amount_xof": line.amount_xof.to_string(),
+                "role": serde_name(&line.role),
+                "label": line.label,
+                "tax_rule_id": line.tax_rule_id,
+                "confidence_bp": line.confidence_bp,
+                "candidate_rank": line.candidate_rank,
+            })).collect::<Vec<_>>(),
+            "total_ht_xof": proposal.total_ht_xof.to_string(),
+            "total_vat_xof": proposal.total_vat_xof.to_string(),
+            "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+            "total_debit_xof": proposal.total_debit_xof.to_string(),
+            "total_credit_xof": proposal.total_credit_xof.to_string(),
+            "refusals": [],
+        }),
+        ProposalOutcome::Refused(refusals) => json!({
+            "status": "REFUSED",
+            "lines": [],
+            "refusals": refusals.iter().map(|refusal| json!({
+                "code": serde_name(&refusal.code),
+                "message": refusal.message,
+                "line_ref": refusal.line_ref,
+            })).collect::<Vec<_>>(),
+        }),
+    })
+}
+
 async fn load_document_view(
     pool: &AnyPool,
     tenant_id: &str,
@@ -592,23 +725,49 @@ async fn load_document_view(
     };
     let document_type: Option<String> = row.try_get("doc_type")?;
     let extraction = sqlx::query(
-        "SELECT id, confidence_bp FROM extractions \
+        "SELECT id, confidence_bp, payload_json FROM extractions \
          WHERE tenant_id = $1 AND document_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(tenant_id)
     .bind(document_id)
     .fetch_optional(pool)
     .await?;
-    let (extraction_id, confidence_bp) = match extraction {
+    let (extraction_id, confidence_bp, extraction_payload) = match extraction {
         Some(extraction) => (
             Some(extraction.try_get::<String, _>("id")?),
             extraction.try_get::<Option<i32>, _>("confidence_bp")?,
+            extraction
+                .try_get::<String, _>("payload_json")
+                .ok()
+                .and_then(|payload| serde_json::from_str::<Value>(&payload).ok()),
         ),
-        None => (None, None),
+        None => (None, None, None),
     };
     let imputation_suggestion = match extraction_id.as_deref() {
         Some(id) => crate::suggestions::load(pool, tenant_id, id).await?,
         None => None,
+    };
+    // Proposition d'écriture équilibrée (#91) : recalculée de façon
+    // déterministe depuis l'extraction et la suggestion de comptes.
+    // Aucune écriture n'est créée ; l'envoi en HITL est #92.
+    let entry_proposal = match (
+        document_type.as_deref(),
+        extraction_payload.as_ref(),
+        imputation_suggestion.as_ref(),
+    ) {
+        (Some("PURCHASE_INVOICE"), Some(payload), Some(suggestion)) => {
+            let country: Option<String> =
+                sqlx::query_scalar("SELECT country_code FROM tenants WHERE id = $1")
+                    .bind(tenant_id)
+                    .fetch_optional(pool)
+                    .await?;
+            match country.as_deref() {
+                Some("CI") => entry_proposal_json(payload, suggestion, CoreCountryCode::Ci),
+                Some("TG") => entry_proposal_json(payload, suggestion, CoreCountryCode::Tg),
+                _ => None,
+            }
+        }
+        _ => None,
     };
     let entry = sqlx::query(
         "SELECT id, status FROM journal_entries \
@@ -660,6 +819,7 @@ async fn load_document_view(
         error_message: row.try_get("error_message")?,
         extraction_id,
         imputation_suggestion,
+        entry_proposal,
         confidence_bp,
         entry_id,
         entry_status,
@@ -684,6 +844,7 @@ fn document_json(view: &DocumentView) -> Value {
             "error_message": view.error_message,
             "extraction_id": view.extraction_id,
             "imputation_suggestion": view.imputation_suggestion,
+            "entry_proposal": view.entry_proposal,
             "confidence_bp": view.confidence_bp,
             "entry_id": view.entry_id,
             "entry_status": view.entry_status,
@@ -1125,6 +1286,56 @@ mod tests {
     }
 
     #[test]
+    fn entry_proposal_json_refuses_inconsistent_totals_with_reason() {
+        let payload = json!({
+            "document_type": "PURCHASE_INVOICE", "currency": "XOF",
+            "supplier": {"name": "Fournisseur"},
+            "document": {"number": "F-2", "issue_date": "2026-01-05"},
+            "lines": [{"line_ref": "L1", "description": "Service", "amount_ht": 1000,
+                       "vat_rate_printed_pct": 18, "vat_amount": 180, "amount_ttc": 1180}],
+            "totals": {"total_ht": 1000, "total_vat": 180, "total_ttc": 9999},
+            "quality": {"flags": []}
+        });
+        let suggestion = json!({"output": {"decisions": [
+            {"line_ref": "L1", "selected_account": "604", "candidate_rank": 1,
+             "confidence_bp": 9500}
+        ]}});
+        let proposal = entry_proposal_json(&payload, &suggestion, CoreCountryCode::Ci)
+            .expect("proposal computed");
+        assert_eq!(proposal["status"], "REFUSED");
+        assert_eq!(proposal["lines"].as_array().map(|l| l.len()), Some(0));
+        assert_eq!(proposal["refusals"][0]["code"], "TOTALS_INCONSISTENT");
+        assert!(proposal["refusals"][0]["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()));
+    }
+
+    #[test]
+    fn entry_proposal_json_without_vat() {
+        let payload = json!({
+            "document_type": "PURCHASE_INVOICE", "currency": "XOF",
+            "supplier": {"name": "Fournisseur"},
+            "document": {"number": "F-3", "issue_date": "2026-01-05"},
+            "lines": [{"line_ref": "L1", "description": "Loyer", "amount_ht": 80000,
+                       "vat_rate_printed_pct": null, "vat_amount": null,
+                       "amount_ttc": 80000}],
+            "totals": {"total_ht": 80000, "total_vat": 0, "total_ttc": 80000},
+            "quality": {"flags": []}
+        });
+        let suggestion = json!({"output": {"decisions": [
+            {"line_ref": "L1", "selected_account": "622", "candidate_rank": 2,
+             "confidence_bp": 9000}
+        ]}});
+        let proposal = entry_proposal_json(&payload, &suggestion, CoreCountryCode::Tg)
+            .expect("proposal computed");
+        assert_eq!(proposal["status"], "PROPOSED");
+        assert_eq!(proposal["lines"].as_array().map(|l| l.len()), Some(2));
+        assert_eq!(proposal["total_vat_xof"], "0");
+        assert_eq!(proposal["total_debit_xof"], "80000");
+        assert_eq!(proposal["total_credit_xof"], "80000");
+    }
+
+    #[test]
     fn derive_status_prefers_error_then_entry_then_extraction() {
         let base = DocumentView {
             id: "doc".to_owned(),
@@ -1138,6 +1349,7 @@ mod tests {
             triage_status: "ACCEPTED".to_owned(),
             error_message: None,
             imputation_suggestion: None,
+            entry_proposal: None,
             extraction_id: None,
             confidence_bp: None,
             entry_id: None,
@@ -1148,6 +1360,7 @@ mod tests {
         assert_eq!(derive_status(&base), "ACCEPTED");
         let extracted = DocumentView {
             imputation_suggestion: None,
+            entry_proposal: None,
             extraction_id: Some("ext-1".to_owned()),
             ..DocumentView {
                 id: base.id.clone(),
@@ -1161,6 +1374,7 @@ mod tests {
                 triage_status: base.triage_status.clone(),
                 error_message: None,
                 imputation_suggestion: None,
+                entry_proposal: None,
                 extraction_id: None,
                 confidence_bp: None,
                 entry_id: None,
@@ -1188,6 +1402,7 @@ mod tests {
                 triage_status: base.triage_status.clone(),
                 error_message: None,
                 imputation_suggestion: None,
+                entry_proposal: None,
                 extraction_id: Some("ext-1".to_owned()),
                 confidence_bp: None,
                 entry_id: None,

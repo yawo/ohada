@@ -5,10 +5,13 @@ import { api, callApi } from "@/api/client"
 import { useTenant } from "@/api/tenant"
 import type { components, operations } from "@/api/schema.d.ts"
 import { Button } from "@/components/ui/button"
+import { ConfidenceBadge } from "@/components/ocr/ConfidenceBadge"
+import { formatXof } from "@/lib/money"
 import { loadFinancialAccounts } from "../reconciliation/accounts"
 import { ACCEPTED_MIME_TYPES, isTerminalDocumentStatus, validateUploadFile } from "./uploadDocument"
 
 type Document = components["schemas"]["Document"]
+type EntryProposal = components["schemas"]["EntryProposal"]
 type UploadBody = operations["uploadDocument"]["requestBody"]["content"]["multipart/form-data"]
 const statuses: Record<Document["triage_status"], string> = {
   RECEIVED: "Reçue, triage en cours", ACCEPTED: "Acceptée", IGNORED: "Ignorée",
@@ -37,11 +40,44 @@ function UploadTracker({ initial, fileName, tenantId }: { initial: Document; fil
     <p role="status" className="text-sm">Triage : {statuses[document.triage_status]}</p>
     {document.status === "ERROR" && <p role="alert" className="text-sm text-destructive">Le traitement du document a échoué. Le fichier reste enregistré.</p>}
     {document.status === "EXTRACTED" && <p className="text-sm">Extraction terminée.</p>}
+    {document.entry_proposal && <EntryProposalView proposal={document.entry_proposal} />}
     {document.entry_deferred_reason === "IMPUTATION_UNAVAILABLE" && <p className="text-sm text-muted-foreground">Imputation indisponible : aucune écriture ni tâche de validation n'a été créée.</p>}
     {document.statement_lines_count > 0 && <Link className="text-sm underline" to="/reconciliation" onClick={() => void queryClient.invalidateQueries({ queryKey: ["tenant", tenantId, "reconciliation"] })}>Voir les lignes de relevé ({document.statement_lines_count})</Link>}
     {status.isError && <p role="alert" className="text-sm text-destructive">Suivi interrompu : {status.error.message}</p>}
     {status.isError && <Button type="button" variant="outline" size="sm" disabled={status.isFetching} onClick={() => void status.refetch()}>Reprendre le suivi</Button>}
   </section>
+}
+
+// Proposition d'écriture équilibrée (#91) : comptes suggérés par le modèle
+// (badge IA + confiance), montants extraits et revalidés côté serveur.
+// REFUSED affiche le motif ; dans les deux cas aucune écriture n'existe
+// encore (validation humaine : #92/#93).
+function EntryProposalView({ proposal }: { proposal: EntryProposal }) {
+  if (proposal.status === "REFUSED") {
+    return <div className="space-y-1 rounded-md border border-amber-500 p-3" role="alert">
+      <p className="text-sm font-medium">Aucune écriture proposée</p>
+      {proposal.refusals.map((refusal, index) => <p key={index} className="text-sm text-muted-foreground">{refusal.line_ref ? `${refusal.line_ref} : ` : ""}{refusal.message}</p>)}
+    </div>
+  }
+  return <div className="space-y-2 rounded-md border p-3">
+    <p className="text-sm font-medium">Écriture proposée (à valider, non comptabilisée)</p>
+    <table className="w-full text-sm">
+      <thead><tr className="text-left text-muted-foreground"><th className="py-1 pr-2 font-medium">Compte</th><th className="py-1 pr-2 font-medium">Libellé</th><th className="py-1 pr-2 text-right font-medium">Débit</th><th className="py-1 text-right font-medium">Crédit</th></tr></thead>
+      <tbody>
+        {proposal.lines.map((line) => <tr key={line.line_no} className="border-t">
+          <td className="py-1 pr-2">{line.account_code}</td>
+          <td className="py-1 pr-2">{line.label ?? ""} {line.confidence_bp != null && <ConfidenceBadge confidenceBp={line.confidence_bp} rank={line.candidate_rank} thresholdBp={8500} />}</td>
+          <td className="py-1 pr-2 text-right">{line.side === "DEBIT" ? formatXof(line.amount_xof) : ""}</td>
+          <td className="py-1 text-right">{line.side === "CREDIT" ? formatXof(line.amount_xof) : ""}</td>
+        </tr>)}
+      </tbody>
+      <tfoot><tr className="border-t font-medium">
+        <td className="py-1 pr-2" colSpan={2}>Totaux HT {proposal.total_ht_xof ? formatXof(proposal.total_ht_xof) : ""} · TVA {proposal.total_vat_xof ? formatXof(proposal.total_vat_xof) : ""} · TTC {proposal.total_ttc_xof ? formatXof(proposal.total_ttc_xof) : ""}</td>
+        <td className="py-1 pr-2 text-right">{proposal.total_debit_xof ? formatXof(proposal.total_debit_xof) : ""}</td>
+        <td className="py-1 text-right">{proposal.total_credit_xof ? formatXof(proposal.total_credit_xof) : ""}</td>
+      </tr></tfoot>
+    </table>
+  </div>
 }
 
 function UploadForm({ tenantId }: { tenantId: string }) {

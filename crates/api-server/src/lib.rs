@@ -5424,10 +5424,10 @@ mod tests {
                     .iter()
                     .map(|c| c.code.as_str())
                     .collect::<Vec<_>>(),
-                ["601"]
+                ["604"]
             );
             Ok(ai_pipeline::imputation::JevChoice {
-                selected_account: Some("601".into()),
+                selected_account: Some("604".into()),
                 rationale: "Choix de test".into(),
                 product_category_hint: None,
             })
@@ -5469,7 +5469,7 @@ mod tests {
         let catalog = core_accounting::JsonAccountCatalog::from_json(
             r#"{
             "schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
-            {"code":"601","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}},
+            {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}},
             {"code":"631","label":"Non postable","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":false,"source":{"page":"1"}},
             {"code":"701","label":"Ventes fictives","class":7,"normal_balance":"CREDIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
             ]}"#,
@@ -5508,12 +5508,26 @@ mod tests {
         assert_eq!(suggestion["decision_model"], "mock-gemini");
         assert_eq!(
             suggestion["output"]["decisions"][0]["selected_account"],
-            "601"
+            "604"
         );
         assert_eq!(
             suggestion["candidates_by_line"][0]["candidates"][0]["code"],
-            "601"
+            "604"
         );
+        // Proposition équilibrée (#91) : achat HT, TVA, fournisseur TTC,
+        // montants en chaînes, sans écriture ni tâche HITL (vérifié plus bas).
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED");
+        assert_eq!(proposal["lines"][0]["account_code"], "604");
+        assert_eq!(proposal["lines"][0]["amount_xof"], "1000");
+        assert_eq!(proposal["lines"][1]["account_code"], "4452");
+        assert_eq!(proposal["lines"][1]["amount_xof"], "180");
+        assert_eq!(proposal["lines"][1]["tax_rule_id"], "CI_VAT_STANDARD");
+        assert_eq!(proposal["lines"][2]["account_code"], "401");
+        assert_eq!(proposal["lines"][2]["side"], "CREDIT");
+        assert_eq!(proposal["lines"][2]["amount_xof"], "1180");
+        assert_eq!(proposal["total_debit_xof"], proposal["total_credit_xof"]);
+        assert_eq!(proposal["refusals"].as_array().map(|r| r.len()), Some(0));
         let uri = format!("/documents/{}", document["id"].as_str().unwrap());
         assert_eq!(
             fetch_json(app.clone(), &tokens.a, &uri).await.1["document"]["imputation_suggestion"],
