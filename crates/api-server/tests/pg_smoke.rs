@@ -148,6 +148,8 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
     .await?;
 
     let token = Uuid::new_v4().simple().to_string();
+    let token_other = Uuid::new_v4().simple().to_string();
+    let other_tenant = format!("other-pg-{s}");
     let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
     // Tenant bootstrap absent de `tenants` : le provisionnement doit le
     // creer (FK api_tokens.tenant_id), sinon premier demarrage impossible.
@@ -158,6 +160,13 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
                 tenant_id: tenant.clone(),
                 actor_id: "pg-smoke".to_owned(),
                 token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "pg-smoke-other".to_owned(),
+                token: token_other.clone(),
                 scopes: vec![ApiScope::Admin],
                 country_code: None,
             },
@@ -229,7 +238,7 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
     //    lecture SUM(debit) du POST match.
     let uri_match = format!("/tenants/{tenant}/statement-lines/{line_net}/match");
     let body_match = format!(r#"{{"suggestion_id":"{suggestion_net}"}}"#);
-    let (status, value) = request(app, &token, "POST", &uri_match, &body_match).await?;
+    let (status, value) = request(app.clone(), &token, "POST", &uri_match, &body_match).await?;
     assert_eq!(status, StatusCode::OK, "POST match principal net : {value}");
     assert_eq!(value["match_status"], Value::from("MATCHED"));
     assert_eq!(value["matched_entry_id"], Value::from(entry_net.as_str()));
@@ -267,6 +276,227 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
     .bind(&tenant)
     .fetch_one(&pool)
     .await?;
+    // 7. Proposition IA en validation humaine (#92) sur PostgreSQL :
+    //    raison HUMAN_VALIDATION_REQUIRED acceptee par le CHECK 0015,
+    //    anti-doublon 0014 limite a la proposition initiale (marqueur
+    //    proposal_hitl_entries, une tache par ecriture), lecture et
+    //    validation cross-tenant refusees, approbation -> POSTED,
+    //    rejet -> REJECTED, puis correction/extourne du remplacement
+    //    (meme extraction_id) non bloquees, via l'API HITL existante.
+    //    L'envoi lui-meme est couvert sur SQLite migree.
+    let prop_doc = format!("doc-prop-{s}");
+    let prop_extraction = format!("ext-prop-{s}");
+    let prop_entry = format!("entry-prop-{s}");
+    let prop_task = format!("task-prop-{s}");
+    let rej_entry = format!("entry-rej-{s}");
+    let rej_task = format!("task-rej-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO accounts (code, label, class, normal_balance, is_postable)
+         VALUES ('604', 'Achats', 6, 'DEBIT', 1),
+                ('4452', 'TVA recuperable', 4, 'DEBIT', 1),
+                ('401', 'Fournisseurs', 4, 'CREDIT', 1)
+         ON CONFLICT (code) DO NOTHING;
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'HA', 'Journal des achats', 'PURCHASES');
+         INSERT INTO source_documents
+         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+         VALUES ('{prop_doc}', '{tenant}', 'UPLOAD', '', 'sha-prop-{s}', 'application/pdf', 'now');
+         INSERT INTO extractions
+         (id, tenant_id, document_id, model, schema_version, payload_json, created_at)
+         VALUES ('{prop_extraction}', '{tenant}', '{prop_doc}', 'test', '1', '{{}}', 'now');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, document_id, extraction_id, confidence_bp, created_at)
+         VALUES ('{prop_entry}', '{tenant}', 'HA', '2026-01-01', 'Facture fournisseur', 'PENDING_HITL', '{prop_doc}', '{prop_extraction}', 9999, 'now'),
+                ('{rej_entry}', '{tenant}', 'HA', '2026-01-01', 'Facture fournisseur', 'PENDING_HITL', '{prop_doc}', NULL, 9999, 'now');
+         INSERT INTO journal_lines
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+         VALUES ('jl-prop-1-{s}', '{prop_entry}', 1, '604', 1000, 0, 'PRINCIPAL', '{tenant}'),
+                ('jl-prop-2-{s}', '{prop_entry}', 2, '4452', 180, 0, 'VAT_INPUT', '{tenant}'),
+                ('jl-prop-3-{s}', '{prop_entry}', 3, '401', 0, 1180, 'THIRD_PARTY', '{tenant}'),
+                ('jl-rej-1-{s}', '{rej_entry}', 1, '604', 1000, 0, 'PRINCIPAL', '{tenant}'),
+                ('jl-rej-2-{s}', '{rej_entry}', 2, '401', 0, 1000, 'THIRD_PARTY', '{tenant}');
+         INSERT INTO hitl_tasks (id, tenant_id, entry_id, document_id, status, created_at)
+         VALUES ('{prop_task}', '{tenant}', '{prop_entry}', '{prop_doc}', 'OPEN', 'now'),
+                ('{rej_task}', '{tenant}', '{rej_entry}', '{prop_doc}', 'OPEN', 'now');
+         INSERT INTO hitl_reasons (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json)
+         VALUES ('reason-prop-{s}', '{tenant}', '{prop_task}', 'HUMAN_VALIDATION_REQUIRED', 'BLOCKING', 'AI_PROPOSAL_HUMAN_VALIDATION', '{{}}');
+         INSERT INTO proposal_hitl_entries (tenant_id, extraction_id, entry_id, created_at)
+         VALUES ('{tenant}', '{prop_extraction}', '{prop_entry}', 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+    // Double soumission au niveau base : second marqueur de proposition
+    // initiale pour la meme extraction refuse (PK 0014), seconde tache
+    // meme ecriture refusee. En revanche une autre ecriture partageant
+    // l'extraction_id (extourne/remplacement, ci-dessous via l'API)
+    // n'est pas bloquee.
+    let duplicate_marker = sqlx::query(
+        "INSERT INTO proposal_hitl_entries (tenant_id, extraction_id, entry_id, created_at)
+         VALUES ($1, $2, $3, 'now')",
+    )
+    .bind(&tenant)
+    .bind(&prop_extraction)
+    .bind(&rej_entry)
+    .execute(&pool)
+    .await;
+    assert!(
+        duplicate_marker.is_err(),
+        "unicite proposition initiale (0014)"
+    );
+    let duplicate_task = sqlx::query(
+        "INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at)
+         VALUES ($1, $2, $3, 'OPEN', 'now')",
+    )
+    .bind(format!("task-dup-{s}"))
+    .bind(&tenant)
+    .bind(&prop_entry)
+    .execute(&pool)
+    .await;
+    assert!(duplicate_task.is_err(), "unicite tache par ecriture (0014)");
+    let (status, value) = request(app.clone(), &token, "GET", "/hitl", "").await?;
+    assert_eq!(status, StatusCode::OK, "GET /hitl : {value}");
+    assert!(value["tasks"]
+        .as_array()
+        .is_some_and(|tasks| tasks.iter().any(|task| task["id"] == prop_task.as_str())));
+    // Isolation tenant sur PostgreSQL : lecture et validation
+    // (approve/correct/reject) depuis un autre tenant refusees, la
+    // tache reste OPEN pour son proprietaire.
+    let (status, value) = request(
+        app.clone(),
+        &token_other,
+        "GET",
+        &format!("/hitl/{prop_task}"),
+        "",
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "lecture cross-tenant : {value}"
+    );
+    let (status, value) = request(app.clone(), &token_other, "GET", "/hitl", "").await?;
+    assert_eq!(status, StatusCode::OK, "GET /hitl autre tenant : {value}");
+    assert!(
+        !value["tasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|task| task["id"] == prop_task.as_str())),
+        "tache invisible cross-tenant"
+    );
+    for (action, body, expected) in [
+        ("approve", r#"{"note":"vol"}"#, StatusCode::CONFLICT),
+        (
+            "correct",
+            r#"{"note":"vol","lines":[
+                {"account_code":"604","debit":"1000","credit":"0","line_role":"PRINCIPAL"},
+                {"account_code":"401","debit":"0","credit":"1000","line_role":"THIRD_PARTY"}
+            ]}"#,
+            StatusCode::NOT_FOUND,
+        ),
+        ("reject", r#"{"note":"vol"}"#, StatusCode::CONFLICT),
+    ] {
+        let (status, value) = request(
+            app.clone(),
+            &token_other,
+            "POST",
+            &format!("/hitl/{prop_task}/{action}"),
+            body,
+        )
+        .await?;
+        assert_eq!(status, expected, "{action} cross-tenant : {value}");
+    }
+    let still_open: String =
+        sqlx::query_scalar("SELECT status FROM hitl_tasks WHERE tenant_id = $1 AND id = $2")
+            .bind(&tenant)
+            .bind(&prop_task)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        still_open, "OPEN",
+        "tache intacte apres tentatives cross-tenant"
+    );
+    let (status, value) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{prop_task}/approve"),
+        r#"{"note":"Suggestion validée"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "approve proposition : {value}");
+    assert_eq!(value["status"], Value::from("POSTED"));
+    let (status, value) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{rej_task}/reject"),
+        r#"{"note":"Non conforme"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "reject proposition : {value}");
+    assert_eq!(value["status"], Value::from("REJECTED"));
+    let posted: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = $1 AND journal_code = 'HA' AND status = 'POSTED'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(posted, 1, "seule l'approbation comptabilise");
+
+    // Revue #100 : correction de la facture comptabilisee (extourne +
+    // remplacement, meme extraction_id), puis extourne du
+    // remplacement. Aucune de ces ecritures ne doit etre bloquee par
+    // l'anti-doublon de la proposition initiale.
+    let (status, value) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{prop_task}/correct"),
+        r#"{"note":"montant corrige","lines":[
+            {"account_code":"604","debit":"900","credit":"0","line_role":"PRINCIPAL"},
+            {"account_code":"4452","debit":"162","credit":"0","line_role":"VAT_INPUT"},
+            {"account_code":"401","debit":"0","credit":"1062","line_role":"THIRD_PARTY"}
+        ]}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "correction POSTED : {value}");
+    let replacement_id = value["replacement_entry_id"]
+        .as_str()
+        .expect("replacement_entry_id")
+        .to_owned();
+    assert!(
+        value["reversal_entry_id"].is_string(),
+        "extourne creee : {value}"
+    );
+    let (status, value) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/entries/{replacement_id}/reverse"),
+        "{}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "extourne du remplacement : {value}");
+    assert_eq!(value["status"], Value::from("POSTED"));
+    let shared: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM journal_entries \
+         WHERE tenant_id = $1 AND extraction_id = $2 AND status = 'POSTED'",
+    )
+    .bind(&tenant)
+    .bind(&prop_extraction)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(shared, 4, "initiale + extourne + remplacement + extourne");
+    let markers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proposal_hitl_entries \
+         WHERE tenant_id = $1 AND extraction_id = $2 AND entry_id = $3",
+    )
+    .bind(&tenant)
+    .bind(&prop_extraction)
+    .bind(&prop_entry)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(markers, 1, "un seul marqueur, sur la proposition initiale");
+
     assert_eq!(allocated, -9750);
     assert_eq!(fees, -250);
     assert_eq!(allocated + fees, -10000);

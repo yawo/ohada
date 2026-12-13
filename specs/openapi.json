@@ -3022,7 +3022,7 @@
           "entry_deferred_reason": {
             "type": "string",
             "nullable": true,
-            "description": "SUGGESTION_ONLY en mode Vertex quand une suggestion est enregistrée sans écriture. IMPUTATION_UNAVAILABLE si la facture est extraite sans suggestion ni écriture."
+            "description": "SUGGESTION_ONLY en mode Vertex quand une suggestion est enregistrée sans écriture (proposition refusée ou facture de vente). Une proposition d achat valide part en PENDING_HITL (#92), entry_deferred_reason est alors null. IMPUTATION_UNAVAILABLE si la facture est extraite sans suggestion ni écriture."
           },
           "imputation_suggestion": {
             "type": "object",
@@ -3227,7 +3227,8 @@
           "ACCOUNT_NOT_IN_CANDIDATES",
           "PROPOSAL_UNBALANCED",
           "MOBILE_MONEY_SPLIT_UNCERTAIN",
-          "EXTRACTION_INCONSISTENT"
+          "EXTRACTION_INCONSISTENT",
+          "HUMAN_VALIDATION_REQUIRED"
         ]
       },
       "HitlReason": {

@@ -40,6 +40,9 @@ function UploadTracker({ initial, fileName, tenantId }: { initial: Document; fil
     <p role="status" className="text-sm">Triage : {statuses[document.triage_status]}</p>
     {document.status === "ERROR" && <p role="alert" className="text-sm text-destructive">Le traitement du document a échoué. Le fichier reste enregistré.</p>}
     {document.status === "EXTRACTED" && <p className="text-sm">Extraction terminée.</p>}
+    {document.status === "PENDING_HITL" && <p className="text-sm">Proposition envoyée en validation humaine. <Link className="underline" to="/invoices">Ouvrir la file HITL</Link></p>}
+    {document.status === "POSTED" && <p className="text-sm">Écriture comptabilisée après validation.</p>}
+    {document.status === "REJECTED" && <p className="text-sm">Proposition rejetée en validation : rien n'a été comptabilisé.</p>}
     {document.entry_proposal && <EntryProposalView proposal={document.entry_proposal} />}
     {document.entry_deferred_reason === "IMPUTATION_UNAVAILABLE" && <p className="text-sm text-muted-foreground">Imputation indisponible : aucune écriture ni tâche de validation n'a été créée.</p>}
     {document.statement_lines_count > 0 && <Link className="text-sm underline" to="/reconciliation" onClick={() => void queryClient.invalidateQueries({ queryKey: ["tenant", tenantId, "reconciliation"] })}>Voir les lignes de relevé ({document.statement_lines_count})</Link>}
@@ -50,8 +53,9 @@ function UploadTracker({ initial, fileName, tenantId }: { initial: Document; fil
 
 // Proposition d'écriture équilibrée (#91) : comptes suggérés par le modèle
 // (badge IA + confiance), montants extraits et revalidés côté serveur.
-// REFUSED affiche le motif ; dans les deux cas aucune écriture n'existe
-// encore (validation humaine : #92/#93).
+// REFUSED affiche le motif et aucune tâche n'est créée ; PROPOSED est
+// envoyée en validation humaine (#92), comptabilisée seulement après
+// approbation ou correction (écran de validation : #93).
 function EntryProposalView({ proposal }: { proposal: EntryProposal }) {
   if (proposal.status === "REFUSED") {
     return <div className="space-y-1 rounded-md border border-amber-500 p-3" role="alert">
