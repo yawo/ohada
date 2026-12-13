@@ -614,6 +614,7 @@ pub const API_ROUTES: &[&str] = &[
     "/hitl/:task_id/correct",
     "/hitl/:task_id/reject",
     "/entries/:id/reverse",
+    "/health",
     "/healthz",
     "/openapi.json",
     "/tenants",
@@ -1448,6 +1449,9 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl/:task_id/correct", post(correct_task))
         .route("/hitl/:task_id/reject", post(reject_task))
         .route("/entries/:id/reverse", post(reverse_entry))
+        // Alias /health : /healthz est un chemin reserve du frontend Google
+        // sur *.run.app (404 avant l'app), inutilisable en sonde Cloud Run.
+        .route("/health", get(healthz))
         .route("/healthz", get(healthz))
         .route("/openapi.json", get(openapi_spec))
         .route("/tenants", post(create_tenant))
@@ -5879,6 +5883,16 @@ mod tests {
     async fn healthz_returns_ok_without_auth() -> Result<()> {
         let (app, _pool, _tokens) = test_app().await?;
         let response = request(app, "", "GET", "/healthz", "").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["status"], Value::from("ok"));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn health_alias_returns_ok_without_auth() -> Result<()> {
+        let (app, _pool, _tokens) = test_app().await?;
+        let response = request(app, "", "GET", "/health", "").await;
         assert_eq!(response.status(), StatusCode::OK);
         let value: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;

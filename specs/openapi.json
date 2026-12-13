@@ -1597,6 +1597,31 @@
         }
       }
     },
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Sonde de vivacite (alias)",
+        "description": "Alias de /healthz : /healthz est un chemin reserve du frontend Google sur *.run.app (404 avant l'app), la sonde Cloud Run utilise donc /health. Route publique, sans authentification.",
+        "responses": {
+          "200": {
+            "description": "Service en cours d'execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "example": "ok"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "operationId": "healthz",

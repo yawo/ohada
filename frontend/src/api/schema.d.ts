@@ -596,6 +596,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Sonde de vivacite (alias)
+         * @description Alias de /healthz : /healthz est un chemin reserve du frontend Google sur *.run.app (404 avant l'app), la sonde Cloud Run utilise donc /health. Route publique, sans authentification.
+         */
+        get: operations["health"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -974,8 +994,27 @@ export interface components {
             /** @enum {string|null} */
             entry_status?: "DRAFT" | "PENDING_HITL" | "POSTED" | "REJECTED" | null;
             hitl_task_id?: string | null;
-            /** @description IMPUTATION_UNAVAILABLE quand l'extraction existe sans ecriture (imputation non disponible en production) */
+            /** @description SUGGESTION_ONLY en mode Vertex quand une suggestion est enregistrée sans écriture. IMPUTATION_UNAVAILABLE si la facture est extraite sans suggestion ni écriture. */
             entry_deferred_reason?: string | null;
+            /** @description Suggestion d'imputation pour la dernière extraction. Ne crée ni écriture ni tâche HITL. */
+            imputation_suggestion?: {
+                decision_model: string;
+                embedding_model: string;
+                embedding_version: string;
+                prompt_version: string;
+                /** @description Sortie validée selon imputation.schema.json. */
+                output: Record<string, never>;
+                candidates_by_line: {
+                    line_ref: string;
+                    candidates: {
+                        code: string;
+                        label: string;
+                        score_bp: number;
+                    }[];
+                }[];
+                /** Format: date-time */
+                created_at: string;
+            } | null;
             statement_lines_count: number;
         };
         DocumentResponse: {
@@ -2149,6 +2188,29 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    health: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Service en cours d'execution */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @example ok */
+                        status?: string;
+                    };
+                };
+            };
         };
     };
     healthz: {
