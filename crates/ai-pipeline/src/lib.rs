@@ -282,6 +282,14 @@ pub enum PipelineOutcome {
     },
 }
 
+fn triage_is_coherent(triage: &JevTriage) -> bool {
+    match triage.is_accounting_document {
+        true => triage.document_type.is_some() && triage.complexity.is_some(),
+        // Non-accounting: type/complexity are dropped downstream.
+        false => true,
+    }
+}
+
 pub struct DocumentTriage<J> {
     client: J,
 }
@@ -292,13 +300,22 @@ impl<J: JevClient> DocumentTriage<J> {
     }
 
     pub fn triage(&self, document: &DocumentInput) -> Result<JevTriage, PipelineError> {
-        let triage = self.client.triage(document)?;
-        if triage.is_accounting_document
-            && (triage.document_type.is_none() || triage.complexity.is_none())
-        {
-            return Err(PipelineError::InvalidTriageResponse);
+        // The triage schema must allow null type/complexity for
+        // non-accounting documents, so a model can return an incoherent
+        // combination (e.g. true + nulls). Observed live 2026-12-13.
+        // Retry once on an invalid/incoherent response only; transport
+        // and provider errors are not retried here.
+        for attempt in 0..2 {
+            match self.client.triage(document) {
+                Ok(triage) if triage_is_coherent(&triage) => return Ok(triage),
+                Ok(_) | Err(PipelineError::InvalidTriageResponse) if attempt == 0 => {
+                    eprintln!("warning: invalid triage response, retrying once");
+                }
+                Ok(_) => return Err(PipelineError::InvalidTriageResponse),
+                Err(error) => return Err(error),
+            }
         }
-        Ok(triage)
+        unreachable!("triage retry loop always returns")
     }
 }
 
@@ -802,6 +819,60 @@ mod tests {
                 Ok(Some(document_type))
             );
         }
+    }
+
+    struct SequenceJev {
+        responses: RefCell<Vec<Result<JevTriage, PipelineError>>>,
+        calls: Rc<RefCell<usize>>,
+    }
+
+    impl JevClient for SequenceJev {
+        fn triage(&self, _document: &DocumentInput) -> Result<JevTriage, PipelineError> {
+            *self.calls.borrow_mut() += 1;
+            self.responses.borrow_mut().remove(0)
+        }
+    }
+
+    #[test]
+    fn incoherent_triage_is_retried_once_then_accepted_or_rejected() {
+        let incoherent = JevTriage {
+            is_accounting_document: true,
+            document_type: None,
+            complexity: None,
+        };
+        // Invalid first response, valid second: accepted, exactly 2 calls.
+        let calls = Rc::new(RefCell::new(0));
+        let triage = DocumentTriage::new(SequenceJev {
+            responses: RefCell::new(vec![
+                Err(PipelineError::InvalidTriageResponse),
+                Ok(accepted(
+                    DocumentType::PurchaseInvoice,
+                    DocumentComplexity::Simple,
+                )),
+            ]),
+            calls: calls.clone(),
+        });
+        assert!(triage.triage(&input()).is_ok());
+        assert_eq!(*calls.borrow(), 2);
+        // Incoherent twice: rejected after exactly one retry.
+        let calls = Rc::new(RefCell::new(0));
+        let triage = DocumentTriage::new(SequenceJev {
+            responses: RefCell::new(vec![Ok(incoherent.clone()), Ok(incoherent)]),
+            calls: calls.clone(),
+        });
+        assert_eq!(
+            triage.triage(&input()),
+            Err(PipelineError::InvalidTriageResponse)
+        );
+        assert_eq!(*calls.borrow(), 2);
+        // Provider error: no retry.
+        let calls = Rc::new(RefCell::new(0));
+        let triage = DocumentTriage::new(SequenceJev {
+            responses: RefCell::new(vec![Err(PipelineError::GeminiTriage)]),
+            calls: calls.clone(),
+        });
+        assert_eq!(triage.triage(&input()), Err(PipelineError::GeminiTriage));
+        assert_eq!(*calls.borrow(), 1);
     }
 
     #[test]
