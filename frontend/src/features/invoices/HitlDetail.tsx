@@ -1,6 +1,6 @@
-// Détail d'une tâche HITL (issue #63, FRONTEND.md 5.C et 7.4) :
-// écriture + lignes + raisons + extraction + imputation Top-5, revue
-// OCR valeurs-seules, actions approve / correct / reject.
+// Détail d'une tâche HITL (issues #63 et #93, FRONTEND.md 5.C et 7.4) :
+// pièce (revue OCR valeurs-seules), suggestions IA Top-5, écriture
+// proposée et ses totaux, actions approve / correct / reject, audit.
 //
 // Le backend décide et audite : chaque résolution affiche sa trace
 // (statut, acteur, date, note, extourne éventuelle). Depuis l'issue #73,
@@ -10,7 +10,7 @@
 // Jamais d'edit/delete sur une écriture POSTED : les actions sont
 // désactivées quand l'écriture est comptabilisée.
 
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api, callApi } from "@/api/client"
 import { useTenant } from "@/api/tenant"
@@ -20,16 +20,25 @@ import { ConfidenceBadge } from "@/components/ocr/ConfidenceBadge"
 import { OcrReview } from "@/components/ocr/OcrReview"
 import { formatXof } from "@/lib/money"
 import { cn } from "@/lib/utils"
-import { parseExtraction, parseImputationDecision, topCandidates } from "./extraction"
+import {
+  parseExtraction,
+  parseImputationDecision,
+  parseImputationSuggestion,
+  topCandidates,
+} from "./extraction"
 import {
   approveHitlTask,
   correctHitlTask,
+  formatConfidenceBp,
   hitlTaskAuditKey,
   hitlTaskKey,
   hitlTasksKey,
   loadHitlTask,
   loadHitlTaskAudit,
+  proposalBadgeForLine,
   rejectHitlTask,
+  summarizeCorrectionLines,
+  summarizeJournalLines,
   validateCorrectionLines,
   type CorrectionLineForm,
   type CorrectionResponse,
@@ -52,11 +61,16 @@ function CorrectionForm({
   taskId,
   initialLines,
   note,
+  disabled,
+  onPendingChange,
   onDone,
 }: {
   taskId: string
   initialLines: JournalLineView[]
   note: string
+  /** Une autre résolution est en cours : aucune double soumission. */
+  disabled: boolean
+  onPendingChange: (pending: boolean) => void
   onDone: (response: CorrectionResponse) => void
 }) {
   const queryClient = useQueryClient()
@@ -72,11 +86,20 @@ function CorrectionForm({
     })),
   )
   const [errors, setErrors] = useState<string[]>([])
+  const [dirty, setDirty] = useState(false)
+  const submitting = useRef(false)
+  const validation = validateCorrectionLines(lines, note)
+  const summary = summarizeCorrectionLines(lines)
   const correct = useMutation({
     mutationFn: () => {
       const validation = validateCorrectionLines(lines, note)
       if (!validation.ok) throw new Error(validation.errors.join(" "))
       return correctHitlTask(taskId, validation.body)
+    },
+    onMutate: () => onPendingChange(true),
+    onSettled: () => {
+      submitting.current = false
+      onPendingChange(false)
     },
     onSuccess: async (response) => {
       await queryClient.invalidateQueries({ queryKey: hitlTasksKey })
@@ -85,21 +108,25 @@ function CorrectionForm({
     },
   })
   function setLine(index: number, patch: Partial<CorrectionLineForm>) {
+    setDirty(true)
+    setErrors([])
     setLines((current) =>
       current.map((line, i) => (i === index ? { ...line, ...patch } : line)),
     )
   }
+  const formDisabled = disabled || correct.isPending
   return (
     <form
       className="space-y-3 rounded-lg border p-4"
       onSubmit={(event) => {
         event.preventDefault()
-        setErrors([])
-        const validation = validateCorrectionLines(lines, note)
-        if (!validation.ok) {
-          setErrors(validation.errors)
+        if (formDisabled || submitting.current) return
+        const currentValidation = validateCorrectionLines(lines, note)
+        if (!currentValidation.ok) {
+          setErrors(currentValidation.errors)
           return
         }
+        submitting.current = true
         correct.mutate()
       }}
     >
@@ -114,7 +141,8 @@ function CorrectionForm({
             <label className="grid gap-1 text-xs">
               Compte
               <input
-                className="rounded-md border bg-background px-2 py-1.5 text-sm"
+                className="min-w-0 rounded-md border bg-background px-2 py-1.5 text-sm"
+                disabled={formDisabled}
                 value={line.account_code}
                 onChange={(event) => setLine(index, { account_code: event.target.value })}
               />
@@ -122,7 +150,8 @@ function CorrectionForm({
             <label className="grid gap-1 text-xs">
               Débit (XOF)
               <input
-                className="rounded-md border bg-background px-2 py-1.5 text-sm"
+                className="min-w-0 rounded-md border bg-background px-2 py-1.5 text-sm"
+                disabled={formDisabled}
                 inputMode="numeric"
                 value={line.debit}
                 onChange={(event) => setLine(index, { debit: event.target.value })}
@@ -131,7 +160,8 @@ function CorrectionForm({
             <label className="grid gap-1 text-xs">
               Crédit (XOF)
               <input
-                className="rounded-md border bg-background px-2 py-1.5 text-sm"
+                className="min-w-0 rounded-md border bg-background px-2 py-1.5 text-sm"
+                disabled={formDisabled}
                 inputMode="numeric"
                 value={line.credit}
                 onChange={(event) => setLine(index, { credit: event.target.value })}
@@ -140,7 +170,8 @@ function CorrectionForm({
             <label className="grid gap-1 text-xs">
               Rôle
               <select
-                className="rounded-md border bg-background px-2 py-1.5 text-sm"
+                className="min-w-0 rounded-md border bg-background px-2 py-1.5 text-sm"
+                disabled={formDisabled}
                 value={line.line_role}
                 onChange={(event) =>
                   setLine(index, {
@@ -168,6 +199,24 @@ function CorrectionForm({
           </li>
         ))}
       </ul>
+      <p role="status" className="text-sm">
+        Totaux : débit {formatXof(summary.totalDebit)} · crédit{" "}
+        {formatXof(summary.totalCredit)} ·{" "}
+        {summary.balanced ? (
+          <span className="font-medium">équilibrée</span>
+        ) : (
+          <span className="font-medium text-destructive">
+            déséquilibrée, soumission bloquée
+          </span>
+        )}
+      </p>
+      {dirty && !validation.ok && (
+        <ul role="alert" className="space-y-1 text-sm text-destructive">
+          {validation.errors.map((error) => (
+            <li key={error}>{error}</li>
+          ))}
+        </ul>
+      )}
       {errors.length > 0 && (
         <ul role="alert" className="space-y-1 text-sm text-destructive">
           {errors.map((error) => (
@@ -180,7 +229,11 @@ function CorrectionForm({
           {correct.error.message}
         </p>
       )}
-      <Button type="submit" disabled={correct.isPending}>
+      <Button
+        type="submit"
+        className="w-full sm:w-auto"
+        disabled={formDisabled || !validation.ok}
+      >
         {correct.isPending ? "Correction…" : "Corriger et comptabiliser"}
       </Button>
     </form>
@@ -204,6 +257,8 @@ export function HitlDetail({
   const queryClient = useQueryClient()
   const [note, setNote] = useState("")
   const [showCorrect, setShowCorrect] = useState(false)
+  const [correcting, setCorrecting] = useState(false)
+  const resolving = useRef(false)
   const [resolution, setResolution] = useState<Resolution | null>(null)
   const detail = useQuery({
     queryKey: hitlTaskKey(taskId),
@@ -233,6 +288,9 @@ export function HitlDetail({
       action === "approve"
         ? approveHitlTask(taskId, note)
         : rejectHitlTask(taskId, note),
+    onSettled: () => {
+      resolving.current = false
+    },
     onSuccess: async (response, action) => {
       await queryClient.invalidateQueries({ queryKey: hitlTasksKey })
       await queryClient.invalidateQueries({ queryKey: hitlTaskKey(taskId) })
@@ -258,9 +316,18 @@ export function HitlDetail({
   }
   const data = detail.data
   const extraction = parseExtraction(data.extraction)
+  const suggestion = parseImputationSuggestion(data.imputation_suggestion)
+  const proposal = data.entry_proposal
+  const linesSummary = summarizeJournalLines(data.lines)
   const isPosted = data.entry.status === "POSTED"
   const isOpen = data.task.status === "OPEN"
-  const actionsDisabled = !canWrite || !isOpen || isPosted || resolve.isPending
+  const busy = resolve.isPending || correcting
+  const actionsDisabled = !canWrite || !isOpen || isPosted || busy
+  function submitResolution(action: "approve" | "reject") {
+    if (actionsDisabled || resolving.current) return
+    resolving.current = true
+    resolve.mutate(action)
+  }
   const resolved = detail.data.task
   return (
     <div className="space-y-4">
@@ -323,43 +390,117 @@ export function HitlDetail({
           </ul>
         )}
       </section>
-      <section className="space-y-2 rounded-lg border p-4" aria-labelledby="lines-title">
-        <h2 id="lines-title" className="font-semibold">
-          Lignes d'écriture
+      <section className="min-w-0 space-y-2 rounded-lg border p-4" aria-labelledby="ocr-title">
+        <h2 id="ocr-title" className="font-semibold">
+          Pièce et valeurs extraites
         </h2>
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="text-left text-muted-foreground">
-              <th className="py-1 pr-2">Compte</th>
-              <th className="py-1 pr-2">Rôle</th>
-              <th className="py-1 pr-2 text-right">Débit</th>
-              <th className="py-1 text-right">Crédit</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.lines.map((line) => (
-              <tr key={line.line_no} className="border-t">
-                <td className="py-1 pr-2">
-                  {line.account_code}
-                  {line.label ? <span className="block text-xs text-muted-foreground">{line.label}</span> : null}
-                </td>
-                <td className="py-1 pr-2">{line.line_role}</td>
-                <td className="py-1 pr-2 text-right">{formatXof(line.debit)}</td>
-                <td className="py-1 text-right">{formatXof(line.credit)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-      <section className="space-y-2 rounded-lg border p-4" aria-labelledby="imputation-title">
-        <h2 id="imputation-title" className="font-semibold">
-          Imputation (suggestions IA)
-        </h2>
-        {data.imputation.length === 0 ? (
+        {!data.task.document_id ? (
           <p className="text-sm text-muted-foreground">
-            Aucune décision d'imputation pour cette tâche.
+            Aucune pièce liée à cette tâche.
           </p>
         ) : (
+          <>
+          {document.isPending ? (
+            <p role="status" className="text-sm">Chargement du document…</p>
+          ) : document.isError || !document.data ? (
+            <p role="alert" className="text-sm text-destructive">
+              Document indisponible : {document.error?.message ?? "erreur inconnue"}
+            </p>
+          ) : (
+            <OcrReview
+              tenantId={tenantId}
+              documentId={data.task.document_id}
+              mimeType={document.data.document.mime_type}
+              extraction={extraction.ok ? extraction.data : null}
+              thresholdBp={thresholdBp}
+            />
+          )}
+          {!extraction.ok && (
+            <p role="alert" className="text-sm text-destructive">
+              Extraction invalide : {extraction.errors.join(" ")}
+            </p>
+          )}
+        </>
+        )}
+      </section>
+      <section className="min-w-0 space-y-2 rounded-lg border p-4" aria-labelledby="imputation-title">
+        <h2 id="imputation-title" className="font-semibold">
+          Suggestions IA
+        </h2>
+        {suggestion.ok ? (
+          <div className="space-y-3">
+            <p className="flex flex-wrap items-center gap-2 text-sm">
+              <span>
+                Modèle {suggestion.data.model ?? "non renseigné"} · confiance
+                globale
+              </span>
+              <ConfidenceBadge
+                confidenceBp={suggestion.data.overallConfidenceBp}
+                thresholdBp={thresholdBp}
+              />
+            </p>
+            {suggestion.data.taxRiskFlags.some((flag) => flag !== "NONE") && (
+              <p className="text-sm text-muted-foreground">
+                Risques fiscaux :{" "}
+                {suggestion.data.taxRiskFlags
+                  .filter((flag) => flag !== "NONE")
+                  .join(", ")}
+              </p>
+            )}
+            <ul className="space-y-3">
+              {suggestion.data.lines.map((line) => (
+                <li key={line.lineRef} className="rounded-md border p-3 text-sm">
+                  <p className="flex flex-wrap items-center gap-2 font-medium">
+                    <span>
+                      Ligne {line.lineRef} · compte suggéré{" "}
+                      {line.selectedAccount ?? "aucun"}
+                    </span>
+                    <ConfidenceBadge
+                      confidenceBp={line.confidenceBp}
+                      rank={line.candidateRank}
+                      thresholdBp={thresholdBp}
+                    />
+                  </p>
+                  {line.rationale && (
+                    <p className="mt-1 text-muted-foreground">{line.rationale}</p>
+                  )}
+                  {line.candidates.length === 0 ? (
+                    <p className="mt-2 text-muted-foreground">
+                      Aucun candidat Top-5 persisté pour cette ligne.
+                    </p>
+                  ) : (
+                    <ol className="mt-2 space-y-1">
+                      {line.candidates.map((candidate) => (
+                        <li
+                          key={`${line.lineRef}-${candidate.rank}-${candidate.accountCode}`}
+                          className={cn(
+                            "flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-md px-2 py-1",
+                            candidate.selected && "bg-accent font-medium",
+                          )}
+                        >
+                          <span className="min-w-0 break-words">
+                            {candidate.rank}. {candidate.accountCode} —{" "}
+                            {candidate.label}
+                            {candidate.selected ? " (sélectionné)" : ""}
+                          </span>
+                          <span className="text-xs text-muted-foreground">
+                            score recherche {formatConfidenceBp(candidate.scoreBp)}
+                          </span>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : data.imputation_suggestion !== null &&
+          data.imputation_suggestion !== undefined ? (
+          <p role="alert" className="text-sm text-destructive">
+            Suggestion IA illisible : {suggestion.errors.join(" ")}
+          </p>
+        ) : null}
+        {data.imputation.length > 0 && (
           <ul className="space-y-3">
             {data.imputation.map((run) => {
               const candidates = topCandidates(run)
@@ -400,34 +541,101 @@ export function HitlDetail({
             })}
           </ul>
         )}
+        {!suggestion.ok &&
+          (data.imputation_suggestion === null ||
+            data.imputation_suggestion === undefined) &&
+          data.imputation.length === 0 && (
+            <p className="text-sm text-muted-foreground">
+              Aucune suggestion IA pour cette tâche.
+            </p>
+          )}
       </section>
-      {data.task.document_id && (
-        <section className="space-y-2 rounded-lg border p-4" aria-labelledby="ocr-title">
-          <h2 id="ocr-title" className="font-semibold">
-            Revue OCR
-          </h2>
-          {document.isPending ? (
-            <p role="status" className="text-sm">Chargement du document…</p>
-          ) : document.isError || !document.data ? (
-            <p role="alert" className="text-sm text-destructive">
-              Document indisponible : {document.error?.message ?? "erreur inconnue"}
-            </p>
-          ) : (
-            <OcrReview
-              tenantId={tenantId}
-              documentId={data.task.document_id}
-              mimeType={document.data.document.mime_type}
-              extraction={extraction.ok ? extraction.data : null}
-              thresholdBp={thresholdBp}
-            />
-          )}
-          {!extraction.ok && (
-            <p role="alert" className="text-sm text-destructive">
-              Extraction invalide : {extraction.errors.join(" ")}
-            </p>
-          )}
-        </section>
-      )}
+      <section className="min-w-0 space-y-2 rounded-lg border p-4" aria-labelledby="lines-title">
+        <h2 id="lines-title" className="font-semibold">
+          {proposal
+            ? isOpen
+              ? "Écriture proposée"
+              : "Écriture issue de la proposition"
+            : "Lignes d'écriture"}
+        </h2>
+        {proposal?.status === "REFUSED" && (
+          <div role="alert" className="space-y-1 rounded-md border border-amber-500 p-3 text-sm">
+            <p className="font-medium">Proposition recalculée refusée</p>
+            {proposal.refusals.map((refusal, index) => (
+              <p key={`${refusal.code}-${index}`} className="text-muted-foreground">
+                {refusal.line_ref ? `${refusal.line_ref} : ` : ""}
+                {refusal.message}
+              </p>
+            ))}
+          </div>
+        )}
+        {proposal?.status === "PROPOSED" && (
+          <p className="text-sm text-muted-foreground">
+            Totaux de la proposition : HT{" "}
+            {proposal.total_ht_xof ? formatXof(proposal.total_ht_xof) : "—"} ·
+            TVA {proposal.total_vat_xof ? formatXof(proposal.total_vat_xof) : "—"}{" "}
+            · TTC {proposal.total_ttc_xof ? formatXof(proposal.total_ttc_xof) : "—"}
+            {!isOpen && data.task.status === "CORRECTED"
+              ? " · les lignes ci-dessous sont les lignes corrigées comptabilisées."
+              : ""}
+          </p>
+        )}
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[34rem] text-sm">
+            <thead>
+              <tr className="text-left text-muted-foreground">
+                <th className="py-1 pr-2">Compte</th>
+                <th className="py-1 pr-2">Rôle</th>
+                <th className="py-1 pr-2 text-right">Débit</th>
+                <th className="py-1 text-right">Crédit</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.lines.map((line) => {
+                const badge = proposalBadgeForLine(proposal, line)
+                return (
+                  <tr key={line.line_no} className="border-t align-top">
+                    <td className="py-1 pr-2">
+                      <span className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">{line.account_code}</span>
+                        {badge && (
+                          <ConfidenceBadge
+                            confidenceBp={badge.confidenceBp}
+                            rank={badge.candidateRank}
+                            thresholdBp={thresholdBp}
+                            confirmed={isPosted}
+                          />
+                        )}
+                      </span>
+                      {line.label ? (
+                        <span className="block text-xs text-muted-foreground">
+                          {line.label}
+                        </span>
+                      ) : null}
+                    </td>
+                    <td className="py-1 pr-2">{line.line_role}</td>
+                    <td className="py-1 pr-2 text-right">{formatXof(line.debit)}</td>
+                    <td className="py-1 text-right">{formatXof(line.credit)}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+            <tfoot>
+              <tr className="border-t font-medium">
+                <td className="py-1 pr-2" colSpan={2}>
+                  Totaux {linesSummary.balanced ? "· équilibrée" : "· déséquilibrée"}
+                </td>
+                <td className="py-1 pr-2 text-right">
+                  {formatXof(linesSummary.totalDebit)}
+                </td>
+                <td className="py-1 text-right">
+                  {formatXof(linesSummary.totalCredit)}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </section>
       <section className="space-y-3 rounded-lg border p-4" aria-labelledby="actions-title">
         <h2 id="actions-title" className="font-semibold">
           Décision
@@ -447,21 +655,23 @@ export function HitlDetail({
               <input
                 className="rounded-md border bg-background px-3 py-2"
                 value={note}
-                disabled={resolve.isPending}
+                disabled={busy}
                 onChange={(event) => setNote(event.target.value)}
               />
             </label>
             <div className="flex flex-wrap gap-2">
               <Button
                 type="button"
+                className="flex-1 sm:flex-none"
                 disabled={actionsDisabled}
-                onClick={() => resolve.mutate("approve")}
+                onClick={() => submitResolution("approve")}
               >
                 Approuver
               </Button>
               <Button
                 type="button"
                 variant="outline"
+                className="flex-1 sm:flex-none"
                 disabled={actionsDisabled}
                 onClick={() => setShowCorrect((current) => !current)}
               >
@@ -470,8 +680,9 @@ export function HitlDetail({
               <Button
                 type="button"
                 variant="destructive"
+                className="flex-1 sm:flex-none"
                 disabled={actionsDisabled}
-                onClick={() => resolve.mutate("reject")}
+                onClick={() => submitResolution("reject")}
               >
                 Rejeter
               </Button>
@@ -486,6 +697,8 @@ export function HitlDetail({
                 taskId={taskId}
                 initialLines={data.lines}
                 note={note}
+                disabled={resolve.isPending}
+                onPendingChange={setCorrecting}
                 onDone={(response) => {
                   setShowCorrect(false)
                   setResolution({ kind: "correction", response })

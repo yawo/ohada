@@ -680,7 +680,7 @@ pub(crate) fn build_entry_proposal(
 }
 
 /// Vue JSON de la proposition (#91), montants XOF en chaînes (convention DTO).
-fn entry_proposal_json(
+pub(crate) fn entry_proposal_json(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,

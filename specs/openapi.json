@@ -416,7 +416,7 @@
       "get": {
         "operationId": "taskDetail",
         "summary": "Detail d'une tache HITL",
-        "description": "Exige le scope read. Renvoie la tache, l'ecriture, l'extraction, la decision d'imputation, les raisons HITL et les lignes de journal.",
+        "description": "Exige le scope read. Renvoie la tache, l'ecriture, l'extraction, la decision d'imputation, la suggestion et la proposition d'ecriture IA quand elles existent, les raisons HITL et les lignes de journal.",
         "security": [
           {
             "bearerAuth": []
@@ -2294,6 +2294,8 @@
           "entry",
           "extraction",
           "imputation",
+          "imputation_suggestion",
+          "entry_proposal",
           "reasons",
           "lines"
         ],
@@ -2313,6 +2315,19 @@
             "items": {
               "$ref": "#/components/schemas/ImputationRunView"
             }
+          },
+          "imputation_suggestion": {
+            "description": "Suggestion d'imputation persistee pour l'extraction de la tache (decisions et candidats Top-5 par ligne), ou null pour une tache sans suggestion Vertex.",
+            "nullable": true
+          },
+          "entry_proposal": {
+            "description": "Proposition d'ecriture equilibree (#91/#92) recalculee depuis l'extraction et la suggestion persistees, avec totaux HT/TVA/TTC/debit/credit, ou null hors proposition IA.",
+            "nullable": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EntryProposal"
+              }
+            ]
           },
           "reasons": {
             "type": "array",

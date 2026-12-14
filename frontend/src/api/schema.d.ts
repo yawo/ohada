@@ -193,7 +193,7 @@ export interface paths {
         };
         /**
          * Detail d'une tache HITL
-         * @description Exige le scope read. Renvoie la tache, l'ecriture, l'extraction, la decision d'imputation, les raisons HITL et les lignes de journal.
+         * @description Exige le scope read. Renvoie la tache, l'ecriture, l'extraction, la decision d'imputation, la suggestion et la proposition d'ecriture IA quand elles existent, les raisons HITL et les lignes de journal.
          */
         get: operations["taskDetail"];
         put?: never;
@@ -801,6 +801,10 @@ export interface components {
             /** @description Payload d'extraction (schema extraction.schema.json) */
             extraction: unknown;
             imputation: components["schemas"]["ImputationRunView"][];
+            /** @description Suggestion d'imputation persistee pour l'extraction de la tache (decisions et candidats Top-5 par ligne), ou null pour une tache sans suggestion Vertex. */
+            imputation_suggestion: unknown;
+            /** @description Proposition d'ecriture equilibree (#91/#92) recalculee depuis l'extraction et la suggestion persistees, avec totaux HT/TVA/TTC/debit/credit, ou null hors proposition IA. */
+            entry_proposal: components["schemas"]["EntryProposal"] | null;
             reasons: components["schemas"]["HitlReasonView"][];
             lines: components["schemas"]["JournalLineView"][];
         };

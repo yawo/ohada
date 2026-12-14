@@ -89,7 +89,7 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
                   Écriture du {task.entry_date} · créée le {task.created_at}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
                 <span className="text-sm">
                   {task.confidence_bp === null
                     ? "Confiance inconnue"

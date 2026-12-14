@@ -106,7 +106,7 @@ function DocumentViewer({
       <img
         src={objectUrl}
         alt="Pièce comptable"
-        className="max-h-[32rem] w-full rounded-md border object-contain"
+        className="max-h-[24rem] w-full rounded-md border object-contain sm:max-h-[32rem]"
       />
     )
   }
@@ -115,7 +115,7 @@ function DocumentViewer({
       <embed
         src={objectUrl}
         type="application/pdf"
-        className="h-[32rem] w-full rounded-md border"
+        className="h-[24rem] w-full rounded-md border sm:h-[32rem]"
       />
     )
   }
