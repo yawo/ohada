@@ -1,5 +1,18 @@
 # Politiques HITL. Seules les regles deja ecrites dans CLAUDE.md sont reprises ici.
 # Une valeur `null` ou un champ `verified: false` = a definir/valider avant de coder en dur (CLAUDE.md section 6).
+#
+# Perimetre (ADR 001, docs/adr/ADR-001-politique-comptabilisation-pilote-100-hitl.md) :
+# - Pilote : 100 % HITL pour les propositions d'achat IA, quelle que soit la confiance.
+#   Ces politiques et seuils ne s'appliquent PAS a ce flux : il part toujours en
+#   validation humaine (raison HUMAN_VALIDATION_REQUIRED, hors de ce fichier).
+# - Ces regles decident de l'eligibilite dans generate_entry/route, utilise par la
+#   soumission directe via l'API (saisie humaine outillee) : confiance >= seuil et
+#   aucune raison bloquante => POSTED direct ; sinon PENDING_HITL.
+# - Aucun seuil ne passe outre une raison bloquante. L'auto-post de propositions IA
+#   est post-pilote, opt-in, gated (shadow mode, accord cabinet/expert-comptable,
+#   allowlist, metrique, kill switch) : voir ADR 001 section 2.
+# - BLOCKED (ADR 001 section 3) : visible en file pour tri, jamais approuvable avant
+#   correction a la source et rejeu de l'evaluation. Non implemente a ce jour.
 version: 1
 default_confidence_threshold: 0.85   # CLAUDE.md section 5.4 (en base: confidence_bp = 8500)
 policies:
