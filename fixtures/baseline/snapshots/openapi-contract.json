@@ -1,0 +1,174 @@
+{
+  "info": {
+    "description": "API HITL du serveur ohada. Authentification par jeton porteur (Authorization: Bearer ...) avec scopes read, hitl et admin. Conventions DTO : montants XOF en string (\"54000\"), identifiants TEXT (UUID), dates YYYY-MM-DD, enums SCREAMING_SNAKE_CASE, confidences en entiers bp (0-10000), erreurs { \"error\": \"message\" }.",
+    "title": "ohada api-server",
+    "version": "0.1.0"
+  },
+  "openapi": "3.0.3",
+  "paths": {
+    "/auth/rotate": [
+      "post"
+    ],
+    "/documents": [
+      "post"
+    ],
+    "/documents/{id}": [
+      "get"
+    ],
+    "/entries/{id}/reverse": [
+      "post"
+    ],
+    "/health": [
+      "get"
+    ],
+    "/healthz": [
+      "get"
+    ],
+    "/hitl": [
+      "get"
+    ],
+    "/hitl/count": [
+      "get"
+    ],
+    "/hitl/{task_id}": [
+      "get"
+    ],
+    "/hitl/{task_id}/approve": [
+      "post"
+    ],
+    "/hitl/{task_id}/audit": [
+      "get"
+    ],
+    "/hitl/{task_id}/correct": [
+      "post"
+    ],
+    "/hitl/{task_id}/reject": [
+      "post"
+    ],
+    "/me": [
+      "get"
+    ],
+    "/openapi.json": [
+      "get"
+    ],
+    "/tenants": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/accounts": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/documents/{doc_id}/file": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/financial-accounts": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/statement-lines": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/journal-entries": [
+      "get",
+      "post"
+    ],
+    "/tenants/{tenant_id}/journal-entries/{entry_id}": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/journals": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/match-suggestions": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/settings": [
+      "get",
+      "patch"
+    ],
+    "/tenants/{tenant_id}/statement-lines/{line_id}/allocations": [
+      "get",
+      "post"
+    ],
+    "/tenants/{tenant_id}/statement-lines/{line_id}/ignore": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/statement-lines/{line_id}/match": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/statement-lines/{line_id}/split": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/tax-rules": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/third-parties": [
+      "get"
+    ]
+  },
+  "schemas": [
+    "AccountListResponse",
+    "AccountView",
+    "AllocateRequest",
+    "AllocateResponse",
+    "AuditEntry",
+    "CorrectionLineInput",
+    "CorrectionRequest",
+    "CorrectionResponse",
+    "CountResponse",
+    "CreateFinancialAccountRequest",
+    "CreateTenantRequest",
+    "CreateTenantResponse",
+    "Document",
+    "DocumentResponse",
+    "EntryInfo",
+    "EntryProposal",
+    "EntryProposalLine",
+    "EntryProposalRefusal",
+    "EntryStatus",
+    "Error",
+    "FinancialAccountListResponse",
+    "FinancialAccountView",
+    "HitlReason",
+    "HitlReasonCode",
+    "HitlReasonView",
+    "ImputationRunView",
+    "JournalEntryDetailResponse",
+    "JournalEntryLineInput",
+    "JournalEntryListResponse",
+    "JournalEntryView",
+    "JournalLineView",
+    "JournalListResponse",
+    "JournalView",
+    "LineRole",
+    "MatchRequest",
+    "MatchSuggestionListResponse",
+    "MatchSuggestionView",
+    "MeResponse",
+    "ResolutionRequest",
+    "ResolutionResponse",
+    "ReversalResponse",
+    "RotateResponse",
+    "SplitRequest",
+    "SplitResponse",
+    "StatementLineAllocation",
+    "StatementLineAllocationInput",
+    "StatementLineAllocationsResponse",
+    "StatementLineIgnoreResponse",
+    "StatementLineListResponse",
+    "StatementLineMatchResponse",
+    "StatementLineView",
+    "SubmitJournalEntryRequest",
+    "SubmitJournalEntryResponse",
+    "TaskAuditResponse",
+    "TaskDetail",
+    "TaskInfo",
+    "TaskListResponse",
+    "TaskSummary",
+    "TaxRuleListResponse",
+    "TaxRuleView",
+    "TenantSettings",
+    "TenantSettingsPatch",
+    "ThirdPartyListResponse",
+    "ThirdPartyView",
+    "XofAmount"
+  ],
+  "sha256_canonical": "2dbbdea63562ba66fa02e31a5ff3c6a3570ed3894662e167c73a8289c449f178"
+}

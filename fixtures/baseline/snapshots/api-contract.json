@@ -1,0 +1,628 @@
+{
+  "allocations_get_ci": {
+    "body": {
+      "allocations": [
+        {
+          "amount_xof": "-9750",
+          "entry_id": "entry-posted-ci-<suffix>",
+          "position": 1
+        }
+      ],
+      "amount_xof": "-10000",
+      "fee_lines": [
+        {
+          "amount_xof": "-250",
+          "id": "<uuid>",
+          "is_fee": true
+        }
+      ],
+      "fees_xof": "-250",
+      "line_id": "sl-mm-payment-ci-<suffix>",
+      "match_status": "MATCHED"
+    },
+    "status": 200
+  },
+  "allocations_post_ci": {
+    "body": {
+      "allocations": [
+        {
+          "amount_xof": "-9750",
+          "entry_id": "entry-posted-ci-<suffix>",
+          "position": 1
+        }
+      ],
+      "fee_line": {
+        "amount_xof": "-250",
+        "id": "<uuid>",
+        "is_fee": true
+      },
+      "fees_xof": "-250",
+      "id": "sl-mm-payment-ci-<suffix>",
+      "match_status": "MATCHED",
+      "matched_entry_id": "entry-posted-ci-<suffix>"
+    },
+    "status": 200
+  },
+  "document_invoice_ci": {
+    "body": {
+      "document": {
+        "channel": "UPLOAD",
+        "confidence_bp": null,
+        "document_type": "PURCHASE_INVOICE",
+        "entry_deferred_reason": null,
+        "entry_id": "entry-posted-ci-<suffix>",
+        "entry_proposal": null,
+        "entry_status": "POSTED",
+        "error_message": null,
+        "extraction_id": "ext-invoice-ci-<suffix>",
+        "hitl_task_id": null,
+        "id": "doc-invoice-ci-<suffix>",
+        "imputation_suggestion": null,
+        "mime_type": "application/pdf",
+        "received_at": "<timestamp>",
+        "sha256": "sha-baseline-doc-invoice-ci-<suffix>",
+        "statement_lines_count": 0,
+        "status": "POSTED",
+        "storage_uri": "",
+        "tenant_id": "baseline-ci-<suffix>",
+        "triage_status": "ACCEPTED"
+      }
+    },
+    "status": 200
+  },
+  "document_invoice_tg": {
+    "body": {
+      "document": {
+        "channel": "UPLOAD",
+        "confidence_bp": null,
+        "document_type": "PURCHASE_INVOICE",
+        "entry_deferred_reason": null,
+        "entry_id": "entry-posted-tg-<suffix>",
+        "entry_proposal": null,
+        "entry_status": "POSTED",
+        "error_message": null,
+        "extraction_id": "ext-invoice-tg-<suffix>",
+        "hitl_task_id": null,
+        "id": "doc-invoice-tg-<suffix>",
+        "imputation_suggestion": null,
+        "mime_type": "application/pdf",
+        "received_at": "<timestamp>",
+        "sha256": "sha-baseline-doc-invoice-tg-<suffix>",
+        "statement_lines_count": 0,
+        "status": "POSTED",
+        "storage_uri": "",
+        "tenant_id": "baseline-tg-<suffix>",
+        "triage_status": "ACCEPTED"
+      }
+    },
+    "status": 200
+  },
+  "hitl_approve_ci": {
+    "body": {
+      "entry_id": "entry-hitl-ci-<suffix>",
+      "status": "POSTED",
+      "task_id": "task-hitl-ci-<suffix>"
+    },
+    "status": 200
+  },
+  "hitl_correct_tg": {
+    "body": {
+      "entry_id": "entry-hitl-tg-<suffix>",
+      "replacement_entry_id": null,
+      "reversal_entry_id": null,
+      "status": "POSTED",
+      "task_id": "task-hitl-tg-<suffix>"
+    },
+    "status": 200
+  },
+  "hitl_detail_ci": {
+    "body": {
+      "entry": {
+        "confidence_bp": 7000,
+        "description": "Facture en validation baseline CI",
+        "entry_date": "2026-01-06",
+        "status": "PENDING_HITL",
+        "tax_context": null
+      },
+      "entry_proposal": null,
+      "extraction": null,
+      "imputation": [],
+      "imputation_suggestion": null,
+      "lines": [
+        {
+          "account_code": "604",
+          "credit": "0",
+          "debit": "10000",
+          "label": null,
+          "line_no": 1,
+          "line_role": "PRINCIPAL",
+          "tax_rule_id": null,
+          "third_party_id": null
+        },
+        {
+          "account_code": "4452",
+          "credit": "0",
+          "debit": "1800",
+          "label": null,
+          "line_no": 2,
+          "line_role": "VAT_INPUT",
+          "tax_rule_id": null,
+          "third_party_id": null
+        },
+        {
+          "account_code": "401",
+          "credit": "11800",
+          "debit": "0",
+          "label": null,
+          "line_no": 3,
+          "line_role": "THIRD_PARTY",
+          "tax_rule_id": null,
+          "third_party_id": null
+        }
+      ],
+      "reasons": [
+        {
+          "detail": {},
+          "policy_id": null,
+          "reason_code": "LOW_CONFIDENCE",
+          "severity": "BLOCKING"
+        }
+      ],
+      "task": {
+        "created_at": "<timestamp>",
+        "document_id": "doc-invoice-ci-<suffix>",
+        "entry_id": "entry-hitl-ci-<suffix>",
+        "id": "task-hitl-ci-<suffix>",
+        "resolution_note": null,
+        "resolved_at": null,
+        "resolved_by": null,
+        "status": "OPEN"
+      }
+    },
+    "status": 200
+  },
+  "hitl_detail_tg": {
+    "body": {
+      "entry": {
+        "confidence_bp": 7000,
+        "description": "Facture en validation baseline TG",
+        "entry_date": "2026-01-06",
+        "status": "PENDING_HITL",
+        "tax_context": null
+      },
+      "entry_proposal": null,
+      "extraction": null,
+      "imputation": [],
+      "imputation_suggestion": null,
+      "lines": [
+        {
+          "account_code": "604",
+          "credit": "0",
+          "debit": "10000",
+          "label": null,
+          "line_no": 1,
+          "line_role": "PRINCIPAL",
+          "tax_rule_id": null,
+          "third_party_id": null
+        },
+        {
+          "account_code": "4452",
+          "credit": "0",
+          "debit": "1800",
+          "label": null,
+          "line_no": 2,
+          "line_role": "VAT_INPUT",
+          "tax_rule_id": null,
+          "third_party_id": null
+        },
+        {
+          "account_code": "401",
+          "credit": "11800",
+          "debit": "0",
+          "label": null,
+          "line_no": 3,
+          "line_role": "THIRD_PARTY",
+          "tax_rule_id": null,
+          "third_party_id": null
+        }
+      ],
+      "reasons": [
+        {
+          "detail": {},
+          "policy_id": null,
+          "reason_code": "SUPPLIER_UNKNOWN_NO_TAX_ID",
+          "severity": "BLOCKING"
+        }
+      ],
+      "task": {
+        "created_at": "<timestamp>",
+        "document_id": "doc-invoice-tg-<suffix>",
+        "entry_id": "entry-hitl-tg-<suffix>",
+        "id": "task-hitl-tg-<suffix>",
+        "resolution_note": null,
+        "resolved_at": null,
+        "resolved_by": null,
+        "status": "OPEN"
+      }
+    },
+    "status": 200
+  },
+  "hitl_list_ci": {
+    "body": {
+      "tasks": [
+        {
+          "confidence_bp": 7000,
+          "created_at": "<timestamp>",
+          "description": "Facture en validation baseline CI",
+          "entry_date": "2026-01-06",
+          "entry_id": "entry-hitl-ci-<suffix>",
+          "id": "task-hitl-ci-<suffix>"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "hitl_list_tg": {
+    "body": {
+      "tasks": [
+        {
+          "confidence_bp": 7000,
+          "created_at": "<timestamp>",
+          "description": "Facture en validation baseline TG",
+          "entry_date": "2026-01-06",
+          "entry_id": "entry-hitl-tg-<suffix>",
+          "id": "task-hitl-tg-<suffix>"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "hitl_reject_tg": {
+    "body": {
+      "entry_id": "<uuid>",
+      "status": "REJECTED",
+      "task_id": "<uuid>"
+    },
+    "status": 200
+  },
+  "journal_entries_ci": {
+    "body": {
+      "entries": [
+        {
+          "confidence_bp": null,
+          "created_at": "<timestamp>",
+          "description": "Facture fournisseur baseline CI",
+          "document_id": "doc-invoice-ci-<suffix>",
+          "entry_date": "2026-01-05",
+          "extraction_id": null,
+          "id": "entry-posted-ci-<suffix>",
+          "journal_code": "HA",
+          "lines": [
+            {
+              "account_code": "604",
+              "credit": "0",
+              "debit": "100000",
+              "label": null,
+              "line_no": 1,
+              "line_role": "PRINCIPAL",
+              "tax_rule_id": null,
+              "third_party_id": null
+            },
+            {
+              "account_code": "4452",
+              "credit": "0",
+              "debit": "18000",
+              "label": null,
+              "line_no": 2,
+              "line_role": "VAT_INPUT",
+              "tax_rule_id": null,
+              "third_party_id": null
+            },
+            {
+              "account_code": "401",
+              "credit": "118000",
+              "debit": "0",
+              "label": null,
+              "line_no": 3,
+              "line_role": "THIRD_PARTY",
+              "tax_rule_id": null,
+              "third_party_id": null
+            }
+          ],
+          "posted_at": "<timestamp>",
+          "reverses_entry_id": null,
+          "status": "POSTED",
+          "tax_context": null,
+          "tenant_id": "baseline-ci-<suffix>",
+          "total_xof": "118000"
+        },
+        {
+          "confidence_bp": 7000,
+          "created_at": "<timestamp>",
+          "description": "Facture en validation baseline CI",
+          "document_id": "doc-invoice-ci-<suffix>",
+          "entry_date": "2026-01-06",
+          "extraction_id": null,
+          "id": "entry-hitl-ci-<suffix>",
+          "journal_code": "HA",
+          "lines": [
+            {
+              "account_code": "604",
+              "credit": "0",
+              "debit": "10000",
+              "label": null,
+              "line_no": 1,
+              "line_role": "PRINCIPAL",
+              "tax_rule_id": null,
+              "third_party_id": null
+            },
+            {
+              "account_code": "4452",
+              "credit": "0",
+              "debit": "1800",
+              "label": null,
+              "line_no": 2,
+              "line_role": "VAT_INPUT",
+              "tax_rule_id": null,
+              "third_party_id": null
+            },
+            {
+              "account_code": "401",
+              "credit": "11800",
+              "debit": "0",
+              "label": null,
+              "line_no": 3,
+              "line_role": "THIRD_PARTY",
+              "tax_rule_id": null,
+              "third_party_id": null
+            }
+          ],
+          "posted_at": "<timestamp>",
+          "reverses_entry_id": null,
+          "status": "POSTED",
+          "tax_context": null,
+          "tenant_id": "baseline-ci-<suffix>",
+          "total_xof": "11800"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "journal_entry_detail_ci": {
+    "body": {
+      "entry": {
+        "confidence_bp": null,
+        "created_at": "<timestamp>",
+        "description": "Facture fournisseur baseline CI",
+        "document_id": "doc-invoice-ci-<suffix>",
+        "entry_date": "2026-01-05",
+        "extraction_id": null,
+        "id": "entry-posted-ci-<suffix>",
+        "journal_code": "HA",
+        "lines": [
+          {
+            "account_code": "604",
+            "credit": "0",
+            "debit": "100000",
+            "label": null,
+            "line_no": 1,
+            "line_role": "PRINCIPAL",
+            "tax_rule_id": null,
+            "third_party_id": null
+          },
+          {
+            "account_code": "4452",
+            "credit": "0",
+            "debit": "18000",
+            "label": null,
+            "line_no": 2,
+            "line_role": "VAT_INPUT",
+            "tax_rule_id": null,
+            "third_party_id": null
+          },
+          {
+            "account_code": "401",
+            "credit": "118000",
+            "debit": "0",
+            "label": null,
+            "line_no": 3,
+            "line_role": "THIRD_PARTY",
+            "tax_rule_id": null,
+            "third_party_id": null
+          }
+        ],
+        "posted_at": "<timestamp>",
+        "reverses_entry_id": null,
+        "status": "POSTED",
+        "tax_context": null,
+        "tenant_id": "baseline-ci-<suffix>",
+        "total_xof": "118000"
+      }
+    },
+    "status": 200
+  },
+  "journal_entry_submit_tg": {
+    "body": {
+      "entry_date": "2026-01-08",
+      "hitl_task_id": "<uuid>",
+      "id": "<uuid>",
+      "journal_code": "HA",
+      "reasons": [
+        {
+          "code": "SUPPLIER_UNKNOWN_NO_TAX_ID",
+          "detail": null,
+          "policy_id": "TG_UNKNOWN_SUPPLIER_NO_TAX_ID",
+          "severity": "BLOCKING"
+        },
+        {
+          "code": "LOW_CONFIDENCE",
+          "detail": null,
+          "policy_id": null,
+          "severity": "BLOCKING"
+        }
+      ],
+      "status": "PENDING_HITL",
+      "total_xof": "5000"
+    },
+    "status": 201
+  },
+  "match_post_tg": {
+    "body": {
+      "id": "sl-bank-payment-tg-<suffix>",
+      "match_status": "MATCHED",
+      "matched_entry_id": "entry-posted-tg-<suffix>"
+    },
+    "status": 200
+  },
+  "match_suggestions_tg": {
+    "body": {
+      "suggestions": [
+        {
+          "candidate_entry_id": "entry-posted-tg-<suffix>",
+          "created_at": "<timestamp>",
+          "id": "sug-tg-<suffix>",
+          "rule_applied": "SAME_REFERENCE",
+          "score": 10000,
+          "statement_line_id": "sl-bank-payment-tg-<suffix>"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "settings_ci": {
+    "body": {
+      "country_code": "CI",
+      "hitl_amount_threshold_xof": "1000000",
+      "hitl_confidence_threshold_bp": 8500,
+      "reconciliation_date_window_days": 3,
+      "tenant_id": "baseline-ci-<suffix>"
+    },
+    "status": 200
+  },
+  "settings_tg": {
+    "body": {
+      "country_code": "TG",
+      "hitl_amount_threshold_xof": "1000000",
+      "hitl_confidence_threshold_bp": 8500,
+      "reconciliation_date_window_days": 3,
+      "tenant_id": "baseline-tg-<suffix>"
+    },
+    "status": 200
+  },
+  "statement_lines_ci": {
+    "body": {
+      "lines": [
+        {
+          "amount_xof": "-10000",
+          "balance_after_xof": null,
+          "bank_ref": "BASELINE-CI-MM-1",
+          "counterparty": null,
+          "document_id": "doc-statement-ci-<suffix>",
+          "financial_account_id": "fa-mm-ci-<suffix>",
+          "id": "sl-mm-payment-ci-<suffix>",
+          "is_fee": false,
+          "label": "Paiement Wave baseline",
+          "line_no": 1,
+          "match_status": "UNMATCHED",
+          "matched_entry_id": null,
+          "value_date": "2026-01-07"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "statement_lines_tg": {
+    "body": {
+      "lines": [
+        {
+          "amount_xof": "-118000",
+          "balance_after_xof": null,
+          "bank_ref": "BASELINE-TG-BQ-1",
+          "counterparty": null,
+          "document_id": "doc-statement-tg-<suffix>",
+          "financial_account_id": "fa-bank-tg-<suffix>",
+          "id": "sl-bank-payment-tg-<suffix>",
+          "is_fee": false,
+          "label": "Virement fournisseur baseline",
+          "line_no": 1,
+          "match_status": "UNMATCHED",
+          "matched_entry_id": null,
+          "value_date": "2026-01-07"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "tenant_create_ci": {
+    "body": {
+      "country_code": "CI",
+      "financial_accounts": [
+        {
+          "id": "fa-bank-ci-<suffix>",
+          "journal_code": "BQ",
+          "kind": "BANK",
+          "ledger_account_code": "521"
+        },
+        {
+          "id": "fa-mm-ci-<suffix>",
+          "journal_code": "MM",
+          "kind": "MOBILE_MONEY",
+          "ledger_account_code": "552"
+        }
+      ],
+      "hitl_amount_threshold_xof": "1000000",
+      "id": "baseline-ci-<suffix>",
+      "journals": [
+        "HA",
+        "VE",
+        "BQ",
+        "CA",
+        "OD",
+        "AN",
+        "MM"
+      ],
+      "name": "Cabinet Baseline CI (fictif)",
+      "token": "<token>",
+      "token_scopes": [
+        "admin"
+      ]
+    },
+    "status": 201
+  },
+  "tenant_create_tg": {
+    "body": {
+      "country_code": "TG",
+      "financial_accounts": [
+        {
+          "id": "fa-bank-tg-<suffix>",
+          "journal_code": "BQ",
+          "kind": "BANK",
+          "ledger_account_code": "521"
+        },
+        {
+          "id": "fa-mm-tg-<suffix>",
+          "journal_code": "MM",
+          "kind": "MOBILE_MONEY",
+          "ledger_account_code": "552"
+        }
+      ],
+      "hitl_amount_threshold_xof": "1000000",
+      "id": "baseline-tg-<suffix>",
+      "journals": [
+        "HA",
+        "VE",
+        "BQ",
+        "CA",
+        "OD",
+        "AN",
+        "MM"
+      ],
+      "name": "Cabinet Baseline TG (fictif)",
+      "token": "<token>",
+      "token_scopes": [
+        "admin"
+      ]
+    },
+    "status": 201
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "country_code": "TG",
+  "tenant_name": "Cabinet Baseline TG (fictif)",
+  "financial_accounts": [
+    {"key": "bank", "kind": "BANK", "label": "Banque baseline TG", "ledger_account_code": "521", "journal_code": "BQ"},
+    {"key": "mm", "kind": "MOBILE_MONEY", "label": "Mixx baseline TG", "mm_operator": "MIXX_BY_YAS", "ledger_account_code": "552", "journal_code": "MM"}
+  ],
+  "invoice_document": {"channel": "UPLOAD", "doc_type": "PURCHASE_INVOICE", "triage_status": "ACCEPTED", "complexity": "SIMPLE"},
+  "statement_document": {"channel": "BANK_STATEMENT", "doc_type": "BANK_STATEMENT", "triage_status": "ACCEPTED"},
+  "posted_entry": {
+    "journal_code": "HA", "entry_date": "2026-01-05", "description": "Facture fournisseur baseline TG",
+    "lines": [
+      {"account_code": "604", "debit": 100000, "credit": 0, "line_role": "PRINCIPAL"},
+      {"account_code": "4452", "debit": 18000, "credit": 0, "line_role": "VAT_INPUT"},
+      {"account_code": "401", "debit": 0, "credit": 118000, "line_role": "THIRD_PARTY"}
+    ]
+  },
+  "hitl_entry": {
+    "journal_code": "HA", "entry_date": "2026-01-06", "description": "Facture en validation baseline TG", "confidence_bp": 7000,
+    "reason_code": "SUPPLIER_UNKNOWN_NO_TAX_ID",
+    "lines": [
+      {"account_code": "604", "debit": 10000, "credit": 0, "line_role": "PRINCIPAL"},
+      {"account_code": "4452", "debit": 1800, "credit": 0, "line_role": "VAT_INPUT"},
+      {"account_code": "401", "debit": 0, "credit": 11800, "line_role": "THIRD_PARTY"}
+    ]
+  },
+  "statement_lines": [
+    {"key": "bank-payment", "account_key": "bank", "line_no": 1, "value_date": "2026-01-07", "label": "Virement fournisseur baseline", "amount_xof": -118000, "bank_ref": "BASELINE-TG-BQ-1"}
+  ],
+  "match_suggestion": {"score": 10000, "rule_applied": "SAME_REFERENCE"}
+}
