@@ -6091,6 +6091,122 @@ mod tests {
         Ok(())
     }
 
+    /// ADR-001 (#105), voie 8 : `persist_entry_generation` est
+    /// `#[cfg(test)]` (accessible uniquement en test, aucun appelant en
+    /// production). Ce test prouve ce qu'elle persisterait pour une
+    /// génération `AutoPost` : un `POSTED` direct, sans tâche HITL.
+    /// Confiance exactement au seuil par défaut du tenant (0,85 =
+    /// 8500 bp) : le seuil est strict (`<` route en HITL), donc
+    /// l'égalité auto-poste. Aucun comportement de production changé.
+    #[tokio::test]
+    async fn persist_entry_generation_persists_posted_at_default_tenant_threshold() -> Result<()> {
+        let (_app, pool, _tokens) = test_app().await?;
+        sqlx::query(
+            "INSERT INTO extractions \
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at) \
+             VALUES ('ext-voie8', 'tenant-a', 'doc-tenant-a', 'test', '1', '{}', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let settings = core_accounting::TenantHitlSettings::default();
+        assert_eq!(
+            settings.confidence_threshold_bp, 8500,
+            "0,85 est le seuil par défaut du tenant"
+        );
+        let line = |line_no: u32, account: &str, side: Side, role: LineRole| JournalLine {
+            line_no,
+            account: AccountCode::new(account).unwrap(),
+            side,
+            amount: Xof(1000),
+            role,
+            third_party_id: None,
+            label: None,
+            tax_rule_id: None,
+        };
+        let draft = JournalEntryDraft {
+            id: "entry-voie8".to_owned(),
+            tenant_id: "tenant-a".to_owned(),
+            journal_code: "HA".to_owned(),
+            entry_date: "2026-01-01".to_owned(),
+            description: "Voie 8 (test uniquement)".to_owned(),
+            document_id: Some("doc-tenant-a".to_owned()),
+            reverses_entry_id: None,
+            confidence: ConfidenceBp::new(8500).ok(),
+            lines: vec![
+                line(1, "601", Side::Debit, LineRole::Principal),
+                line(2, "401", Side::Credit, LineRole::ThirdParty),
+            ],
+        };
+        let context = EntryPolicyContext {
+            country: core_accounting::CountryCode::Tg,
+            entry_kind: EntryKind::PurchaseInvoice,
+            entry_date: "2026-01-01".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            decision_amount_xof: Xof(1000),
+            purchase_invoice_with_vat: false,
+            electronic_invoice_present: false,
+            supplier_known: true,
+            supplier_has_tax_id: true,
+            ci_exemption: None,
+            tax_attestation_expires_on: None,
+            unverified_tax_rule_ids: Vec::new(),
+        };
+        let mut ids = UuidEntryIds;
+        let generation = core_accounting::generate_entry(
+            draft,
+            JournalRoute::Invoice {
+                code: "HA".to_owned(),
+                kind: JournalKind::Purchases,
+            },
+            &context,
+            settings,
+            &FixtureCatalog,
+            &mut ids,
+        )
+        .map_err(|_| anyhow::anyhow!("generate_entry failed"))?;
+        assert_eq!(
+            generation.target_status,
+            core_accounting::EntryStatus::Posted
+        );
+        assert!(generation.hitl_task.is_none());
+
+        let outcome = persist_entry_generation(
+            &pool,
+            "tenant-a",
+            "ext-voie8",
+            &generation,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("persist_entry_generation failed"))?;
+        assert_eq!(outcome.entry_id, "entry-voie8");
+        assert_eq!(outcome.entry_status, "POSTED");
+        assert!(outcome.hitl_task_id.is_none());
+
+        let (status, posted_at, confidence_bp): (String, Option<String>, Option<i32>) =
+            sqlx::query_as(
+                "SELECT status, posted_at, confidence_bp FROM journal_entries \
+                 WHERE tenant_id = 'tenant-a' AND id = 'entry-voie8'",
+            )
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(status, "POSTED", "persistance en POSTED prouvée en base");
+        assert!(posted_at.is_some(), "posted_at renseigné");
+        assert_eq!(confidence_bp, Some(8500));
+        let (lines, debit, credit, tasks): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_lines WHERE entry_id = 'entry-voie8'), \
+                    (SELECT COALESCE(SUM(debit), 0) FROM journal_lines \
+                     WHERE entry_id = 'entry-voie8'), \
+                    (SELECT COALESCE(SUM(credit), 0) FROM journal_lines \
+                     WHERE entry_id = 'entry-voie8'), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE entry_id = 'entry-voie8')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((lines, debit, credit, tasks), (2, 1000, 1000, 0));
+        Ok(())
+    }
+
     /// #92 sur les vraies migrations SQLite : CHECK 0015, unicité 0014 et
     /// garde-fous actifs ; envoi deux fois, approbation via l'API.
     #[tokio::test]
