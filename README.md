@@ -125,11 +125,12 @@ ajoutez l'origine du frontend à `CORS_ALLOWED_ORIGINS` côté serveur.
 | `API_TOKEN_HASH_KEY` | oui | — | Secret stable ≥ 32 octets ; le changer invalide tous les jetons. |
 | `API_TENANT_TOKENS` | premier démarrage | — | Jeton bootstrap (`tenant:acteur:scopes:token`) ; retirer après création du tenant. |
 | `CORS_ALLOWED_ORIGINS` | pour le frontend | aucune origine | Origines autorisées, séparées par des virgules ; `http://localhost:5173` pour Vite. |
+| `FRONTEND_DIST_DIR` | non | `/app/frontend/dist` si présent | Build frontend servi par l'API (même origine, zéro CORS) ; en production l'image contient `dist/`. |
 | `API_BIND_ADDR` | non | `127.0.0.1:3000` | Adresse d'écoute de l'API. |
 | `STORAGE_DIR` | non | `storage` | Pièces uploadées (`STORAGE_DIR/<tenant>/<sha256>`). |
 | `SQLITE_VEC_PATH` | non | — | `vec0.so` sqlite-vec pour la migration 0006 ; ignorée sans elle. |
 | `JEV_API_KEY`, `GEMINI_API_KEY` | non | — | Mode IA historique : active l'ingestion de documents. |
-| `VITE_API_URL` (frontend) | non | `http://127.0.0.1:3000` | Adresse de l'API vue par le navigateur. |
+| `VITE_API_URL` (frontend) | non | même origine en prod, `http://127.0.0.1:3000` en dev | Adresse de l'API vue par le navigateur. |
 
 La liste complète (Vertex, Cloud Run) est dans « Variables
 d'environnement » plus bas.

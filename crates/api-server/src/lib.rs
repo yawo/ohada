@@ -1,7 +1,9 @@
 use anyhow::{bail, Context, Result};
 use axum::{
+    body::Body,
+    extract::Request,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -27,7 +29,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::sync::broadcast;
-use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower::ServiceExt;
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    services::{ServeDir, ServeFile},
+};
 use uuid::Uuid;
 
 pub(crate) mod files_settings;
@@ -54,6 +60,9 @@ pub struct AppState {
     /// n'est autorisee (defaut : le navigateur bloque tout appel depuis
     /// une autre origine).
     cors_origins: Vec<String>,
+    /// Frontend build (`FRONTEND_DIST_DIR`) servi par le meme service :
+    /// meme origine que l'API, aucun CORS. `None` = API seule.
+    frontend_dist: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -118,6 +127,7 @@ impl AppState {
             ingestion: None,
             storage_dir: None,
             cors_origins: Vec::new(),
+            frontend_dist: None,
         })
     }
 
@@ -133,6 +143,12 @@ impl AppState {
     /// [`parse_cors_origins`]. Vide = aucune requete cross-origin.
     pub fn with_cors_origins(mut self, cors_origins: Vec<String>) -> Self {
         self.cors_origins = cors_origins;
+        self
+    }
+
+    /// Sert le build frontend (`dist/`) en fallback du routeur API.
+    pub fn with_frontend_dist(mut self, frontend_dist: PathBuf) -> Self {
+        self.frontend_dist = Some(frontend_dist);
         self
     }
 
@@ -1558,6 +1574,7 @@ async fn list_statement_line_allocations(
 
 pub fn router(state: AppState) -> Router {
     let cors_origins = state.cors_origins.clone();
+    let frontend_dist = state.frontend_dist.clone();
     let router = Router::new()
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
@@ -1626,6 +1643,16 @@ pub fn router(state: AppState) -> Router {
             post(allocate_statement_line).get(list_statement_line_allocations),
         )
         .with_state(state);
+    // Frontend meme origine : tout GET hors prefixes API sert dist/
+    // (assets) ou index.html (routes SPA). Les routes API ci-dessus
+    // restent prioritaires, le fallback ne les masque jamais.
+    let router = match frontend_dist {
+        Some(dist) => router.fallback(move |request: Request| {
+            let dist = dist.clone();
+            async move { serve_frontend(dist, request).await }
+        }),
+        None => router,
+    };
     // Sans origine configuree, aucune couche CORS : les preflights
     // n'obtiennent pas d'en-tete et le navigateur bloque l'appel.
     if cors_origins.is_empty() {
@@ -1633,6 +1660,64 @@ pub fn router(state: AppState) -> Router {
     } else {
         router.layer(cors_layer(&cors_origins))
     }
+}
+
+/// Prefixes reserves a l'API : jamais servis par le fallback SPA,
+/// un chemin inconnu sous ces prefixes reste un 404 JSON.
+const API_PREFIXES: &[&str] = &[
+    "/auth",
+    "/documents",
+    "/me",
+    "/hitl",
+    "/entries",
+    "/health",
+    "/healthz",
+    "/openapi.json",
+    "/tenants",
+];
+
+async fn serve_frontend(dist: PathBuf, request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let is_api = API_PREFIXES
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")));
+    if is_api || !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
+    }
+    let relative = path.trim_start_matches('/');
+    let file_exists = !relative.is_empty() && dist.join(relative).is_file();
+    // Asset absent (extension presente) : vrai 404, pas le HTML SPA,
+    // sinon un JS manquant echouerait en silence dans le navigateur.
+    let has_extension = relative
+        .rsplit('/')
+        .next()
+        .is_some_and(|segment| segment.contains('.'));
+    if !file_exists && has_extension {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
+    }
+    let service = if file_exists {
+        ServeDir::new(&dist).oneshot(request).await
+    } else {
+        // Route SPA (ou racine) : index.html, le routeur client decide.
+        ServeFile::new(dist.join("index.html"))
+            .oneshot(request)
+            .await
+    };
+    let mut response = match service {
+        Ok(response) => response.map(Body::new),
+        Err(_) => return ApiError::internal().into_response(),
+    };
+    // Assets Vite hashes : immuables. index.html et le reste : revalider
+    // a chaque chargement pour prendre les nouveaux deploiements.
+    let cache = if path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    response
 }
 
 #[derive(Debug)]
@@ -8926,6 +9011,61 @@ mod tests {
         )
         .await
         .expect("router response")
+    }
+
+    #[tokio::test]
+    async fn frontend_dist_fallback_never_shadows_api() -> Result<()> {
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let dist = std::env::temp_dir().join(format!("ohada-dist-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dist.join("assets"))?;
+        std::fs::write(dist.join("index.html"), "<html>spa</html>")?;
+        std::fs::write(dist.join("assets/app-abc.js"), "console.log(1)")?;
+        let state = AppState::new(pool, vec![7u8; 32])?.with_frontend_dist(dist.clone());
+        let app = router(state);
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(Request::builder().uri(uri).body(Body::empty())?)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+        };
+        // Route SPA inconnue : index.html, no-cache.
+        let response = get("/ledger").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            HeaderValue::from_static("no-cache")
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(String::from_utf8_lossy(&body).contains("spa"));
+        // Asset hashe : servi tel quel, cache immutable.
+        let response = get("/assets/app-abc.js").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            HeaderValue::from_static("public, max-age=31536000, immutable")
+        );
+        // Asset absent : 404, pas le HTML SPA.
+        assert_eq!(
+            get("/assets/absent.js").await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        // API prioritaire : /health repond JSON, prefixe API inconnu 404 JSON.
+        let response = get("/health").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(String::from_utf8_lossy(&body).contains("ok"));
+        let response = get("/tenants/inconnu/route").await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(String::from_utf8_lossy(&body).contains("not found"));
+        std::fs::remove_dir_all(dist)?;
+        Ok(())
     }
 
     #[tokio::test]
