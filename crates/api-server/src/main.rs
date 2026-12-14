@@ -68,6 +68,21 @@ async fn main() -> Result<()> {
         );
     }
     state = state.with_cors_origins(cors_origins);
+    // Frontend servi par le meme service (meme origine, zero CORS) :
+    // FRONTEND_DIST_DIR, sinon emplacements usuels si index.html existe.
+    let frontend_dist = std::env::var("FRONTEND_DIST_DIR")
+        .map(std::path::PathBuf::from)
+        .ok()
+        .or_else(|| {
+            ["/app/frontend/dist", "frontend/dist"]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .find(|dist| dist.join("index.html").is_file())
+        });
+    if let Some(dist) = frontend_dist {
+        eprintln!("serving frontend from {}", dist.display());
+        state = state.with_frontend_dist(dist);
+    }
     // reqwest's blocking clients start their own runtime. Construct them
     // outside the async context, just like the calls made by the pipeline.
     let ingestion = tokio::task::spawn_blocking(move || {

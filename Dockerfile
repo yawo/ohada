@@ -14,6 +14,20 @@
 # JEV_API_KEY et GEMINI_API_KEY arrivent par l'environnement (Secret
 # Manager en production, voir README).
 
+# ---- frontend ------------------------------------------------------------
+# Build Vite (Node 22, version CI) : dist/ est servi par le service API
+# lui-meme (meme origine, zero CORS). Aucune URL d'API figee au build :
+# le client appelle la meme origine en production.
+FROM node:22-bookworm-slim AS frontend
+
+WORKDIR /frontend
+
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY frontend ./
+RUN npm run build
+
 # ---- build ---------------------------------------------------------------
 FROM rust:1.100-bookworm AS build
 
@@ -54,6 +68,8 @@ COPY --from=build /usr/local/lib/vec0.so /usr/local/lib/vec0.so
 # Le snapshot embeddings (index.json) est genere par le job Cloud Run
 # ohada-build-index et monte depuis GCS ; son hash doit correspondre a ce fichier.
 COPY specs/syscohada_accounts.json /app/specs/syscohada_accounts.json
+# Frontend statique servi par l'API (fallback SPA, voir router).
+COPY --from=frontend /frontend/dist /app/frontend/dist
 
 USER ohada
 
@@ -62,7 +78,8 @@ USER ohada
 ENV PORT=8080 \
     SQLITE_VEC_PATH=/usr/local/lib/vec0.so \
     STORAGE_DIR=/var/lib/ohada/storage \
-    OHADA_VERTEX_CATALOG_PATH=/app/specs/syscohada_accounts.json
+    OHADA_VERTEX_CATALOG_PATH=/app/specs/syscohada_accounts.json \
+    FRONTEND_DIST_DIR=/app/frontend/dist
 
 EXPOSE 8080
 

@@ -7,7 +7,6 @@ import {
   getToken,
   getSessionVersion,
   setApiConfig,
-  DEFAULT_API_BASE_URL,
 } from "@/api/config"
 import { useTenant } from "@/api/tenant"
 
@@ -67,7 +66,7 @@ export default function SettingsPage() {
 
   function save() {
     const before = getSessionVersion()
-    setApiConfig(token.trim() || null, baseUrl.trim() || DEFAULT_API_BASE_URL)
+    setApiConfig(token.trim() || null, baseUrl.trim())
     if (getSessionVersion() === before) {
       void queryClient.invalidateQueries({ queryKey: ["api", "me"] })
       setSaved(true)
@@ -113,7 +112,7 @@ export default function SettingsPage() {
             type="url"
             className={inputClassName}
             value={baseUrl}
-            placeholder="http://127.0.0.1:3000"
+            placeholder="Même origine (vide) ou http://127.0.0.1:3000"
             onChange={(event) => {
               setBaseUrlInput(event.target.value)
               setSaved(false)

@@ -12,13 +12,22 @@ const BASE_URL_KEY = "ohada.apiBaseUrl"
 /** URL par defaut : celle publiee par specs/openapi.json (servers). */
 export const DEFAULT_API_BASE_URL = "http://127.0.0.1:3000"
 
-/** Jeton d'environnement (Vite) eventuel, sinon l'URL par defaut. */
+/**
+ * Base API par defaut : VITE_API_URL si defini ; en dev Vite, l'API
+ * locale ; en production, chaine vide = meme origine (le service API
+ * sert dist/, aucun CORS). Tests Node sans env : URL par defaut.
+ */
 function defaultBaseUrl(): string {
   const env = (
-    import.meta as unknown as { env?: Record<string, string | undefined> }
+    import.meta as unknown as {
+      env?: Record<string, string | boolean | undefined>
+    }
   ).env
   const fromEnv = env?.VITE_API_URL
-  return fromEnv !== undefined && fromEnv !== "" ? fromEnv : DEFAULT_API_BASE_URL
+  if (typeof fromEnv === "string" && fromEnv !== "") return fromEnv
+  if (env?.DEV === true) return DEFAULT_API_BASE_URL
+  if (env?.PROD === true) return ""
+  return DEFAULT_API_BASE_URL
 }
 
 // Stockage : localStorage dans le navigateur, memoire vive sinon (tests
