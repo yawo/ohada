@@ -102,6 +102,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0015_hitl_reason_human_validation_sqlite.sql",
         include_str!("../../../migrations/sqlite/0015_hitl_reason_human_validation_sqlite.sql"),
     ),
+    (
+        "0016_durable_ingestion.sql",
+        include_str!("../../../migrations/0016_durable_ingestion.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -170,6 +174,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0015_hitl_reason_human_validation_pg.sql",
         include_str!("../../../migrations/pg/0015_hitl_reason_human_validation_pg.sql"),
+    ),
+    (
+        "0016_durable_ingestion.sql",
+        include_str!("../../../migrations/0016_durable_ingestion.sql"),
     ),
 ];
 
@@ -393,6 +401,7 @@ mod tests {
             "hitl_tasks",
             "api_tokens",
             "source_documents",
+            "ingestion_steps",
             "audit_log",
             "_schema_migrations",
         ] {
