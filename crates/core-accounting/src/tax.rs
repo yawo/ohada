@@ -205,7 +205,7 @@ fn calculate_tax(base: Xof, rate_bp: u32) -> Result<Xof, TaxError> {
     Ok(Xof(amount))
 }
 
-fn validate_date(date: &str) -> Result<(), TaxError> {
+pub(crate) fn validate_date(date: &str) -> Result<(), TaxError> {
     let invalid = || TaxError::InvalidDate(date.to_owned());
     if date.len() != 10
         || !date.bytes().enumerate().all(|(index, byte)| match index {

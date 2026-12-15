@@ -1,5 +1,6 @@
 pub mod account_search;
 pub mod catalog;
+pub mod country_pack;
 pub mod journals;
 pub mod model;
 pub mod ports;
