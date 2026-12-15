@@ -7309,6 +7309,220 @@ mod tests {
         Ok(())
     }
 
+    fn statement_ingestion(storage_dir: std::path::PathBuf) -> ingestion::Ingestion {
+        ingestion::Ingestion {
+            storage_dir,
+            jev: Arc::new(MockJev(ai_pipeline::JevTriage {
+                is_accounting_document: true,
+                document_type: Some(ai_pipeline::DocumentType::BankStatement),
+                complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+            })),
+            gemini: Arc::new(MockGemini {
+                response: STATEMENT_EXTRACTION.to_owned(),
+            }),
+            entry_stage: Arc::new(FixtureEntryStage),
+        }
+    }
+
+    async fn insert_two_financial_accounts(pool: &AnyPool) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO financial_accounts (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at) \
+             VALUES ('fa-a', 'tenant-a', 'BANK', 'Banque test', '520', 'BQ', 'now'), \
+                    ('fa-b', 'tenant-a', 'BANK', 'Autre banque', '520', 'BQ', 'now')",
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// #118 review: a legacy statement that already has lines keeps
+    /// their account. With no ingestion history and no account on the
+    /// document, a resume naming another account is refused (409) and
+    /// changes nothing; the lines' account is restored on the document.
+    #[tokio::test]
+    async fn durable_legacy_statement_lines_keep_their_account() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(statement_ingestion(storage_dir.clone()))).await?;
+        insert_two_financial_accounts(&pool).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 legacy statement".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        // Simulate the legacy state: lines persisted under fa-a, no
+        // ingestion steps, no account recorded on the document.
+        sqlx::query(
+            "INSERT INTO statement_lines \
+             (id, tenant_id, financial_account_id, document_id, line_no, value_date, \
+              label, amount_xof, balance_after_xof, match_status, created_at) \
+             VALUES ('line-legacy', 'tenant-a', 'fa-a', $1, 1, '2026-01-02', \
+                     'Virement', 180, 1180, 'UNMATCHED', 'now')",
+        )
+        .bind(&document_id)
+        .execute(&pool)
+        .await?;
+        sqlx::query("DELETE FROM ingestion_steps WHERE document_id = $1")
+            .bind(&document_id)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE source_documents SET financial_account_id = NULL WHERE id = $1")
+            .bind(&document_id)
+            .execute(&pool)
+            .await?;
+
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/documents/{document_id}/resume?financial_account_id=fa-b"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let recorded: Option<String> =
+            sqlx::query_scalar("SELECT financial_account_id FROM source_documents WHERE id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(
+            recorded.as_deref(),
+            Some("fa-a"),
+            "document healed to the lines' account, never fa-b"
+        );
+        let line_account: String = sqlx::query_scalar(
+            "SELECT financial_account_id FROM statement_lines WHERE document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line_account, "fa-a");
+
+        // Resuming with the lines' own account is a clean no-op.
+        let (status, value) = fetch_json_req(
+            app,
+            &tokens.a,
+            "POST",
+            &format!("/documents/{document_id}/resume?financial_account_id=fa-a"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["document"]["statement_lines_count"], 1);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    /// #118 review: manual resume (supplying the account) and the
+    /// automatic scan racing the same statement produce exactly one
+    /// claim and one coherent account. At claim level exactly one
+    /// caller wins and the account is set iff the manual caller won;
+    /// end to end the lines land once, under fa-a.
+    #[tokio::test]
+    async fn durable_statement_manual_and_auto_resume_race_single_winner() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(statement_ingestion(storage_dir.clone()))).await?;
+        insert_two_financial_accounts(&pool).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 statement race".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            step_view(&value["document"], "STATEMENT_LINES")["status"],
+            "FAILED"
+        );
+        // Backoff elapsed: the automatic scan considers it due.
+        sqlx::query(
+            "UPDATE ingestion_steps SET next_retry_at = '2020-01-01T00:00:00Z' \
+             WHERE tenant_id = 'tenant-a' AND document_id = $1 AND step = 'STATEMENT_LINES'",
+        )
+        .bind(&document_id)
+        .execute(&pool)
+        .await?;
+
+        // Claim level: both callers attempt the same step at once.
+        let (manual, auto) = tokio::join!(
+            ingestion::claim_statement_step(
+                &pool,
+                "tenant-a",
+                &document_id,
+                "reviewer-a",
+                true,
+                Some("fa-a"),
+            ),
+            ingestion::claim_statement_step(
+                &pool,
+                "tenant-a",
+                &document_id,
+                "system:ingestion-resume",
+                false,
+                None,
+            ),
+        );
+        let manual = manual.map_err(anyhow::Error::msg)?;
+        let auto = auto.map_err(anyhow::Error::msg)?;
+        let manual_won = matches!(manual, ingestion::StatementClaim::Claimed(_, _));
+        let auto_won = matches!(auto, ingestion::StatementClaim::Claimed(_, _));
+        assert!(manual_won ^ auto_won, "exactly one claim winner");
+        let recorded: Option<String> =
+            sqlx::query_scalar("SELECT financial_account_id FROM source_documents WHERE id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(
+            recorded.as_deref(),
+            if manual_won { Some("fa-a") } else { None },
+            "account initialized iff the manual claim won, in the same transaction"
+        );
+        // Release the claim as a failed attempt, backoff elapsed, then
+        // race the real manual resume against the automatic scan.
+        sqlx::query(
+            "UPDATE ingestion_steps SET status = 'FAILED', started_at = NULL, \
+             next_retry_at = '2020-01-01T00:00:00Z' \
+             WHERE tenant_id = 'tenant-a' AND document_id = $1 AND step = 'STATEMENT_LINES'",
+        )
+        .bind(&document_id)
+        .execute(&pool)
+        .await?;
+        let scan_state = AppState::new(pool.clone(), tokens.hash_key.clone())?
+            .with_ingestion(statement_ingestion(storage_dir.clone()));
+        let resume_uri = format!("/documents/{document_id}/resume?financial_account_id=fa-a");
+        let (manual_result, _scan_completed) = tokio::join!(
+            fetch_json_req(app, &tokens.a, "POST", &resume_uri, ""),
+            ingestion::resume_pending_ingestions(&scan_state),
+        );
+        let (status, value) = manual_result?;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["document"]["statement_lines_count"], 1);
+        let recorded: Option<String> =
+            sqlx::query_scalar("SELECT financial_account_id FROM source_documents WHERE id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(recorded.as_deref(), Some("fa-a"));
+        let line_accounts: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT financial_account_id FROM statement_lines WHERE document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(line_accounts, vec!["fa-a".to_owned()]);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
     /// #107: a step another caller is running cannot be stolen by an
     /// explicit resume (409), only reclaimed once stale.
     #[tokio::test]

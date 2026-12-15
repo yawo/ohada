@@ -713,28 +713,22 @@ enum StepClaim {
     Backoff(Option<String>),
 }
 
-/// Atomically claim one step. The conditional `UPDATE` is the lock:
-/// exactly one concurrent caller transitions the row to `RUNNING` and
-/// increments `attempt`; everyone else observes the outcome. A stale
-/// `RUNNING` row (interrupted process) is reclaimable, as is a
-/// `FAILED` row whose backoff elapsed (or immediately when `force`,
-/// the explicit resume). The transition is audited in the same
-/// transaction.
+/// Conditional claim `UPDATE` inside an open transaction: exactly
+/// one concurrent caller transitions the row to `RUNNING` and
+/// increments `attempt`. Returns the claimed attempt, or `None` when
+/// the step is not claimable right now (done, freshly running, or
+/// backoff not elapsed unless `force`).
 #[allow(clippy::too_many_arguments)]
-async fn claim_step(
-    pool: &AnyPool,
+async fn claim_step_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tenant_id: &str,
     document_id: &str,
     step: &str,
     actor: &str,
     force: bool,
-) -> Result<StepClaim, String> {
+) -> Result<Option<i32>, String> {
     let now = now_iso();
     let stale_cutoff = iso_offset_seconds(-i64::try_from(STALE_RUNNING_SECONDS).unwrap_or(900));
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| "persistence operation failed".to_owned())?;
     let updated = sqlx::query(
         "UPDATE ingestion_steps \
          SET status = 'RUNNING', attempt = attempt + 1, started_at = $1, \
@@ -753,39 +747,45 @@ async fn claim_step(
     .bind(step)
     .bind(if force { 1i32 } else { 0i32 })
     .bind(&stale_cutoff)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(|_| "persistence operation failed".to_owned())?;
-    if updated.rows_affected() == 1 {
-        let attempt: i32 = sqlx::query_scalar(
-            "SELECT attempt FROM ingestion_steps \
-             WHERE tenant_id = $1 AND document_id = $2 AND step = $3",
-        )
-        .bind(tenant_id)
-        .bind(document_id)
-        .bind(step)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| "persistence operation failed".to_owned())?;
-        audit_step_transition(
-            &mut tx,
-            tenant_id,
-            document_id,
-            actor,
-            step,
-            "RUNNING",
-            attempt,
-            None,
-            None,
-        )
-        .await
-        .map_err(|_| "persistence operation failed".to_owned())?;
-        tx.commit()
-            .await
-            .map_err(|_| "persistence operation failed".to_owned())?;
-        return Ok(StepClaim::Claimed(attempt));
+    if updated.rows_affected() != 1 {
+        return Ok(None);
     }
-    let _ = tx.rollback().await;
+    let attempt: i32 = sqlx::query_scalar(
+        "SELECT attempt FROM ingestion_steps \
+         WHERE tenant_id = $1 AND document_id = $2 AND step = $3",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .bind(step)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    audit_step_transition(
+        tx,
+        tenant_id,
+        document_id,
+        actor,
+        step,
+        "RUNNING",
+        attempt,
+        None,
+        None,
+    )
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    Ok(Some(attempt))
+}
+
+/// Why a step could not be claimed, read after the failed claim.
+async fn unclaimed_step_outcome(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    step: &str,
+) -> Result<StepClaim, String> {
     let row = sqlx::query(
         "SELECT status, next_retry_at FROM ingestion_steps \
          WHERE tenant_id = $1 AND document_id = $2 AND step = $3",
@@ -810,6 +810,155 @@ async fn claim_step(
                 .map_err(|_| "persistence operation failed".to_owned())?,
         ),
     })
+}
+
+/// Atomically claim one step. The conditional `UPDATE` is the lock;
+/// everyone else observes the outcome. A stale `RUNNING` row
+/// (interrupted process) is reclaimable, as is a `FAILED` row whose
+/// backoff elapsed (or immediately when `force`, the explicit
+/// resume). The transition is audited in the same transaction.
+#[allow(clippy::too_many_arguments)]
+async fn claim_step(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    step: &str,
+    actor: &str,
+    force: bool,
+) -> Result<StepClaim, String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    match claim_step_in_tx(&mut tx, tenant_id, document_id, step, actor, force).await? {
+        Some(attempt) => {
+            tx.commit()
+                .await
+                .map_err(|_| "persistence operation failed".to_owned())?;
+            Ok(StepClaim::Claimed(attempt))
+        }
+        None => {
+            let _ = tx.rollback().await;
+            unclaimed_step_outcome(pool, tenant_id, document_id, step).await
+        }
+    }
+}
+
+pub(crate) enum StatementClaim {
+    /// This caller owns the step for `attempt`; lines go to this
+    /// account (`None` when none was ever recorded or supplied).
+    Claimed(i32, Option<String>),
+    Done,
+    Running,
+    Backoff(Option<String>),
+    /// The supplied account conflicts with the recorded account or
+    /// with the account of already persisted lines. Nothing changed.
+    AccountConflict,
+}
+
+/// Claim `STATEMENT_LINES` and, in the SAME transaction, initialize
+/// the statement account when a resume supplied one (#118 review):
+/// initialization happens only if the step is actually claimed (still
+/// to do), only once (`financial_account_id IS NULL`), and never when
+/// statement lines already exist — their account is authoritative,
+/// even for a legacy document with no ingestion history. A manual
+/// resume and the automatic scan racing the same statement therefore
+/// produce exactly one claim and one coherent account: the loser
+/// rolls back, account included.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn claim_statement_step(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    actor: &str,
+    force: bool,
+    requested_account: Option<&str>,
+) -> Result<StatementClaim, String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    let line_accounts: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT financial_account_id FROM statement_lines \
+         WHERE tenant_id = $1 AND document_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    if !line_accounts.is_empty() {
+        let _ = tx.rollback().await;
+        return Ok(match requested_account {
+            Some(requested) if !(line_accounts.len() == 1 && line_accounts[0] == requested) => {
+                StatementClaim::AccountConflict
+            }
+            _ => StatementClaim::Done,
+        });
+    }
+    let Some(attempt) = claim_step_in_tx(
+        &mut tx,
+        tenant_id,
+        document_id,
+        STEP_STATEMENT_LINES,
+        actor,
+        force,
+    )
+    .await?
+    else {
+        let _ = tx.rollback().await;
+        return Ok(
+            match unclaimed_step_outcome(pool, tenant_id, document_id, STEP_STATEMENT_LINES).await?
+            {
+                StepClaim::Claimed(_) => {
+                    return Err("persistence operation failed".to_owned());
+                }
+                StepClaim::Done => StatementClaim::Done,
+                StepClaim::Running => StatementClaim::Running,
+                StepClaim::Backoff(next_retry_at) => StatementClaim::Backoff(next_retry_at),
+            },
+        );
+    };
+    let current: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT financial_account_id FROM source_documents \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    let account = match (current.flatten(), requested_account) {
+        (Some(existing), Some(requested)) if existing != requested => {
+            let _ = tx.rollback().await;
+            return Ok(StatementClaim::AccountConflict);
+        }
+        (Some(existing), _) => Some(existing),
+        (None, Some(requested)) => {
+            let updated = sqlx::query(
+                "UPDATE source_documents SET financial_account_id = $1 \
+                 WHERE tenant_id = $2 AND id = $3 AND financial_account_id IS NULL \
+                   AND NOT EXISTS (SELECT 1 FROM statement_lines \
+                                   WHERE tenant_id = $2 AND document_id = $3)",
+            )
+            .bind(requested)
+            .bind(tenant_id)
+            .bind(document_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| "persistence operation failed".to_owned())?;
+            if updated.rows_affected() != 1 {
+                let _ = tx.rollback().await;
+                return Ok(StatementClaim::AccountConflict);
+            }
+            Some(requested.to_owned())
+        }
+        (None, None) => None,
+    };
+    tx.commit()
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    Ok(StatementClaim::Claimed(attempt, account))
 }
 
 /// Persist a terminal step transition (`SUCCEEDED` / `SKIPPED`) plus
@@ -1788,6 +1937,7 @@ pub(crate) async fn upload_document(
         document_id: document_id.clone(),
         actor: principal.actor_id.clone(),
         force: false,
+        statement_account_id: None,
     };
     let mut entry_id = None;
     let mut entry_status = None;
@@ -1803,7 +1953,11 @@ pub(crate) async fn upload_document(
             }
         }
         Ok(IngestionOutcome::Completed(None)) => {}
-        Ok(IngestionOutcome::InProgress | IngestionOutcome::Backoff { .. }) => {}
+        Ok(
+            IngestionOutcome::InProgress
+            | IngestionOutcome::Backoff { .. }
+            | IngestionOutcome::AccountConflict,
+        ) => {}
         Err(error) => {
             // Step failures are already persisted by process_document;
             // this covers failures before any step could be claimed.
@@ -1842,6 +1996,10 @@ pub(crate) struct IngestionCommand {
     pub actor: String,
     /// Explicit relaunch: bypass the backoff (never a running step).
     pub force: bool,
+    /// Statement account supplied by an explicit resume (#107): only
+    /// ever persisted atomically with claiming the STATEMENT_LINES
+    /// step, and never over existing statement lines.
+    pub statement_account_id: Option<String>,
 }
 
 pub(crate) enum IngestionOutcome {
@@ -1855,6 +2013,9 @@ pub(crate) enum IngestionOutcome {
         step: String,
         next_retry_at: Option<String>,
     },
+    /// A resume named a statement account that conflicts with the
+    /// account already recorded (document or existing lines).
+    AccountConflict,
 }
 
 struct StoredDocument {
@@ -2569,15 +2730,39 @@ async fn process_after_extraction(
             actor,
         )
         .await?;
-        let lines: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM statement_lines WHERE tenant_id = $1 AND document_id = $2",
+        let line_accounts: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT financial_account_id FROM statement_lines \
+             WHERE tenant_id = $1 AND document_id = $2",
         )
         .bind(tenant_id)
         .bind(document_id)
-        .fetch_one(pool)
+        .fetch_all(pool)
         .await
         .map_err(|_| "persistence operation failed".to_owned())?;
-        if lines > 0 {
+        if !line_accounts.is_empty() {
+            // Lines already persisted (possibly by a legacy document
+            // with no ingestion history): their account is
+            // authoritative. Heal the document row to it, and refuse
+            // a resume naming another account (#118 review).
+            if line_accounts.len() == 1 {
+                sqlx::query(
+                    "UPDATE source_documents SET financial_account_id = $1 \
+                     WHERE tenant_id = $2 AND id = $3 \
+                       AND (financial_account_id IS NULL \
+                            OR financial_account_id <> $1)",
+                )
+                .bind(&line_accounts[0])
+                .bind(tenant_id)
+                .bind(document_id)
+                .execute(pool)
+                .await
+                .map_err(|_| "persistence operation failed".to_owned())?;
+            }
+            if let Some(requested) = command.statement_account_id.as_deref() {
+                if !(line_accounts.len() == 1 && line_accounts[0] == requested) {
+                    return Ok(IngestionOutcome::AccountConflict);
+                }
+            }
             finish_step(
                 pool,
                 tenant_id,
@@ -2591,30 +2776,33 @@ async fn process_after_extraction(
             clear_document_error(pool, tenant_id, document_id).await?;
             return Ok(IngestionOutcome::Completed(None));
         }
-        let attempt = match claim_step(
+        let (attempt, financial_account_id) = match claim_statement_step(
             pool,
             tenant_id,
             document_id,
-            STEP_STATEMENT_LINES,
             actor,
             command.force,
+            command.statement_account_id.as_deref(),
         )
         .await?
         {
-            StepClaim::Claimed(attempt) => attempt,
-            StepClaim::Running => return Ok(IngestionOutcome::InProgress),
-            StepClaim::Backoff(next_retry_at) => {
+            StatementClaim::Claimed(attempt, account) => (attempt, account),
+            StatementClaim::Running => return Ok(IngestionOutcome::InProgress),
+            StatementClaim::Backoff(next_retry_at) => {
                 return Ok(IngestionOutcome::Backoff {
                     step: STEP_STATEMENT_LINES.to_owned(),
                     next_retry_at,
                 })
             }
-            StepClaim::Done => {
+            StatementClaim::Done => {
                 clear_document_error(pool, tenant_id, document_id).await?;
                 return Ok(IngestionOutcome::Completed(None));
             }
+            StatementClaim::AccountConflict => {
+                return Ok(IngestionOutcome::AccountConflict);
+            }
         };
-        let Some(financial_account_id) = document.financial_account_id.as_deref() else {
+        let Some(financial_account_id) = financial_account_id.as_deref() else {
             let message = "statement upload requires financial_account_id".to_owned();
             fail_step(
                 pool,
@@ -2691,6 +2879,11 @@ async fn process_after_extraction(
             }
         }
     } else {
+        if let Some(requested) = command.statement_account_id.as_deref() {
+            if document.financial_account_id.as_deref() != Some(requested) {
+                return Ok(IngestionOutcome::AccountConflict);
+            }
+        }
         finish_step(
             pool,
             tenant_id,
@@ -2863,6 +3056,7 @@ pub async fn resume_pending_ingestions(state: &AppState) -> usize {
             document_id: document_id.clone(),
             actor: "system:ingestion-resume".to_owned(),
             force: false,
+            statement_account_id: None,
         };
         match process_document(&ingestion, &pool, &command).await {
             Ok(IngestionOutcome::Completed(outcome)) => {
@@ -2871,7 +3065,11 @@ pub async fn resume_pending_ingestions(state: &AppState) -> usize {
                     state.notify_pending_hitl(&tenant_id, &task_id);
                 }
             }
-            Ok(IngestionOutcome::InProgress | IngestionOutcome::Backoff { .. }) => {}
+            Ok(
+                IngestionOutcome::InProgress
+                | IngestionOutcome::Backoff { .. }
+                | IngestionOutcome::AccountConflict,
+            ) => {}
             Err(message) => {
                 eprintln!("warning: ingestion resume failed for document {document_id}: {message}");
             }
@@ -2916,82 +3114,20 @@ pub(crate) async fn resume_document(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "document not found"));
     }
     if let Some(financial_account_id) = &query.financial_account_id {
-        // One-time statement account initialization (#118 review): only
-        // when the STATEMENT_LINES step can actually resume (it is the
-        // first unfinished step and not freshly RUNNING), only after
-        // validating the account belongs to this tenant, and only once
-        // (conditional UPDATE on NULL). A retry naming another account
-        // never rewrites the recorded one.
-        let steps = load_ingestion_steps(&state.pool, &tenant_id, &document_id).await?;
-        {
-            let first_unfinished = steps
-                .iter()
-                .find(|step| step.status != "SUCCEEDED" && step.status != "SKIPPED");
-            let stale_cutoff =
-                iso_offset_seconds(-i64::try_from(STALE_RUNNING_SECONDS).unwrap_or(900));
-            let resumable = steps.is_empty()
-                || matches!(
-                    first_unfinished,
-                    Some(step) if step.step == STEP_STATEMENT_LINES
-                        && !(step.status == "RUNNING"
-                            && step.started_at.as_deref().is_some_and(|started| started > stale_cutoff.as_str()))
-                );
-            if !resumable {
-                // Already initialized with this same account: plain
-                // idempotent resume, nothing to initialize.
-                let current: Option<Option<String>> = sqlx::query_scalar(
-                    "SELECT financial_account_id FROM source_documents \
-                     WHERE tenant_id = $1 AND id = $2",
-                )
-                .bind(&tenant_id)
-                .bind(&document_id)
-                .fetch_optional(&state.pool)
-                .await?;
-                if current.flatten().as_deref() != Some(financial_account_id.as_str()) {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "statement account can only be initialized once, when the statement step can resume",
-                    ));
-                }
-            } else {
-                let account = sqlx::query(
-                    "SELECT id FROM financial_accounts WHERE tenant_id = $1 AND id = $2",
-                )
+        // Validate only; never write here. Initialization happens
+        // atomically with claiming STATEMENT_LINES inside
+        // process_document, only if that step is still to do and no
+        // statement lines exist yet (#118 review).
+        let account =
+            sqlx::query("SELECT id FROM financial_accounts WHERE tenant_id = $1 AND id = $2")
                 .bind(&tenant_id)
                 .bind(financial_account_id)
                 .fetch_optional(&state.pool)
                 .await?;
-                if account.is_none() {
-                    return Err(bad_request(
-                        "financial account does not belong to this tenant",
-                    ));
-                }
-                let updated = sqlx::query(
-                    "UPDATE source_documents SET financial_account_id = $1 \
-                     WHERE tenant_id = $2 AND id = $3 AND financial_account_id IS NULL",
-                )
-                .bind(financial_account_id)
-                .bind(&tenant_id)
-                .bind(&document_id)
-                .execute(&state.pool)
-                .await?;
-                if updated.rows_affected() == 0 {
-                    let current: Option<Option<String>> = sqlx::query_scalar(
-                        "SELECT financial_account_id FROM source_documents \
-                         WHERE tenant_id = $1 AND id = $2",
-                    )
-                    .bind(&tenant_id)
-                    .bind(&document_id)
-                    .fetch_optional(&state.pool)
-                    .await?;
-                    if current.flatten().as_deref() != Some(financial_account_id.as_str()) {
-                        return Err(ApiError::new(
-                            StatusCode::CONFLICT,
-                            "statement account already initialized",
-                        ));
-                    }
-                }
-            }
+        if account.is_none() {
+            return Err(bad_request(
+                "financial account does not belong to this tenant",
+            ));
         }
     }
     let command = IngestionCommand {
@@ -2999,6 +3135,7 @@ pub(crate) async fn resume_document(
         document_id: document_id.clone(),
         actor: principal.actor_id.clone(),
         force: true,
+        statement_account_id: query.financial_account_id.clone(),
     };
     let outcome = process_document(&ingestion, &state.pool, &command).await;
     let mut conflict_detail = json!({});
@@ -3018,6 +3155,10 @@ pub(crate) async fn resume_document(
             next_retry_at,
         }) => {
             conflict_detail = json!({ "step": step, "next_retry_at": next_retry_at });
+            (StatusCode::CONFLICT, None)
+        }
+        Ok(IngestionOutcome::AccountConflict) => {
+            conflict_detail = json!({ "reason": "statement_account_conflict" });
             (StatusCode::CONFLICT, None)
         }
         Err(message) => (StatusCode::OK, Some(message.clone())),
