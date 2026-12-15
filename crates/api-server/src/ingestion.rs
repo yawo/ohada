@@ -80,10 +80,12 @@ use axum::{
     Json,
 };
 use core_accounting::{
-    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode, EntryGeneration,
-    EntryStatus, ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
+    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode,
+    ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
     PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
 };
+#[cfg(test)]
+use core_accounting::{EntryGeneration, EntryStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -220,9 +222,14 @@ fn serde_name(value: &impl Serialize) -> String {
 /// reasons and exemption traces, then transition to the target status
 /// (`PENDING_HITL` or `POSTED`) so the database guards stay active
 /// (see `posting.rs`: insert as DRAFT, persist artifacts, then transition).
-// Used by entry stage implementations; the production stage (real
-// imputation) is a follow-up, so no production caller exists yet.
-#[allow(dead_code)]
+// ADR-001 (issue #105), inventory path 8: test-only. No production
+// caller exists (the production entry stage is `send_proposal_to_hitl`,
+// 100 % HITL for AI purchase proposals), so this function is not
+// compiled into the production binary at all; tests use it to prove
+// what an `AutoPost` generation would persist. Any future production
+// entry stage must route AI purchase proposals to HITL, never here,
+// without the ADR-001 section 2 gates.
+#[cfg(test)]
 pub(crate) async fn persist_entry_generation(
     pool: &AnyPool,
     tenant_id: &str,
@@ -2812,13 +2819,25 @@ pub async fn resume_pending_ingestions(state: &AppState) -> usize {
     let pool = state.pool.clone();
     let now = now_iso();
     let stale_cutoff = iso_offset_seconds(-i64::try_from(STALE_RUNNING_SECONDS).unwrap_or(900));
+    // Select only documents whose FIRST unfinished step is executable
+    // before applying the LIMIT: a document blocked on an earlier step
+    // (backoff not elapsed, fresh RUNNING) must not consume a slot and
+    // starve ready documents behind it (#118 review).
     let due = sqlx::query(
-        "SELECT tenant_id, document_id FROM ingestion_steps \
-         WHERE (status IN ('PENDING', 'FAILED') \
-                AND (next_retry_at IS NULL OR next_retry_at <= $1)) \
-            OR (status = 'RUNNING' AND (started_at IS NULL OR started_at <= $2)) \
-         GROUP BY tenant_id, document_id \
-         ORDER BY MIN(updated_at) LIMIT 20",
+        "SELECT s.tenant_id, s.document_id FROM ingestion_steps s \
+         WHERE ((s.status IN ('PENDING', 'FAILED') \
+                AND (s.next_retry_at IS NULL OR s.next_retry_at <= $1)) \
+            OR (s.status = 'RUNNING' AND (s.started_at IS NULL OR s.started_at <= $2))) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM ingestion_steps t \
+             WHERE t.tenant_id = s.tenant_id AND t.document_id = s.document_id \
+               AND t.status NOT IN ('SUCCEEDED', 'SKIPPED') \
+               AND (CASE t.step WHEN 'TRIAGE' THEN 0 WHEN 'EXTRACTION' THEN 1 \
+                        WHEN 'STATEMENT_LINES' THEN 2 WHEN 'ENTRY' THEN 3 ELSE 4 END) \
+                 < (CASE s.step WHEN 'TRIAGE' THEN 0 WHEN 'EXTRACTION' THEN 1 \
+                        WHEN 'STATEMENT_LINES' THEN 2 WHEN 'ENTRY' THEN 3 ELSE 4 END)) \
+         GROUP BY s.tenant_id, s.document_id \
+         ORDER BY MIN(s.updated_at) LIMIT 20",
     )
     .bind(&now)
     .bind(&stale_cutoff)
@@ -2897,26 +2916,83 @@ pub(crate) async fn resume_document(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "document not found"));
     }
     if let Some(financial_account_id) = &query.financial_account_id {
-        let account =
-            sqlx::query("SELECT id FROM financial_accounts WHERE tenant_id = $1 AND id = $2")
+        // One-time statement account initialization (#118 review): only
+        // when the STATEMENT_LINES step can actually resume (it is the
+        // first unfinished step and not freshly RUNNING), only after
+        // validating the account belongs to this tenant, and only once
+        // (conditional UPDATE on NULL). A retry naming another account
+        // never rewrites the recorded one.
+        let steps = load_ingestion_steps(&state.pool, &tenant_id, &document_id).await?;
+        {
+            let first_unfinished = steps
+                .iter()
+                .find(|step| step.status != "SUCCEEDED" && step.status != "SKIPPED");
+            let stale_cutoff =
+                iso_offset_seconds(-i64::try_from(STALE_RUNNING_SECONDS).unwrap_or(900));
+            let resumable = steps.is_empty()
+                || matches!(
+                    first_unfinished,
+                    Some(step) if step.step == STEP_STATEMENT_LINES
+                        && !(step.status == "RUNNING"
+                            && step.started_at.as_deref().is_some_and(|started| started > stale_cutoff.as_str()))
+                );
+            if !resumable {
+                // Already initialized with this same account: plain
+                // idempotent resume, nothing to initialize.
+                let current: Option<Option<String>> = sqlx::query_scalar(
+                    "SELECT financial_account_id FROM source_documents \
+                     WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(&tenant_id)
+                .bind(&document_id)
+                .fetch_optional(&state.pool)
+                .await?;
+                if current.flatten().as_deref() != Some(financial_account_id.as_str()) {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "statement account can only be initialized once, when the statement step can resume",
+                    ));
+                }
+            } else {
+                let account = sqlx::query(
+                    "SELECT id FROM financial_accounts WHERE tenant_id = $1 AND id = $2",
+                )
                 .bind(&tenant_id)
                 .bind(financial_account_id)
                 .fetch_optional(&state.pool)
                 .await?;
-        if account.is_none() {
-            return Err(bad_request(
-                "financial account does not belong to this tenant",
-            ));
+                if account.is_none() {
+                    return Err(bad_request(
+                        "financial account does not belong to this tenant",
+                    ));
+                }
+                let updated = sqlx::query(
+                    "UPDATE source_documents SET financial_account_id = $1 \
+                     WHERE tenant_id = $2 AND id = $3 AND financial_account_id IS NULL",
+                )
+                .bind(financial_account_id)
+                .bind(&tenant_id)
+                .bind(&document_id)
+                .execute(&state.pool)
+                .await?;
+                if updated.rows_affected() == 0 {
+                    let current: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT financial_account_id FROM source_documents \
+                         WHERE tenant_id = $1 AND id = $2",
+                    )
+                    .bind(&tenant_id)
+                    .bind(&document_id)
+                    .fetch_optional(&state.pool)
+                    .await?;
+                    if current.flatten().as_deref() != Some(financial_account_id.as_str()) {
+                        return Err(ApiError::new(
+                            StatusCode::CONFLICT,
+                            "statement account already initialized",
+                        ));
+                    }
+                }
+            }
         }
-        sqlx::query(
-            "UPDATE source_documents SET financial_account_id = $1 \
-             WHERE tenant_id = $2 AND id = $3",
-        )
-        .bind(financial_account_id)
-        .bind(&tenant_id)
-        .bind(&document_id)
-        .execute(&state.pool)
-        .await?;
     }
     let command = IngestionCommand {
         tenant_id: tenant_id.clone(),

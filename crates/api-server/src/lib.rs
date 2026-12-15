@@ -6183,6 +6183,122 @@ mod tests {
         Ok(())
     }
 
+    /// ADR-001 (#105), voie 8 : `persist_entry_generation` est
+    /// `#[cfg(test)]` (accessible uniquement en test, aucun appelant en
+    /// production). Ce test prouve ce qu'elle persisterait pour une
+    /// génération `AutoPost` : un `POSTED` direct, sans tâche HITL.
+    /// Confiance exactement au seuil par défaut du tenant (0,85 =
+    /// 8500 bp) : le seuil est strict (`<` route en HITL), donc
+    /// l'égalité auto-poste. Aucun comportement de production changé.
+    #[tokio::test]
+    async fn persist_entry_generation_persists_posted_at_default_tenant_threshold() -> Result<()> {
+        let (_app, pool, _tokens) = test_app().await?;
+        sqlx::query(
+            "INSERT INTO extractions \
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at) \
+             VALUES ('ext-voie8', 'tenant-a', 'doc-tenant-a', 'test', '1', '{}', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let settings = core_accounting::TenantHitlSettings::default();
+        assert_eq!(
+            settings.confidence_threshold_bp, 8500,
+            "0,85 est le seuil par défaut du tenant"
+        );
+        let line = |line_no: u32, account: &str, side: Side, role: LineRole| JournalLine {
+            line_no,
+            account: AccountCode::new(account).unwrap(),
+            side,
+            amount: Xof(1000),
+            role,
+            third_party_id: None,
+            label: None,
+            tax_rule_id: None,
+        };
+        let draft = JournalEntryDraft {
+            id: "entry-voie8".to_owned(),
+            tenant_id: "tenant-a".to_owned(),
+            journal_code: "HA".to_owned(),
+            entry_date: "2026-01-01".to_owned(),
+            description: "Voie 8 (test uniquement)".to_owned(),
+            document_id: Some("doc-tenant-a".to_owned()),
+            reverses_entry_id: None,
+            confidence: ConfidenceBp::new(8500).ok(),
+            lines: vec![
+                line(1, "601", Side::Debit, LineRole::Principal),
+                line(2, "401", Side::Credit, LineRole::ThirdParty),
+            ],
+        };
+        let context = EntryPolicyContext {
+            country: core_accounting::CountryCode::Tg,
+            entry_kind: EntryKind::PurchaseInvoice,
+            entry_date: "2026-01-01".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            decision_amount_xof: Xof(1000),
+            purchase_invoice_with_vat: false,
+            electronic_invoice_present: false,
+            supplier_known: true,
+            supplier_has_tax_id: true,
+            ci_exemption: None,
+            tax_attestation_expires_on: None,
+            unverified_tax_rule_ids: Vec::new(),
+        };
+        let mut ids = UuidEntryIds;
+        let generation = core_accounting::generate_entry(
+            draft,
+            JournalRoute::Invoice {
+                code: "HA".to_owned(),
+                kind: JournalKind::Purchases,
+            },
+            &context,
+            settings,
+            &FixtureCatalog,
+            &mut ids,
+        )
+        .map_err(|_| anyhow::anyhow!("generate_entry failed"))?;
+        assert_eq!(
+            generation.target_status,
+            core_accounting::EntryStatus::Posted
+        );
+        assert!(generation.hitl_task.is_none());
+
+        let outcome = persist_entry_generation(
+            &pool,
+            "tenant-a",
+            "ext-voie8",
+            &generation,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("persist_entry_generation failed"))?;
+        assert_eq!(outcome.entry_id, "entry-voie8");
+        assert_eq!(outcome.entry_status, "POSTED");
+        assert!(outcome.hitl_task_id.is_none());
+
+        let (status, posted_at, confidence_bp): (String, Option<String>, Option<i32>) =
+            sqlx::query_as(
+                "SELECT status, posted_at, confidence_bp FROM journal_entries \
+                 WHERE tenant_id = 'tenant-a' AND id = 'entry-voie8'",
+            )
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(status, "POSTED", "persistance en POSTED prouvée en base");
+        assert!(posted_at.is_some(), "posted_at renseigné");
+        assert_eq!(confidence_bp, Some(8500));
+        let (lines, debit, credit, tasks): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_lines WHERE entry_id = 'entry-voie8'), \
+                    (SELECT COALESCE(SUM(debit), 0) FROM journal_lines \
+                     WHERE entry_id = 'entry-voie8'), \
+                    (SELECT COALESCE(SUM(credit), 0) FROM journal_lines \
+                     WHERE entry_id = 'entry-voie8'), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE entry_id = 'entry-voie8')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((lines, debit, credit, tasks), (2, 1000, 1000, 0));
+        Ok(())
+    }
+
     /// #92 sur les vraies migrations SQLite : CHECK 0015, unicité 0014 et
     /// garde-fous actifs ; envoi deux fois, approbation via l'API.
     #[tokio::test]
@@ -6955,6 +7071,86 @@ mod tests {
         Ok(())
     }
 
+    /// #118 review: the resume scan selects documents whose first
+    /// unfinished step is executable BEFORE the LIMIT 20, so >20 older
+    /// blocked documents (backoff pending, fresh RUNNING) cannot starve
+    /// a ready document behind them.
+    #[tokio::test]
+    async fn durable_scan_ready_document_not_starved_by_blocked_documents() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let mut ingestion = suggestion_ingestion(storage_dir.clone())?;
+        ingestion.gemini = Arc::new(FailingGemini);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app,
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 durable scan ready".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let ready_id = value["document"]["id"].as_str().unwrap().to_owned();
+        // Ready: extraction failed, backoff elapsed.
+        sqlx::query(
+            "UPDATE ingestion_steps SET next_retry_at = '2020-01-01T00:00:00Z' \
+             WHERE tenant_id = 'tenant-a' AND document_id = $1 AND step = 'EXTRACTION'",
+        )
+        .bind(&ready_id)
+        .execute(&pool)
+        .await?;
+        // 25 older blocked documents: first unfinished step not
+        // executable (future backoff or fresh RUNNING), later steps due.
+        for i in 0..25 {
+            let blocked_id = format!("doc-blocked-{i}");
+            sqlx::query(
+                "INSERT INTO source_documents \
+                 (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at) \
+                 VALUES ($1, 'tenant-a', 'UPLOAD', '', $2, 'application/pdf', 'now')",
+            )
+            .bind(&blocked_id)
+            .bind(format!("sha-blocked-{i}"))
+            .execute(&pool)
+            .await?;
+            let (status, next_retry_at, started_at) = if i % 2 == 0 {
+                ("FAILED", Some("2999-01-01T00:00:00Z"), None)
+            } else {
+                ("RUNNING", None, Some(ingestion::now_iso()))
+            };
+            for (step, step_status, retry, started) in [
+                ("TRIAGE", status, next_retry_at, started_at.as_deref()),
+                ("EXTRACTION", "PENDING", None, None),
+                ("STATEMENT_LINES", "PENDING", None, None),
+                ("ENTRY", "PENDING", None, None),
+            ] {
+                sqlx::query(
+                    "INSERT INTO ingestion_steps \
+                     (tenant_id, document_id, step, status, attempt, next_retry_at, \
+                      started_at, created_at, updated_at) \
+                     VALUES ('tenant-a', $1, $2, $3, 1, $4, $5, \
+                             '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')",
+                )
+                .bind(&blocked_id)
+                .bind(step)
+                .bind(step_status)
+                .bind(retry)
+                .bind(started)
+                .execute(&pool)
+                .await?;
+            }
+        }
+        let restarted = AppState::new(pool.clone(), tokens.hash_key.clone())?
+            .with_ingestion(suggestion_ingestion(storage_dir.clone())?);
+        assert_eq!(
+            ingestion::resume_pending_ingestions(&restarted).await,
+            1,
+            "ready document resumed despite 25 older blocked documents"
+        );
+        assert_eq!(ingestion_counts(&pool, &ready_id).await?, (1, 1, 1, 1));
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
     /// #107: entry-stage failure is persisted and retryable; retries
     /// produce zero duplicated accounting entry / HITL task.
     #[tokio::test]
@@ -7020,7 +7216,8 @@ mod tests {
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         sqlx::query(
             "INSERT INTO financial_accounts (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at) \
-             VALUES ('fa-a', 'tenant-a', 'BANK', 'Banque test', '520', 'BQ', 'now')",
+             VALUES ('fa-a', 'tenant-a', 'BANK', 'Banque test', '520', 'BQ', 'now'), \
+                    ('fa-b', 'tenant-a', 'BANK', 'Autre banque', '520', 'BQ', 'now')",
         )
         .execute(&pool)
         .await?;
@@ -7038,6 +7235,40 @@ mod tests {
         let document_id = document["id"].as_str().unwrap().to_owned();
         assert_eq!(step_view(document, "STATEMENT_LINES")["status"], "FAILED");
 
+        // #118 review: while the statement step is freshly RUNNING it
+        // cannot resume, so the account must not be initialized yet.
+        sqlx::query(
+            "UPDATE ingestion_steps SET status = 'RUNNING', started_at = $1, \
+             next_retry_at = NULL \
+             WHERE tenant_id = 'tenant-a' AND document_id = $2 AND step = 'STATEMENT_LINES'",
+        )
+        .bind(ingestion::now_iso())
+        .bind(&document_id)
+        .execute(&pool)
+        .await?;
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/documents/{document_id}/resume?financial_account_id=fa-a"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let recorded: Option<String> =
+            sqlx::query_scalar("SELECT financial_account_id FROM source_documents WHERE id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(recorded, None, "no initialization while step cannot resume");
+        sqlx::query(
+            "UPDATE ingestion_steps SET status = 'FAILED', started_at = NULL \
+             WHERE tenant_id = 'tenant-a' AND document_id = $1 AND step = 'STATEMENT_LINES'",
+        )
+        .bind(&document_id)
+        .execute(&pool)
+        .await?;
+
         let resume_uri = format!("/documents/{document_id}/resume?financial_account_id=fa-a");
         for _ in 0..2 {
             let (status, value) =
@@ -7051,6 +7282,23 @@ mod tests {
             );
             assert_eq!(step_view(&value["document"], "ENTRY")["status"], "SKIPPED");
         }
+        // #118 review: a retry naming another account never rewrites
+        // the recorded one (one-time initialization).
+        let (status, _) = fetch_json_req(
+            app,
+            &tokens.a,
+            "POST",
+            &format!("/documents/{document_id}/resume?financial_account_id=fa-b"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let recorded: Option<String> =
+            sqlx::query_scalar("SELECT financial_account_id FROM source_documents WHERE id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(recorded.as_deref(), Some("fa-a"));
         let lines: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM statement_lines WHERE document_id = $1")
                 .bind(&document_id)

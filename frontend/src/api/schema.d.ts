@@ -84,6 +84,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/documents/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Relance d'un document interrompu ou en echec (#107)
+         * @description Exige le scope hitl. Reprend le pipeline depuis le fichier stocke, sans re-upload : seules les etapes non terminees sont rejouees (revendication atomique par etape, anti-doublons extraction/proposition/HITL/ecriture). Contourne le backoff, mais repond 409 si une etape est deja en cours. Un releve dont le compte financier n'a jamais ete persiste peut le recevoir une fois via ?financial_account_id=. Repond 200 avec le document (status ERROR si l'etape relancee echoue a nouveau, prochain retry dans document.ingestion_steps). Document d'un autre tenant : 404.
+         */
+        post: operations["resumeDocument"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me": {
         parameters: {
             query?: never;
@@ -1022,6 +1042,22 @@ export interface components {
             /** @description Proposition d'écriture équilibrée (#91) calculée depuis l'extraction et la suggestion de comptes, ou motifs de refus. Ne crée ni écriture ni tâche HITL. Null sans suggestion ou hors facture fournisseur. */
             entry_proposal?: components["schemas"]["EntryProposal"];
             statement_lines_count: number;
+            /** @description Etapes durables du pipeline (#107), dans l'ordre TRIAGE, EXTRACTION, STATEMENT_LINES, ENTRY. Vide pour un document anterieur a la migration 0016 jamais relance. */
+            ingestion_steps?: components["schemas"]["IngestionStep"][];
+        };
+        IngestionStep: {
+            /** @enum {string} */
+            step: "TRIAGE" | "EXTRACTION" | "STATEMENT_LINES" | "ENTRY";
+            /** @enum {string} */
+            status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "SKIPPED";
+            /** @description Nombre de tentatives de l'etape */
+            attempt: number;
+            error_message?: string | null;
+            /** @description Prochain retry automatique (backoff exponentiel) ; la relance explicite le contourne */
+            next_retry_at?: string | null;
+            started_at?: string | null;
+            finished_at?: string | null;
+            updated_at: string;
         };
         /** @description PROPOSED : lignes d'achat HT, TVA récupérable si applicable, contrepartie fournisseur 401, débit = crédit. REFUSED : motifs affichables, aucune écriture créée. Montants XOF en chaînes. */
         EntryProposal: {
@@ -1434,6 +1470,45 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    resumeDocument: {
+        parameters: {
+            query?: {
+                /** @description Compte financier du tenant, pour un releve dont il n'a pas ete persiste a l'upload */
+                financial_account_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT (UUID) du document */
+                id: components["parameters"]["DocumentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Document apres reprise (voir document.status et document.ingestion_steps) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Ingestion non configuree (cles fournisseur absentes) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getMe: {
