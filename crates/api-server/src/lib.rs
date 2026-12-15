@@ -1844,8 +1844,18 @@ async fn task_detail(
     ) {
         (Some(context), Some(payload), Some(suggestion)) if context["source"] == "AI_PROPOSAL" => {
             match context["country"].as_str() {
-                Some("CI") => ingestion::entry_proposal_json(payload, suggestion, CountryCode::Ci),
-                Some("TG") => ingestion::entry_proposal_json(payload, suggestion, CountryCode::Tg),
+                Some("CI") => ingestion::entry_proposal_json_for_pack(
+                    payload,
+                    suggestion,
+                    CountryCode::Ci,
+                    context["pack_id"].as_str(),
+                ),
+                Some("TG") => ingestion::entry_proposal_json_for_pack(
+                    payload,
+                    suggestion,
+                    CountryCode::Tg,
+                    context["pack_id"].as_str(),
+                ),
                 _ => None,
             }
         }
@@ -3654,8 +3664,6 @@ async fn submit_journal_entry(
     // tenant ; inconnu (ou d'un autre pays) et hors période de validité
     // sont rejetés en 400 ; une règle connue mais non vérifiée part en
     // HITL. Aucun indicateur client n'est lu ni cru.
-    let tax_rule_book =
-        TaxRuleBook::for_country(tenant.country).map_err(|_| ApiError::internal())?;
     let mut referenced_tax_rule_ids: Vec<String> = Vec::new();
     for line in &request.lines {
         if let Some(id) = &line.tax_rule_id {
@@ -3664,6 +3672,28 @@ async fn submit_journal_entry(
             }
         }
     }
+    // Résolution pack datée (#110) : pays du tenant, pack explicite,
+    // date d'écriture. Hors période d'effet, rejet explicite plutôt
+    // que réinterprétation avec un autre pack. Sans référence
+    // fiscale, aucun livre n'est nécessaire.
+    let tax_rule_book = if referenced_tax_rule_ids.is_empty() {
+        TaxRuleBook::for_country(tenant.country).map_err(|_| ApiError::internal())?
+    } else {
+        let resolver = core_accounting::country_pack::CountryPackResolver::embedded()
+            .map_err(|_| ApiError::internal())?;
+        match resolver.resolve_explicit(tenant.country, &request.entry_date) {
+            Ok(pack) => pack.tax_rule_book().clone(),
+            Err(core_accounting::country_pack::CountryPackError::InvalidDate(_)) => {
+                return Err(bad_request("invalid date"));
+            }
+            Err(core_accounting::country_pack::CountryPackError::PackNotEffectiveOnDate {
+                ..
+            }) => {
+                return Err(bad_request("tax rule not applicable on entry date"));
+            }
+            Err(_) => return Err(ApiError::internal()),
+        }
+    };
     let unverified_tax_rule_ids = tax_rule_book
         .validate_references(&referenced_tax_rule_ids, &request.entry_date)
         .map_err(|error| match error {
@@ -4236,6 +4266,11 @@ mod tests {
         .await?;
         sqlx::raw_sql(include_str!(
             "../../../migrations/0016_durable_ingestion.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0017_country_pack_provenance.sql"
         ))
         .execute(&pool)
         .await?;
@@ -5839,6 +5874,27 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(joined_rows, 1);
+        // Provenance pack (#110) : extraction et proposition nouvelles
+        // tamponnées avec le pack explicite CI résolu.
+        let extraction_pack: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT pack_id, pack_version, content_hash FROM extractions WHERE document_id = $1",
+        )
+        .bind(document["id"].as_str().unwrap())
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(extraction_pack.0.as_deref(), Some("ci-2026-v1"));
+        assert_eq!(extraction_pack.1.as_deref(), Some("1.0.0"));
+        assert!(extraction_pack
+            .2
+            .as_deref()
+            .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() == 71));
+        let proposal_pack: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT pack_id, pack_version, content_hash FROM proposal_hitl_entries \
+             WHERE tenant_id = 'tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(proposal_pack, extraction_pack);
         let hitl_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
                 .bind(document["id"].as_str().unwrap())
@@ -6653,6 +6709,101 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(tasks, 1, "aucune tâche recréée");
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    /// #110 : migration 0017 sur historique existant. Les lignes
+    /// antérieures gardent une provenance NULL (aucune réécriture),
+    /// les nouvelles propositions sont tamponnées. Simulé en retirant
+    /// les colonnes 0017 puis en relançant les migrations réelles.
+    #[tokio::test]
+    async fn country_pack_provenance_migration_with_existing_history() -> Result<()> {
+        let (_app, pool, _tokens, path) = test_app_with_real_migrations().await?;
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('604', 'Achats', 6, 'DEBIT', 1),
+                    ('4452', 'TVA recuperable', 4, 'DEBIT', 1),
+                    ('401', 'Fournisseurs', 4, 'CREDIT', 1);
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-a', 'HA', 'Journal des achats', 'PURCHASES');
+             ALTER TABLE extractions DROP COLUMN pack_id;
+             ALTER TABLE extractions DROP COLUMN pack_version;
+             ALTER TABLE extractions DROP COLUMN content_hash;
+             ALTER TABLE proposal_hitl_entries DROP COLUMN pack_id;
+             ALTER TABLE proposal_hitl_entries DROP COLUMN pack_version;
+             ALTER TABLE proposal_hitl_entries DROP COLUMN content_hash;
+             DELETE FROM _schema_migrations
+             WHERE version = '0017_country_pack_provenance.sql';
+             INSERT INTO extractions
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at)
+             VALUES ('ext-legacy', 'tenant-a', 'doc-tenant-a', 'test', '1', '{}', 'now');
+             INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, document_id,
+              extraction_id, created_at)
+             VALUES ('legacy-entry', 'tenant-a', 'HA', '2026-01-01', 'Facture',
+                     'PENDING_HITL', 'doc-tenant-a', 'ext-legacy', 'now');
+             INSERT INTO proposal_hitl_entries (tenant_id, extraction_id, entry_id, created_at)
+             VALUES ('tenant-a', 'ext-legacy', 'legacy-entry', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        run_migrations(&format!("sqlite:{}", path.display())).await?;
+
+        let legacy: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT e.pack_id, p.pack_id FROM extractions e \
+             JOIN proposal_hitl_entries p \
+               ON p.tenant_id = e.tenant_id AND p.extraction_id = e.id \
+             WHERE e.id = 'ext-legacy'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(legacy, (None, None), "historique non réécrit");
+
+        // Nouvelle proposition après migration : tamponnée.
+        sqlx::raw_sql(
+            "INSERT INTO source_documents
+             (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+             VALUES ('doc-new', 'tenant-a', 'UPLOAD', '', 'sha-new', 'application/pdf', 'now');
+             INSERT INTO extractions
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at)
+             VALUES ('ext-new', 'tenant-a', 'doc-new', 'test', '1', '{}', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let payload: Value = serde_json::from_str(INVOICE_EXTRACTION)?;
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "604",
+                           "confidence_bp": 9999, "candidate_rank": 1}]
+        }});
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-a",
+            "doc-new",
+            "ext-new",
+            &payload,
+            &suggestion,
+            core_accounting::CountryCode::Ci,
+            9500,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .unwrap();
+        let stamped: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT pack_id, pack_version, content_hash FROM proposal_hitl_entries \
+             WHERE tenant_id = 'tenant-a' AND extraction_id = 'ext-new' AND entry_id = $1",
+        )
+        .bind(&outcome.entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stamped.0.as_deref(), Some("ci-2026-v1"));
+        assert_eq!(stamped.1.as_deref(), Some("1.0.0"));
+        assert!(stamped
+            .2
+            .as_deref()
+            .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() == 71));
         let _ = std::fs::remove_file(path);
         Ok(())
     }

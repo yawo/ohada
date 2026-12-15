@@ -64,17 +64,26 @@ pub enum TaxError {
 }
 
 impl TaxRuleBook {
+    // YAML historiques : référence d'équivalence pour les tests
+    // uniquement ; la production charge les packs (#110).
+    #[cfg(test)]
     const CI_RULES_YAML: &str = include_str!("../../../specs/tax_rules_ci.yaml");
+    #[cfg(test)]
     const TG_RULES_YAML: &str = include_str!("../../../specs/tax_rules_tg.yaml");
 
-    /// Livre de règles du pays du tenant, lu depuis `specs/tax_rules_*.yaml`
-    /// (source unique, compilée dans le binaire ; aucune règle inventée).
+    /// Adaptateur de compatibilité (#110) : livre de règles du pack
+    /// explicitement affecté au pays du tenant, via le résolveur
+    /// Country Pack. Sans date : réservé aux lectures catalogue et
+    /// aux anciens appels ; tout calcul sur un document/écriture
+    /// passe par `CountryPackResolver::resolve` daté, qui refuse un
+    /// pack hors période d'effet au lieu de réinterpréter.
     pub fn for_country(country: CountryCode) -> Result<Self, TaxError> {
-        let yaml = match country {
-            CountryCode::Ci => Self::CI_RULES_YAML,
-            CountryCode::Tg => Self::TG_RULES_YAML,
-        };
-        Self::from_yaml(yaml)
+        let resolver = crate::country_pack::CountryPackResolver::embedded()
+            .map_err(|error| TaxError::InvalidRule(error.to_string()))?;
+        let pack = resolver
+            .explicit_pack(country)
+            .map_err(|error| TaxError::InvalidRule(error.to_string()))?;
+        Ok(pack.tax_rule_book().clone())
     }
 
     pub fn find(&self, id: &str) -> Option<&TaxRule> {

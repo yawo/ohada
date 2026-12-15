@@ -79,10 +79,11 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use core_accounting::country_pack::{CountryPackError, CountryPackResolver, PackProvenance};
 use core_accounting::{
-    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode,
-    ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
-    PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
+    propose_purchase_entry, CountryCode as CoreCountryCode, ExtractedPurchaseLine, HitlReasonCode,
+    JsonAccountCatalog, ProposalOutcome, PurchaseProposalInput, Side, SuggestedPurchaseAccount,
+    TenantHitlSettings,
 };
 #[cfg(test)]
 use core_accounting::{EntryGeneration, EntryStatus};
@@ -1200,9 +1201,43 @@ pub(crate) fn build_entry_proposal(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
-) -> Option<ProposalOutcome> {
+) -> Option<(ProposalOutcome, PackProvenance)> {
+    build_entry_proposal_for_pack(payload, suggestion, country, None)
+}
+
+/// Proposition calculée avec le pack résolu (#110) : pays du tenant,
+/// pack explicite (celui enregistré dans la provenance si fourni,
+/// sinon l'affectation explicite actuelle) et date du document. Un
+/// document hors période d'effet du pack ne donne aucune proposition
+/// plutôt qu'une réinterprétation avec un autre pack ; une date
+/// illisible laisse le builder produire ses refus habituels.
+pub(crate) fn build_entry_proposal_for_pack(
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    pack_id: Option<&str>,
+) -> Option<(ProposalOutcome, PackProvenance)> {
     let catalog = proposal_catalog()?;
-    let tax_book = TaxRuleBook::for_country(country).ok()?;
+    let resolver = CountryPackResolver::embedded().ok()?;
+    let issue_date = payload["document"]["issue_date"]
+        .as_str()
+        .unwrap_or_default();
+    let resolved = match pack_id {
+        Some(pack_id) => match resolver.resolve(country, pack_id, issue_date) {
+            Ok(pack) => pack,
+            Err(CountryPackError::InvalidDate(_)) => {
+                resolver.resolve_named(country, pack_id).ok()?
+            }
+            Err(_) => return None,
+        },
+        None => match resolver.resolve_explicit(country, issue_date) {
+            Ok(pack) => pack,
+            Err(CountryPackError::InvalidDate(_)) => resolver.explicit_pack(country).ok()?,
+            Err(_) => return None,
+        },
+    };
+    let tax_book = resolved.tax_rule_book();
+    let provenance = resolved.provenance();
     let lines = payload["lines"]
         .as_array()
         .map(|lines| {
@@ -1260,47 +1295,55 @@ pub(crate) fn build_entry_proposal(
         total_ttc: payload["totals"]["total_ttc"].as_i64(),
         suggestions,
     };
-    Some(propose_purchase_entry(&input, catalog, &tax_book))
+    Some((
+        propose_purchase_entry(&input, catalog, tax_book),
+        provenance,
+    ))
 }
 
-/// Vue JSON de la proposition (#91), montants XOF en chaînes (convention DTO).
-pub(crate) fn entry_proposal_json(
+/// Vue JSON de la proposition (#91), montants XOF en chaînes
+/// (convention DTO), recalculée avec le pack de la provenance enregistrée
+/// quand il est connu : pas de réinterprétation historique (#110).
+pub(crate) fn entry_proposal_json_for_pack(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
+    pack_id: Option<&str>,
 ) -> Option<Value> {
-    Some(match build_entry_proposal(payload, suggestion, country)? {
-        ProposalOutcome::Proposed(proposal) => json!({
-            "status": "PROPOSED",
-            "lines": proposal.lines.iter().map(|line| json!({
-                "line_no": line.line_no,
-                "line_ref": line.line_ref,
-                "account_code": line.account_code,
-                "side": serde_name(&line.side),
-                "amount_xof": line.amount_xof.to_string(),
-                "role": serde_name(&line.role),
-                "label": line.label,
-                "tax_rule_id": line.tax_rule_id,
-                "confidence_bp": line.confidence_bp,
-                "candidate_rank": line.candidate_rank,
-            })).collect::<Vec<_>>(),
-            "total_ht_xof": proposal.total_ht_xof.to_string(),
-            "total_vat_xof": proposal.total_vat_xof.to_string(),
-            "total_ttc_xof": proposal.total_ttc_xof.to_string(),
-            "total_debit_xof": proposal.total_debit_xof.to_string(),
-            "total_credit_xof": proposal.total_credit_xof.to_string(),
-            "refusals": [],
-        }),
-        ProposalOutcome::Refused(refusals) => json!({
-            "status": "REFUSED",
-            "lines": [],
-            "refusals": refusals.iter().map(|refusal| json!({
-                "code": serde_name(&refusal.code),
-                "message": refusal.message,
-                "line_ref": refusal.line_ref,
-            })).collect::<Vec<_>>(),
-        }),
-    })
+    Some(
+        match build_entry_proposal_for_pack(payload, suggestion, country, pack_id)?.0 {
+            ProposalOutcome::Proposed(proposal) => json!({
+                "status": "PROPOSED",
+                "lines": proposal.lines.iter().map(|line| json!({
+                    "line_no": line.line_no,
+                    "line_ref": line.line_ref,
+                    "account_code": line.account_code,
+                    "side": serde_name(&line.side),
+                    "amount_xof": line.amount_xof.to_string(),
+                    "role": serde_name(&line.role),
+                    "label": line.label,
+                    "tax_rule_id": line.tax_rule_id,
+                    "confidence_bp": line.confidence_bp,
+                    "candidate_rank": line.candidate_rank,
+                })).collect::<Vec<_>>(),
+                "total_ht_xof": proposal.total_ht_xof.to_string(),
+                "total_vat_xof": proposal.total_vat_xof.to_string(),
+                "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+                "total_debit_xof": proposal.total_debit_xof.to_string(),
+                "total_credit_xof": proposal.total_credit_xof.to_string(),
+                "refusals": [],
+            }),
+            ProposalOutcome::Refused(refusals) => json!({
+                "status": "REFUSED",
+                "lines": [],
+                "refusals": refusals.iter().map(|refusal| json!({
+                    "code": serde_name(&refusal.code),
+                    "message": refusal.message,
+                    "line_ref": refusal.line_ref,
+                })).collect::<Vec<_>>(),
+            }),
+        },
+    )
 }
 
 /// Envoi en validation humaine (#92) : une proposition valide devient une
@@ -1326,7 +1369,7 @@ pub(crate) async fn send_proposal_to_hitl(
     confidence_bp: u16,
     now: &str,
 ) -> Result<Option<EntryStageOutcome>, ApiError> {
-    let Some(ProposalOutcome::Proposed(proposal)) =
+    let Some((ProposalOutcome::Proposed(proposal), provenance)) =
         build_entry_proposal(payload, suggestion, country)
     else {
         return Ok(None);
@@ -1366,6 +1409,9 @@ pub(crate) async fn send_proposal_to_hitl(
         "total_ht_xof": proposal.total_ht_xof.to_string(),
         "total_vat_xof": proposal.total_vat_xof.to_string(),
         "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+        "pack_id": provenance.pack_id.clone(),
+        "pack_version": provenance.pack_version.clone(),
+        "content_hash": provenance.content_hash.clone(),
     })
     .to_string();
     let mut tx = pool.begin().await?;
@@ -1457,13 +1503,17 @@ pub(crate) async fn send_proposal_to_hitl(
         // extraction_id sans passer ici, ils restent donc possibles.
         sqlx::query(
             "INSERT INTO proposal_hitl_entries \
-             (tenant_id, extraction_id, entry_id, created_at) \
-             VALUES ($1, $2, $3, $4)",
+             (tenant_id, extraction_id, entry_id, created_at, \
+              pack_id, pack_version, content_hash) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(tenant_id)
         .bind(extraction_id)
         .bind(&entry_id)
         .bind(now)
+        .bind(&provenance.pack_id)
+        .bind(&provenance.pack_version)
+        .bind(&provenance.content_hash)
         .execute(&mut *tx)
         .await
         .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
@@ -1480,6 +1530,9 @@ pub(crate) async fn send_proposal_to_hitl(
                 "extraction_id": extraction_id,
                 "confidence_bp": overall_confidence,
                 "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+                "pack_id": provenance.pack_id.clone(),
+                "pack_version": provenance.pack_version.clone(),
+                "content_hash": provenance.content_hash.clone(),
             }),
         )
         .await
@@ -1561,14 +1614,14 @@ async fn load_document_view(
     };
     let document_type: Option<String> = row.try_get("doc_type")?;
     let extraction = sqlx::query(
-        "SELECT id, confidence_bp, payload_json FROM extractions \
+        "SELECT id, confidence_bp, payload_json, pack_id FROM extractions \
          WHERE tenant_id = $1 AND document_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(tenant_id)
     .bind(document_id)
     .fetch_optional(pool)
     .await?;
-    let (extraction_id, confidence_bp, extraction_payload) = match extraction {
+    let (extraction_id, confidence_bp, extraction_payload, extraction_pack_id) = match extraction {
         Some(extraction) => (
             Some(extraction.try_get::<String, _>("id")?),
             extraction.try_get::<Option<i32>, _>("confidence_bp")?,
@@ -1576,8 +1629,9 @@ async fn load_document_view(
                 .try_get::<String, _>("payload_json")
                 .ok()
                 .and_then(|payload| serde_json::from_str::<Value>(&payload).ok()),
+            extraction.try_get::<Option<String>, _>("pack_id")?,
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     let imputation_suggestion = match extraction_id.as_deref() {
         Some(id) => crate::suggestions::load(pool, tenant_id, id).await?,
@@ -1598,8 +1652,18 @@ async fn load_document_view(
                     .fetch_optional(pool)
                     .await?;
             match country.as_deref() {
-                Some("CI") => entry_proposal_json(payload, suggestion, CoreCountryCode::Ci),
-                Some("TG") => entry_proposal_json(payload, suggestion, CoreCountryCode::Tg),
+                Some("CI") => entry_proposal_json_for_pack(
+                    payload,
+                    suggestion,
+                    CoreCountryCode::Ci,
+                    extraction_pack_id.as_deref(),
+                ),
+                Some("TG") => entry_proposal_json_for_pack(
+                    payload,
+                    suggestion,
+                    CoreCountryCode::Tg,
+                    extraction_pack_id.as_deref(),
+                ),
                 _ => None,
             }
         }
@@ -2636,11 +2700,35 @@ async fn process_after_triage(
                     return Err(message);
                 }
             };
+            // Provenance pack (#110) : pack explicitement affecté au
+            // pays du tenant, tamponné à l'insertion. L'extraction
+            // n'applique pas les règles fiscales ; la proposition,
+            // elle, résout le pack à la date du document.
+            let provenance = match CountryPackResolver::embedded()
+                .and_then(|resolver| resolver.explicit_pack(tenant.country))
+            {
+                Ok(pack) => pack.provenance(),
+                Err(_) => {
+                    let message = "country pack unavailable".to_owned();
+                    fail_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        attempt,
+                        &message,
+                        actor,
+                    )
+                    .await?;
+                    return Err(message);
+                }
+            };
             let now = now_iso();
             let inserted = sqlx::query(
                 "INSERT INTO extractions \
-                 (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at) \
-                 VALUES ($1, $2, $3, $4, '1', $5, $6, $7)",
+                 (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at, \
+                  pack_id, pack_version, content_hash) \
+                 VALUES ($1, $2, $3, $4, '1', $5, $6, $7, $8, $9, $10)",
             )
             .bind(&extraction_id)
             .bind(tenant_id)
@@ -2649,6 +2737,9 @@ async fn process_after_triage(
             .bind(&payload_json)
             .bind(i32::from(confidence_bp))
             .bind(&now)
+            .bind(&provenance.pack_id)
+            .bind(&provenance.pack_version)
+            .bind(&provenance.content_hash)
             .execute(pool)
             .await;
             match inserted {
@@ -3264,8 +3355,9 @@ mod tests {
             {"line_ref": "L1", "selected_account": "604", "candidate_rank": 1,
              "confidence_bp": 9500}
         ]}});
-        let proposal = entry_proposal_json(&payload, &suggestion, CoreCountryCode::Ci)
-            .expect("proposal computed");
+        let proposal =
+            entry_proposal_json_for_pack(&payload, &suggestion, CoreCountryCode::Ci, None)
+                .expect("proposal computed");
         assert_eq!(proposal["status"], "REFUSED");
         assert_eq!(proposal["lines"].as_array().map(|l| l.len()), Some(0));
         assert_eq!(proposal["refusals"][0]["code"], "TOTALS_INCONSISTENT");
@@ -3290,8 +3382,9 @@ mod tests {
             {"line_ref": "L1", "selected_account": "622", "candidate_rank": 2,
              "confidence_bp": 9000}
         ]}});
-        let proposal = entry_proposal_json(&payload, &suggestion, CoreCountryCode::Tg)
-            .expect("proposal computed");
+        let proposal =
+            entry_proposal_json_for_pack(&payload, &suggestion, CoreCountryCode::Tg, None)
+                .expect("proposal computed");
         assert_eq!(proposal["status"], "PROPOSED");
         assert_eq!(proposal["lines"].as_array().map(|l| l.len()), Some(2));
         assert_eq!(proposal["total_vat_xof"], "0");
