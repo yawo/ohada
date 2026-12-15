@@ -878,6 +878,26 @@ pub(crate) async fn claim_statement_step(
         .begin()
         .await
         .map_err(|_| "persistence operation failed".to_owned())?;
+    // Write lock FIRST (#118 review): the conditional claim UPDATE is
+    // the first statement of the transaction, before reading the
+    // statement lines. On SQLite a deferred transaction that reads
+    // first holds a snapshot whose upgrade to a write fails with a
+    // lock error when a concurrent resume commits in between
+    // (SQLITE_BUSY_SNAPSHOT, busy handler not invoked); claiming
+    // first takes the reserved lock up front, so the loser waits
+    // (busy timeout) and then observes the winner's RUNNING row.
+    // On PostgreSQL the UPDATE row-locks the step the same way.
+    // Claim, line check and account initialization stay atomic:
+    // every refusal below rolls the claim back.
+    let claimed_attempt = claim_step_in_tx(
+        &mut tx,
+        tenant_id,
+        document_id,
+        STEP_STATEMENT_LINES,
+        actor,
+        force,
+    )
+    .await?;
     let line_accounts: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT financial_account_id FROM statement_lines \
          WHERE tenant_id = $1 AND document_id = $2",
@@ -896,16 +916,7 @@ pub(crate) async fn claim_statement_step(
             _ => StatementClaim::Done,
         });
     }
-    let Some(attempt) = claim_step_in_tx(
-        &mut tx,
-        tenant_id,
-        document_id,
-        STEP_STATEMENT_LINES,
-        actor,
-        force,
-    )
-    .await?
-    else {
+    let Some(attempt) = claimed_attempt else {
         let _ = tx.rollback().await;
         return Ok(
             match unclaimed_step_outcome(pool, tenant_id, document_id, STEP_STATEMENT_LINES).await?

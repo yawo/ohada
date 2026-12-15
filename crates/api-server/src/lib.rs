@@ -7523,6 +7523,153 @@ mod tests {
         Ok(())
     }
 
+    /// #118 review: same race on a file-backed SQLite database with
+    /// two separate pools (two connections). Reading the statement
+    /// lines before the claim UPDATE made the loser fail with a
+    /// SQLite lock error (snapshot upgrade); the claim must take the
+    /// write lock first. Exactly one caller claims, the other gets a
+    /// clean outcome, and end to end the lines land exactly once.
+    #[tokio::test]
+    async fn durable_statement_race_two_sqlite_connections_no_lock_error() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let path = std::env::temp_dir().join(format!("ohada-race-{}.db", Uuid::new_v4().simple()));
+        let database_url = format!("sqlite:{}", path.display());
+        run_migrations(&database_url).await?;
+        // Two pools on the same file: two real SQLite connections.
+        let pool_manual = connect_database(&database_url).await?;
+        let pool_auto = connect_database(&database_url).await?;
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-a', 'Cabinet A', 'CI', 'now');
+             INSERT INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('520', 'Banques', 5, 'DEBIT', 1);
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-a', 'BQ', 'Banque', 'BANK');
+             INSERT INTO financial_accounts
+             (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at)
+             VALUES ('fa-a', 'tenant-a', 'BANK', 'Banque test', '520', 'BQ', 'now');",
+        )
+        .execute(&pool_manual)
+        .await?;
+        let token = Uuid::new_v4().simple().to_string();
+        let hash_key = Uuid::new_v4().to_string().into_bytes();
+        let manual_state = AppState::new(pool_manual.clone(), hash_key.clone())?
+            .with_ingestion(statement_ingestion(storage_dir.clone()));
+        manual_state
+            .bootstrap_tokens(vec![TenantCredential {
+                tenant_id: "tenant-a".to_owned(),
+                actor_id: "reviewer-a".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            }])
+            .await?;
+        let app = router(manual_state);
+        let (status, value) = upload(
+            app.clone(),
+            &token,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 statement race two connections".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            step_view(&value["document"], "STATEMENT_LINES")["status"],
+            "FAILED"
+        );
+        sqlx::query(
+            "UPDATE ingestion_steps SET next_retry_at = '2020-01-01T00:00:00Z' \
+             WHERE tenant_id = 'tenant-a' AND document_id = $1 AND step = 'STATEMENT_LINES'",
+        )
+        .bind(&document_id)
+        .execute(&pool_manual)
+        .await?;
+
+        // Claim level across the two connections, started together:
+        // one winner, the loser a clean Running outcome, no lock error.
+        let (manual, auto) = tokio::join!(
+            ingestion::claim_statement_step(
+                &pool_manual,
+                "tenant-a",
+                &document_id,
+                "reviewer-a",
+                true,
+                Some("fa-a"),
+            ),
+            ingestion::claim_statement_step(
+                &pool_auto,
+                "tenant-a",
+                &document_id,
+                "system:ingestion-resume",
+                false,
+                None,
+            ),
+        );
+        let manual = manual.map_err(anyhow::Error::msg)?;
+        let auto = auto.map_err(anyhow::Error::msg)?;
+        let manual_won = matches!(manual, ingestion::StatementClaim::Claimed(_, _));
+        let auto_won = matches!(auto, ingestion::StatementClaim::Claimed(_, _));
+        assert!(manual_won ^ auto_won, "exactly one claim winner");
+        let loser_running = if manual_won {
+            matches!(auto, ingestion::StatementClaim::Running)
+        } else {
+            matches!(manual, ingestion::StatementClaim::Running)
+        };
+        assert!(loser_running, "loser observes Running, no lock error");
+
+        // Release the claim, then race the real manual resume (pool 1)
+        // against the automatic scan (pool 2) end to end.
+        sqlx::query(
+            "UPDATE ingestion_steps SET status = 'FAILED', started_at = NULL, \
+             next_retry_at = '2020-01-01T00:00:00Z' \
+             WHERE tenant_id = 'tenant-a' AND document_id = $1 AND step = 'STATEMENT_LINES'",
+        )
+        .bind(&document_id)
+        .execute(&pool_manual)
+        .await?;
+        sqlx::query("UPDATE source_documents SET financial_account_id = NULL WHERE id = $1")
+            .bind(&document_id)
+            .execute(&pool_manual)
+            .await?;
+        let scan_state = AppState::new(pool_auto.clone(), hash_key)?
+            .with_ingestion(statement_ingestion(storage_dir.clone()));
+        let resume_uri = format!("/documents/{document_id}/resume?financial_account_id=fa-a");
+        let (manual_result, _scan_completed) = tokio::join!(
+            fetch_json_req(app.clone(), &token, "POST", &resume_uri, ""),
+            ingestion::resume_pending_ingestions(&scan_state),
+        );
+        let (status, value) = manual_result?;
+        assert!(
+            status == StatusCode::OK || status == StatusCode::CONFLICT,
+            "manual resume clean outcome, no lock error: {status} {value}"
+        );
+        // Whichever caller won, a final resume settles the document
+        // and the lines exist exactly once, under fa-a.
+        let (status, value) = fetch_json_req(app, &token, "POST", &resume_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["document"]["statement_lines_count"], 1);
+        let lines: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM statement_lines WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool_auto)
+                .await?;
+        assert_eq!(lines, 1, "lines recorded exactly once");
+        let line_accounts: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT financial_account_id FROM statement_lines WHERE document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_all(&pool_auto)
+        .await?;
+        assert_eq!(line_accounts, vec!["fa-a".to_owned()]);
+        pool_manual.close().await;
+        pool_auto.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
     /// #107: a step another caller is running cannot be stolen by an
     /// explicit resume (409), only reclaimed once stale.
     #[tokio::test]
