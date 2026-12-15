@@ -15,6 +15,9 @@
     "/documents/{id}": [
       "get"
     ],
+    "/documents/{id}/resume": [
+      "post"
+    ],
     "/entries/{id}/reverse": [
       "post"
     ],
@@ -130,6 +133,7 @@
     "HitlReasonCode",
     "HitlReasonView",
     "ImputationRunView",
+    "IngestionStep",
     "JournalEntryDetailResponse",
     "JournalEntryLineInput",
     "JournalEntryListResponse",
@@ -170,5 +174,5 @@
     "ThirdPartyView",
     "XofAmount"
   ],
-  "sha256_canonical": "2dbbdea63562ba66fa02e31a5ff3c6a3570ed3894662e167c73a8289c449f178"
+  "sha256_canonical": "b540d42f5deaab3b4a33276feb369da0a38dbfa1e9067329f7248458f72eb44f"
 }

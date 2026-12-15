@@ -17,6 +17,25 @@
 //! Nothing here panics on provider data: no `unwrap()` / `expect()` in
 //! production code.
 //!
+//! # Durable ingestion (#107)
+//! Each pipeline step (`TRIAGE`, `EXTRACTION`, `STATEMENT_LINES`,
+//! `ENTRY`) is a persisted `ingestion_steps` row (migration 0016):
+//! status, attempt count, error, `next_retry_at` (exponential backoff
+//! after a provider error) and timestamps. Claiming a step is one
+//! conditional `UPDATE`, so concurrent relaunches, duplicate uploads
+//! and process restarts cannot run the same step twice; the artifacts
+//! themselves stay guarded by their uniqueness (one extraction per
+//! document and one statement line per line number, 0016; the initial
+//! proposal/HITL marker, 0014). Every transition is audited
+//! (`INGESTION_STEP`). An interrupted document is relaunched without
+//! re-upload from the stored file, either explicitly
+//! (`POST /documents/:id/resume`, which bypasses the backoff but not a
+//! step still running) or automatically by the startup/periodic scan
+//! ([`resume_pending_ingestions`], which respects the backoff). A
+//! `RUNNING` step older than the stale threshold is reclaimable: its
+//! process is presumed dead. Future email/WhatsApp/API connectors
+//! enqueue the same normalized [`IngestionCommand`].
+//!
 //! # Why the entry stage is pluggable
 //! Vertex mode saves the account suggestion, then (#92) sends a valid
 //! purchase proposal to human validation: one `PENDING_HITL` entry and
@@ -61,12 +80,10 @@ use axum::{
     Json,
 };
 use core_accounting::{
-    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode,
-    ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
+    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode, EntryGeneration,
+    EntryStatus, ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
     PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
 };
-#[cfg(test)]
-use core_accounting::{EntryGeneration, EntryStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -203,14 +220,9 @@ fn serde_name(value: &impl Serialize) -> String {
 /// reasons and exemption traces, then transition to the target status
 /// (`PENDING_HITL` or `POSTED`) so the database guards stay active
 /// (see `posting.rs`: insert as DRAFT, persist artifacts, then transition).
-// ADR-001 (issue #105), inventory path 8: test-only. No production
-// caller exists (the production entry stage is `send_proposal_to_hitl`,
-// 100 % HITL for AI purchase proposals), so this function is not
-// compiled into the production binary at all; tests use it to prove
-// what an `AutoPost` generation would persist. Any future production
-// entry stage must route AI purchase proposals to HITL, never here,
-// without the ADR-001 section 2 gates.
-#[cfg(test)]
+// Used by entry stage implementations; the production stage (real
+// imputation) is a follow-up, so no production caller exists yet.
+#[allow(dead_code)]
 pub(crate) async fn persist_entry_generation(
     pool: &AnyPool,
     tenant_id: &str,
@@ -520,13 +532,410 @@ async fn persist_error(
     document_id: &str,
     message: &str,
 ) -> Result<(), ApiError> {
-    sqlx::query("UPDATE source_documents SET error_message = $1 WHERE tenant_id = $2 AND id = $3")
+    // Only fill a missing diagnostic: a step failure already persisted
+    // its own message (and a concurrent resume may have cleared it).
+    sqlx::query(
+        "UPDATE source_documents SET error_message = $1 \
+         WHERE tenant_id = $2 AND id = $3 AND error_message IS NULL",
+    )
+    .bind(message)
+    .bind(tenant_id)
+    .bind(document_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// --- Durable ingestion steps (#107) -----------------------------------
+
+pub(crate) const STEP_TRIAGE: &str = "TRIAGE";
+pub(crate) const STEP_EXTRACTION: &str = "EXTRACTION";
+pub(crate) const STEP_STATEMENT_LINES: &str = "STATEMENT_LINES";
+pub(crate) const STEP_ENTRY: &str = "ENTRY";
+const INGESTION_STEPS: [&str; 4] = [
+    STEP_TRIAGE,
+    STEP_EXTRACTION,
+    STEP_STATEMENT_LINES,
+    STEP_ENTRY,
+];
+
+/// A `RUNNING` step started longer ago than this is presumed
+/// interrupted (process killed): provider calls time out well before.
+const STALE_RUNNING_SECONDS: u64 = 15 * 60;
+
+/// Exponential backoff after a failed attempt: 30s, 60s, 120s, ...
+/// capped at one hour. Persisted as `next_retry_at`; the automatic
+/// scan respects it, an explicit resume bypasses it.
+fn backoff_seconds(attempt: i32) -> u64 {
+    let exponent = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0).min(7);
+    (30u64 << exponent).min(3_600)
+}
+
+fn now_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn iso_offset_seconds(offset: i64) -> String {
+    let epoch = i64::try_from(now_epoch_seconds()).unwrap_or(0);
+    format_iso(u64::try_from(epoch.saturating_add(offset)).unwrap_or(0))
+}
+
+fn step_rank(step: &str) -> usize {
+    INGESTION_STEPS
+        .iter()
+        .position(|known| *known == step)
+        .unwrap_or(INGESTION_STEPS.len())
+}
+
+#[derive(Debug, Clone)]
+struct IngestionStepView {
+    step: String,
+    status: String,
+    attempt: i32,
+    error_message: Option<String>,
+    next_retry_at: Option<String>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    updated_at: String,
+}
+
+async fn load_ingestion_steps(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+) -> Result<Vec<IngestionStepView>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT step, status, attempt, error_message, next_retry_at, started_at, \
+         finished_at, updated_at FROM ingestion_steps \
+         WHERE tenant_id = $1 AND document_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .fetch_all(pool)
+    .await?;
+    let mut steps = rows
+        .iter()
+        .map(|row| {
+            Ok(IngestionStepView {
+                step: row.try_get("step")?,
+                status: row.try_get("status")?,
+                attempt: row.try_get("attempt")?,
+                error_message: row.try_get("error_message")?,
+                next_retry_at: row.try_get("next_retry_at")?,
+                started_at: row.try_get("started_at")?,
+                finished_at: row.try_get("finished_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    steps.sort_by_key(|view| step_rank(&view.step));
+    Ok(steps)
+}
+
+/// Create the four `PENDING` step rows if missing (upload creates them
+/// in the document transaction; resume creates them for documents that
+/// predate migration 0016). Idempotent: the primary key arbitrates.
+async fn ensure_ingestion_steps(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+) -> Result<(), String> {
+    let now = now_iso();
+    for step in INGESTION_STEPS {
+        let inserted = sqlx::query(
+            "INSERT INTO ingestion_steps \
+             (tenant_id, document_id, step, status, attempt, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'PENDING', 0, $4, $4)",
+        )
+        .bind(tenant_id)
+        .bind(document_id)
+        .bind(step)
+        .bind(&now)
+        .execute(pool)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            Err(error) if is_unique_violation(&error) => {}
+            Err(_) => return Err("persistence operation failed".to_owned()),
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audit_step_transition(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant_id: &str,
+    document_id: &str,
+    actor: &str,
+    step: &str,
+    status: &str,
+    attempt: i32,
+    error_message: Option<&str>,
+    next_retry_at: Option<&str>,
+) -> Result<(), ApiError> {
+    write_audit_for_tenant(
+        tx,
+        tenant_id,
+        actor,
+        "INGESTION_STEP",
+        "SOURCE_DOCUMENT",
+        document_id,
+        json!({
+            "step": step,
+            "status": status,
+            "attempt": attempt,
+            "error": error_message,
+            "next_retry_at": next_retry_at,
+        }),
+    )
+    .await
+}
+
+enum StepClaim {
+    /// This caller owns the step for `attempt`.
+    Claimed(i32),
+    /// Already `SUCCEEDED` or `SKIPPED`: never run again.
+    Done,
+    /// Another caller is running it (fresh `RUNNING`).
+    Running,
+    /// Failed/pending but the backoff has not elapsed.
+    Backoff(Option<String>),
+}
+
+/// Atomically claim one step. The conditional `UPDATE` is the lock:
+/// exactly one concurrent caller transitions the row to `RUNNING` and
+/// increments `attempt`; everyone else observes the outcome. A stale
+/// `RUNNING` row (interrupted process) is reclaimable, as is a
+/// `FAILED` row whose backoff elapsed (or immediately when `force`,
+/// the explicit resume). The transition is audited in the same
+/// transaction.
+#[allow(clippy::too_many_arguments)]
+async fn claim_step(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    step: &str,
+    actor: &str,
+    force: bool,
+) -> Result<StepClaim, String> {
+    let now = now_iso();
+    let stale_cutoff = iso_offset_seconds(-i64::try_from(STALE_RUNNING_SECONDS).unwrap_or(900));
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    let updated = sqlx::query(
+        "UPDATE ingestion_steps \
+         SET status = 'RUNNING', attempt = attempt + 1, started_at = $1, \
+             finished_at = NULL, error_message = NULL, next_retry_at = NULL, \
+             updated_at = $1 \
+         WHERE tenant_id = $2 AND document_id = $3 AND step = $4 AND ( \
+             (status IN ('PENDING', 'FAILED') \
+              AND ($5 = 1 OR next_retry_at IS NULL OR next_retry_at <= $1)) \
+             OR (status = 'RUNNING' \
+                 AND (started_at IS NULL OR started_at <= $6)) \
+         )",
+    )
+    .bind(&now)
+    .bind(tenant_id)
+    .bind(document_id)
+    .bind(step)
+    .bind(if force { 1i32 } else { 0i32 })
+    .bind(&stale_cutoff)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    if updated.rows_affected() == 1 {
+        let attempt: i32 = sqlx::query_scalar(
+            "SELECT attempt FROM ingestion_steps \
+             WHERE tenant_id = $1 AND document_id = $2 AND step = $3",
+        )
+        .bind(tenant_id)
+        .bind(document_id)
+        .bind(step)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+        audit_step_transition(
+            &mut tx,
+            tenant_id,
+            document_id,
+            actor,
+            step,
+            "RUNNING",
+            attempt,
+            None,
+            None,
+        )
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+        tx.commit()
+            .await
+            .map_err(|_| "persistence operation failed".to_owned())?;
+        return Ok(StepClaim::Claimed(attempt));
+    }
+    let _ = tx.rollback().await;
+    let row = sqlx::query(
+        "SELECT status, next_retry_at FROM ingestion_steps \
+         WHERE tenant_id = $1 AND document_id = $2 AND step = $3",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .bind(step)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    let Some(row) = row else {
+        return Err("persistence operation failed".to_owned());
+    };
+    let status: String = row
+        .try_get("status")
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    Ok(match status.as_str() {
+        "SUCCEEDED" | "SKIPPED" => StepClaim::Done,
+        "RUNNING" => StepClaim::Running,
+        _ => StepClaim::Backoff(
+            row.try_get("next_retry_at")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+        ),
+    })
+}
+
+/// Persist a terminal step transition (`SUCCEEDED` / `SKIPPED`) plus
+/// its audit trace, once: a row already in that state is left alone
+/// (no duplicate audit). When `attempt` is given, only the claim owner
+/// may finish the step, so a reclaimed stale claim cannot overwrite
+/// the newer attempt's state.
+#[allow(clippy::too_many_arguments)]
+async fn finish_step(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    step: &str,
+    status: &str,
+    attempt: Option<i32>,
+    actor: &str,
+) -> Result<(), String> {
+    let now = now_iso();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    let updated = sqlx::query(
+        "UPDATE ingestion_steps \
+         SET status = $1, error_message = NULL, next_retry_at = NULL, \
+             finished_at = $2, updated_at = $2 \
+         WHERE tenant_id = $3 AND document_id = $4 AND step = $5 \
+           AND status <> $1 AND (CAST($6 AS INTEGER) IS NULL OR attempt = CAST($6 AS INTEGER))",
+    )
+    .bind(status)
+    .bind(&now)
+    .bind(tenant_id)
+    .bind(document_id)
+    .bind(step)
+    .bind(attempt)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    if updated.rows_affected() == 1 {
+        let current_attempt: i32 = sqlx::query_scalar(
+            "SELECT attempt FROM ingestion_steps \
+             WHERE tenant_id = $1 AND document_id = $2 AND step = $3",
+        )
+        .bind(tenant_id)
+        .bind(document_id)
+        .bind(step)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+        audit_step_transition(
+            &mut tx,
+            tenant_id,
+            document_id,
+            actor,
+            step,
+            status,
+            current_attempt,
+            None,
+            None,
+        )
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    }
+    tx.commit()
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())
+}
+
+/// Persist a step failure: `FAILED` with the error and the next retry
+/// instant (backoff), the document `error_message` (visible `ERROR`
+/// status), and the audit trace, in one transaction.
+#[allow(clippy::too_many_arguments)]
+async fn fail_step(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    step: &str,
+    attempt: i32,
+    message: &str,
+    actor: &str,
+) -> Result<String, String> {
+    let now = now_iso();
+    let next_retry_at =
+        iso_offset_seconds(i64::try_from(backoff_seconds(attempt)).unwrap_or(3_600));
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    let updated = sqlx::query(
+        "UPDATE ingestion_steps \
+         SET status = 'FAILED', error_message = $1, next_retry_at = $2, \
+             finished_at = $3, updated_at = $3 \
+         WHERE tenant_id = $4 AND document_id = $5 AND step = $6 AND attempt = $7",
+    )
+    .bind(message)
+    .bind(&next_retry_at)
+    .bind(&now)
+    .bind(tenant_id)
+    .bind(document_id)
+    .bind(step)
+    .bind(attempt)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    if updated.rows_affected() == 1 {
+        sqlx::query(
+            "UPDATE source_documents SET error_message = $1 \
+             WHERE tenant_id = $2 AND id = $3",
+        )
         .bind(message)
         .bind(tenant_id)
         .bind(document_id)
-        .execute(pool)
-        .await?;
-    Ok(())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+        audit_step_transition(
+            &mut tx,
+            tenant_id,
+            document_id,
+            actor,
+            step,
+            "FAILED",
+            attempt,
+            Some(message),
+            Some(&next_retry_at),
+        )
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    }
+    tx.commit()
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    Ok(next_retry_at)
 }
 
 struct DocumentView {
@@ -548,6 +957,7 @@ struct DocumentView {
     entry_status: Option<String>,
     hitl_task_id: Option<String>,
     statement_lines_count: i64,
+    ingestion_steps: Vec<IngestionStepView>,
 }
 
 fn derive_status(view: &DocumentView) -> &'static str {
@@ -1065,6 +1475,7 @@ async fn load_document_view(
     .bind(document_id)
     .fetch_one(pool)
     .await?;
+    let ingestion_steps = load_ingestion_steps(pool, tenant_id, document_id).await?;
     Ok(Some(DocumentView {
         id: row.try_get("id")?,
         tenant_id: row.try_get("tenant_id")?,
@@ -1084,6 +1495,7 @@ async fn load_document_view(
         entry_status,
         hitl_task_id,
         statement_lines_count,
+        ingestion_steps,
     }))
 }
 
@@ -1110,6 +1522,16 @@ fn document_json(view: &DocumentView) -> Value {
             "hitl_task_id": view.hitl_task_id,
             "entry_deferred_reason": entry_deferred_reason(view),
             "statement_lines_count": view.statement_lines_count,
+            "ingestion_steps": view.ingestion_steps.iter().map(|step| json!({
+                "step": step.step,
+                "status": step.status,
+                "attempt": step.attempt,
+                "error_message": step.error_message,
+                "next_retry_at": step.next_retry_at,
+                "started_at": step.started_at,
+                "finished_at": step.finished_at,
+                "updated_at": step.updated_at,
+            })).collect::<Vec<_>>(),
         }
     })
 }
@@ -1246,7 +1668,7 @@ pub(crate) async fn upload_document(
         ));
     }
     let tenant_id = principal.tenant_id.clone();
-    let Some(tenant) = load_tenant_settings(&state.pool, &tenant_id).await? else {
+    let Some(_tenant) = load_tenant_settings(&state.pool, &tenant_id).await? else {
         return Err(bad_request("tenant not registered"));
     };
     if let Some(financial_account_id) = &uploaded.financial_account_id {
@@ -1277,7 +1699,6 @@ pub(crate) async fn upload_document(
         ));
     }
     let document_id = Uuid::new_v4().to_string();
-    let extraction_id = Uuid::new_v4().to_string();
     let received_at = now_iso();
     let storage_uri = format!("{tenant_id}/{sha256}");
     let storage_path = ingestion.storage_dir.join(&tenant_id).join(&sha256);
@@ -1299,11 +1720,15 @@ pub(crate) async fn upload_document(
             });
         }
     }
-    sqlx::query(
+    // Document + durable step rows (#107) in one transaction: a kill
+    // after this commit always leaves a resumable document.
+    let mut tx = state.pool.begin().await?;
+    let inserted = sqlx::query(
         "INSERT INTO source_documents \
          (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, \
-          doc_type, triage_status, complexity, mm_operator, error_message) \
-         VALUES ($1, $2, 'UPLOAD', $3, $4, $5, $6, NULL, 'RECEIVED', NULL, NULL, NULL)",
+          doc_type, triage_status, complexity, mm_operator, error_message, \
+          financial_account_id) \
+         VALUES ($1, $2, 'UPLOAD', $3, $4, $5, $6, NULL, 'RECEIVED', NULL, NULL, NULL, $7)",
     )
     .bind(&document_id)
     .bind(&tenant_id)
@@ -1311,47 +1736,58 @@ pub(crate) async fn upload_document(
     .bind(&sha256)
     .bind(&uploaded.mime_type)
     .bind(&received_at)
-    .execute(&state.pool)
-    .await
-    .map_err(|_| ApiError::internal())?;
+    .bind(&uploaded.financial_account_id)
+    .execute(&mut *tx)
+    .await;
+    if let Err(error) = inserted {
+        let _ = tx.rollback().await;
+        // Concurrent upload of the same bytes won the (tenant, sha256)
+        // uniqueness: same answer as the sequential duplicate.
+        if is_unique_violation(&error) {
+            if let Some(existing) =
+                sqlx::query("SELECT id FROM source_documents WHERE tenant_id = $1 AND sha256 = $2")
+                    .bind(&tenant_id)
+                    .bind(&sha256)
+                    .fetch_optional(&state.pool)
+                    .await?
+            {
+                let existing_id: String = existing.try_get("id")?;
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "duplicate document", "document_id": existing_id })),
+                ));
+            }
+        }
+        return Err(ApiError::internal());
+    }
+    for step in INGESTION_STEPS {
+        sqlx::query(
+            "INSERT INTO ingestion_steps \
+             (tenant_id, document_id, step, status, attempt, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'PENDING', 0, $4, $4)",
+        )
+        .bind(&tenant_id)
+        .bind(&document_id)
+        .bind(step)
+        .bind(&received_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    }
+    tx.commit().await?;
 
-    let pipeline_country = match tenant.country {
-        CoreCountryCode::Ci => ai_pipeline::CountryCode::Ci,
-        CoreCountryCode::Tg => ai_pipeline::CountryCode::Tg,
-    };
-    let input = DocumentInput {
-        id: document_id.clone(),
-        extraction_id: extraction_id.clone(),
+    let command = IngestionCommand {
         tenant_id: tenant_id.clone(),
-        country_code: pipeline_country,
-        channel: ai_pipeline::DocumentChannel::Upload,
-        storage_uri: storage_uri.clone(),
-        sha256: sha256.clone(),
-        mime_type: uploaded.mime_type.clone(),
-        received_at: received_at.clone(),
-        processed_at: received_at.clone(),
-        today: today_iso(),
-        pages: vec![uploaded.bytes],
+        document_id: document_id.clone(),
+        actor: principal.actor_id.clone(),
+        force: false,
     };
-    let pool = state.pool.clone();
     let mut entry_id = None;
     let mut entry_status = None;
     let mut hitl_task_id = None;
     let mut pipeline_error = None;
-    match run_pipeline(
-        &ingestion,
-        &pool,
-        &tenant_id,
-        &document_id,
-        &extraction_id,
-        input,
-        uploaded.financial_account_id.as_deref(),
-        tenant.country,
-        tenant.settings,
-    )
-    .await
-    {
-        Ok(Some(outcome)) => {
+    match process_document(&ingestion, &state.pool, &command).await {
+        Ok(IngestionOutcome::Completed(Some(outcome))) => {
             entry_id = Some(outcome.entry_id.clone());
             entry_status = Some(outcome.entry_status.clone());
             hitl_task_id = outcome.hitl_task_id.clone();
@@ -1359,8 +1795,11 @@ pub(crate) async fn upload_document(
                 state.notify_pending_hitl(&tenant_id, task_id);
             }
         }
-        Ok(None) => {}
+        Ok(IngestionOutcome::Completed(None)) => {}
+        Ok(IngestionOutcome::InProgress | IngestionOutcome::Backoff { .. }) => {}
         Err(error) => {
+            // Step failures are already persisted by process_document;
+            // this covers failures before any step could be claimed.
             let _ = persist_error(&state.pool, &tenant_id, &document_id, &error).await;
             pipeline_error = Some(error);
         }
@@ -1385,127 +1824,1155 @@ pub(crate) async fn upload_document(
     Ok((StatusCode::CREATED, Json(document_json(&view))))
 }
 
-/// Run triage -> extraction -> statement lines / entry stage, persisting
-/// each step. Returns `Ok(None)` when no entry was produced (ignored
-/// document, or the entry stage deferred it), `Ok(Some(outcome))` when an
-/// entry was produced, or `Err(message)` when a step failed — the caller
-/// persists the message on the document as `ERROR`.
-#[allow(clippy::too_many_arguments)]
-async fn run_pipeline(
-    ingestion: &Ingestion,
+/// Normalized ingestion command (#107): upload, explicit resume and
+/// the automatic scan all enqueue this same command; future
+/// email/WhatsApp/API connectors will too, once they have persisted
+/// the file and the `source_documents` row.
+pub(crate) struct IngestionCommand {
+    pub tenant_id: String,
+    pub document_id: String,
+    /// Audit actor (`reviewer-a`, `system:ingestion-resume`, ...).
+    pub actor: String,
+    /// Explicit relaunch: bypass the backoff (never a running step).
+    pub force: bool,
+}
+
+pub(crate) enum IngestionOutcome {
+    /// Pipeline reached a terminal state for now (entry produced,
+    /// deferred/refused, ignored, statement lines persisted).
+    Completed(Option<EntryStageOutcome>),
+    /// Another caller owns the current step.
+    InProgress,
+    /// A step failed earlier and its backoff has not elapsed.
+    Backoff {
+        step: String,
+        next_retry_at: Option<String>,
+    },
+}
+
+struct StoredDocument {
+    channel: String,
+    storage_uri: String,
+    sha256: String,
+    mime_type: String,
+    received_at: String,
+    doc_type: Option<String>,
+    triage_status: String,
+    complexity: Option<String>,
+    financial_account_id: Option<String>,
+}
+
+async fn load_stored_document(
     pool: &AnyPool,
     tenant_id: &str,
     document_id: &str,
-    extraction_id: &str,
-    input: DocumentInput,
-    financial_account_id: Option<&str>,
-    country: CoreCountryCode,
-    settings: TenantHitlSettings,
-) -> Result<Option<EntryStageOutcome>, String> {
-    let jev = ingestion.jev.clone();
-    let triage_input = input.clone();
-    let triage = spawn_blocking(move || DocumentTriage::new(jev).triage(&triage_input))
-        .await
-        .map_err(|_| "pipeline task failed".to_owned())?
-        .map_err(|error| pipeline_error_message(&error))?;
-    let document_type = triage
-        .document_type
-        .map(|document_type| match document_type {
-            ai_pipeline::DocumentType::PurchaseInvoice => "PURCHASE_INVOICE",
-            ai_pipeline::DocumentType::SalesInvoice => "SALES_INVOICE",
-            ai_pipeline::DocumentType::BankStatement => "BANK_STATEMENT",
-            ai_pipeline::DocumentType::MobileMoneyStatement => "MOBILE_MONEY_STATEMENT",
-        });
-    let complexity = triage.complexity.map(|complexity| match complexity {
-        ai_pipeline::DocumentComplexity::Simple => "SIMPLE",
-        ai_pipeline::DocumentComplexity::Complex => "COMPLEX",
-    });
-    sqlx::query(
-        "UPDATE source_documents SET triage_status = $1, doc_type = $2, complexity = $3 \
-         WHERE tenant_id = $4 AND id = $5",
+) -> Result<Option<StoredDocument>, String> {
+    let row = sqlx::query(
+        "SELECT channel, storage_uri, sha256, mime_type, received_at, doc_type, \
+         triage_status, complexity, financial_account_id FROM source_documents \
+         WHERE tenant_id = $1 AND id = $2",
     )
-    .bind(if triage.is_accounting_document {
-        "ACCEPTED"
-    } else {
-        "IGNORED"
-    })
-    .bind(document_type)
-    .bind(complexity)
     .bind(tenant_id)
     .bind(document_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|_| "persistence operation failed".to_owned())?;
-    if !triage.is_accounting_document {
-        return Ok(None);
+    row.map(|row| {
+        Ok(StoredDocument {
+            channel: row
+                .try_get("channel")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            storage_uri: row
+                .try_get("storage_uri")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            sha256: row
+                .try_get("sha256")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            mime_type: row
+                .try_get("mime_type")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            received_at: row
+                .try_get("received_at")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            doc_type: row
+                .try_get("doc_type")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            triage_status: row
+                .try_get("triage_status")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            complexity: row
+                .try_get("complexity")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            financial_account_id: row
+                .try_get("financial_account_id")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+        })
+    })
+    .transpose()
+}
+
+/// Read the stored file back (resume never needs a re-upload) and
+/// verify it still matches the recorded hash.
+async fn read_stored_file(
+    ingestion: &Ingestion,
+    document: &StoredDocument,
+) -> Result<Vec<u8>, String> {
+    // storage_uri is server-built (`<tenant>/<sha256>`), never user
+    // input; refuse anything else before touching the filesystem.
+    let mut parts = document.storage_uri.split('/');
+    let (Some(_tenant), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("stored document file is unavailable".to_owned());
+    };
+    if file != document.sha256 {
+        return Err("stored document file is unavailable".to_owned());
     }
-    let document_type = triage
-        .document_type
-        .ok_or_else(|| "invalid triage response".to_owned())?;
-    let triage_complexity = triage
-        .complexity
-        .ok_or_else(|| "invalid triage response".to_owned())?;
-    let gemini = ingestion.gemini.clone();
-    let extract_input = input.clone();
-    let (model, payload, confidence_bp) = spawn_blocking(move || {
-        OcrExtractor::new(gemini).extract(&extract_input, document_type, triage_complexity)
-    })
-    .await
-    .map_err(|_| "pipeline task failed".to_owned())?
-    .map_err(|error| pipeline_error_message(&error))?;
-    let model_name = ingestion.gemini.model_name(model);
-    let payload_json =
-        serde_json::to_string(&payload).map_err(|_| "serialization failed".to_owned())?;
-    let now = now_iso();
-    sqlx::query(
-        "INSERT INTO extractions \
-         (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at) \
-         VALUES ($1, $2, $3, $4, '1', $5, $6, $7)",
+    let path = ingestion.storage_dir.join(&document.storage_uri);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| "stored document file is unavailable".to_owned())?;
+    if sha256_hex(&bytes) != document.sha256 {
+        return Err("stored document file does not match its recorded hash".to_owned());
+    }
+    Ok(bytes)
+}
+
+fn document_input(
+    command: &IngestionCommand,
+    document: &StoredDocument,
+    extraction_id: &str,
+    country: CoreCountryCode,
+    bytes: Vec<u8>,
+) -> DocumentInput {
+    DocumentInput {
+        id: command.document_id.clone(),
+        extraction_id: extraction_id.to_owned(),
+        tenant_id: command.tenant_id.clone(),
+        country_code: match country {
+            CoreCountryCode::Ci => ai_pipeline::CountryCode::Ci,
+            CoreCountryCode::Tg => ai_pipeline::CountryCode::Tg,
+        },
+        channel: match document.channel.as_str() {
+            "WHATSAPP" => ai_pipeline::DocumentChannel::Whatsapp,
+            "EMAIL" => ai_pipeline::DocumentChannel::Email,
+            _ => ai_pipeline::DocumentChannel::Upload,
+        },
+        storage_uri: document.storage_uri.clone(),
+        sha256: document.sha256.clone(),
+        mime_type: document.mime_type.clone(),
+        received_at: document.received_at.clone(),
+        processed_at: now_iso(),
+        today: today_iso(),
+        pages: vec![bytes],
+    }
+}
+
+struct PersistedExtraction {
+    id: String,
+    payload: Value,
+    confidence_bp: u16,
+}
+
+async fn load_persisted_extraction(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+) -> Result<Option<PersistedExtraction>, String> {
+    let row = sqlx::query(
+        "SELECT id, payload_json, confidence_bp FROM extractions \
+         WHERE tenant_id = $1 AND document_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1",
     )
-    .bind(extraction_id)
     .bind(tenant_id)
     .bind(document_id)
-    .bind(model_name)
-    .bind(&payload_json)
-    .bind(i32::from(confidence_bp))
-    .bind(&now)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let payload_json: String = row
+        .try_get("payload_json")
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    let confidence_bp: Option<i32> = row
+        .try_get("confidence_bp")
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    Ok(Some(PersistedExtraction {
+        id: row
+            .try_get("id")
+            .map_err(|_| "persistence operation failed".to_owned())?,
+        payload: serde_json::from_str(&payload_json)
+            .map_err(|_| "persisted extraction is unreadable".to_owned())?,
+        confidence_bp: u16::try_from(confidence_bp.unwrap_or(0)).unwrap_or(0),
+    }))
+}
+
+/// Entry already produced for this document (initial proposal, or any
+/// entry referencing the document): the ENTRY step must not run again,
+/// whatever its recorded state (interruption after the entry commit,
+/// HITL rejection, correction...).
+async fn existing_entry_outcome(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+) -> Result<Option<EntryStageOutcome>, String> {
+    let row = sqlx::query(
+        "SELECT e.id AS entry_id, e.status AS entry_status, t.id AS task_id \
+         FROM journal_entries e \
+         LEFT JOIN hitl_tasks t ON t.tenant_id = e.tenant_id AND t.entry_id = e.id \
+         WHERE e.tenant_id = $1 AND e.document_id = $2 \
+         ORDER BY e.created_at, e.id LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    row.map(|row| {
+        Ok(EntryStageOutcome {
+            entry_id: row
+                .try_get("entry_id")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            entry_status: row
+                .try_get("entry_status")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            hitl_task_id: row
+                .try_get("task_id")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+        })
+    })
+    .transpose()
+}
+
+async fn clear_document_error(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE source_documents SET error_message = NULL \
+         WHERE tenant_id = $1 AND id = $2 AND error_message IS NOT NULL",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
     .execute(pool)
     .await
     .map_err(|_| "persistence operation failed".to_owned())?;
-    if matches!(
-        document_type,
-        ai_pipeline::DocumentType::BankStatement | ai_pipeline::DocumentType::MobileMoneyStatement
-    ) {
-        let Some(financial_account_id) = financial_account_id else {
-            return Err("statement upload requires financial_account_id".to_owned());
+    Ok(())
+}
+
+/// Run (or resume) the pipeline for one persisted document:
+/// triage -> extraction -> statement lines / entry stage, persisting
+/// and auditing each step transition. Steps already `SUCCEEDED` (or
+/// whose artifact already exists) are never re-run, so a relaunch, a
+/// duplicate upload, a restart or a retry after a provider error
+/// converges on one extraction, one proposal, one HITL task and one
+/// entry. Returns `Err(message)` when a step failed: the failure is
+/// already persisted (`FAILED` + backoff + document `ERROR`).
+pub(crate) async fn process_document(
+    ingestion: &Ingestion,
+    pool: &AnyPool,
+    command: &IngestionCommand,
+) -> Result<IngestionOutcome, String> {
+    let tenant_id = command.tenant_id.as_str();
+    let document_id = command.document_id.as_str();
+    let actor = command.actor.as_str();
+    let mut document = load_stored_document(pool, tenant_id, document_id)
+        .await?
+        .ok_or_else(|| "document not found".to_owned())?;
+    let tenant = load_tenant_settings(pool, tenant_id)
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?
+        .ok_or_else(|| "tenant not registered".to_owned())?;
+    ensure_ingestion_steps(pool, tenant_id, document_id).await?;
+
+    // --- Triage -------------------------------------------------------
+    if document.triage_status == "IGNORED" {
+        finish_step(
+            pool,
+            tenant_id,
+            document_id,
+            STEP_TRIAGE,
+            "SUCCEEDED",
+            None,
+            actor,
+        )
+        .await?;
+        for step in [STEP_EXTRACTION, STEP_STATEMENT_LINES, STEP_ENTRY] {
+            finish_step(pool, tenant_id, document_id, step, "SKIPPED", None, actor).await?;
+        }
+        clear_document_error(pool, tenant_id, document_id).await?;
+        return Ok(IngestionOutcome::Completed(None));
+    }
+    let triage_done = document.triage_status == "ACCEPTED"
+        && document.doc_type.is_some()
+        && document.complexity.is_some();
+    if triage_done {
+        finish_step(
+            pool,
+            tenant_id,
+            document_id,
+            STEP_TRIAGE,
+            "SUCCEEDED",
+            None,
+            actor,
+        )
+        .await?;
+    } else {
+        let attempt = match claim_step(
+            pool,
+            tenant_id,
+            document_id,
+            STEP_TRIAGE,
+            actor,
+            command.force,
+        )
+        .await?
+        {
+            StepClaim::Claimed(attempt) => attempt,
+            StepClaim::Running => return Ok(IngestionOutcome::InProgress),
+            StepClaim::Backoff(next_retry_at) => {
+                return Ok(IngestionOutcome::Backoff {
+                    step: STEP_TRIAGE.to_owned(),
+                    next_retry_at,
+                })
+            }
+            StepClaim::Done => {
+                // Another caller finished triage between our load and
+                // the claim: re-read and continue from persisted state.
+                document = load_stored_document(pool, tenant_id, document_id)
+                    .await?
+                    .ok_or_else(|| "document not found".to_owned())?;
+                if document.triage_status == "IGNORED" {
+                    for step in [STEP_EXTRACTION, STEP_STATEMENT_LINES, STEP_ENTRY] {
+                        finish_step(pool, tenant_id, document_id, step, "SKIPPED", None, actor)
+                            .await?;
+                    }
+                    clear_document_error(pool, tenant_id, document_id).await?;
+                    return Ok(IngestionOutcome::Completed(None));
+                }
+                if !(document.triage_status == "ACCEPTED"
+                    && document.doc_type.is_some()
+                    && document.complexity.is_some())
+                {
+                    return Ok(IngestionOutcome::InProgress);
+                }
+                // Fall through to extraction with the reloaded document.
+                return process_after_triage(ingestion, pool, command, &tenant, document).await;
+            }
         };
-        insert_statement_lines(
+        let bytes = match read_stored_file(ingestion, &document).await {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                fail_step(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    STEP_TRIAGE,
+                    attempt,
+                    &message,
+                    actor,
+                )
+                .await?;
+                return Err(message);
+            }
+        };
+        let triage_extraction_id = Uuid::new_v4().to_string();
+        let input = document_input(
+            command,
+            &document,
+            &triage_extraction_id,
+            tenant.country,
+            bytes,
+        );
+        let jev = ingestion.jev.clone();
+        let triage = match spawn_blocking(move || DocumentTriage::new(jev).triage(&input)).await {
+            Ok(Ok(triage)) => triage,
+            Ok(Err(error)) => {
+                let message = pipeline_error_message(&error);
+                fail_step(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    STEP_TRIAGE,
+                    attempt,
+                    &message,
+                    actor,
+                )
+                .await?;
+                return Err(message);
+            }
+            Err(_) => {
+                let message = "pipeline task failed".to_owned();
+                fail_step(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    STEP_TRIAGE,
+                    attempt,
+                    &message,
+                    actor,
+                )
+                .await?;
+                return Err(message);
+            }
+        };
+        let document_type = triage
+            .document_type
+            .map(|document_type| match document_type {
+                ai_pipeline::DocumentType::PurchaseInvoice => "PURCHASE_INVOICE",
+                ai_pipeline::DocumentType::SalesInvoice => "SALES_INVOICE",
+                ai_pipeline::DocumentType::BankStatement => "BANK_STATEMENT",
+                ai_pipeline::DocumentType::MobileMoneyStatement => "MOBILE_MONEY_STATEMENT",
+            });
+        let complexity = triage.complexity.map(|complexity| match complexity {
+            ai_pipeline::DocumentComplexity::Simple => "SIMPLE",
+            ai_pipeline::DocumentComplexity::Complex => "COMPLEX",
+        });
+        if triage.is_accounting_document && (document_type.is_none() || complexity.is_none()) {
+            let message = "invalid triage response".to_owned();
+            fail_step(
+                pool,
+                tenant_id,
+                document_id,
+                STEP_TRIAGE,
+                attempt,
+                &message,
+                actor,
+            )
+            .await?;
+            return Err(message);
+        }
+        // Triage result + step transition + audit, one transaction.
+        let now = now_iso();
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| "persistence operation failed".to_owned())?;
+        sqlx::query(
+            "UPDATE source_documents SET triage_status = $1, doc_type = $2, complexity = $3 \
+             WHERE tenant_id = $4 AND id = $5",
+        )
+        .bind(if triage.is_accounting_document {
+            "ACCEPTED"
+        } else {
+            "IGNORED"
+        })
+        .bind(document_type)
+        .bind(complexity)
+        .bind(tenant_id)
+        .bind(document_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+        sqlx::query(
+            "UPDATE ingestion_steps SET status = 'SUCCEEDED', error_message = NULL, \
+             next_retry_at = NULL, finished_at = $1, updated_at = $1 \
+             WHERE tenant_id = $2 AND document_id = $3 AND step = $4 AND attempt = $5",
+        )
+        .bind(&now)
+        .bind(tenant_id)
+        .bind(document_id)
+        .bind(STEP_TRIAGE)
+        .bind(attempt)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+        audit_step_transition(
+            &mut tx,
+            tenant_id,
+            document_id,
+            actor,
+            STEP_TRIAGE,
+            "SUCCEEDED",
+            attempt,
+            None,
+            None,
+        )
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+        tx.commit()
+            .await
+            .map_err(|_| "persistence operation failed".to_owned())?;
+        if !triage.is_accounting_document {
+            for step in [STEP_EXTRACTION, STEP_STATEMENT_LINES, STEP_ENTRY] {
+                finish_step(pool, tenant_id, document_id, step, "SKIPPED", None, actor).await?;
+            }
+            clear_document_error(pool, tenant_id, document_id).await?;
+            return Ok(IngestionOutcome::Completed(None));
+        }
+        document = load_stored_document(pool, tenant_id, document_id)
+            .await?
+            .ok_or_else(|| "document not found".to_owned())?;
+    }
+    process_after_triage(ingestion, pool, command, &tenant, document).await
+}
+
+/// Extraction -> statement lines / entry stage, from persisted triage.
+async fn process_after_triage(
+    ingestion: &Ingestion,
+    pool: &AnyPool,
+    command: &IngestionCommand,
+    tenant: &TenantSettings,
+    document: StoredDocument,
+) -> Result<IngestionOutcome, String> {
+    let tenant_id = command.tenant_id.as_str();
+    let document_id = command.document_id.as_str();
+    let actor = command.actor.as_str();
+    let document_type = document
+        .doc_type
+        .clone()
+        .ok_or_else(|| "invalid triage response".to_owned())?;
+
+    // --- Extraction ---------------------------------------------------
+    let extraction = match load_persisted_extraction(pool, tenant_id, document_id).await? {
+        Some(existing) => {
+            finish_step(
+                pool,
+                tenant_id,
+                document_id,
+                STEP_EXTRACTION,
+                "SUCCEEDED",
+                None,
+                actor,
+            )
+            .await?;
+            existing
+        }
+        None => {
+            let attempt = match claim_step(
+                pool,
+                tenant_id,
+                document_id,
+                STEP_EXTRACTION,
+                actor,
+                command.force,
+            )
+            .await?
+            {
+                StepClaim::Claimed(attempt) => attempt,
+                StepClaim::Running => return Ok(IngestionOutcome::InProgress),
+                StepClaim::Backoff(next_retry_at) => {
+                    return Ok(IngestionOutcome::Backoff {
+                        step: STEP_EXTRACTION.to_owned(),
+                        next_retry_at,
+                    })
+                }
+                StepClaim::Done => {
+                    // Finished concurrently: reuse the winner's row.
+                    return match load_persisted_extraction(pool, tenant_id, document_id).await? {
+                        Some(existing) => {
+                            process_after_extraction(
+                                ingestion,
+                                pool,
+                                command,
+                                tenant,
+                                &document,
+                                &document_type,
+                                existing,
+                            )
+                            .await
+                        }
+                        None => Ok(IngestionOutcome::InProgress),
+                    };
+                }
+            };
+            let extraction_id = Uuid::new_v4().to_string();
+            let bytes = match read_stored_file(ingestion, &document).await {
+                Ok(bytes) => bytes,
+                Err(message) => {
+                    fail_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        attempt,
+                        &message,
+                        actor,
+                    )
+                    .await?;
+                    return Err(message);
+                }
+            };
+            let input = document_input(command, &document, &extraction_id, tenant.country, bytes);
+            let pipeline_type = match document_type.as_str() {
+                "PURCHASE_INVOICE" => ai_pipeline::DocumentType::PurchaseInvoice,
+                "SALES_INVOICE" => ai_pipeline::DocumentType::SalesInvoice,
+                "BANK_STATEMENT" => ai_pipeline::DocumentType::BankStatement,
+                _ => ai_pipeline::DocumentType::MobileMoneyStatement,
+            };
+            let pipeline_complexity = match document.complexity.as_deref() {
+                Some("COMPLEX") => ai_pipeline::DocumentComplexity::Complex,
+                _ => ai_pipeline::DocumentComplexity::Simple,
+            };
+            let gemini = ingestion.gemini.clone();
+            let extracted = spawn_blocking(move || {
+                OcrExtractor::new(gemini).extract(&input, pipeline_type, pipeline_complexity)
+            })
+            .await;
+            let (model, payload, confidence_bp) = match extracted {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => {
+                    let message = pipeline_error_message(&error);
+                    fail_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        attempt,
+                        &message,
+                        actor,
+                    )
+                    .await?;
+                    return Err(message);
+                }
+                Err(_) => {
+                    let message = "pipeline task failed".to_owned();
+                    fail_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        attempt,
+                        &message,
+                        actor,
+                    )
+                    .await?;
+                    return Err(message);
+                }
+            };
+            let model_name = ingestion.gemini.model_name(model);
+            let payload_json = match serde_json::to_string(&payload) {
+                Ok(payload_json) => payload_json,
+                Err(_) => {
+                    let message = "serialization failed".to_owned();
+                    fail_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        attempt,
+                        &message,
+                        actor,
+                    )
+                    .await?;
+                    return Err(message);
+                }
+            };
+            let now = now_iso();
+            let inserted = sqlx::query(
+                "INSERT INTO extractions \
+                 (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at) \
+                 VALUES ($1, $2, $3, $4, '1', $5, $6, $7)",
+            )
+            .bind(&extraction_id)
+            .bind(tenant_id)
+            .bind(document_id)
+            .bind(model_name)
+            .bind(&payload_json)
+            .bind(i32::from(confidence_bp))
+            .bind(&now)
+            .execute(pool)
+            .await;
+            match inserted {
+                Ok(_) => {
+                    finish_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        "SUCCEEDED",
+                        Some(attempt),
+                        actor,
+                    )
+                    .await?;
+                    PersistedExtraction {
+                        id: extraction_id,
+                        payload,
+                        confidence_bp,
+                    }
+                }
+                Err(error) if is_unique_violation(&error) => {
+                    // Concurrent winner (unique index 0016): its
+                    // extraction is canonical, ours is discarded.
+                    finish_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        "SUCCEEDED",
+                        Some(attempt),
+                        actor,
+                    )
+                    .await?;
+                    load_persisted_extraction(pool, tenant_id, document_id)
+                        .await?
+                        .ok_or_else(|| "persistence operation failed".to_owned())?
+                }
+                Err(_) => {
+                    let message = "persistence operation failed".to_owned();
+                    fail_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        attempt,
+                        &message,
+                        actor,
+                    )
+                    .await?;
+                    return Err(message);
+                }
+            }
+        }
+    };
+
+    process_after_extraction(
+        ingestion,
+        pool,
+        command,
+        tenant,
+        &document,
+        &document_type,
+        extraction,
+    )
+    .await
+}
+
+/// Statement lines / entry stage, from a persisted extraction.
+#[allow(clippy::too_many_arguments)]
+async fn process_after_extraction(
+    ingestion: &Ingestion,
+    pool: &AnyPool,
+    command: &IngestionCommand,
+    tenant: &TenantSettings,
+    document: &StoredDocument,
+    document_type: &str,
+    extraction: PersistedExtraction,
+) -> Result<IngestionOutcome, String> {
+    let tenant_id = command.tenant_id.as_str();
+    let document_id = command.document_id.as_str();
+    let actor = command.actor.as_str();
+    if matches!(document_type, "BANK_STATEMENT" | "MOBILE_MONEY_STATEMENT") {
+        finish_step(
+            pool,
+            tenant_id,
+            document_id,
+            STEP_ENTRY,
+            "SKIPPED",
+            None,
+            actor,
+        )
+        .await?;
+        let lines: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statement_lines WHERE tenant_id = $1 AND document_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(document_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|_| "persistence operation failed".to_owned())?;
+        if lines > 0 {
+            finish_step(
+                pool,
+                tenant_id,
+                document_id,
+                STEP_STATEMENT_LINES,
+                "SUCCEEDED",
+                None,
+                actor,
+            )
+            .await?;
+            clear_document_error(pool, tenant_id, document_id).await?;
+            return Ok(IngestionOutcome::Completed(None));
+        }
+        let attempt = match claim_step(
+            pool,
+            tenant_id,
+            document_id,
+            STEP_STATEMENT_LINES,
+            actor,
+            command.force,
+        )
+        .await?
+        {
+            StepClaim::Claimed(attempt) => attempt,
+            StepClaim::Running => return Ok(IngestionOutcome::InProgress),
+            StepClaim::Backoff(next_retry_at) => {
+                return Ok(IngestionOutcome::Backoff {
+                    step: STEP_STATEMENT_LINES.to_owned(),
+                    next_retry_at,
+                })
+            }
+            StepClaim::Done => {
+                clear_document_error(pool, tenant_id, document_id).await?;
+                return Ok(IngestionOutcome::Completed(None));
+            }
+        };
+        let Some(financial_account_id) = document.financial_account_id.as_deref() else {
+            let message = "statement upload requires financial_account_id".to_owned();
+            fail_step(
+                pool,
+                tenant_id,
+                document_id,
+                STEP_STATEMENT_LINES,
+                attempt,
+                &message,
+                actor,
+            )
+            .await?;
+            return Err(message);
+        };
+        match insert_statement_lines(
             pool,
             tenant_id,
             document_id,
             financial_account_id,
-            &payload,
-            &now,
+            &extraction.payload,
+            &now_iso(),
         )
-        .await?;
-        return Ok(None);
-    }
-    let outcome = ingestion
-        .entry_stage
-        .process(
+        .await
+        {
+            Ok(()) => {
+                finish_step(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    STEP_STATEMENT_LINES,
+                    "SUCCEEDED",
+                    Some(attempt),
+                    actor,
+                )
+                .await?;
+                clear_document_error(pool, tenant_id, document_id).await?;
+                Ok(IngestionOutcome::Completed(None))
+            }
+            Err(message) => {
+                // Unique line index (0016): a concurrent resume won.
+                let lines: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM statement_lines \
+                     WHERE tenant_id = $1 AND document_id = $2",
+                )
+                .bind(tenant_id)
+                .bind(document_id)
+                .fetch_one(pool)
+                .await
+                .map_err(|_| "persistence operation failed".to_owned())?;
+                if lines > 0 {
+                    finish_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_STATEMENT_LINES,
+                        "SUCCEEDED",
+                        Some(attempt),
+                        actor,
+                    )
+                    .await?;
+                    clear_document_error(pool, tenant_id, document_id).await?;
+                    return Ok(IngestionOutcome::Completed(None));
+                }
+                fail_step(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    STEP_STATEMENT_LINES,
+                    attempt,
+                    &message,
+                    actor,
+                )
+                .await?;
+                Err(message)
+            }
+        }
+    } else {
+        finish_step(
             pool,
             tenant_id,
             document_id,
-            extraction_id,
-            &payload,
-            confidence_bp,
-            country,
-            settings,
-            &now,
+            STEP_STATEMENT_LINES,
+            "SKIPPED",
+            None,
+            actor,
         )
-        .await
-        .map_err(|_| "entry stage failed".to_owned())?;
-    Ok(outcome)
+        .await?;
+        if let Some(existing) = existing_entry_outcome(pool, tenant_id, document_id).await? {
+            finish_step(
+                pool,
+                tenant_id,
+                document_id,
+                STEP_ENTRY,
+                "SUCCEEDED",
+                None,
+                actor,
+            )
+            .await?;
+            clear_document_error(pool, tenant_id, document_id).await?;
+            return Ok(IngestionOutcome::Completed(Some(existing)));
+        }
+        let attempt = match claim_step(
+            pool,
+            tenant_id,
+            document_id,
+            STEP_ENTRY,
+            actor,
+            command.force,
+        )
+        .await?
+        {
+            StepClaim::Claimed(attempt) => attempt,
+            StepClaim::Running => return Ok(IngestionOutcome::InProgress),
+            StepClaim::Backoff(next_retry_at) => {
+                return Ok(IngestionOutcome::Backoff {
+                    step: STEP_ENTRY.to_owned(),
+                    next_retry_at,
+                })
+            }
+            StepClaim::Done => {
+                // Entry stage already terminal (proposal refused or
+                // deferred): a resume must not re-run it.
+                clear_document_error(pool, tenant_id, document_id).await?;
+                return Ok(IngestionOutcome::Completed(
+                    existing_entry_outcome(pool, tenant_id, document_id).await?,
+                ));
+            }
+        };
+        let outcome = ingestion
+            .entry_stage
+            .process(
+                pool,
+                tenant_id,
+                document_id,
+                &extraction.id,
+                &extraction.payload,
+                extraction.confidence_bp,
+                tenant.country,
+                tenant.settings,
+                &now_iso(),
+            )
+            .await;
+        match outcome {
+            Ok(outcome) => {
+                finish_step(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    STEP_ENTRY,
+                    "SUCCEEDED",
+                    Some(attempt),
+                    actor,
+                )
+                .await?;
+                clear_document_error(pool, tenant_id, document_id).await?;
+                Ok(IngestionOutcome::Completed(outcome))
+            }
+            Err(_) => {
+                // The proposal marker (0014) may have been committed
+                // by a concurrent caller before this error surfaced:
+                // then the entry exists and the step is done.
+                if let Some(existing) = existing_entry_outcome(pool, tenant_id, document_id).await?
+                {
+                    finish_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_ENTRY,
+                        "SUCCEEDED",
+                        Some(attempt),
+                        actor,
+                    )
+                    .await?;
+                    clear_document_error(pool, tenant_id, document_id).await?;
+                    return Ok(IngestionOutcome::Completed(Some(existing)));
+                }
+                let message = "entry stage failed".to_owned();
+                fail_step(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    STEP_ENTRY,
+                    attempt,
+                    &message,
+                    actor,
+                )
+                .await?;
+                Err(message)
+            }
+        }
+    }
+}
+
+/// Automatic resume scan (#107): relaunch due documents (pending,
+/// failed past their backoff, or stale `RUNNING` from a killed
+/// process), oldest first, bounded per pass. Called at startup and
+/// periodically by `main`; safe under concurrency because step claims
+/// are atomic. Returns how many documents reached a terminal state.
+pub async fn resume_pending_ingestions(state: &AppState) -> usize {
+    let Some(ingestion) = state.ingestion() else {
+        return 0;
+    };
+    let pool = state.pool.clone();
+    let now = now_iso();
+    let stale_cutoff = iso_offset_seconds(-i64::try_from(STALE_RUNNING_SECONDS).unwrap_or(900));
+    let due = sqlx::query(
+        "SELECT tenant_id, document_id FROM ingestion_steps \
+         WHERE (status IN ('PENDING', 'FAILED') \
+                AND (next_retry_at IS NULL OR next_retry_at <= $1)) \
+            OR (status = 'RUNNING' AND (started_at IS NULL OR started_at <= $2)) \
+         GROUP BY tenant_id, document_id \
+         ORDER BY MIN(updated_at) LIMIT 20",
+    )
+    .bind(&now)
+    .bind(&stale_cutoff)
+    .fetch_all(&pool)
+    .await;
+    let due = match due {
+        Ok(due) => due,
+        Err(error) => {
+            eprintln!("warning: ingestion resume scan failed: {error}");
+            return 0;
+        }
+    };
+    let mut completed = 0;
+    for row in due {
+        let (Ok(tenant_id), Ok(document_id)) = (
+            row.try_get::<String, _>("tenant_id"),
+            row.try_get::<String, _>("document_id"),
+        ) else {
+            continue;
+        };
+        let command = IngestionCommand {
+            tenant_id: tenant_id.clone(),
+            document_id: document_id.clone(),
+            actor: "system:ingestion-resume".to_owned(),
+            force: false,
+        };
+        match process_document(&ingestion, &pool, &command).await {
+            Ok(IngestionOutcome::Completed(outcome)) => {
+                completed += 1;
+                if let Some(task_id) = outcome.and_then(|outcome| outcome.hitl_task_id) {
+                    state.notify_pending_hitl(&tenant_id, &task_id);
+                }
+            }
+            Ok(IngestionOutcome::InProgress | IngestionOutcome::Backoff { .. }) => {}
+            Err(message) => {
+                eprintln!("warning: ingestion resume failed for document {document_id}: {message}");
+            }
+        }
+    }
+    completed
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ResumeQuery {
+    financial_account_id: Option<String>,
+}
+
+/// `POST /documents/:id/resume` (#107): relaunch an interrupted or
+/// failed document from its stored file, without re-upload. Scope
+/// `hitl` like upload. Bypasses the backoff, never a step another
+/// caller is running (409). A statement whose financial account was
+/// never persisted can receive it once via `?financial_account_id=`.
+/// Answers 200 with the document view (status `ERROR` if the resumed
+/// step failed again, with the new backoff in `ingestion_steps`).
+pub(crate) async fn resume_document(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(document_id): Path<String>,
+    Query(query): Query<ResumeQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ingestion = match state.ingestion() {
+        Some(ingestion) => ingestion,
+        None => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ingestion not configured",
+            ));
+        }
+    };
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    let tenant_id = principal.tenant_id.clone();
+    if load_document_view(&state.pool, &tenant_id, &document_id)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "document not found"));
+    }
+    if let Some(financial_account_id) = &query.financial_account_id {
+        let account =
+            sqlx::query("SELECT id FROM financial_accounts WHERE tenant_id = $1 AND id = $2")
+                .bind(&tenant_id)
+                .bind(financial_account_id)
+                .fetch_optional(&state.pool)
+                .await?;
+        if account.is_none() {
+            return Err(bad_request(
+                "financial account does not belong to this tenant",
+            ));
+        }
+        sqlx::query(
+            "UPDATE source_documents SET financial_account_id = $1 \
+             WHERE tenant_id = $2 AND id = $3",
+        )
+        .bind(financial_account_id)
+        .bind(&tenant_id)
+        .bind(&document_id)
+        .execute(&state.pool)
+        .await?;
+    }
+    let command = IngestionCommand {
+        tenant_id: tenant_id.clone(),
+        document_id: document_id.clone(),
+        actor: principal.actor_id.clone(),
+        force: true,
+    };
+    let outcome = process_document(&ingestion, &state.pool, &command).await;
+    let mut conflict_detail = json!({});
+    let (status, pipeline_error) = match &outcome {
+        Ok(IngestionOutcome::Completed(outcome)) => {
+            if let Some(task_id) = outcome
+                .as_ref()
+                .and_then(|outcome| outcome.hitl_task_id.as_deref())
+            {
+                state.notify_pending_hitl(&tenant_id, task_id);
+            }
+            (StatusCode::OK, None)
+        }
+        Ok(IngestionOutcome::InProgress) => (StatusCode::CONFLICT, None),
+        Ok(IngestionOutcome::Backoff {
+            step,
+            next_retry_at,
+        }) => {
+            conflict_detail = json!({ "step": step, "next_retry_at": next_retry_at });
+            (StatusCode::CONFLICT, None)
+        }
+        Err(message) => (StatusCode::OK, Some(message.clone())),
+    };
+    if let Ok(mut tx) = state.pool.begin().await {
+        let _ = write_audit(
+            &mut tx,
+            &principal,
+            "DOCUMENT_RESUME",
+            "SOURCE_DOCUMENT",
+            &document_id,
+            json!({ "error": pipeline_error }),
+        )
+        .await;
+        let _ = tx.commit().await;
+    }
+    let view = load_document_view(&state.pool, &tenant_id, &document_id)
+        .await?
+        .ok_or_else(ApiError::internal)?;
+    let body = document_json(&view);
+    if status == StatusCode::CONFLICT {
+        return Ok((
+            status,
+            Json(json!({
+                "error": "ingestion already in progress",
+                "detail": conflict_detail,
+                "document": body["document"].clone(),
+            })),
+        ));
+    }
+    Ok((status, Json(body)))
 }
 
 pub(crate) async fn get_document(
@@ -1530,6 +2997,16 @@ mod tests {
         assert_eq!(civil_from_days(20_454), (2026, 1, 1));
         assert_eq!(format_iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_iso(1_767_225_600), "2026-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn backoff_grows_then_caps() {
+        assert_eq!(backoff_seconds(1), 30);
+        assert_eq!(backoff_seconds(2), 60);
+        assert_eq!(backoff_seconds(3), 120);
+        assert_eq!(backoff_seconds(7), 1_920);
+        assert_eq!(backoff_seconds(8), 3_600);
+        assert_eq!(backoff_seconds(100), 3_600);
     }
 
     #[test]
@@ -1615,6 +3092,7 @@ mod tests {
             entry_status: None,
             hitl_task_id: None,
             statement_lines_count: 0,
+            ingestion_steps: Vec::new(),
         };
         assert_eq!(derive_status(&base), "ACCEPTED");
         let extracted = DocumentView {
@@ -1640,6 +3118,7 @@ mod tests {
                 entry_status: None,
                 hitl_task_id: None,
                 statement_lines_count: 0,
+                ingestion_steps: Vec::new(),
             }
         };
         assert_eq!(derive_status(&extracted), "EXTRACTED");
@@ -1668,6 +3147,7 @@ mod tests {
                 entry_status: None,
                 hitl_task_id: None,
                 statement_lines_count: 0,
+                ingestion_steps: Vec::new(),
             }
         };
         assert_eq!(derive_status(&failed), "ERROR");

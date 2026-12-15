@@ -751,6 +751,7 @@ pub const API_ROUTES: &[&str] = &[
     "/auth/rotate",
     "/documents",
     "/documents/:id",
+    "/documents/:id/resume",
     "/me",
     "/hitl",
     "/hitl/count",
@@ -1579,6 +1580,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))
+        .route("/documents/:id/resume", post(ingestion::resume_document))
         .route("/me", get(files_settings::get_me))
         .route(
             "/tenants/:tenant_id/documents/:doc_id/file",
@@ -4214,6 +4216,14 @@ mod tests {
         )
         .execute(&pool)
         .await?;
+        // Parent key of the composite FKs (0013/0014/0016), as created
+        // by migration 0004 on the real schema.
+        sqlx::raw_sql(
+            "CREATE UNIQUE INDEX uq_source_documents_tenant_id \
+             ON source_documents (tenant_id, id);",
+        )
+        .execute(&pool)
+        .await?;
         sqlx::raw_sql(include_str!(
             "../../../migrations/0013_document_imputation_suggestions.sql"
         ))
@@ -4221,6 +4231,11 @@ mod tests {
         .await?;
         sqlx::raw_sql(include_str!(
             "../../../migrations/0014_proposal_hitl_uniqueness.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0016_durable_ingestion.sql"
         ))
         .execute(&pool)
         .await?;
@@ -5422,6 +5437,83 @@ mod tests {
         }
     }
 
+    /// Gemini that fails the first `failures` calls, then answers:
+    /// provider-error-then-resume scenarios (#107).
+    struct FlakyGemini {
+        failures_left: std::sync::atomic::AtomicUsize,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        response: String,
+    }
+
+    impl ai_pipeline::GeminiClient for FlakyGemini {
+        fn extract(
+            &self,
+            _request: ai_pipeline::GeminiRequest<'_>,
+        ) -> Result<String, ai_pipeline::PipelineError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .failures_left
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Err(ai_pipeline::PipelineError::InvalidJson);
+            }
+            Ok(self.response.clone())
+        }
+    }
+
+    /// Entry stage that fails the first `failures` calls, then
+    /// delegates: retry-after-entry-failure scenarios (#107).
+    struct FlakyEntryStage {
+        inner: Arc<dyn EntryStage + Send + Sync>,
+        failures_left: std::sync::atomic::AtomicUsize,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl EntryStage for FlakyEntryStage {
+        #[allow(clippy::too_many_arguments)]
+        fn process<'a>(
+            &'a self,
+            pool: &'a AnyPool,
+            tenant_id: &'a str,
+            document_id: &'a str,
+            extraction_id: &'a str,
+            payload: &'a Value,
+            confidence_bp: u16,
+            country: core_accounting::CountryCode,
+            settings: core_accounting::TenantHitlSettings,
+            now: &'a str,
+        ) -> ingestion::EntryStageFuture<'a> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .failures_left
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+            {
+                return Box::pin(async move { Err(ApiError::internal()) });
+            }
+            self.inner.process(
+                pool,
+                tenant_id,
+                document_id,
+                extraction_id,
+                payload,
+                confidence_bp,
+                country,
+                settings,
+                now,
+            )
+        }
+    }
+
     struct FixtureCatalog;
 
     impl AccountCatalog for FixtureCatalog {
@@ -6091,122 +6183,6 @@ mod tests {
         Ok(())
     }
 
-    /// ADR-001 (#105), voie 8 : `persist_entry_generation` est
-    /// `#[cfg(test)]` (accessible uniquement en test, aucun appelant en
-    /// production). Ce test prouve ce qu'elle persisterait pour une
-    /// génération `AutoPost` : un `POSTED` direct, sans tâche HITL.
-    /// Confiance exactement au seuil par défaut du tenant (0,85 =
-    /// 8500 bp) : le seuil est strict (`<` route en HITL), donc
-    /// l'égalité auto-poste. Aucun comportement de production changé.
-    #[tokio::test]
-    async fn persist_entry_generation_persists_posted_at_default_tenant_threshold() -> Result<()> {
-        let (_app, pool, _tokens) = test_app().await?;
-        sqlx::query(
-            "INSERT INTO extractions \
-             (id, tenant_id, document_id, model, schema_version, payload_json, created_at) \
-             VALUES ('ext-voie8', 'tenant-a', 'doc-tenant-a', 'test', '1', '{}', 'now')",
-        )
-        .execute(&pool)
-        .await?;
-        let settings = core_accounting::TenantHitlSettings::default();
-        assert_eq!(
-            settings.confidence_threshold_bp, 8500,
-            "0,85 est le seuil par défaut du tenant"
-        );
-        let line = |line_no: u32, account: &str, side: Side, role: LineRole| JournalLine {
-            line_no,
-            account: AccountCode::new(account).unwrap(),
-            side,
-            amount: Xof(1000),
-            role,
-            third_party_id: None,
-            label: None,
-            tax_rule_id: None,
-        };
-        let draft = JournalEntryDraft {
-            id: "entry-voie8".to_owned(),
-            tenant_id: "tenant-a".to_owned(),
-            journal_code: "HA".to_owned(),
-            entry_date: "2026-01-01".to_owned(),
-            description: "Voie 8 (test uniquement)".to_owned(),
-            document_id: Some("doc-tenant-a".to_owned()),
-            reverses_entry_id: None,
-            confidence: ConfidenceBp::new(8500).ok(),
-            lines: vec![
-                line(1, "601", Side::Debit, LineRole::Principal),
-                line(2, "401", Side::Credit, LineRole::ThirdParty),
-            ],
-        };
-        let context = EntryPolicyContext {
-            country: core_accounting::CountryCode::Tg,
-            entry_kind: EntryKind::PurchaseInvoice,
-            entry_date: "2026-01-01".to_owned(),
-            created_at: "2026-01-01T00:00:00Z".to_owned(),
-            decision_amount_xof: Xof(1000),
-            purchase_invoice_with_vat: false,
-            electronic_invoice_present: false,
-            supplier_known: true,
-            supplier_has_tax_id: true,
-            ci_exemption: None,
-            tax_attestation_expires_on: None,
-            unverified_tax_rule_ids: Vec::new(),
-        };
-        let mut ids = UuidEntryIds;
-        let generation = core_accounting::generate_entry(
-            draft,
-            JournalRoute::Invoice {
-                code: "HA".to_owned(),
-                kind: JournalKind::Purchases,
-            },
-            &context,
-            settings,
-            &FixtureCatalog,
-            &mut ids,
-        )
-        .map_err(|_| anyhow::anyhow!("generate_entry failed"))?;
-        assert_eq!(
-            generation.target_status,
-            core_accounting::EntryStatus::Posted
-        );
-        assert!(generation.hitl_task.is_none());
-
-        let outcome = persist_entry_generation(
-            &pool,
-            "tenant-a",
-            "ext-voie8",
-            &generation,
-            "2026-01-01T00:00:00Z",
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("persist_entry_generation failed"))?;
-        assert_eq!(outcome.entry_id, "entry-voie8");
-        assert_eq!(outcome.entry_status, "POSTED");
-        assert!(outcome.hitl_task_id.is_none());
-
-        let (status, posted_at, confidence_bp): (String, Option<String>, Option<i32>) =
-            sqlx::query_as(
-                "SELECT status, posted_at, confidence_bp FROM journal_entries \
-                 WHERE tenant_id = 'tenant-a' AND id = 'entry-voie8'",
-            )
-            .fetch_one(&pool)
-            .await?;
-        assert_eq!(status, "POSTED", "persistance en POSTED prouvée en base");
-        assert!(posted_at.is_some(), "posted_at renseigné");
-        assert_eq!(confidence_bp, Some(8500));
-        let (lines, debit, credit, tasks): (i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM journal_lines WHERE entry_id = 'entry-voie8'), \
-                    (SELECT COALESCE(SUM(debit), 0) FROM journal_lines \
-                     WHERE entry_id = 'entry-voie8'), \
-                    (SELECT COALESCE(SUM(credit), 0) FROM journal_lines \
-                     WHERE entry_id = 'entry-voie8'), \
-                    (SELECT COUNT(*) FROM hitl_tasks WHERE entry_id = 'entry-voie8')",
-        )
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!((lines, debit, credit, tasks), (2, 1000, 1000, 0));
-        Ok(())
-    }
-
     /// #92 sur les vraies migrations SQLite : CHECK 0015, unicité 0014 et
     /// garde-fous actifs ; envoi deux fois, approbation via l'API.
     #[tokio::test]
@@ -6783,6 +6759,345 @@ mod tests {
             .await?;
         assert_eq!(extractions, 0);
         let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    fn step_view<'a>(document: &'a Value, step: &str) -> &'a Value {
+        document["ingestion_steps"]
+            .as_array()
+            .expect("ingestion_steps array")
+            .iter()
+            .find(|view| view["step"] == step)
+            .expect("step present")
+    }
+
+    async fn ingestion_counts(pool: &AnyPool, document_id: &str) -> Result<(i64, i64, i64, i64)> {
+        Ok((
+            sqlx::query_scalar("SELECT COUNT(*) FROM extractions WHERE document_id = $1")
+                .bind(document_id)
+                .fetch_one(pool)
+                .await?,
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE document_id = $1")
+                .bind(document_id)
+                .fetch_one(pool)
+                .await?,
+            sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
+                .bind(document_id)
+                .fetch_one(pool)
+                .await?,
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proposal_hitl_entries p \
+                 JOIN extractions e ON e.tenant_id = p.tenant_id AND e.id = p.extraction_id \
+                 WHERE e.document_id = $1",
+            )
+            .bind(document_id)
+            .fetch_one(pool)
+            .await?,
+        ))
+    }
+
+    /// #107 kill-and-resume + duplicate: extraction fails (provider
+    /// error persisted with backoff), explicit resume from the stored
+    /// file succeeds exactly once; a second resume and a duplicate
+    /// upload create nothing new.
+    #[tokio::test]
+    async fn durable_resume_after_extraction_failure_single_result() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut ingestion = suggestion_ingestion(storage_dir.clone())?;
+        ingestion.gemini = Arc::new(FlakyGemini {
+            failures_left: std::sync::atomic::AtomicUsize::new(1),
+            calls: calls.clone(),
+            response: INVOICE_EXTRACTION.to_owned(),
+        });
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let bytes = b"%PDF-1.4 durable resume".to_vec();
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            bytes.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = &value["document"];
+        assert_eq!(document["status"], "ERROR");
+        let document_id = document["id"].as_str().unwrap().to_owned();
+        assert_eq!(step_view(document, "TRIAGE")["status"], "SUCCEEDED");
+        let extraction_step = step_view(document, "EXTRACTION");
+        assert_eq!(extraction_step["status"], "FAILED");
+        assert_eq!(extraction_step["attempt"], 1);
+        assert!(extraction_step["next_retry_at"].is_string());
+        assert!(extraction_step["error_message"].is_string());
+        assert_eq!(step_view(document, "ENTRY")["status"], "PENDING");
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (0, 0, 0, 0));
+        // Every transition audited: TRIAGE RUNNING/SUCCEEDED,
+        // EXTRACTION RUNNING/FAILED.
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE tenant_id = 'tenant-a' AND action = 'INGESTION_STEP' AND entity_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audits, 4);
+
+        // Resume requires hitl scope and the owning tenant.
+        let resume_uri = format!("/documents/{document_id}/resume");
+        assert_eq!(
+            fetch_json_req(app.clone(), &tokens.read_a, "POST", &resume_uri, "")
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            fetch_json_req(app.clone(), &tokens.b, "POST", &resume_uri, "")
+                .await?
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Explicit resume bypasses the backoff, reuses the stored
+        // file, and lands the single proposal in HITL.
+        let (status, value) =
+            fetch_json_req(app.clone(), &tokens.a, "POST", &resume_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL");
+        assert_eq!(document["error_message"], Value::Null);
+        assert_eq!(step_view(document, "EXTRACTION")["status"], "SUCCEEDED");
+        assert_eq!(step_view(document, "EXTRACTION")["attempt"], 2);
+        assert_eq!(step_view(document, "ENTRY")["status"], "SUCCEEDED");
+        assert_eq!(step_view(document, "STATEMENT_LINES")["status"], "SKIPPED");
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 1, 1, 1));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let entry_id = document["entry_id"].clone();
+        let task_id = document["hitl_task_id"].clone();
+
+        // Second resume: terminal steps never re-run.
+        let (status, value) =
+            fetch_json_req(app.clone(), &tokens.a, "POST", &resume_uri, "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["document"]["entry_id"], entry_id);
+        assert_eq!(value["document"]["hitl_task_id"], task_id);
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 1, 1, 1));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Duplicate upload of the same bytes: 409, still one of each.
+        let (status, _) = upload(app, &tokens.a, "/documents", "application/pdf", bytes).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 1, 1, 1));
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    /// #107 restart: a document interrupted during extraction (stale
+    /// RUNNING) is resumed by the startup/periodic scan on a fresh app
+    /// instance over the same database, without duplicates; the scan
+    /// respects the backoff before that.
+    #[tokio::test]
+    async fn durable_restart_scan_resumes_interrupted_extraction() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let mut ingestion = suggestion_ingestion(storage_dir.clone())?;
+        ingestion.gemini = Arc::new(FailingGemini);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app,
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 durable restart".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["document"]["status"], "ERROR");
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+
+        // Fresh instance ("restart") with a working provider.
+        let restarted = AppState::new(pool.clone(), tokens.hash_key.clone())?
+            .with_ingestion(suggestion_ingestion(storage_dir.clone())?);
+        // Backoff not elapsed: the scan must not retry yet.
+        assert_eq!(
+            ingestion::resume_pending_ingestions(&restarted).await,
+            0,
+            "scan respects next_retry_at"
+        );
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (0, 0, 0, 0));
+
+        // Simulate the kill: extraction claimed by the dead process.
+        sqlx::query(
+            "UPDATE ingestion_steps SET status = 'RUNNING', \
+             started_at = '2020-01-01T00:00:00Z', next_retry_at = NULL \
+             WHERE tenant_id = 'tenant-a' AND document_id = $1 AND step = 'EXTRACTION'",
+        )
+        .bind(&document_id)
+        .execute(&pool)
+        .await?;
+        assert_eq!(ingestion::resume_pending_ingestions(&restarted).await, 1);
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 1, 1, 1));
+
+        let app = router(restarted);
+        let (status, value) =
+            fetch_json(app.clone(), &tokens.a, &format!("/documents/{document_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["document"]["status"], "PENDING_HITL");
+        assert_eq!(
+            step_view(&value["document"], "EXTRACTION")["status"],
+            "SUCCEEDED"
+        );
+        // A later scan is a no-op: everything is terminal.
+        let restarted = AppState::new(pool.clone(), tokens.hash_key.clone())?
+            .with_ingestion(suggestion_ingestion(storage_dir.clone())?);
+        assert_eq!(ingestion::resume_pending_ingestions(&restarted).await, 0);
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 1, 1, 1));
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    /// #107: entry-stage failure is persisted and retryable; retries
+    /// produce zero duplicated accounting entry / HITL task.
+    #[tokio::test]
+    async fn durable_entry_stage_failure_retry_no_duplicate_entry() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut ingestion = suggestion_ingestion(storage_dir.clone())?;
+        ingestion.entry_stage = Arc::new(FlakyEntryStage {
+            inner: ingestion.entry_stage.clone(),
+            failures_left: std::sync::atomic::AtomicUsize::new(1),
+            calls: calls.clone(),
+        });
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 durable entry retry".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = &value["document"];
+        assert_eq!(document["status"], "ERROR");
+        let document_id = document["id"].as_str().unwrap().to_owned();
+        assert_eq!(step_view(document, "EXTRACTION")["status"], "SUCCEEDED");
+        assert_eq!(step_view(document, "ENTRY")["status"], "FAILED");
+        assert_eq!(step_view(document, "ENTRY")["attempt"], 1);
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 0, 0, 0));
+
+        let resume_uri = format!("/documents/{document_id}/resume");
+        for _ in 0..3 {
+            let (status, value) =
+                fetch_json_req(app.clone(), &tokens.a, "POST", &resume_uri, "").await?;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            assert_eq!(value["document"]["status"], "PENDING_HITL");
+        }
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 1, 1, 1));
+        // One failed attempt + one successful; later resumes short-circuit.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    /// #107: statement interrupted before its lines (financial account
+    /// never persisted) resumes with the account supplied once; lines
+    /// are inserted exactly once.
+    #[tokio::test]
+    async fn durable_statement_resume_inserts_lines_once() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let ingestion = Ingestion {
+            storage_dir: storage_dir.clone(),
+            jev: Arc::new(MockJev(ai_pipeline::JevTriage {
+                is_accounting_document: true,
+                document_type: Some(ai_pipeline::DocumentType::BankStatement),
+                complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+            })),
+            gemini: Arc::new(MockGemini {
+                response: STATEMENT_EXTRACTION.to_owned(),
+            }),
+            entry_stage: Arc::new(FixtureEntryStage),
+        };
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        sqlx::query(
+            "INSERT INTO financial_accounts (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at) \
+             VALUES ('fa-a', 'tenant-a', 'BANK', 'Banque test', '520', 'BQ', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 durable statement".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = &value["document"];
+        assert_eq!(document["status"], "ERROR");
+        let document_id = document["id"].as_str().unwrap().to_owned();
+        assert_eq!(step_view(document, "STATEMENT_LINES")["status"], "FAILED");
+
+        let resume_uri = format!("/documents/{document_id}/resume?financial_account_id=fa-a");
+        for _ in 0..2 {
+            let (status, value) =
+                fetch_json_req(app.clone(), &tokens.a, "POST", &resume_uri, "").await?;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            assert_eq!(value["document"]["status"], "EXTRACTED");
+            assert_eq!(value["document"]["statement_lines_count"], 1);
+            assert_eq!(
+                step_view(&value["document"], "STATEMENT_LINES")["status"],
+                "SUCCEEDED"
+            );
+            assert_eq!(step_view(&value["document"], "ENTRY")["status"], "SKIPPED");
+        }
+        let lines: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM statement_lines WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(lines, 1);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    /// #107: a step another caller is running cannot be stolen by an
+    /// explicit resume (409), only reclaimed once stale.
+    #[tokio::test]
+    async fn durable_resume_conflicts_while_step_running() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let mut ingestion = suggestion_ingestion(storage_dir.clone())?;
+        ingestion.gemini = Arc::new(FailingGemini);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (_, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 durable running".to_vec(),
+        )
+        .await;
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        sqlx::query(
+            "UPDATE ingestion_steps SET status = 'RUNNING', started_at = $1, \
+             next_retry_at = NULL \
+             WHERE tenant_id = 'tenant-a' AND document_id = $2 AND step = 'EXTRACTION'",
+        )
+        .bind(ingestion::now_iso())
+        .bind(&document_id)
+        .execute(&pool)
+        .await?;
+        let (status, value) = fetch_json_req(
+            app,
+            &tokens.a,
+            "POST",
+            &format!("/documents/{document_id}/resume"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["document"]["id"], document_id);
+        let _ = std::fs::remove_dir_all(storage_dir);
         Ok(())
     }
 

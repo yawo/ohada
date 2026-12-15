@@ -212,6 +212,66 @@
         }
       }
     },
+    "/documents/{id}/resume": {
+      "post": {
+        "operationId": "resumeDocument",
+        "summary": "Relance d'un document interrompu ou en echec (#107)",
+        "description": "Exige le scope hitl. Reprend le pipeline depuis le fichier stocke, sans re-upload : seules les etapes non terminees sont rejouees (revendication atomique par etape, anti-doublons extraction/proposition/HITL/ecriture). Contourne le backoff, mais repond 409 si une etape est deja en cours. Un releve dont le compte financier n'a jamais ete persiste peut le recevoir une fois via ?financial_account_id=. Repond 200 avec le document (status ERROR si l'etape relancee echoue a nouveau, prochain retry dans document.ingestion_steps). Document d'un autre tenant : 404.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DocumentId"
+          },
+          {
+            "name": "financial_account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Compte financier du tenant, pour un releve dont il n'a pas ete persiste a l'upload"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Document apres reprise (voir document.status et document.ingestion_steps)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "description": "Ingestion non configuree (cles fournisseur absentes)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/me": {
       "get": {
         "operationId": "getMe",
@@ -3072,6 +3132,52 @@
           "statement_lines_count": {
             "type": "integer",
             "minimum": 0
+          },
+          "ingestion_steps": {
+            "type": "array",
+            "description": "Etapes durables du pipeline (#107), dans l'ordre TRIAGE, EXTRACTION, STATEMENT_LINES, ENTRY. Vide pour un document anterieur a la migration 0016 jamais relance.",
+            "items": {
+              "$ref": "#/components/schemas/IngestionStep"
+            }
+          }
+        }
+      },
+      "IngestionStep": {
+        "type": "object",
+        "required": ["step", "status", "attempt", "updated_at"],
+        "properties": {
+          "step": {
+            "type": "string",
+            "enum": ["TRIAGE", "EXTRACTION", "STATEMENT_LINES", "ENTRY"]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "SKIPPED"]
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Nombre de tentatives de l'etape"
+          },
+          "error_message": {
+            "type": "string",
+            "nullable": true
+          },
+          "next_retry_at": {
+            "type": "string",
+            "nullable": true,
+            "description": "Prochain retry automatique (backoff exponentiel) ; la relance explicite le contourne"
+          },
+          "started_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "finished_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "updated_at": {
+            "type": "string"
           }
         }
       },

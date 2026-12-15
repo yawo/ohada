@@ -94,6 +94,23 @@ async fn main() -> Result<()> {
         Ok(ingestion) => state = state.with_ingestion(ingestion),
         Err(error) => eprintln!("warning: document ingestion disabled: {error}"),
     }
+    // Ingestion durable (#107) : reprise automatique des documents
+    // interrompus ou en échec (backoff respecté), au démarrage puis
+    // chaque minute. Les revendications d'étapes sont atomiques, donc
+    // plusieurs instances peuvent scanner sans doublon.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let completed = api_server::ingestion::resume_pending_ingestions(&state).await;
+                if completed > 0 {
+                    eprintln!("ingestion resume scan completed {completed} document(s)");
+                }
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, router(state)).await?;
     Ok(())
