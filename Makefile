@@ -8,3 +8,7 @@ migrate-pg:
 
 check-migrations:
 	python3 scripts/migrate.py check
+
+.PHONY: baseline
+baseline:
+	bash scripts/baseline.sh
