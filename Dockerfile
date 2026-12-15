@@ -46,6 +46,9 @@ COPY crates ./crates
 COPY migrations ./migrations
 COPY specs ./specs
 COPY prompts ./prompts
+# Country Packs CI/TG embarques dans le binaire (include_str!/include_bytes!
+# dans core-accounting::country_pack::resolver) : requis a la compilation.
+COPY country-packs ./country-packs
 
 RUN cargo build --release --locked -p api-server
 
