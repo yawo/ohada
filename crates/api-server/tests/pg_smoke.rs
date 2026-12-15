@@ -555,3 +555,146 @@ async fn pg_smoke_suggestion_tenant_fk() -> Result<()> {
     tx.rollback().await?;
     Ok(())
 }
+
+/// #110 : migration 0017 sur PostgreSQL réel — colonnes provenance
+/// présentes, historique NULL non réécrit, nouvelles lignes tamponnées.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_country_pack_provenance() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let applied: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM _schema_migrations \
+         WHERE version = '0017_country_pack_provenance.sql'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(applied, 1, "migration 0017 appliquée sur PostgreSQL");
+
+    let mut tx = pool.begin().await?;
+    let id = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO tenants (id, name, country_code, created_at) VALUES ($1, 'test', 'TG', 'now')",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO journal_codes (tenant_id, code, label, kind) \
+         VALUES ($1, 'HA', 'Journal des achats', 'PURCHASES')",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO source_documents \
+         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at) \
+         VALUES ($1, $1, 'UPLOAD', '', $2, 'application/pdf', 'now')",
+    )
+    .bind(&id)
+    .bind(format!("sha-pack-{id}"))
+    .execute(&mut *tx)
+    .await?;
+    // Historique : insertion sans provenance, NULL conservé.
+    sqlx::query(
+        "INSERT INTO extractions \
+         (id, tenant_id, document_id, model, schema_version, payload_json, created_at) \
+         VALUES ($1, $1, $1, 'test', '1', '{}', 'now')",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, document_id, \
+          extraction_id, created_at) \
+         VALUES ($1, $1, 'HA', '2026-01-01', 'Facture', 'PENDING_HITL', $1, $1, 'now')",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO proposal_hitl_entries (tenant_id, extraction_id, entry_id, created_at) \
+         VALUES ($1, $1, $1, 'now')",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    let legacy: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT e.pack_id, p.pack_id FROM extractions e \
+         JOIN proposal_hitl_entries p \
+           ON p.tenant_id = e.tenant_id AND p.extraction_id = e.id \
+         WHERE e.id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(legacy, (None, None), "historique PostgreSQL non réécrit");
+
+    // Nouveau : provenance tamponnée à l'insertion.
+    let new_id = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO source_documents \
+         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at) \
+         VALUES ($1, $2, 'UPLOAD', '', $3, 'application/pdf', 'now')",
+    )
+    .bind(&new_id)
+    .bind(&id)
+    .bind(format!("sha-pack-{new_id}"))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO extractions \
+         (id, tenant_id, document_id, model, schema_version, payload_json, created_at, \
+          pack_id, pack_version, content_hash) \
+         VALUES ($1, $2, $1, 'test', '1', '{}', 'now', 'tg-2026-v1', '1.0.0', $3)",
+    )
+    .bind(&new_id)
+    .bind(&id)
+    .bind(format!("sha256:{}", "0".repeat(64)))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, document_id, \
+          extraction_id, created_at) \
+         VALUES ($1, $2, 'HA', '2026-01-01', 'Facture', 'PENDING_HITL', $1, $1, 'now')",
+    )
+    .bind(&new_id)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO proposal_hitl_entries \
+         (tenant_id, extraction_id, entry_id, created_at, pack_id, pack_version, content_hash) \
+         VALUES ($2, $1, $1, 'now', 'tg-2026-v1', '1.0.0', $3)",
+    )
+    .bind(&new_id)
+    .bind(&id)
+    .bind(format!("sha256:{}", "0".repeat(64)))
+    .execute(&mut *tx)
+    .await?;
+    let stamped: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT e.pack_id, p.pack_id FROM extractions e \
+         JOIN proposal_hitl_entries p \
+           ON p.tenant_id = e.tenant_id AND p.extraction_id = e.id \
+         WHERE e.id = $1",
+    )
+    .bind(&new_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(
+        stamped,
+        (Some("tg-2026-v1".to_owned()), Some("tg-2026-v1".to_owned()))
+    );
+    tx.rollback().await?;
+    Ok(())
+}

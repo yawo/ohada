@@ -106,6 +106,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0016_durable_ingestion.sql",
         include_str!("../../../migrations/0016_durable_ingestion.sql"),
     ),
+    (
+        "0017_country_pack_provenance.sql",
+        include_str!("../../../migrations/0017_country_pack_provenance.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -178,6 +182,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0016_durable_ingestion.sql",
         include_str!("../../../migrations/0016_durable_ingestion.sql"),
+    ),
+    (
+        "0017_country_pack_provenance.sql",
+        include_str!("../../../migrations/0017_country_pack_provenance.sql"),
     ),
 ];
 

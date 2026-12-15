@@ -1,24 +1,28 @@
 //! Manifeste versionné des Country Packs.
 //!
-//! Cette frontière décrit et valide un pack sans changer le comportement
-//! fiscal CI/TG existant : aucun chargement applicatif, aucune migration et
-//! aucun resolver ne sont branchés ici. Les issues suivantes pourront
-//! persister l'identité résolue (`pack_id`, `pack_version`, `content_hash`)
+//! #109 décrit et valide un pack ; #110 branche le résolveur
+//! explicite (pays du tenant + pack nommé + date du document) et
+//! persiste l'identité résolue (`pack_id`, `pack_version`,
+//! `content_hash`) sur les nouvelles extractions et propositions,
 //! sans réinterpréter les documents historiques.
 
 mod manifest;
+mod resolver;
 mod validation;
 
 pub use manifest::{
     sha256_content_hash, AccountingRegime, CountryPackCurrency, CountryPackManifest,
     CountryPackRuleFiles, CountryPackStatus, ExpertValidation, RuleFileReference,
 };
+pub use resolver::{
+    embedded_pack_status, CountryPackResolver, PackProvenance, ResolvedCountryPack,
+};
 pub use validation::validate_country_pack_manifests;
 
 use thiserror::Error;
 
 /// Erreurs explicites de désérialisation et de validation d'un manifeste.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum CountryPackError {
     #[error("manifeste Country Pack invalide: {0}")]
     InvalidManifest(String),
@@ -77,6 +81,23 @@ pub enum CountryPackError {
         country: String,
         pack_id: String,
         pack_version: String,
+    },
+    #[error("pack inconnu: {0}")]
+    UnknownPackId(String),
+    #[error("pack {pack_id} du pays {actual}, incompatible avec le tenant {expected}")]
+    PackCountryMismatch {
+        pack_id: String,
+        expected: String,
+        actual: String,
+    },
+    #[error(
+        "pack {pack_id} hors période d'effet à la date {date} ({effective_from}..{effective_to:?})"
+    )]
+    PackNotEffectiveOnDate {
+        pack_id: String,
+        date: String,
+        effective_from: String,
+        effective_to: Option<String>,
     },
     #[error("périodes d'effet chevauchantes pour {country}: {first_pack_id} et {second_pack_id}")]
     OverlappingEffectivePeriods {
