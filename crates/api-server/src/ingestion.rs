@@ -61,10 +61,12 @@ use axum::{
     Json,
 };
 use core_accounting::{
-    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode, EntryGeneration,
-    EntryStatus, ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
+    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode,
+    ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
     PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
 };
+#[cfg(test)]
+use core_accounting::{EntryGeneration, EntryStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -201,9 +203,14 @@ fn serde_name(value: &impl Serialize) -> String {
 /// reasons and exemption traces, then transition to the target status
 /// (`PENDING_HITL` or `POSTED`) so the database guards stay active
 /// (see `posting.rs`: insert as DRAFT, persist artifacts, then transition).
-// Used by entry stage implementations; the production stage (real
-// imputation) is a follow-up, so no production caller exists yet.
-#[allow(dead_code)]
+// ADR-001 (issue #105), inventory path 8: test-only. No production
+// caller exists (the production entry stage is `send_proposal_to_hitl`,
+// 100 % HITL for AI purchase proposals), so this function is not
+// compiled into the production binary at all; tests use it to prove
+// what an `AutoPost` generation would persist. Any future production
+// entry stage must route AI purchase proposals to HITL, never here,
+// without the ADR-001 section 2 gates.
+#[cfg(test)]
 pub(crate) async fn persist_entry_generation(
     pool: &AnyPool,
     tenant_id: &str,

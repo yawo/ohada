@@ -30,7 +30,7 @@ The key policy decision is how to balance automation with accounting control. Th
 
 - **Pilot policy: 100% HITL for AI-originated purchase proposals.** No AI proposal posts automatically during the first pilot, whatever the confidence. This matches the Country Pack v1 wording that appears to require human validation before posting, and it matches §7.3.
 - **Automatic posting is a later, opt-in capability**, not a default to preserve. Before any automation: (1) an ADR approved by the product owner and a qualified local accountant; (2) an audit of every code path that can produce an automatic `POSTED` today, so the ADR covers reality and not only the AI flow; (3) a shadow mode run on consented pilot data, where the policy evaluator records what it *would* have auto-posted without posting; (4) an explicit opt-in allowlist by tenant and document type; (5) a published metric and a kill switch.
-- Thresholds from `hitl_policies.yaml` must never override statutory restrictions, invalid accounting data, unresolved duplicates, or other hard-stop policies.
+- Thresholds from `hitl_policies.yaml` must never override statutory restrictions, invalid accounting data, unresolved duplicates, or other hard-stop policies. Recorded in [ADR 001](docs/adr/ADR-001-politique-comptabilisation-pilote-100-hitl.md) (issue #105), which inventories every code path that can reach `POSTED` today.
 
 ### 1.1 Target state
 
