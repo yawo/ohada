@@ -64,19 +64,32 @@ pub enum TaxError {
 }
 
 impl TaxRuleBook {
-    // YAML historiques : référence d'équivalence pour les tests
-    // uniquement ; la production charge les packs (#110).
+    // YAML de specs/ : référence d'équivalence pour les tests
+    // uniquement ; la production charge les packs (#110) ou les
+    // règles historiques figées ci-dessous.
     #[cfg(test)]
     const CI_RULES_YAML: &str = include_str!("../../../specs/tax_rules_ci.yaml");
     #[cfg(test)]
     const TG_RULES_YAML: &str = include_str!("../../../specs/tax_rules_tg.yaml");
 
+    // Règles historiques figées (#110) : copies octet pour octet des
+    // YAML chargés avant la #120, dans specs/historical/. Ne jamais
+    // les aligner sur un pack ou sur specs/ : leur SHA-256 est
+    // épinglé par test, et un changement de règles courantes ne doit
+    // pas réinterpréter les anciennes propositions sans provenance.
+    const HISTORICAL_CI_RULES_YAML: &str =
+        include_str!("../../../specs/historical/tax_rules_ci.yaml");
+    const HISTORICAL_TG_RULES_YAML: &str =
+        include_str!("../../../specs/historical/tax_rules_tg.yaml");
+
     /// Adaptateur de compatibilité (#110) : livre de règles du pack
-    /// explicitement affecté au pays du tenant, via le résolveur
-    /// Country Pack. Sans date : réservé aux lectures catalogue et
-    /// aux anciens appels ; tout calcul sur un document/écriture
-    /// passe par `CountryPackResolver::resolve` daté, qui refuse un
-    /// pack hors période d'effet au lieu de réinterpréter.
+    /// COURANT explicitement affecté au pays du tenant, via le
+    /// résolveur Country Pack. Sans date : réservé aux lectures
+    /// catalogue et aux anciens appels ; tout calcul sur un
+    /// document/écriture passe par `CountryPackResolver::resolve`
+    /// daté, qui refuse un pack hors période d'effet au lieu de
+    /// réinterpréter. Ne jamais l'utiliser pour une ancienne ligne
+    /// sans provenance : voir `historical_for_country`.
     pub fn for_country(country: CountryCode) -> Result<Self, TaxError> {
         let resolver = crate::country_pack::CountryPackResolver::embedded()
             .map_err(|error| TaxError::InvalidRule(error.to_string()))?;
@@ -84,6 +97,21 @@ impl TaxRuleBook {
             .explicit_pack(country)
             .map_err(|error| TaxError::InvalidRule(error.to_string()))?;
         Ok(pack.tax_rule_book().clone())
+    }
+
+    /// Livre de règles historiques figées d'avant la #120 (#110),
+    /// pour recalculer l'affichage des anciennes lignes sans
+    /// provenance de pack (vue document, détail HITL). Indépendant
+    /// du pack courant et de `specs/tax_rules_*.yaml` : une évolution
+    /// ultérieure des règles courantes ne réinterprète pas
+    /// l'historique. Les nouveaux traitements et les lignes avec
+    /// provenance passent par le résolveur Country Pack daté.
+    pub fn historical_for_country(country: CountryCode) -> Result<Self, TaxError> {
+        let yaml = match country {
+            CountryCode::Ci => Self::HISTORICAL_CI_RULES_YAML,
+            CountryCode::Tg => Self::HISTORICAL_TG_RULES_YAML,
+        };
+        Self::from_yaml(yaml)
     }
 
     pub fn find(&self, id: &str) -> Option<&TaxRule> {
@@ -338,6 +366,51 @@ mod tests {
             book.resolve(CountryCode::Ci, TaxRuleKind::Vat, "2026-02-30"),
             Err(TaxError::InvalidDate(_))
         ));
+    }
+
+    #[test]
+    fn historical_tax_books_are_frozen_pre_120_rules() -> Result<(), TaxError> {
+        use sha2::{Digest, Sha256};
+        // Gel (#110) : le contenu figé est épinglé par hash. Modifier
+        // specs/historical/ casse ce test, volontairement.
+        for (yaml, expected_sha256) in [
+            (
+                TaxRuleBook::HISTORICAL_CI_RULES_YAML,
+                "1c38ba5c3af58a8746917a0cd1d7bceeaa7ede510389729da033230055d8e7c2",
+            ),
+            (
+                TaxRuleBook::HISTORICAL_TG_RULES_YAML,
+                "0e608503bf60f81a23c43f17514ab0182df413a44842f9284703a07c47def4f0",
+            ),
+        ] {
+            let digest = Sha256::digest(yaml.as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hex, expected_sha256);
+        }
+        // Valeurs d'avant la #120, écrites en dur.
+        let tg = TaxRuleBook::historical_for_country(CountryCode::Tg)?;
+        let tg_vat = rule(&tg, "TG_VAT_STANDARD");
+        assert_eq!(tg_vat.rate_bp, Some(1800));
+        assert!(tg_vat.verified);
+        assert_eq!(tg.rules.iter().filter(|rule| !rule.verified).count(), 6);
+        let ci = TaxRuleBook::historical_for_country(CountryCode::Ci)?;
+        let ci_vat = rule(&ci, "CI_VAT_STANDARD");
+        assert_eq!(ci_vat.rate_bp, Some(1800));
+        assert!(ci_vat.verified);
+        assert_eq!(ci.rules.iter().filter(|rule| !rule.verified).count(), 7);
+        // Discriminant : même si le livre du pack courant changeait
+        // (ici taux TG muté à 20 %), le livre historique reste celui
+        // d'avant la #120.
+        let mut current = TaxRuleBook::for_country(CountryCode::Tg)?;
+        for current_rule in &mut current.rules {
+            if current_rule.id == "TG_VAT_STANDARD" {
+                current_rule.rate_bp = Some(2000);
+            }
+        }
+        assert_ne!(current, tg);
+        let tg_again = TaxRuleBook::historical_for_country(CountryCode::Tg)?;
+        assert_eq!(rule(&tg_again, "TG_VAT_STANDARD").rate_bp, Some(1800));
+        Ok(())
     }
 
     #[test]

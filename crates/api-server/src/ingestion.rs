@@ -1228,18 +1228,34 @@ pub(crate) fn build_entry_proposal(
 /// - provenance présente : pack nommé résolu à la date du document,
 ///   contrôle des dates conservé ;
 /// - provenance absente (ligne antérieure à la #120) : résultat
-///   d'avant la #120, livre fiscal historique du pays, sans utiliser
-///   le pack courant ni son contrôle de période — un document daté
-///   d'avant l'effet du pack (ex. 31/12/2025) reste affiché.
+///   d'avant la #120, calculé avec les règles historiques FIGÉES
+///   (`TaxRuleBook::historical_for_country`, specs/historical/),
+///   jamais le pack courant ni son contrôle de période — un
+///   document daté d'avant l'effet du pack (ex. 31/12/2025) reste
+///   affiché, et une évolution ultérieure des règles du pack ne
+///   réinterprète pas l'historique.
 fn build_entry_proposal_for_display(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
     pack_id: Option<&str>,
 ) -> Option<ProposalOutcome> {
+    let resolver = CountryPackResolver::embedded().ok()?;
+    build_entry_proposal_for_display_with_resolver(payload, suggestion, country, pack_id, resolver)
+}
+
+/// Même calcul, résolveur injecté : permet au test discriminant de
+/// prouver qu'un pack courant aux règles différentes ne change pas
+/// le résultat d'une ancienne ligne sans provenance.
+fn build_entry_proposal_for_display_with_resolver(
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    pack_id: Option<&str>,
+    resolver: &CountryPackResolver,
+) -> Option<ProposalOutcome> {
     match pack_id {
         Some(pack_id) => {
-            let resolver = CountryPackResolver::embedded().ok()?;
             let issue_date = payload["document"]["issue_date"]
                 .as_str()
                 .unwrap_or_default();
@@ -1253,7 +1269,9 @@ fn build_entry_proposal_for_display(
             build_proposal_with_tax_book(payload, suggestion, country, resolved.tax_rule_book())
         }
         None => {
-            let tax_book = TaxRuleBook::for_country(country).ok()?;
+            // Règles figées d'avant la #120 uniquement : le résolveur
+            // (pack courant) n'est pas consulté pour ces lignes.
+            let tax_book = TaxRuleBook::historical_for_country(country).ok()?;
             build_proposal_with_tax_book(payload, suggestion, country, &tax_book)
         }
     }
@@ -1337,40 +1355,58 @@ pub(crate) fn entry_proposal_json_for_pack(
     country: CoreCountryCode,
     pack_id: Option<&str>,
 ) -> Option<Value> {
-    Some(
-        match build_entry_proposal_for_display(payload, suggestion, country, pack_id)? {
-            ProposalOutcome::Proposed(proposal) => json!({
-                "status": "PROPOSED",
-                "lines": proposal.lines.iter().map(|line| json!({
-                    "line_no": line.line_no,
-                    "line_ref": line.line_ref,
-                    "account_code": line.account_code,
-                    "side": serde_name(&line.side),
-                    "amount_xof": line.amount_xof.to_string(),
-                    "role": serde_name(&line.role),
-                    "label": line.label,
-                    "tax_rule_id": line.tax_rule_id,
-                    "confidence_bp": line.confidence_bp,
-                    "candidate_rank": line.candidate_rank,
-                })).collect::<Vec<_>>(),
-                "total_ht_xof": proposal.total_ht_xof.to_string(),
-                "total_vat_xof": proposal.total_vat_xof.to_string(),
-                "total_ttc_xof": proposal.total_ttc_xof.to_string(),
-                "total_debit_xof": proposal.total_debit_xof.to_string(),
-                "total_credit_xof": proposal.total_credit_xof.to_string(),
-                "refusals": [],
-            }),
-            ProposalOutcome::Refused(refusals) => json!({
-                "status": "REFUSED",
-                "lines": [],
-                "refusals": refusals.iter().map(|refusal| json!({
-                    "code": serde_name(&refusal.code),
-                    "message": refusal.message,
-                    "line_ref": refusal.line_ref,
-                })).collect::<Vec<_>>(),
-            }),
-        },
-    )
+    entry_proposal_json(build_entry_proposal_for_display(
+        payload, suggestion, country, pack_id,
+    )?)
+}
+
+/// Même vue JSON, résolveur injecté (test discriminant #110).
+#[cfg(test)]
+fn entry_proposal_json_for_pack_with_resolver(
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    pack_id: Option<&str>,
+    resolver: &CountryPackResolver,
+) -> Option<Value> {
+    entry_proposal_json(build_entry_proposal_for_display_with_resolver(
+        payload, suggestion, country, pack_id, resolver,
+    )?)
+}
+
+fn entry_proposal_json(outcome: ProposalOutcome) -> Option<Value> {
+    Some(match outcome {
+        ProposalOutcome::Proposed(proposal) => json!({
+            "status": "PROPOSED",
+            "lines": proposal.lines.iter().map(|line| json!({
+                "line_no": line.line_no,
+                "line_ref": line.line_ref,
+                "account_code": line.account_code,
+                "side": serde_name(&line.side),
+                "amount_xof": line.amount_xof.to_string(),
+                "role": serde_name(&line.role),
+                "label": line.label,
+                "tax_rule_id": line.tax_rule_id,
+                "confidence_bp": line.confidence_bp,
+                "candidate_rank": line.candidate_rank,
+            })).collect::<Vec<_>>(),
+            "total_ht_xof": proposal.total_ht_xof.to_string(),
+            "total_vat_xof": proposal.total_vat_xof.to_string(),
+            "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+            "total_debit_xof": proposal.total_debit_xof.to_string(),
+            "total_credit_xof": proposal.total_credit_xof.to_string(),
+            "refusals": [],
+        }),
+        ProposalOutcome::Refused(refusals) => json!({
+            "status": "REFUSED",
+            "lines": [],
+            "refusals": refusals.iter().map(|refusal| json!({
+                "code": serde_name(&refusal.code),
+                "message": refusal.message,
+                "line_ref": refusal.line_ref,
+            })).collect::<Vec<_>>(),
+        }),
+    })
 }
 
 /// Envoi en validation humaine (#92) : une proposition valide devient une
@@ -3470,6 +3506,121 @@ mod tests {
         assert_eq!(proposal["total_debit_xof"], "80000");
         assert_eq!(proposal["total_credit_xof"], "80000");
         assert_eq!(proposal["refusals"].as_array().map(|r| r.len()), Some(0));
+    }
+
+    /// Test discriminant du gel historique (#110, revue #121) : le
+    /// pack courant injecté a des règles DIFFÉRENTES des règles
+    /// historiques (TVA TG mutée à 20 % au lieu de 18 %). Une ligne
+    /// avec provenance, dans la période, est bien refusée par ce
+    /// pack muté — la mutation est effective. La même facture
+    /// 31/12/2025 SANS provenance doit pourtant garder le résultat
+    /// d'avant la #120, calculé avec les règles figées : si
+    /// l'affichage historique repassait par le pack courant, ce
+    /// test échouerait. Valeurs attendues en dur (622 débit 80000,
+    /// 4452 débit 14400 = 18 % de 80000, 401 crédit 94400), pas
+    /// recalculées par le résolveur des deux côtés. Ce chemin
+    /// d'affichage est celui des deux vues (document et détail
+    /// HITL), couvertes en intégration par
+    /// `historical_tg_proposal_without_provenance_shows_in_both_views`.
+    #[test]
+    fn historical_display_ignores_current_pack_rules() {
+        use core_accounting::country_pack::ResolvedCountryPack;
+
+        // Résolveur « futur » : même manifeste tg-2026-v1, mais
+        // TG_VAT_STANDARD à 2000 bp dans le livre du pack courant.
+        let embedded = CountryPackResolver::embedded().expect("embedded packs");
+        let tg_pack = embedded
+            .explicit_pack(CoreCountryCode::Tg)
+            .expect("tg pack");
+        let mut mutated_book = tg_pack.tax_rule_book().clone();
+        for rule in &mut mutated_book.rules {
+            if rule.id == "TG_VAT_STANDARD" {
+                rule.rate_bp = Some(2000);
+            }
+        }
+        let mutated_resolver = CountryPackResolver::from_packs(vec![ResolvedCountryPack::new(
+            tg_pack.manifest().clone(),
+            mutated_book,
+        )
+        .expect("mutated pack valid")])
+        .expect("mutated resolver valid");
+
+        // Facture TG avec TVA 18 % imprimée, datée du 31/12/2025.
+        let payload = json!({
+            "document_type": "PURCHASE_INVOICE", "currency": "XOF",
+            "supplier": {"name": "Fournisseur fictif"},
+            "document": {"number": "F-TG-2025-TVA", "issue_date": "2025-12-31"},
+            "lines": [{"line_ref": "L1", "description": "Loyer", "amount_ht": 80000,
+                       "vat_rate_printed_pct": 18, "vat_amount": 14400,
+                       "amount_ttc": 94400}],
+            "totals": {"total_ht": 80000, "total_vat": 14400, "total_ttc": 94400},
+            "quality": {"flags": []}
+        });
+        let suggestion = json!({"output": {"decisions": [
+            {"line_ref": "L1", "selected_account": "622", "candidate_rank": 1,
+             "confidence_bp": 9000}
+        ]}});
+
+        // Sanité : avec provenance et dans la période, le pack muté
+        // refuse le taux imprimé de 18 % (sa règle est à 20 %).
+        let mut in_period = payload.clone();
+        in_period["document"]["issue_date"] = json!("2026-01-05");
+        let refused = entry_proposal_json_for_pack_with_resolver(
+            &in_period,
+            &suggestion,
+            CoreCountryCode::Tg,
+            Some("tg-2026-v1"),
+            &mutated_resolver,
+        )
+        .expect("proposal computed with mutated pack");
+        assert_eq!(refused["status"], "REFUSED");
+
+        // Sans provenance : règles figées d'avant la #120, le pack
+        // courant muté ne change rien.
+        let proposal = entry_proposal_json_for_pack_with_resolver(
+            &payload,
+            &suggestion,
+            CoreCountryCode::Tg,
+            None,
+            &mutated_resolver,
+        )
+        .expect("historical proposal displayed");
+        assert_eq!(proposal["status"], "PROPOSED");
+        assert_eq!(proposal["lines"].as_array().map(|l| l.len()), Some(3));
+        assert_eq!(proposal["lines"][0]["account_code"], "622");
+        assert_eq!(proposal["lines"][0]["side"], "DEBIT");
+        assert_eq!(proposal["lines"][0]["amount_xof"], "80000");
+        assert_eq!(proposal["lines"][1]["account_code"], "4452");
+        assert_eq!(proposal["lines"][1]["side"], "DEBIT");
+        assert_eq!(proposal["lines"][1]["amount_xof"], "14400");
+        assert_eq!(proposal["lines"][1]["tax_rule_id"], "TG_VAT_STANDARD");
+        assert_eq!(proposal["lines"][2]["account_code"], "401");
+        assert_eq!(proposal["lines"][2]["side"], "CREDIT");
+        assert_eq!(proposal["lines"][2]["amount_xof"], "94400");
+        assert_eq!(proposal["total_ht_xof"], "80000");
+        assert_eq!(proposal["total_vat_xof"], "14400");
+        assert_eq!(proposal["total_ttc_xof"], "94400");
+        assert_eq!(proposal["total_debit_xof"], "94400");
+        assert_eq!(proposal["total_credit_xof"], "94400");
+
+        // Et la facture fictive sans TVA du 31/12/2025 garde aussi
+        // son résultat d'avant la #120 sous le pack muté.
+        let (no_vat_payload, no_vat_suggestion) = tg_2025_no_vat_invoice();
+        let proposal = entry_proposal_json_for_pack_with_resolver(
+            &no_vat_payload,
+            &no_vat_suggestion,
+            CoreCountryCode::Tg,
+            None,
+            &mutated_resolver,
+        )
+        .expect("historical no-vat proposal displayed");
+        assert_eq!(proposal["status"], "PROPOSED");
+        assert_eq!(proposal["lines"][0]["account_code"], "622");
+        assert_eq!(proposal["lines"][0]["amount_xof"], "80000");
+        assert_eq!(proposal["lines"][1]["account_code"], "401");
+        assert_eq!(proposal["lines"][1]["amount_xof"], "80000");
+        assert_eq!(proposal["total_vat_xof"], "0");
+        assert_eq!(proposal["total_ttc_xof"], "80000");
     }
 
     #[test]

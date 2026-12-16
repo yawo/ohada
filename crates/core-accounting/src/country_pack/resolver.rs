@@ -36,6 +36,19 @@ pub struct ResolvedCountryPack {
 }
 
 impl ResolvedCountryPack {
+    /// Pack chargé depuis un manifeste et son livre fiscal, après
+    /// contrôle de cohérence pays/version du livre avec le manifeste.
+    pub fn new(
+        manifest: CountryPackManifest,
+        tax_rule_book: TaxRuleBook,
+    ) -> Result<Self, CountryPackError> {
+        manifest.validate_tax_rule_book(&tax_rule_book)?;
+        Ok(Self {
+            manifest,
+            tax_rule_book,
+        })
+    }
+
     pub fn manifest(&self) -> &CountryPackManifest {
         &self.manifest
     }
@@ -125,10 +138,7 @@ impl CountryPackResolver {
                         .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
                     let tax_rule_book = TaxRuleBook::from_yaml(tax_yaml)
                         .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
-                    packs.push(ResolvedCountryPack {
-                        manifest,
-                        tax_rule_book,
-                    });
+                    packs.push(ResolvedCountryPack::new(manifest, tax_rule_book)?);
                 }
                 Self::from_packs(packs)
             })
