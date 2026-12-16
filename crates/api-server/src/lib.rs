@@ -6808,6 +6808,168 @@ mod tests {
         Ok(())
     }
 
+    /// #110 correctif : facture fournisseur fictive Togo, sans TVA,
+    /// datée du 31/12/2025, enregistrée avant la #120 (provenance
+    /// NULL partout, pas de pack dans le contexte fiscal). Elle
+    /// passait à `PROPOSED` avant la fusion et ne s'affichait plus
+    /// après. La vue document et le détail HITL doivent rétablir le
+    /// résultat d'avant la #120 (valeurs attendues écrites en dur,
+    /// pas recalculées par le résolveur), et la reprise HITL doit
+    /// renvoyer la proposition déjà enregistrée sans recalcul ni
+    /// doublon.
+    #[tokio::test]
+    async fn historical_tg_proposal_without_provenance_shows_in_both_views() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        // tenant-b est le tenant Togo de la fixture.
+        let payload = json!({
+            "document_type": "PURCHASE_INVOICE", "currency": "XOF",
+            "supplier": {"name": "Fournisseur fictif"},
+            "document": {"number": "F-TG-2025", "issue_date": "2025-12-31"},
+            "lines": [{"line_ref": "L1", "description": "Loyer", "amount_ht": 80000,
+                       "vat_rate_printed_pct": null, "vat_amount": null,
+                       "amount_ttc": 80000}],
+            "totals": {"total_ht": 80000, "total_vat": 0, "total_ttc": 80000},
+            "quality": {"flags": []}
+        });
+        let suggestion_output = json!({
+            "overall_confidence_bp": 9000,
+            "decisions": [{"line_ref": "L1", "selected_account": "622",
+                           "confidence_bp": 9000, "candidate_rank": 1}]
+        });
+        sqlx::query(
+            "INSERT INTO source_documents \
+             (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, \
+              doc_type, triage_status) \
+             VALUES ('doc-legacy-tg', 'tenant-b', 'UPLOAD', '', 'sha-legacy-tg', \
+                     'application/pdf', '2025-12-31T00:00:00Z', 'PURCHASE_INVOICE', 'ACCEPTED')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO extractions \
+             (id, tenant_id, document_id, model, schema_version, payload_json, \
+              confidence_bp, created_at) \
+             VALUES ('ext-legacy-tg', 'tenant-b', 'doc-legacy-tg', 'test', '1', $1, 9000, \
+                     '2025-12-31T00:00:00Z')",
+        )
+        .bind(payload.to_string())
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO document_imputation_suggestions \
+             (extraction_id, tenant_id, decision_model, embedding_model, \
+              embedding_version, prompt_version, output_json, candidates_json, created_at) \
+             VALUES ('ext-legacy-tg', 'tenant-b', 'test', 'test', 'test', 'test', $1, '[]', \
+                     '2025-12-31T00:00:00Z')",
+        )
+        .bind(suggestion_output.to_string())
+        .execute(&pool)
+        .await?;
+        // Contexte fiscal d'avant la #120 : aucun pack_id.
+        let tax_context = json!({
+            "country": "TG", "entry_kind": "PURCHASE_INVOICE", "source": "AI_PROPOSAL",
+            "total_ht_xof": "80000", "total_vat_xof": "0", "total_ttc_xof": "80000"
+        });
+        sqlx::query(
+            "INSERT INTO journal_entries \
+             (id, tenant_id, journal_code, entry_date, description, status, document_id, \
+              extraction_id, confidence_bp, tax_context_json, created_at) \
+             VALUES ('entry-legacy-tg', 'tenant-b', 'HA', '2025-12-31', \
+                     'Facture fournisseur Fournisseur fictif F-TG-2025', 'PENDING_HITL', \
+                     'doc-legacy-tg', 'ext-legacy-tg', 9000, $1, '2025-12-31T00:00:00Z')",
+        )
+        .bind(tax_context.to_string())
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(
+            "INSERT INTO journal_lines \
+             (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, label) \
+             VALUES ('line-legacy-tg-1', 'tenant-b', 'entry-legacy-tg', 1, '622', 80000, 0, \
+                     'OTHER', 'Loyer'), \
+                    ('line-legacy-tg-2', 'tenant-b', 'entry-legacy-tg', 2, '401', 0, 80000, \
+                     'OTHER', 'Fournisseur fictif'); \
+             INSERT INTO hitl_tasks \
+             (id, tenant_id, entry_id, document_id, status, created_at) \
+             VALUES ('task-legacy-tg', 'tenant-b', 'entry-legacy-tg', 'doc-legacy-tg', \
+                     'OPEN', '2025-12-31T00:00:00Z'); \
+             INSERT INTO proposal_hitl_entries (tenant_id, extraction_id, entry_id, created_at) \
+             VALUES ('tenant-b', 'ext-legacy-tg', 'entry-legacy-tg', '2025-12-31T00:00:00Z');",
+        )
+        .execute(&pool)
+        .await?;
+
+        // Résultat d'avant la #120, attendu dans les deux vues.
+        let assert_legacy_proposal = |proposal: &Value| {
+            assert_eq!(proposal["status"], "PROPOSED");
+            assert_eq!(proposal["lines"].as_array().map(|l| l.len()), Some(2));
+            assert_eq!(proposal["lines"][0]["account_code"], "622");
+            assert_eq!(proposal["lines"][0]["side"], "DEBIT");
+            assert_eq!(proposal["lines"][0]["amount_xof"], "80000");
+            assert_eq!(proposal["lines"][1]["account_code"], "401");
+            assert_eq!(proposal["lines"][1]["side"], "CREDIT");
+            assert_eq!(proposal["lines"][1]["amount_xof"], "80000");
+            assert_eq!(proposal["total_ht_xof"], "80000");
+            assert_eq!(proposal["total_vat_xof"], "0");
+            assert_eq!(proposal["total_ttc_xof"], "80000");
+            assert_eq!(proposal["total_debit_xof"], "80000");
+            assert_eq!(proposal["total_credit_xof"], "80000");
+        };
+
+        // Vue document.
+        let (status, document) =
+            fetch_json(app.clone(), &tokens.b, "/documents/doc-legacy-tg").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_legacy_proposal(&document["document"]["entry_proposal"]);
+
+        // Détail HITL.
+        let (status, detail) = fetch_json(app, &tokens.b, "/hitl/task-legacy-tg").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_legacy_proposal(&detail["entry_proposal"]);
+
+        // Reprise HITL : la proposition déjà enregistrée est
+        // renvoyée avant recalcul (le nouveau traitement refuserait
+        // la date), sans doublon d'écriture ni de tâche.
+        let suggestion = json!({ "output": suggestion_output });
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-b",
+            "doc-legacy-tg",
+            "ext-legacy-tg",
+            &payload,
+            &suggestion,
+            core_accounting::CountryCode::Tg,
+            9000,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .expect("recorded proposal returned on resume");
+        assert_eq!(outcome.entry_id, "entry-legacy-tg");
+        assert_eq!(outcome.entry_status, "PENDING_HITL");
+        assert_eq!(outcome.hitl_task_id.as_deref(), Some("task-legacy-tg"));
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE extraction_id = 'ext-legacy-tg'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 1);
+        let tasks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hitl_tasks WHERE document_id = 'doc-legacy-tg'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(tasks, 1);
+        // Historique intact : provenance toujours NULL.
+        let pack: Option<String> = sqlx::query_scalar(
+            "SELECT pack_id FROM proposal_hitl_entries \
+             WHERE tenant_id = 'tenant-b' AND extraction_id = 'ext-legacy-tg'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(pack, None);
+        Ok(())
+    }
+
     async fn request_raw(
         app: Router,
         token: &str,
