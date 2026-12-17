@@ -286,9 +286,22 @@ règles YAML) et 2 mentions de principe reprises dans l'en-tête.
 
 Mappings en **données de pack** (`vat_account_mappings.yaml` des packs
 brouillons v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
-Chaque mapping est `verified: false` : il bloque tout traitement fiscal
-automatique et part en HITL avec son motif, et **aucune déclaration,
-même brouillon, ne s'appuie sur un mapping non validé**. L'activation
+Chaque mapping est `verified: false`. Au niveau du livre de mappings,
+un mapping non vérifié refuse l'usage automatique
+(`VatAccountMappingBook::automatic_use`) et le routage part en revue
+humaine avec son motif bloquant (`route_automatic`) ; **aucune
+déclaration, même brouillon, ne s'appuie sur un mapping non validé**.
+Les packs brouillons v2 ne sont **pas branchés sur le flux courant** :
+ce blocage n'est donc pas démontré dans l'API ni dans un écran HITL.
+Le test d'intégration
+`crates/core-accounting/tests/draft_pack_unverified_vat_mapping.rs`
+injecte un pack brouillon construit dans le test et démontre
+exactement : chargement du manifeste brouillon avec ses contenus,
+refus d'usage automatique de chaque mapping non vérifié, routage en
+revue humaine même à confiance maximale, et motif bloquant
+sérialisable (code `UNVERIFIED_TAX_RULE`, sévérité `BLOCKING`,
+identifiant du mapping, détail) donc affichable tel quel en revue
+humaine. Il ne démontre rien de plus. L'activation
 suppose la validation écrite ci-dessous (reviewer, date, sources et
 dates d'effet enregistrés dans le manifeste de pack), la clôture de la
 période du pack courant, puis une bascule explicite du résolveur.
