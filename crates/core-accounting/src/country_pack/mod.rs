@@ -7,16 +7,12 @@
 //! sans réinterpréter les documents historiques.
 
 mod manifest;
-mod prompt_rules;
 mod resolver;
 mod validation;
 
 pub use manifest::{
     sha256_content_hash, AccountingRegime, CountryPackCurrency, CountryPackManifest,
     CountryPackRuleFiles, CountryPackStatus, ExpertValidation, RuleFileReference,
-};
-pub use prompt_rules::{
-    CountryPackPromptRules, EXTRACTION_V2_SUBTYPES, SUPPORTED_PROMPT_RULES_VERSION,
 };
 pub use resolver::{
     embedded_pack_status, CountryPackResolver, PackProvenance, ResolvedCountryPack,
@@ -80,16 +76,6 @@ pub enum CountryPackError {
     InvalidTaxRuleBook(String),
     #[error("règle non vérifiée dans un pack publié: {0}")]
     UnverifiedRulePublishable(String),
-    #[error("fragments de prompt du pack invalides: {0}")]
-    InvalidPromptRules(String),
-    #[error("version de fragments de prompt non supportée: {0}")]
-    UnsupportedPromptRulesVersion(u32),
-    #[error("fragments de prompt du pays {actual} incompatibles avec le pack {expected}")]
-    PromptRulesCountryMismatch { expected: String, actual: String },
-    #[error(
-        "version de schéma des fragments de prompt incohérente: manifeste {expected}, fichier {actual}"
-    )]
-    PromptRulesSchemaVersionMismatch { expected: u32, actual: u32 },
     #[error("identité de pack dupliquée: {country}/{pack_id}@{pack_version}")]
     DuplicatePackIdentity {
         country: String,
@@ -118,5 +104,15 @@ pub enum CountryPackError {
         country: String,
         first_pack_id: String,
         second_pack_id: String,
+    },
+    #[error(
+        "provenance enregistrée incohérente pour {pack_id}: version {recorded_version} / hash {recorded_hash}, pack actuel {actual_version} / {actual_hash}"
+    )]
+    ProvenanceMismatch {
+        pack_id: String,
+        recorded_version: String,
+        recorded_hash: String,
+        actual_version: String,
+        actual_hash: String,
     },
 }

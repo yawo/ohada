@@ -13,6 +13,7 @@
 //! montant et n'équilibre jamais une écriture.
 
 use core_accounting::country_pack::{PackProvenance, ResolvedCountryPack};
+use core_accounting::extraction_v2_prompts::embedded_extraction_v2_prompt_rules;
 use core_accounting::tax::TaxRuleKind;
 use core_accounting::CountryCode;
 use serde::{Deserialize, Serialize};
@@ -510,6 +511,7 @@ pub enum ValidationFlagCodeV2 {
     UnreadableValue,
     ModelQualityFlag,
     DuplicateFieldConfidence,
+    FieldValueContradictsStatus,
     NonXofCurrency,
     UnreadableCurrency,
     CountryMismatch,
@@ -607,19 +609,21 @@ pub fn validate_extraction_v2_schema(payload: &Value) -> Result<(), ExtractionV2
 }
 
 /// Assemble le prompt v2 : instructions OCR communes du prompt cœur +
-/// fragment du sous-type chargé depuis le pack résolu. `None` si le
-/// pack ne fournit pas de fragment pour ce sous-type ; aucun repli
-/// sur un autre pays. Lecture seule : le flux courant v1 n'utilise
-/// pas ce prompt.
+/// fragment du sous-type chargé depuis `prompts/extraction-v2/`, hors
+/// Country Pack — les packs v1 restent intacts, version et hash
+/// inchangés. Le pack résolu ne sert qu'à identifier le pays ; aucun
+/// repli sur un autre pays. Lecture seule : le flux courant v1
+/// n'utilise pas ce prompt.
 pub fn extraction_v2_prompt(
     pack: &ResolvedCountryPack,
     subtype: DocumentSubtypeV2,
 ) -> Option<String> {
-    let fragment = pack.prompt_fragment(subtype.as_str())?;
+    let rules = embedded_extraction_v2_prompt_rules(pack.manifest().country_code).ok()?;
+    let fragment = rules.fragment(subtype.as_str())?;
     Some(format!(
-        "{}\n\n## Fragment du pack {} — sous-type {}\n{}",
+        "{}\n\n## Fragment extraction v2 {} — sous-type {}\n{}",
         EXTRACTION_V2_CORE_PROMPT.trim_end(),
-        pack.manifest().pack_id,
+        country_code_str(pack.manifest().country_code),
         subtype.as_str(),
         fragment
     ))
@@ -646,7 +650,22 @@ pub fn normalize_extraction_v2(
         });
     }
     validate_extraction_v2_schema(raw)?;
-    let extraction: ExtractionV2 = serde_json::from_value(raw.clone())
+    let declared: ExtractionV2 = serde_json::from_value(raw.clone())
+        .map_err(|error| ExtractionV2Error::InvalidRecord(error.to_string()))?;
+    // Contradiction statut/valeur : un champ marqué absent ou
+    // illisible ne peut pas porter de valeur dans la sortie
+    // normalisée. On met à `null` sur un clone ; le JSON brut
+    // d'entrée n'est jamais modifié.
+    let mut sanitized = raw.clone();
+    let mut contradicted_paths = Vec::new();
+    for field in &declared.quality.field_confidence {
+        if field.status != FieldStatusV2::Read
+            && null_value_at_path(&mut sanitized, &field.field_path)
+        {
+            contradicted_paths.push(field.field_path.clone());
+        }
+    }
+    let extraction: ExtractionV2 = serde_json::from_value(sanitized)
         .map_err(|error| ExtractionV2Error::InvalidRecord(error.to_string()))?;
     if extraction.schema_version != "2" {
         return Err(ExtractionV2Error::InvalidRecord(format!(
@@ -654,7 +673,7 @@ pub fn normalize_extraction_v2(
             extraction.schema_version
         )));
     }
-    let validation = validate_extraction(&extraction, context, pack);
+    let validation = validate_extraction(&extraction, context, pack, &contradicted_paths);
     Ok(NormalizedExtractionV2 {
         record_schema_version: "2".to_owned(),
         source_schema_version: extraction.schema_version.clone(),
@@ -758,12 +777,59 @@ fn difference_status(difference: i128) -> CheckStatusV2 {
     }
 }
 
+/// Met à `null` la valeur au chemin `a.b[0].c` si elle existe et
+/// n'est pas déjà `null`. Renvoie `true` si une valeur a été retirée.
+/// Chemin inconnu ou déjà `null` : aucun effet.
+fn null_value_at_path(root: &mut Value, field_path: &str) -> bool {
+    let mut current = root;
+    let mut segments = field_path.split('.').peekable();
+    while let Some(segment) = segments.next() {
+        let (name, index) = match segment.split_once('[') {
+            Some((name, rest)) => {
+                match rest.strip_suffix(']').and_then(|n| n.parse::<usize>().ok()) {
+                    Some(index) => (name, Some(index)),
+                    None => return false,
+                }
+            }
+            None => (segment, None),
+        };
+        if !name.is_empty() {
+            let Some(next) = current.get_mut(name) else {
+                return false;
+            };
+            current = next;
+        }
+        if let Some(index) = index {
+            let Some(next) = current.get_mut(index) else {
+                return false;
+            };
+            current = next;
+        }
+        if segments.peek().is_none() {
+            if current.is_null() {
+                return false;
+            }
+            *current = Value::Null;
+            return true;
+        }
+    }
+    false
+}
+
 fn validate_extraction(
     extraction: &ExtractionV2,
     context: &ExtractionV2Context,
     pack: &ResolvedCountryPack,
+    contradicted_paths: &[String],
 ) -> ExtractionV2Validation {
     let mut flags = Flags::new();
+    for field_path in contradicted_paths {
+        flags.push(
+            ValidationFlagCodeV2::FieldValueContradictsStatus,
+            field_path,
+            "champ marqué absent ou illisible mais valeur présente ; mise à null dans la sortie normalisée, JSON brut inchangé",
+        );
+    }
 
     validate_currency_country(extraction, context, &mut flags);
     validate_subtype_coherence(extraction, &mut flags);
@@ -1861,6 +1927,57 @@ mod tests {
     }
 
     #[test]
+    fn absent_or_unreadable_field_with_value_is_nulled_raw_unchanged() {
+        let mut raw = fixture_value("invoice");
+        // Valeurs présentes, mais statuts contradictoires.
+        assert!(raw["totals"]["total_ttc"].is_number());
+        assert!(raw["parties"]["supplier"]["legal_name"].is_string());
+        for field in raw["quality"]["field_confidence"]
+            .as_array_mut()
+            .expect("field_confidence array")
+        {
+            if field["field_path"] == "totals.total_ttc" {
+                field["status"] = json!("UNREADABLE");
+            }
+        }
+        raw["quality"]["field_confidence"]
+            .as_array_mut()
+            .expect("field_confidence array")
+            .push(json!({
+                "field_path": "parties.supplier.legal_name",
+                "confidence_bp": 0,
+                "status": "ABSENT"
+            }));
+        let raw_before = raw.clone();
+        let raw_text_before = serde_json::to_string(&raw).expect("raw JSON text");
+
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+
+        assert_eq!(normalized.extraction.totals.total_ttc, None);
+        assert_eq!(normalized.extraction.parties.supplier.legal_name, None);
+        assert!(has_flag(
+            &normalized,
+            ValidationFlagCodeV2::FieldValueContradictsStatus
+        ));
+        let contradicted: Vec<_> = normalized
+            .validation
+            .flags
+            .iter()
+            .filter(|flag| flag.code == ValidationFlagCodeV2::FieldValueContradictsStatus)
+            .map(|flag| flag.field_path.as_str())
+            .collect();
+        assert!(contradicted.contains(&"totals.total_ttc"));
+        assert!(contradicted.contains(&"parties.supplier.legal_name"));
+        // Le JSON brut d'entrée est inchangé, valeur et statut compris.
+        assert_eq!(raw, raw_before);
+        assert_eq!(
+            serde_json::to_string(&raw).expect("raw JSON text after"),
+            raw_text_before
+        );
+        assert!(raw["totals"]["total_ttc"].is_number());
+    }
+
+    #[test]
     fn v1_fixtures_still_parse_unchanged() {
         const V1_FIXTURES: [&str; 15] = [
             include_str!("../../../fixtures/extraction/ci-01-fne-tva18.json"),
@@ -2064,12 +2181,12 @@ mod tests {
     }
 
     #[test]
-    fn prompt_v2_combines_core_and_pack_fragment() {
+    fn prompt_v2_combines_core_and_fragment_outside_pack() {
         let resolver = CountryPackResolver::embedded().expect("embedded packs");
         let ci = resolver.explicit_pack(CountryCode::Ci).expect("CI pack");
         let prompt = extraction_v2_prompt(ci, DocumentSubtypeV2::Fne).expect("FNE prompt");
         assert!(prompt.contains("Prompt cœur : extraction v2"));
-        assert!(prompt.contains("Fragment du pack ci-2026-v1 — sous-type FNE"));
+        assert!(prompt.contains("Fragment extraction v2 CI — sous-type FNE"));
         assert!(prompt.contains("token QR"));
 
         let tg = resolver.explicit_pack(CountryCode::Tg).expect("TG pack");

@@ -2,17 +2,15 @@
 # Brouillon : les règles non vérifiées le restent (6 règles TG
 # `verified: false` dans tax_rules.yaml) ; aucune publication sans
 # validation d'un expert-comptable local.
-# 1.1.0 (#113) : ajout des fragments de prompt d'extraction v2
-# (prompt_rules.yaml) ; règles fiscales et routage inchangés.
 manifest_schema_version: 1
 country_code: TG
 pack_id: tg-2026-v1
-pack_version: 1.1.0
+pack_version: 1.0.0
 finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
 status: draft
-content_hash: "sha256:c9ba68d45d86d9fe96c0bb138e756a3fb6963eb567d37d28cbb369c1a18ce56f"
+content_hash: "sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c"
 currency: XOF
 supported_regimes:
   - NORMAL
@@ -32,8 +30,5 @@ rule_files:
     sha256: "sha256:44de2fe1db154edd96d30bf3c7cd962a041479a0f3a413d2fa1c8ba0d76f1439"
   chart_overrides: null
   filing_calendars: null
-  prompt_rules:
-    path: country-packs/tg/tg-2026-v1/prompt_rules.yaml
-    schema_version: 1
-    sha256: "sha256:391a1be9a63f8ef433d940e015974d7755ba795608af45fe2767e286460d2f58"
+  prompt_rules: null
 expert_validation: null
