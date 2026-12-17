@@ -1,3 +1,4 @@
+use super::vat_mappings::VatAccountMappingBook;
 use super::CountryPackError;
 use crate::model::CountryCode;
 use crate::tax::{validate_date, TaxRuleBook};
@@ -79,10 +80,16 @@ pub struct CountryPackRuleFiles {
     pub chart_overrides: Option<RuleFileReference>,
     pub filing_calendars: Option<RuleFileReference>,
     pub prompt_rules: Option<RuleFileReference>,
+    /// Mappings de comptes TVA (#111), optionnels tant que le pack
+    /// courant ne les porte pas. `default` + `skip_serializing_if`
+    /// préservent à l'octet les manifestes et `content_hash` des
+    /// packs existants (courant et historiques intacts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vat_account_mappings: Option<RuleFileReference>,
 }
 
 impl CountryPackRuleFiles {
-    fn references(&self) -> [(&'static str, Option<&RuleFileReference>, bool); 6] {
+    fn references(&self) -> [(&'static str, Option<&RuleFileReference>, bool); 7] {
         [
             ("tax_rules", self.tax_rules.as_ref(), true),
             ("hitl_policies", self.hitl_policies.as_ref(), true),
@@ -90,6 +97,11 @@ impl CountryPackRuleFiles {
             ("chart_overrides", self.chart_overrides.as_ref(), false),
             ("filing_calendars", self.filing_calendars.as_ref(), false),
             ("prompt_rules", self.prompt_rules.as_ref(), false),
+            (
+                "vat_account_mappings",
+                self.vat_account_mappings.as_ref(),
+                false,
+            ),
         ]
     }
 }
@@ -227,7 +239,58 @@ impl CountryPackManifest {
             .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
         let book = TaxRuleBook::from_yaml(tax_yaml)
             .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
-        self.validate_tax_rule_book(&book)
+        self.validate_tax_rule_book(&book)?;
+        if let Some(reference) = &self.rule_files.vat_account_mappings {
+            let bytes = contents.get(reference.path.as_str()).ok_or_else(|| {
+                CountryPackError::MissingRuleFile {
+                    kind: "vat_account_mappings",
+                    path: reference.path.clone(),
+                }
+            })?;
+            let yaml = std::str::from_utf8(bytes)
+                .map_err(|error| CountryPackError::InvalidVatMappingBook(error.to_string()))?;
+            let mappings = VatAccountMappingBook::from_yaml(yaml)
+                .map_err(|error| CountryPackError::InvalidVatMappingBook(error.to_string()))?;
+            self.validate_vat_mapping_book(&mappings)?;
+        }
+        Ok(())
+    }
+
+    /// Contrôle croisé avec le livre de mappings TVA référencé (#111).
+    ///
+    /// Même règle que les règles fiscales : un pack `published` ne
+    /// peut contenir aucun mapping non vérifié. Un brouillon peut les
+    /// porter, sans les présenter comme validés ni les activer.
+    pub fn validate_vat_mapping_book(
+        &self,
+        book: &VatAccountMappingBook,
+    ) -> Result<(), CountryPackError> {
+        self.validate()?;
+        if book.country != self.country_code {
+            return Err(CountryPackError::VatMappingCountryMismatch {
+                expected: country_code_str(self.country_code).to_owned(),
+                actual: country_code_str(book.country).to_owned(),
+            });
+        }
+        let reference = self.rule_files.vat_account_mappings.as_ref().ok_or(
+            CountryPackError::MissingRequiredRuleFile {
+                kind: "vat_account_mappings",
+            },
+        )?;
+        if reference.schema_version != book.version {
+            return Err(CountryPackError::VatMappingSchemaVersionMismatch {
+                expected: reference.schema_version,
+                actual: book.version,
+            });
+        }
+        if self.status == CountryPackStatus::Published {
+            if let Some(mapping) = book.mappings.iter().find(|mapping| !mapping.verified) {
+                return Err(CountryPackError::UnverifiedRulePublishable(
+                    mapping.id.clone(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn content_hash(&self) -> &str {
@@ -645,6 +708,7 @@ pub(crate) mod tests {
                 chart_overrides: None,
                 filing_calendars: None,
                 prompt_rules: None,
+                vat_account_mappings: None,
             },
             expert_validation: None,
         };

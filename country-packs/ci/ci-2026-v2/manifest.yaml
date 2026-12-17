@@ -1,0 +1,43 @@
+# Country Pack Côte d'Ivoire, brouillon v2 (#111) : mappings TVA
+# SYSCOHADA en données de pack (vat_account_mappings.yaml), tous
+# `verified: false`. NON ACTIVÉ : le résolveur explicite continue de
+# pointer sur ci-2026-v1 (pack courant et historiques intacts) et
+# aucune déclaration ne s'appuie sur ces mappings. Activation =
+# validation écrite de l'expert-comptable local (DGI), clôture de
+# la période du pack courant, puis bascule explicite du résolveur.
+# Les règles fiscales restent celles de v1 (7 règles CI
+# `verified: false` dans tax_rules.yaml, copie à l'octet).
+manifest_schema_version: 1
+country_code: CI
+pack_id: ci-2026-v2
+pack_version: 2.0.0
+finance_law_year: 2026
+effective_from: "2026-01-01"
+effective_to: null
+status: draft
+content_hash: "sha256:a5b57d5b8c341aeff500d8c7f0b877fec6a887befa1a8e699df9d2a1f621ed04"
+currency: XOF
+supported_regimes:
+  - NORMAL
+  - SMT
+rule_files:
+  tax_rules:
+    path: country-packs/ci/ci-2026-v2/tax_rules.yaml
+    schema_version: 1
+    sha256: "sha256:1c38ba5c3af58a8746917a0cd1d7bceeaa7ede510389729da033230055d8e7c2"
+  hitl_policies:
+    path: country-packs/ci/ci-2026-v2/hitl_policies.yaml
+    schema_version: 1
+    sha256: "sha256:b42f62de13e5b3e6ad238caa56d9fbd0eda6b55a217fc67838909febdc38adfe"
+  journal_mappings:
+    path: country-packs/ci/ci-2026-v2/journal_codes.yaml
+    schema_version: 1
+    sha256: "sha256:44de2fe1db154edd96d30bf3c7cd962a041479a0f3a413d2fa1c8ba0d76f1439"
+  chart_overrides: null
+  filing_calendars: null
+  prompt_rules: null
+  vat_account_mappings:
+    path: country-packs/ci/ci-2026-v2/vat_account_mappings.yaml
+    schema_version: 1
+    sha256: "sha256:82c2669b18c2267103ac7c8c490a98a52bf0585e58ca95135c7c947cd65715ee"
+expert_validation: null
