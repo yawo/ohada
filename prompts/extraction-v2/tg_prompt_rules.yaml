@@ -2,6 +2,9 @@
 # Extraction uniquement : recopier ce qui est lisible, `null` si absent
 # ou illisible, ne décider ni compte, ni taux, ni retenue, ni déduction.
 version: 1
+pack_id: extraction-v2-tg
+pack_version: "1.0.0"
+content_hash: "sha256:ab9da639a5955e24e034ea594ade26c5027338489a2e7b64255bc112b8d61b7a"
 country: TG
 fragments:
   invoice: >-

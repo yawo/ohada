@@ -13,7 +13,9 @@
 //! montant et n'équilibre jamais une écriture.
 
 use core_accounting::country_pack::{PackProvenance, ResolvedCountryPack};
-use core_accounting::extraction_v2_prompts::embedded_extraction_v2_prompt_rules;
+use core_accounting::extraction_v2_prompts::{
+    embedded_extraction_v2_prompt_rules, ExtractionV2PackProvenance,
+};
 use core_accounting::tax::TaxRuleKind;
 use core_accounting::CountryCode;
 use serde::{Deserialize, Serialize};
@@ -42,6 +44,8 @@ pub enum ExtractionV2Error {
     InvalidReferenceDate(String),
     #[error("pack du pays {actual} incompatible avec le tenant {expected}")]
     PackCountryMismatch { expected: String, actual: String },
+    #[error("chemin de champ v2 invalide ou inconnu, rejeté: {0}")]
+    InvalidFieldPath(String),
 }
 
 /// Contexte d'appel de la normalisation v2. Le pack est résolu par
@@ -587,6 +591,9 @@ pub struct NormalizedExtractionV2 {
     pub source_schema_version: String,
     pub tenant_country_code: CountryCode,
     pub pack_provenance: PackProvenance,
+    /// Provenance du pack d'extraction v2 (fragments) rattaché à cette
+    /// normalisation, distincte du Country Pack v1 ci-dessus.
+    pub extraction_v2_pack_provenance: ExtractionV2PackProvenance,
     pub extraction: ExtractionV2,
     pub validation: ExtractionV2Validation,
 }
@@ -652,6 +659,16 @@ pub fn normalize_extraction_v2(
     validate_extraction_v2_schema(raw)?;
     let declared: ExtractionV2 = serde_json::from_value(raw.clone())
         .map_err(|error| ExtractionV2Error::InvalidRecord(error.to_string()))?;
+    // Format unique de chemin de champ, identique au schéma et au
+    // prompt. Invalide ou inconnu : rejet explicite, jamais ignoré.
+    for field in &declared.quality.field_confidence {
+        parse_field_path(&field.field_path)
+            .filter(|segments| resolve_field_path(raw, segments).is_some())
+            .ok_or_else(|| ExtractionV2Error::InvalidFieldPath(field.field_path.clone()))?;
+    }
+    let extraction_v2_pack_provenance = embedded_extraction_v2_prompt_rules(context.tenant_country)
+        .map(|rules| rules.provenance())
+        .map_err(|error| ExtractionV2Error::InvalidRecord(error.to_string()))?;
     // Contradiction statut/valeur : un champ marqué absent ou
     // illisible ne peut pas porter de valeur dans la sortie
     // normalisée. On met à `null` sur un clone ; le JSON brut
@@ -679,6 +696,7 @@ pub fn normalize_extraction_v2(
         source_schema_version: extraction.schema_version.clone(),
         tenant_country_code: context.tenant_country,
         pack_provenance: pack.provenance(),
+        extraction_v2_pack_provenance,
         extraction,
         validation,
     })
@@ -777,43 +795,80 @@ fn difference_status(difference: i128) -> CheckStatusV2 {
     }
 }
 
-/// Met à `null` la valeur au chemin `a.b[0].c` si elle existe et
-/// n'est pas déjà `null`. Renvoie `true` si une valeur a été retirée.
-/// Chemin inconnu ou déjà `null` : aucun effet.
-fn null_value_at_path(root: &mut Value, field_path: &str) -> bool {
-    let mut current = root;
-    let mut segments = field_path.split('.').peekable();
-    while let Some(segment) = segments.next() {
-        let (name, index) = match segment.split_once('[') {
+/// Format unique de chemin de champ v2, identique au schéma
+/// (`field_path.pattern`) et au prompt cœur : segments `snake_case`
+/// séparés par des points, indice de tableau accolé entre crochets
+/// (`totals.total_ttc`, `lines[0].amount_xof`). Tout autre format
+/// renvoie `None` et est rejeté par l'appelant.
+fn parse_field_path(field_path: &str) -> Option<Vec<FieldPathSegment<'_>>> {
+    if field_path.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for part in field_path.split('.') {
+        let (name, index) = match part.split_once('[') {
             Some((name, rest)) => {
-                match rest.strip_suffix(']').and_then(|n| n.parse::<usize>().ok()) {
-                    Some(index) => (name, Some(index)),
-                    None => return false,
+                let digits = rest.strip_suffix(']')?;
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
                 }
+                (name, Some(digits.parse::<usize>().ok()?))
             }
-            None => (segment, None),
+            None => (part, None),
         };
-        if !name.is_empty() {
-            let Some(next) = current.get_mut(name) else {
-                return false;
-            };
-            current = next;
+        let mut chars = name.chars();
+        let first = chars.next()?;
+        if !first.is_ascii_lowercase()
+            || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return None;
         }
-        if let Some(index) = index {
+        segments.push(FieldPathSegment { name, index });
+    }
+    Some(segments)
+}
+
+struct FieldPathSegment<'a> {
+    name: &'a str,
+    index: Option<usize>,
+}
+
+fn resolve_field_path<'a>(root: &'a Value, segments: &[FieldPathSegment<'_>]) -> Option<&'a Value> {
+    let mut current = root;
+    for segment in segments {
+        current = current.get(segment.name)?;
+        if let Some(index) = segment.index {
+            current = current.get(index)?;
+        }
+    }
+    Some(current)
+}
+
+/// Met à `null` la valeur au chemin si elle existe et n'est pas déjà
+/// `null`. Renvoie `true` si une valeur a été retirée. Le chemin a
+/// été validé et résolu avant l'appel.
+fn null_value_at_path(root: &mut Value, field_path: &str) -> bool {
+    let Some(segments) = parse_field_path(field_path) else {
+        return false;
+    };
+    let mut current = root;
+    for segment in &segments {
+        let Some(next) = current.get_mut(segment.name) else {
+            return false;
+        };
+        current = next;
+        if let Some(index) = segment.index {
             let Some(next) = current.get_mut(index) else {
                 return false;
             };
             current = next;
         }
-        if segments.peek().is_none() {
-            if current.is_null() {
-                return false;
-            }
-            *current = Value::Null;
-            return true;
-        }
     }
-    false
+    if current.is_null() {
+        return false;
+    }
+    *current = Value::Null;
+    true
 }
 
 fn validate_extraction(
@@ -1975,6 +2030,103 @@ mod tests {
             raw_text_before
         );
         assert!(raw["totals"]["total_ttc"].is_number());
+    }
+
+    #[test]
+    fn filled_reference_marked_unreadable_leaks_nowhere_in_normalized_output() {
+        let mut raw = fixture_value("invoice");
+        raw["document"]["invoice_reference"] = json!("REF-ILLISIBLE-FICTIVE-999");
+        raw["quality"]["field_confidence"]
+            .as_array_mut()
+            .expect("field_confidence array")
+            .push(json!({
+                "field_path": "document.invoice_reference",
+                "confidence_bp": 0,
+                "status": "UNREADABLE"
+            }));
+        let raw_before = raw.clone();
+
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+
+        assert_eq!(normalized.extraction.document.invoice_reference, None);
+        let serialized = serde_json::to_string(&normalized).expect("normalized JSON");
+        assert!(
+            !serialized.contains("REF-ILLISIBLE-FICTIVE-999"),
+            "aucune valeur de la référence illisible ne doit ressortir"
+        );
+        assert!(has_flag(
+            &normalized,
+            ValidationFlagCodeV2::FieldValueContradictsStatus
+        ));
+        assert_eq!(raw, raw_before, "JSON brut inchangé");
+        assert_eq!(
+            normalized.extraction_v2_pack_provenance.pack_id,
+            "extraction-v2-tg"
+        );
+        assert_eq!(
+            normalized.extraction_v2_pack_provenance.pack_version,
+            "1.0.0"
+        );
+    }
+
+    #[test]
+    fn invalid_or_unknown_field_paths_are_rejected_explicitly() {
+        for bad_path in [
+            "lines.0.amount_ht",
+            "totals/total_ttc",
+            "$.totals.total_ttc",
+            "Totals.total_ttc",
+            "totals..total_ttc",
+            "totals.unknown_field",
+            "lines[99].amount_ht",
+            "parties.supplier.tax_identifiers[x].value",
+            "",
+        ] {
+            let mut raw = fixture_value("invoice");
+            raw["quality"]["field_confidence"]
+                .as_array_mut()
+                .expect("field_confidence array")
+                .push(json!({
+                    "field_path": bad_path,
+                    "confidence_bp": 0,
+                    "status": "UNREADABLE"
+                }));
+            let resolver = CountryPackResolver::embedded().expect("embedded packs");
+            let pack = resolver
+                .explicit_pack(CountryCode::Tg)
+                .expect("explicit pack");
+            let result = normalize_extraction_v2(
+                &raw,
+                &ExtractionV2Context {
+                    tenant_country: CountryCode::Tg,
+                    reference_date: "2026-04-15".to_owned(),
+                },
+                pack,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(ExtractionV2Error::InvalidFieldPath(_))
+                        | Err(ExtractionV2Error::SchemaValidation(_))
+                ),
+                "chemin {bad_path:?} doit être rejeté, obtenu {result:?}"
+            );
+        }
+        // Le format canonique avec indice accolé est accepté et résolu.
+        let mut raw = fixture_value("invoice");
+        raw["quality"]["field_confidence"]
+            .as_array_mut()
+            .expect("field_confidence array")
+            .push(json!({
+                "field_path": "parties.supplier.tax_identifiers[0].value",
+                "confidence_bp": 0,
+                "status": "UNREADABLE"
+            }));
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+        assert_eq!(
+            normalized.extraction.parties.supplier.tax_identifiers[0].value,
+            None
+        );
     }
 
     #[test]

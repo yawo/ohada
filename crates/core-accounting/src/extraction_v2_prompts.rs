@@ -9,6 +9,7 @@
 
 use crate::model::CountryCode;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -72,6 +73,11 @@ pub const EXTRACTION_V2_SUBTYPES: [&str; 9] = [
 #[serde(deny_unknown_fields)]
 pub struct ExtractionV2PromptRules {
     pub version: u32,
+    /// Identifiant du pack d'extraction v2 autonome, distinct des
+    /// Country Packs v1 : `extraction-v2-ci` / `extraction-v2-tg`.
+    pub pack_id: String,
+    pub pack_version: String,
+    pub content_hash: String,
     pub country: CountryCode,
     pub fragments: BTreeMap<String, String>,
 }
@@ -87,6 +93,34 @@ impl ExtractionV2PromptRules {
     pub fn validate(&self) -> Result<(), ExtractionV2PromptError> {
         if self.version != SUPPORTED_PROMPT_RULES_VERSION {
             return Err(ExtractionV2PromptError::UnsupportedVersion(self.version));
+        }
+        let expected_pack_id = format!(
+            "extraction-v2-{}",
+            country_code_str(self.country).to_lowercase()
+        );
+        if self.pack_id != expected_pack_id {
+            return Err(ExtractionV2PromptError::Invalid(format!(
+                "pack_id {} incompatible avec le pays {} (attendu {expected_pack_id})",
+                self.pack_id,
+                country_code_str(self.country)
+            )));
+        }
+        if self.pack_version.is_empty()
+            || !self
+                .pack_version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(ExtractionV2PromptError::Invalid(format!(
+                "pack_version invalide: {}",
+                self.pack_version
+            )));
+        }
+        if self.content_hash != self.computed_content_hash() {
+            return Err(ExtractionV2PromptError::Invalid(format!(
+                "content_hash du pack d'extraction v2 incohérent pour {} {}",
+                self.pack_id, self.pack_version
+            )));
         }
         for subtype in EXTRACTION_V2_SUBTYPES {
             match self.fragments.get(subtype) {
@@ -122,6 +156,43 @@ impl ExtractionV2PromptRules {
     pub fn fragment(&self, subtype: &str) -> Option<&str> {
         self.fragments.get(subtype).map(String::as_str)
     }
+
+    pub fn provenance(&self) -> ExtractionV2PackProvenance {
+        ExtractionV2PackProvenance {
+            pack_id: self.pack_id.clone(),
+            pack_version: self.pack_version.clone(),
+            content_hash: self.content_hash.clone(),
+            country_code: self.country,
+        }
+    }
+
+    fn computed_content_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.pack_id.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(self.pack_version.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(country_code_str(self.country).as_bytes());
+        hasher.update(b"\n");
+        for (subtype, fragment) in &self.fragments {
+            hasher.update(subtype.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(fragment.as_bytes());
+            hasher.update(b"\n");
+        }
+        format!("sha256:{:x}", hasher.finalize())
+    }
+}
+
+/// Provenance du pack d'extraction v2 utilisé, enregistrée dans la
+/// sortie normalisée à côté de la provenance du Country Pack v1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtractionV2PackProvenance {
+    pub pack_id: String,
+    pub pack_version: String,
+    pub content_hash: String,
+    pub country_code: CountryCode,
 }
 
 #[cfg(test)]
@@ -136,6 +207,28 @@ mod tests {
             for subtype in EXTRACTION_V2_SUBTYPES {
                 assert!(rules.fragment(subtype).is_some(), "fragment {subtype}");
             }
+        }
+    }
+
+    #[test]
+    fn v2_pack_provenance_is_versioned_and_hash_checked() {
+        for (country, pack_id) in [
+            (CountryCode::Ci, "extraction-v2-ci"),
+            (CountryCode::Tg, "extraction-v2-tg"),
+        ] {
+            let rules = embedded_extraction_v2_prompt_rules(country).expect("prompt rules load");
+            let provenance = rules.provenance();
+            assert_eq!(provenance.pack_id, pack_id);
+            assert_eq!(provenance.pack_version, "1.0.0");
+            assert!(provenance.content_hash.starts_with("sha256:"));
+            let mut tampered = rules.clone();
+            tampered
+                .fragments
+                .insert("invoice".to_owned(), "fragment modifié".to_owned());
+            assert!(matches!(
+                tampered.validate(),
+                Err(ExtractionV2PromptError::Invalid(_))
+            ));
         }
     }
 

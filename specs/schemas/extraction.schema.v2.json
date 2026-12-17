@@ -482,6 +482,8 @@
                 "$ref": "#/$defs/bp"
               },
               "field_path": {
+                "description": "Format unique de chemin de champ v2 : segments snake_case séparés par des points, indice de tableau accolé entre crochets. Exemples : totals.total_ttc, parties.supplier.tax_identifiers[0].value, lines[0].amount_xof. Tout autre format est rejeté.",
+                "pattern": "^[a-z][a-z0-9_]*(\\[[0-9]+\\])?(\\.[a-z][a-z0-9_]*(\\[[0-9]+\\])?)*$",
                 "type": "string"
               },
               "status": {

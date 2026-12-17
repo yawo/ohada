@@ -123,6 +123,12 @@
       "total_vat": -9000
     }
   },
+  "extraction_v2_pack_provenance": {
+    "content_hash": "sha256:34ec5ed5ec24a83764117366a709f340dbe00ed2dc5300fb7e948f8ab73833fb",
+    "country_code": "CI",
+    "pack_id": "extraction-v2-ci",
+    "pack_version": "1.0.0"
+  },
   "pack_provenance": {
     "content_hash": "sha256:1d071fe9fe717b3fbae9b87f44595453cce33653c8cebf3870f98e999cbedc9b",
     "pack_id": "ci-2026-v1",

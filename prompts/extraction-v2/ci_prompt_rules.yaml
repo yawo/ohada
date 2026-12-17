@@ -2,6 +2,9 @@
 # Extraction uniquement : recopier ce qui est lisible, `null` si absent
 # ou illisible, ne décider ni compte, ni taux, ni déduction, ni dispense.
 version: 1
+pack_id: extraction-v2-ci
+pack_version: "1.0.0"
+content_hash: "sha256:34ec5ed5ec24a83764117366a709f340dbe00ed2dc5300fb7e948f8ab73833fb"
 country: CI
 fragments:
   invoice: >-

@@ -135,6 +135,12 @@
       "total_vat": null
     }
   },
+  "extraction_v2_pack_provenance": {
+    "content_hash": "sha256:ab9da639a5955e24e034ea594ade26c5027338489a2e7b64255bc112b8d61b7a",
+    "country_code": "TG",
+    "pack_id": "extraction-v2-tg",
+    "pack_version": "1.0.0"
+  },
   "pack_provenance": {
     "content_hash": "sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c",
     "pack_id": "tg-2026-v1",
