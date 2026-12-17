@@ -292,16 +292,29 @@ un mapping non vérifié refuse l'usage automatique
 humaine avec son motif bloquant (`route_automatic`) ; **aucune
 déclaration, même brouillon, ne s'appuie sur un mapping non validé**.
 Les packs brouillons v2 ne sont **pas branchés sur le flux courant** :
-ce blocage n'est donc pas démontré dans l'API ni dans un écran HITL.
-Le test d'intégration
+le résolveur explicite reste sur les packs v1, qui ne déclarent aucun
+mapping TVA, et le binaire de production n'injecte aucun autre
+registre de packs.
+Deux tests démontrent le blocage, et seulement ce qui suit. Le test
+d'intégration
 `crates/core-accounting/tests/draft_pack_unverified_vat_mapping.rs`
-injecte un pack brouillon construit dans le test et démontre
-exactement : chargement du manifeste brouillon avec ses contenus,
-refus d'usage automatique de chaque mapping non vérifié, routage en
-revue humaine même à confiance maximale, et motif bloquant
-sérialisable (code `UNVERIFIED_TAX_RULE`, sévérité `BLOCKING`,
-identifiant du mapping, détail) donc affichable tel quel en revue
-humaine. Il ne démontre rien de plus. L'activation
+injecte un pack brouillon construit dans le test et démontre :
+chargement du manifeste brouillon avec ses contenus, refus d'usage
+automatique de chaque mapping non vérifié, routage en revue humaine
+même à confiance maximale, et motif bloquant sérialisable (code
+`UNVERIFIED_TAX_RULE`, sévérité `BLOCKING`, identifiant du mapping,
+détail). Le test
+`injected_draft_pack_unverified_vat_mappings_block_entry_and_show_in_task_detail`
+(`crates/api-server/src/lib.rs`) injecte un pack brouillon construit
+dans le test — registre de packs substitué pour ce seul test — et le
+fait passer par le parcours normal : soumission d'une écriture de
+vente avec ligne TVA à confiance maximale, bloquée en
+`PENDING_HITL`, puis motif de chaque mapping lu dans le détail réel
+de la tâche de revue (`GET /hitl/:id` : code, sévérité, identifiant
+du mapping, détail). Le même test contrôle que, sans injection, la
+même écriture passe `POSTED` : ni le pack brouillon ni ses règles ne
+sont activés dans le flux courant. Aucun écran HITL n'est démontré.
+L'activation
 suppose la validation écrite ci-dessous (reviewer, date, sources et
 dates d'effet enregistrés dans le manifeste de pack), la clôture de la
 période du pack courant, puis une bascule explicite du résolveur.

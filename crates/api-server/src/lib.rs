@@ -63,6 +63,12 @@ pub struct AppState {
     /// Frontend build (`FRONTEND_DIST_DIR`) servi par le meme service :
     /// meme origine que l'API, aucun CORS. `None` = API seule.
     frontend_dist: Option<PathBuf>,
+    /// Registre de packs pays injecté (#111) ; `None` = packs
+    /// embarqués du flux courant (`ci-2026-v1` / `tg-2026-v1`, sans
+    /// mappings TVA). Le binaire de production ne l'injecte jamais :
+    /// il sert à faire passer un pack brouillon par le parcours
+    /// normal en test, sans activer ni le pack ni ses règles.
+    country_pack_resolver: Option<Arc<core_accounting::country_pack::CountryPackResolver>>,
 }
 
 #[derive(Clone)]
@@ -128,6 +134,7 @@ impl AppState {
             storage_dir: None,
             cors_origins: Vec::new(),
             frontend_dist: None,
+            country_pack_resolver: None,
         })
     }
 
@@ -149,6 +156,17 @@ impl AppState {
     /// Sert le build frontend (`dist/`) en fallback du routeur API.
     pub fn with_frontend_dist(mut self, frontend_dist: PathBuf) -> Self {
         self.frontend_dist = Some(frontend_dist);
+        self
+    }
+
+    /// Injecte un registre de packs pays à la place des packs
+    /// embarqués. Réservé aux tests (#111) : `main` ne l'appelle
+    /// pas, le flux courant reste sur les packs embarqués v1.
+    pub fn with_country_pack_resolver(
+        mut self,
+        resolver: core_accounting::country_pack::CountryPackResolver,
+    ) -> Self {
+        self.country_pack_resolver = Some(Arc::new(resolver));
         self
     }
 
@@ -3674,26 +3692,52 @@ async fn submit_journal_entry(
     }
     // Résolution pack datée (#110) : pays du tenant, pack explicite,
     // date d'écriture. Hors période d'effet, rejet explicite plutôt
-    // que réinterprétation avec un autre pack. Sans référence
-    // fiscale, aucun livre n'est nécessaire.
-    let tax_rule_book = if referenced_tax_rule_ids.is_empty() {
-        TaxRuleBook::for_country(tenant.country).map_err(|_| ApiError::internal())?
-    } else {
-        let resolver = core_accounting::country_pack::CountryPackResolver::embedded()
-            .map_err(|_| ApiError::internal())?;
-        match resolver.resolve_explicit(tenant.country, &request.entry_date) {
-            Ok(pack) => pack.tax_rule_book().clone(),
-            Err(core_accounting::country_pack::CountryPackError::InvalidDate(_)) => {
-                return Err(bad_request("invalid date"));
+    // que réinterprétation avec un autre pack. Le pack est résolu
+    // dès qu'une ligne référence une règle fiscale ou porte de la
+    // TVA (#111) : ses mappings TVA non vérifiés, s'il en déclare,
+    // bloquent alors le traitement automatique. Les packs courants
+    // v1 n'en déclarent aucun : rien n'est activé dans le flux
+    // courant. Sans référence fiscale ni ligne TVA, aucun livre
+    // n'est nécessaire.
+    let has_vat_line = draft_lines
+        .iter()
+        .any(|line| matches!(line.role, LineRole::VatInput | LineRole::VatOutput));
+    let (tax_rule_book, vat_mapping_reasons) =
+        if referenced_tax_rule_ids.is_empty() && !has_vat_line {
+            (
+                TaxRuleBook::for_country(tenant.country).map_err(|_| ApiError::internal())?,
+                Vec::new(),
+            )
+        } else {
+            let embedded;
+            let resolver = match &state.country_pack_resolver {
+                Some(injected) => injected.as_ref(),
+                None => {
+                    embedded = core_accounting::country_pack::CountryPackResolver::embedded()
+                        .map_err(|_| ApiError::internal())?;
+                    embedded
+                }
+            };
+            match resolver.resolve_explicit(tenant.country, &request.entry_date) {
+                Ok(pack) => (
+                    pack.tax_rule_book().clone(),
+                    if has_vat_line {
+                        pack.unverified_vat_mapping_reasons()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+                Err(core_accounting::country_pack::CountryPackError::InvalidDate(_)) => {
+                    return Err(bad_request("invalid date"));
+                }
+                Err(core_accounting::country_pack::CountryPackError::PackNotEffectiveOnDate {
+                    ..
+                }) => {
+                    return Err(bad_request("tax rule not applicable on entry date"));
+                }
+                Err(_) => return Err(ApiError::internal()),
             }
-            Err(core_accounting::country_pack::CountryPackError::PackNotEffectiveOnDate {
-                ..
-            }) => {
-                return Err(bad_request("tax rule not applicable on entry date"));
-            }
-            Err(_) => return Err(ApiError::internal()),
-        }
-    };
+        };
     let unverified_tax_rule_ids = tax_rule_book
         .validate_references(&referenced_tax_rule_ids, &request.entry_date)
         .map_err(|error| match error {
@@ -3845,6 +3889,7 @@ async fn submit_journal_entry(
         }),
         tax_attestation_expires_on: request.tax_attestation_expires_on,
         unverified_tax_rule_ids,
+        additional_hitl_reasons: vat_mapping_reasons,
     };
     let catalog = load_account_catalog(&state.pool).await?;
     let mut ids = UuidEntryIds;
@@ -4069,18 +4114,25 @@ mod tests {
     async fn test_app_with_ingestion(
         ingestion: Option<ingestion::Ingestion>,
     ) -> Result<(Router, AnyPool, TestTokens)> {
-        test_app_with_ingestion_and_cors(ingestion, Vec::new()).await
+        test_app_with_ingestion_and_cors(ingestion, Vec::new(), None).await
     }
 
     async fn test_app_with_cors(
         cors_origins: Vec<String>,
     ) -> Result<(Router, AnyPool, TestTokens)> {
-        test_app_with_ingestion_and_cors(None, cors_origins).await
+        test_app_with_ingestion_and_cors(None, cors_origins, None).await
+    }
+
+    async fn test_app_with_pack_resolver(
+        resolver: core_accounting::country_pack::CountryPackResolver,
+    ) -> Result<(Router, AnyPool, TestTokens)> {
+        test_app_with_ingestion_and_cors(None, Vec::new(), Some(resolver)).await
     }
 
     async fn test_app_with_ingestion_and_cors(
         ingestion: Option<ingestion::Ingestion>,
         cors_origins: Vec<String>,
+        pack_resolver: Option<core_accounting::country_pack::CountryPackResolver>,
     ) -> Result<(Router, AnyPool, TestTokens)> {
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
@@ -4367,6 +4419,9 @@ mod tests {
             state = state.with_ingestion(ingestion);
         }
         state = state.with_cors_origins(cors_origins);
+        if let Some(resolver) = pack_resolver {
+            state = state.with_country_pack_resolver(resolver);
+        }
         state
             .bootstrap_tokens(vec![
                 TenantCredential {
@@ -5666,6 +5721,7 @@ mod tests {
                     ci_exemption: None,
                     tax_attestation_expires_on: None,
                     unverified_tax_rule_ids: Vec::new(),
+                    additional_hitl_reasons: Vec::new(),
                 };
                 let mut ids = UuidEntryIds;
                 let generation = core_accounting::generate_entry(
@@ -6298,6 +6354,7 @@ mod tests {
             ci_exemption: None,
             tax_attestation_expires_on: None,
             unverified_tax_rule_ids: Vec::new(),
+            additional_hitl_reasons: Vec::new(),
         };
         let mut ids = UuidEntryIds;
         let generation = core_accounting::generate_entry(
@@ -10014,6 +10071,195 @@ mod tests {
             .await?;
             assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
             assert_eq!(value["error"], expected_error, "body: {body}");
+        }
+        Ok(())
+    }
+
+    /// #111, parcours normal complet : un pack brouillon injecté
+    /// uniquement dans ce test (registre substitué, jamais le flux
+    /// courant) porte des mappings TVA non vérifiés. La soumission
+    /// normale d'une écriture de vente avec ligne TVA, à confiance
+    /// maximale, est bloquée en `PENDING_HITL` et le motif est lu
+    /// dans le détail réel de la tâche de revue (`GET /hitl/:id`),
+    /// pas seulement sérialisé. Contrôle : sans injection, la même
+    /// écriture passe `POSTED` — le pack brouillon et ses règles ne
+    /// sont pas activés dans le flux courant.
+    #[tokio::test]
+    async fn injected_draft_pack_unverified_vat_mappings_block_entry_and_show_in_task_detail(
+    ) -> Result<()> {
+        use core_accounting::country_pack::{
+            sha256_content_hash, AccountingRegime, CountryPackCurrency, CountryPackManifest,
+            CountryPackResolver, CountryPackRuleFiles, CountryPackStatus, ResolvedCountryPack,
+            RuleFileReference, VatAccountMappingBook,
+        };
+
+        const TAX_RULES_PATH: &str = "country-packs/ci/ci-test-draft/tax_rules.yaml";
+        const HITL_POLICIES_PATH: &str = "country-packs/ci/ci-test-draft/hitl_policies.yaml";
+        const JOURNAL_CODES_PATH: &str = "country-packs/ci/ci-test-draft/journal_codes.yaml";
+        const VAT_MAPPINGS_PATH: &str = "country-packs/ci/ci-test-draft/vat_account_mappings.yaml";
+        // Règle fiscale neutre et vérifiée : le blocage ne peut venir
+        // que des mappings TVA non vérifiés du pack injecté.
+        const TAX_RULES_YAML: &str = "\
+version: 1
+country: CI
+rules:
+  - id: TEST_E_INVOICE
+    country: CI
+    kind: E_INVOICE
+    rate_bp: null
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: \"Fixture de test uniquement.\"
+    scope: \"Fixture de test uniquement.\"
+";
+        const HITL_POLICIES_YAML: &str = "version: 1\npolicies: []\n";
+        const JOURNAL_CODES_YAML: &str = "verified: false\njournals: []\n";
+
+        let roles = [
+            ("TEST_VAT_DUE", "VAT_DUE", "4401"),
+            ("TEST_VAT_CREDIT", "VAT_CREDIT_CARRY_FORWARD", "4402"),
+            (
+                "TEST_VAT_RECOVERABLE_FIXED",
+                "VAT_RECOVERABLE_FIXED_ASSETS",
+                "4403",
+            ),
+            (
+                "TEST_VAT_RECOVERABLE_PURCHASES",
+                "VAT_RECOVERABLE_PURCHASES",
+                "4404",
+            ),
+            ("TEST_VAT_OTHER_1", "VAT_RECOVERABLE_OTHER_1", "4405"),
+            ("TEST_VAT_OTHER_2", "VAT_RECOVERABLE_OTHER_2", "4406"),
+            ("TEST_VAT_COLLECTED", "VAT_COLLECTED", "4407"),
+        ];
+        let mut mappings_yaml = String::from("version: 1\ncountry: CI\nmappings:\n");
+        for (id, role, account) in roles {
+            mappings_yaml.push_str(&format!(
+                "  - id: {id}\n    country: CI\n    role: {role}\n    \
+                 account_code: \"{account}\"\n    label: \"Mapping de test {id}\"\n    \
+                 verified: false\n    \
+                 verification_note: \"Motif de test {id} : validation expert en attente.\"\n    \
+                 source: \"fixture injectée dans le test\"\n    scope: null\n"
+            ));
+        }
+        let reference = |path: &str, contents: &str| RuleFileReference {
+            path: path.to_owned(),
+            schema_version: 1,
+            sha256: sha256_content_hash(contents.as_bytes()),
+        };
+        // Pack brouillon construit par le test. Il porte l'identifiant
+        // explicitement affecté à la CI pour que la résolution du
+        // parcours normal le trouve dans le registre injecté ; le
+        // registre embarqué du flux courant n'est pas touché.
+        let mut manifest = CountryPackManifest {
+            manifest_schema_version: 1,
+            country_code: CountryCode::Ci,
+            pack_id: "ci-2026-v1".to_owned(),
+            pack_version: "0.1.0".to_owned(),
+            finance_law_year: 2026,
+            effective_from: "2026-01-01".to_owned(),
+            effective_to: None,
+            status: CountryPackStatus::Draft,
+            content_hash: String::new(),
+            currency: CountryPackCurrency::Xof,
+            supported_regimes: vec![AccountingRegime::Normal],
+            rule_files: CountryPackRuleFiles {
+                tax_rules: Some(reference(TAX_RULES_PATH, TAX_RULES_YAML)),
+                hitl_policies: Some(reference(HITL_POLICIES_PATH, HITL_POLICIES_YAML)),
+                journal_mappings: Some(reference(JOURNAL_CODES_PATH, JOURNAL_CODES_YAML)),
+                chart_overrides: None,
+                filing_calendars: None,
+                prompt_rules: None,
+                vat_account_mappings: Some(reference(VAT_MAPPINGS_PATH, &mappings_yaml)),
+            },
+            expert_validation: None,
+        };
+        manifest.refresh_content_hash()?;
+        let manifest_json = serde_json::to_string(&manifest)?;
+        let manifest = CountryPackManifest::from_json_with_file_contents(
+            &manifest_json,
+            [
+                (TAX_RULES_PATH, TAX_RULES_YAML.as_bytes()),
+                (HITL_POLICIES_PATH, HITL_POLICIES_YAML.as_bytes()),
+                (JOURNAL_CODES_PATH, JOURNAL_CODES_YAML.as_bytes()),
+                (VAT_MAPPINGS_PATH, mappings_yaml.as_bytes()),
+            ],
+        )?;
+        assert_eq!(manifest.status, CountryPackStatus::Draft);
+        let pack = ResolvedCountryPack::with_vat_mapping_book(
+            manifest,
+            TaxRuleBook::from_yaml(TAX_RULES_YAML)?,
+            Some(VatAccountMappingBook::from_yaml(&mappings_yaml)?),
+        )?;
+        let resolver = CountryPackResolver::from_packs(vec![pack])?;
+
+        // Le flux courant embarqué ne déclare aucun mapping TVA.
+        let embedded = CountryPackResolver::embedded()?;
+        for country in [CountryCode::Ci, CountryCode::Tg] {
+            assert!(embedded
+                .explicit_pack(country)?
+                .vat_mapping_book()
+                .is_none());
+        }
+
+        let body = r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"Vente TVA pack brouillon",
+            "confidence_bp":10000,
+            "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                     {"account_code":"4431","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT"},
+                     {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#;
+
+        // Contrôle flux courant, sans injection : POSTED.
+        let (app, _pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json_req(
+            app,
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "POSTED");
+
+        // Pack brouillon injecté : traitement automatique bloqué.
+        let (app, _pool, tokens) = test_app_with_pack_resolver(resolver).await?;
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "PENDING_HITL");
+        let task_id = value["hitl_task_id"]
+            .as_str()
+            .expect("hitl_task_id")
+            .to_owned();
+
+        // Motif lu dans le détail réel de la tâche de revue.
+        let (status, detail) =
+            fetch_json_req(app, &tokens.a, "GET", &format!("/hitl/{task_id}"), "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["task"]["status"], "OPEN");
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        let reasons = detail["reasons"].as_array().expect("reasons array");
+        assert_eq!(reasons.len(), roles.len());
+        for (id, _, _) in roles {
+            let reason = reasons
+                .iter()
+                .find(|reason| reason["policy_id"] == id)
+                .unwrap_or_else(|| panic!("motif {id} visible dans le détail de la tâche"));
+            assert_eq!(reason["reason_code"], "UNVERIFIED_TAX_RULE");
+            assert_eq!(reason["severity"], "BLOCKING");
+            assert_eq!(
+                reason["detail"],
+                format!("Motif de test {id} : validation expert en attente.")
+            );
         }
         Ok(())
     }

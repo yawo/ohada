@@ -12,7 +12,9 @@
 //!
 //! Il ne démontre ni un écran/API HITL, ni le flux courant : les
 //! packs brouillons v2 ne sont pas branchés dessus et aucune règle
-//! n'est activée (voir `docs/fiscal-validation.md` § 5).
+//! n'est activée (voir `docs/fiscal-validation.md` § 5). Le parcours
+//! normal jusqu'au détail de la tâche de revue est démontré par le
+//! test API `injected_draft_pack_unverified_vat_mappings_block_entry_and_show_in_task_detail`.
 
 use core_accounting::country_pack::{
     sha256_content_hash, AccountingRegime, CountryPackCurrency, CountryPackManifest,
