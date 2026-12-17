@@ -3538,12 +3538,14 @@ mod tests {
                 rule.rate_bp = Some(2000);
             }
         }
-        let mutated_resolver = CountryPackResolver::from_packs(vec![ResolvedCountryPack::new(
-            tg_pack.manifest().clone(),
-            mutated_book,
-        )
-        .expect("mutated pack valid")])
-        .expect("mutated resolver valid");
+        let mutated_resolver =
+            CountryPackResolver::from_packs(vec![ResolvedCountryPack::with_prompt_rules(
+                tg_pack.manifest().clone(),
+                mutated_book,
+                tg_pack.prompt_rules().cloned(),
+            )
+            .expect("mutated pack valid")])
+            .expect("mutated resolver valid");
 
         // Facture TG avec TVA 18 % imprimée, datée du 31/12/2025.
         let payload = json!({
@@ -3666,7 +3668,7 @@ mod tests {
                 .expect("new proposal computed");
         assert!(matches!(outcome, ProposalOutcome::Proposed(_)));
         assert_eq!(provenance.pack_id, "tg-2026-v1");
-        assert_eq!(provenance.pack_version, "1.0.0");
+        assert_eq!(provenance.pack_version, "1.1.0");
     }
 
     #[test]

@@ -1,0 +1,155 @@
+{
+  "extraction": {
+    "certification": {
+      "amounts": null,
+      "certification_timestamp": null,
+      "confidence_bp": 9800,
+      "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+      "fingerprint_present": null,
+      "kind": "NONE",
+      "ncc": null,
+      "qr_code_present": false,
+      "qr_token_text": null,
+      "reference": null,
+      "serial_number": null,
+      "visual_present": false
+    },
+    "country_code_detected": "TG",
+    "currency": "XOF",
+    "document": {
+      "confidence_bp": 9700,
+      "due_date": null,
+      "invoice_reference": null,
+      "issue_date": "2026-03-05",
+      "number": "TX-FICTIVE-TG-V2-001",
+      "original_invoice_reference": null,
+      "payment_mode": "MOBILE_MONEY",
+      "service_period": {
+        "end_date": null,
+        "start_date": null
+      },
+      "utility": {
+        "customer_reference": null,
+        "meter_reference": null
+      }
+    },
+    "document_subtype": "mobile_money_proof",
+    "document_type": "MOBILE_MONEY_STATEMENT",
+    "lines": [],
+    "mobile_money": {
+      "confidence_bp": 9700,
+      "direction": "OUT",
+      "is_mobile_money": true,
+      "operator": "MIXX_BY_YAS",
+      "operator_fee_amount_xof": 100,
+      "principal_amount_xof": 10000,
+      "transaction_id": "TX-FICTIVE-TG-V2-001"
+    },
+    "parties": {
+      "client": {
+        "address": null,
+        "confidence_bp": 9800,
+        "legal_name": null,
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": []
+      },
+      "supplier": {
+        "address": null,
+        "confidence_bp": 9700,
+        "legal_name": "Opérateur Mobile Money Fictif TG",
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": []
+      }
+    },
+    "penalties": [],
+    "quality": {
+      "field_confidence": [
+        {
+          "confidence_bp": 9800,
+          "field_path": "document.issue_date",
+          "status": "READ"
+        },
+        {
+          "confidence_bp": 9800,
+          "field_path": "totals.total_ttc",
+          "status": "READ"
+        }
+      ],
+      "flags": [],
+      "overall_confidence_bp": 9700
+    },
+    "schema_version": "2",
+    "statement": {
+      "closing_balance_xof": 39900,
+      "financial_account": {
+        "account_name": "Portefeuille Mobile Money fictif TG V2 — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+        "account_ref": "PORTEFEUILLE-FICTIF-TG-V2-001",
+        "kind": "MOBILE_MONEY",
+        "operator": "MIXX_BY_YAS"
+      },
+      "lines": [
+        {
+          "amount_xof": -10000,
+          "balance_after_xof": 40000,
+          "bank_ref": "TX-FICTIVE-TG-V2-001",
+          "confidence_bp": 9700,
+          "counterparty": "Destinataire fictif",
+          "is_fee": false,
+          "label": "Transfert sortant fictif",
+          "line_no": 1,
+          "value_date": "2026-03-05"
+        },
+        {
+          "amount_xof": -100,
+          "balance_after_xof": 39900,
+          "bank_ref": "TX-FICTIVE-TG-V2-001-FEE",
+          "confidence_bp": 9700,
+          "counterparty": null,
+          "is_fee": true,
+          "label": "Frais opérateur fictifs",
+          "line_no": 2,
+          "value_date": "2026-03-05"
+        }
+      ],
+      "opening_balance_xof": 50000,
+      "period": {
+        "end_date": "2026-03-31",
+        "start_date": "2026-03-01"
+      }
+    },
+    "tax_evidence": {
+      "attestation": {
+        "confidence_bp": 9800,
+        "expiry_date": null,
+        "reference": null,
+        "status": "NOT_APPLICABLE"
+      },
+      "exemptions": []
+    },
+    "totals": {
+      "penalties_xof": null,
+      "total_ht": null,
+      "total_ttc": null,
+      "total_vat": null
+    }
+  },
+  "pack_provenance": {
+    "content_hash": "sha256:c9ba68d45d86d9fe96c0bb138e756a3fb6963eb567d37d28cbb369c1a18ce56f",
+    "pack_id": "tg-2026-v1",
+    "pack_version": "1.1.0"
+  },
+  "record_schema_version": "2",
+  "source_schema_version": "2",
+  "tenant_country_code": "TG",
+  "validation": {
+    "certified_amounts_check": "NOT_APPLICABLE",
+    "flags": [],
+    "lines_sum_check": "NOT_APPLICABLE",
+    "statement_balance_check": "CONSISTENT",
+    "status": "VALID",
+    "totals_check": "NOT_APPLICABLE",
+    "totals_difference_xof": null
+  }
+}

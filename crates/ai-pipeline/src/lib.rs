@@ -6,6 +6,7 @@ use thiserror::Error;
 
 pub mod clients;
 pub mod decisions;
+pub mod extraction_v2;
 pub mod imputation;
 pub mod vertex;
 

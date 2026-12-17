@@ -1,4 +1,4 @@
-use super::CountryPackError;
+use super::{CountryPackError, CountryPackPromptRules};
 use crate::model::CountryCode;
 use crate::tax::{validate_date, TaxRuleBook};
 use serde::{Deserialize, Serialize};
@@ -227,7 +227,42 @@ impl CountryPackManifest {
             .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
         let book = TaxRuleBook::from_yaml(tax_yaml)
             .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
-        self.validate_tax_rule_book(&book)
+        self.validate_tax_rule_book(&book)?;
+        if let Some(prompt_reference) = &self.rule_files.prompt_rules {
+            let prompt_bytes = contents
+                .get(prompt_reference.path.as_str())
+                .ok_or_else(|| CountryPackError::MissingRuleFile {
+                    kind: "prompt_rules",
+                    path: prompt_reference.path.clone(),
+                })?;
+            let prompt_yaml = std::str::from_utf8(prompt_bytes)
+                .map_err(|error| CountryPackError::InvalidPromptRules(error.to_string()))?;
+            let prompt_rules = CountryPackPromptRules::from_yaml(prompt_yaml)?;
+            self.validate_prompt_rules(&prompt_rules)?;
+        }
+        Ok(())
+    }
+
+    /// Vérifie les fragments de prompt référencés par le manifeste :
+    /// pays du pack et version de schéma déclarée. Les fragments sont
+    /// optionnels tant qu'un pack n'en fournit pas ; s'ils sont
+    /// référencés, ils doivent couvrir tous les sous-types v2.
+    pub fn validate_prompt_rules(
+        &self,
+        prompt_rules: &CountryPackPromptRules,
+    ) -> Result<(), CountryPackError> {
+        let reference = self.rule_files.prompt_rules.as_ref().ok_or_else(|| {
+            CountryPackError::InvalidPromptRules(
+                "fragments fournis sans référence prompt_rules dans le manifeste".to_owned(),
+            )
+        })?;
+        if reference.schema_version != prompt_rules.version {
+            return Err(CountryPackError::PromptRulesSchemaVersionMismatch {
+                expected: reference.schema_version,
+                actual: prompt_rules.version,
+            });
+        }
+        prompt_rules.validate_country(self.country_code)
     }
 
     pub fn content_hash(&self) -> &str {

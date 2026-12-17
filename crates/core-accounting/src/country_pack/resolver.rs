@@ -10,7 +10,8 @@
 //! avec le modèle tenant/régime, sans changer ce contrat.
 
 use super::{
-    validate_country_pack_manifests, CountryPackError, CountryPackManifest, CountryPackStatus,
+    validate_country_pack_manifests, CountryPackError, CountryPackManifest, CountryPackPromptRules,
+    CountryPackStatus,
 };
 use crate::model::CountryCode;
 use crate::tax::{validate_date, TaxRuleBook};
@@ -33,6 +34,7 @@ pub struct PackProvenance {
 pub struct ResolvedCountryPack {
     manifest: CountryPackManifest,
     tax_rule_book: TaxRuleBook,
+    prompt_rules: Option<CountryPackPromptRules>,
 }
 
 impl ResolvedCountryPack {
@@ -42,10 +44,37 @@ impl ResolvedCountryPack {
         manifest: CountryPackManifest,
         tax_rule_book: TaxRuleBook,
     ) -> Result<Self, CountryPackError> {
+        Self::with_prompt_rules(manifest, tax_rule_book, None)
+    }
+
+    /// Pack chargé avec ses fragments de prompt d'extraction v2
+    /// (#113). La présence des fragments doit correspondre à la
+    /// référence `prompt_rules` du manifeste : ni fragments non
+    /// référencés, ni référence sans contenu chargé.
+    pub fn with_prompt_rules(
+        manifest: CountryPackManifest,
+        tax_rule_book: TaxRuleBook,
+        prompt_rules: Option<CountryPackPromptRules>,
+    ) -> Result<Self, CountryPackError> {
         manifest.validate_tax_rule_book(&tax_rule_book)?;
+        match (&manifest.rule_files.prompt_rules, &prompt_rules) {
+            (Some(_), Some(prompt_rules)) => manifest.validate_prompt_rules(prompt_rules)?,
+            (Some(_), None) => {
+                return Err(CountryPackError::InvalidPromptRules(
+                    "référence prompt_rules sans fragments chargés".to_owned(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(CountryPackError::InvalidPromptRules(
+                    "fragments fournis sans référence prompt_rules dans le manifeste".to_owned(),
+                ));
+            }
+            (None, None) => {}
+        }
         Ok(Self {
             manifest,
             tax_rule_book,
+            prompt_rules,
         })
     }
 
@@ -55,6 +84,20 @@ impl ResolvedCountryPack {
 
     pub fn tax_rule_book(&self) -> &TaxRuleBook {
         &self.tax_rule_book
+    }
+
+    pub fn prompt_rules(&self) -> Option<&CountryPackPromptRules> {
+        self.prompt_rules.as_ref()
+    }
+
+    /// Fragment de prompt d'extraction v2 du pack pour un sous-type
+    /// de document (#113). `None` si le pack ne fournit pas de
+    /// fragments ou si le sous-type est inconnu : aucun repli sur un
+    /// autre pays ou un autre sous-type.
+    pub fn prompt_fragment(&self, subtype: &str) -> Option<&str> {
+        self.prompt_rules
+            .as_ref()
+            .and_then(|rules| rules.fragment(subtype))
     }
 
     pub fn provenance(&self) -> PackProvenance {
@@ -68,7 +111,7 @@ impl ResolvedCountryPack {
 
 struct EmbeddedPack {
     manifest_yaml: &'static str,
-    files: [(&'static str, &'static [u8]); 3],
+    files: [(&'static str, &'static [u8]); 4],
 }
 
 const EMBEDDED_PACKS: [EmbeddedPack; 2] = [
@@ -87,6 +130,10 @@ const EMBEDDED_PACKS: [EmbeddedPack; 2] = [
                 "country-packs/ci/ci-2026-v1/journal_codes.yaml",
                 include_bytes!("../../../../country-packs/ci/ci-2026-v1/journal_codes.yaml"),
             ),
+            (
+                "country-packs/ci/ci-2026-v1/prompt_rules.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v1/prompt_rules.yaml"),
+            ),
         ],
     },
     EmbeddedPack {
@@ -103,6 +150,10 @@ const EMBEDDED_PACKS: [EmbeddedPack; 2] = [
             (
                 "country-packs/tg/tg-2026-v1/journal_codes.yaml",
                 include_bytes!("../../../../country-packs/tg/tg-2026-v1/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/tg/tg-2026-v1/prompt_rules.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v1/prompt_rules.yaml"),
             ),
         ],
     },
@@ -138,7 +189,30 @@ impl CountryPackResolver {
                         .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
                     let tax_rule_book = TaxRuleBook::from_yaml(tax_yaml)
                         .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
-                    packs.push(ResolvedCountryPack::new(manifest, tax_rule_book)?);
+                    let prompt_rules = match &manifest.rule_files.prompt_rules {
+                        Some(reference) => {
+                            let prompt_yaml = embedded
+                                .files
+                                .iter()
+                                .find(|(path, _)| *path == reference.path)
+                                .map(|(_, bytes)| *bytes)
+                                .ok_or_else(|| CountryPackError::MissingRuleFile {
+                                    kind: "prompt_rules",
+                                    path: reference.path.clone(),
+                                })?;
+                            let prompt_yaml =
+                                std::str::from_utf8(prompt_yaml).map_err(|error| {
+                                    CountryPackError::InvalidPromptRules(error.to_string())
+                                })?;
+                            Some(CountryPackPromptRules::from_yaml(prompt_yaml)?)
+                        }
+                        None => None,
+                    };
+                    packs.push(ResolvedCountryPack::with_prompt_rules(
+                        manifest,
+                        tax_rule_book,
+                        prompt_rules,
+                    )?);
                 }
                 Self::from_packs(packs)
             })
@@ -151,6 +225,17 @@ impl CountryPackResolver {
         validate_country_pack_manifests(&manifests)?;
         for pack in &packs {
             pack.manifest.validate_tax_rule_book(&pack.tax_rule_book)?;
+            match (&pack.manifest.rule_files.prompt_rules, &pack.prompt_rules) {
+                (Some(_), Some(prompt_rules)) => {
+                    pack.manifest.validate_prompt_rules(prompt_rules)?;
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(CountryPackError::InvalidPromptRules(
+                        "référence prompt_rules et fragments chargés incohérents".to_owned(),
+                    ));
+                }
+                (None, None) => {}
+            }
         }
         Ok(Self { packs })
     }
@@ -270,7 +355,7 @@ mod tests {
                 .resolve(country, pack_id, "2026-06-15")
                 .expect("explicit pack resolves on document date");
             assert_eq!(pack.manifest.status, CountryPackStatus::Draft);
-            assert_eq!(pack.manifest.pack_version, "1.0.0");
+            assert_eq!(pack.manifest.pack_version, "1.1.0");
             assert_eq!(
                 pack.tax_rule_book
                     .rules
@@ -282,6 +367,13 @@ mod tests {
             );
             assert_eq!(pack.provenance().pack_id, pack_id);
             assert_eq!(pack.provenance().content_hash, pack.manifest.content_hash);
+            for subtype in crate::country_pack::EXTRACTION_V2_SUBTYPES {
+                assert!(
+                    pack.prompt_fragment(subtype).is_some(),
+                    "fragment {subtype} chargé depuis le pack {pack_id}"
+                );
+            }
+            assert!(pack.prompt_fragment("utility_bill").is_none());
         }
         // Copies exactes des YAML actuels : aucun résultat ne bouge.
         assert_eq!(

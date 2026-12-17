@@ -5883,7 +5883,7 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(extraction_pack.0.as_deref(), Some("ci-2026-v1"));
-        assert_eq!(extraction_pack.1.as_deref(), Some("1.0.0"));
+        assert_eq!(extraction_pack.1.as_deref(), Some("1.1.0"));
         assert!(extraction_pack
             .2
             .as_deref()
@@ -6799,7 +6799,7 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(stamped.0.as_deref(), Some("ci-2026-v1"));
-        assert_eq!(stamped.1.as_deref(), Some("1.0.0"));
+        assert_eq!(stamped.1.as_deref(), Some("1.1.0"));
         assert!(stamped
             .2
             .as_deref()

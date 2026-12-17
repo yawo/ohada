@@ -2,15 +2,17 @@
 # Brouillon : les règles non vérifiées le restent (7 règles CI
 # `verified: false` dans tax_rules.yaml) ; aucune publication sans
 # validation d'un expert-comptable local.
+# 1.1.0 (#113) : ajout des fragments de prompt d'extraction v2
+# (prompt_rules.yaml) ; règles fiscales et routage inchangés.
 manifest_schema_version: 1
 country_code: CI
 pack_id: ci-2026-v1
-pack_version: 1.0.0
+pack_version: 1.1.0
 finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
 status: draft
-content_hash: "sha256:1d071fe9fe717b3fbae9b87f44595453cce33653c8cebf3870f98e999cbedc9b"
+content_hash: "sha256:b6d12c6538741995c48b9c1a4065c58ce2a6cf6e3a0ba03ab2d135c655b5f8b2"
 currency: XOF
 supported_regimes:
   - NORMAL
@@ -30,5 +32,8 @@ rule_files:
     sha256: "sha256:44de2fe1db154edd96d30bf3c7cd962a041479a0f3a413d2fa1c8ba0d76f1439"
   chart_overrides: null
   filing_calendars: null
-  prompt_rules: null
+  prompt_rules:
+    path: country-packs/ci/ci-2026-v1/prompt_rules.yaml
+    schema_version: 1
+    sha256: "sha256:edc3f8cb3254c5bbdbb4fb5d5bce66744d551a3a256e9062ce00551d6b2d34a1"
 expert_validation: null

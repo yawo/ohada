@@ -1,0 +1,150 @@
+{
+  "extraction": {
+    "certification": {
+      "amounts": null,
+      "certification_timestamp": null,
+      "confidence_bp": 9800,
+      "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+      "fingerprint_present": null,
+      "kind": "NONE",
+      "ncc": null,
+      "qr_code_present": false,
+      "qr_token_text": null,
+      "reference": null,
+      "serial_number": null,
+      "visual_present": false
+    },
+    "country_code_detected": "CI",
+    "currency": "XOF",
+    "document": {
+      "confidence_bp": 9000,
+      "due_date": null,
+      "invoice_reference": null,
+      "issue_date": "2026-03-15",
+      "number": "RECU-FICTIF-CI-V2-001",
+      "original_invoice_reference": null,
+      "payment_mode": "CASH",
+      "service_period": {
+        "end_date": null,
+        "start_date": null
+      },
+      "utility": {
+        "customer_reference": null,
+        "meter_reference": null
+      }
+    },
+    "document_subtype": "simplified_receipt",
+    "document_type": "PURCHASE_INVOICE",
+    "lines": [
+      {
+        "amount_ht": null,
+        "amount_ttc": 25000,
+        "confidence_bp": 9000,
+        "description": "Achat fictif simplifié",
+        "line_ref": "L1",
+        "quantity_milliunits": null,
+        "quantity_text": null,
+        "unit_price_xof": null,
+        "vat_amount": null,
+        "vat_rate_printed_bp": null
+      }
+    ],
+    "mobile_money": {
+      "confidence_bp": 9800,
+      "direction": null,
+      "is_mobile_money": false,
+      "operator": null,
+      "operator_fee_amount_xof": null,
+      "principal_amount_xof": null,
+      "transaction_id": null
+    },
+    "parties": {
+      "client": {
+        "address": null,
+        "confidence_bp": 9800,
+        "legal_name": null,
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": []
+      },
+      "supplier": {
+        "address": "Rue Fictive, Abidjan, Côte d’Ivoire",
+        "confidence_bp": 7000,
+        "legal_name": "Fournisseur Fictif CI Reçu",
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": [
+          {
+            "confidence_bp": 5000,
+            "kind": "NCC",
+            "value": null
+          }
+        ]
+      }
+    },
+    "penalties": [],
+    "quality": {
+      "field_confidence": [
+        {
+          "confidence_bp": 5000,
+          "field_path": "parties.supplier.tax_identifiers[0].value",
+          "status": "UNREADABLE"
+        },
+        {
+          "confidence_bp": 9000,
+          "field_path": "totals.total_ttc",
+          "status": "READ"
+        }
+      ],
+      "flags": [
+        "UNREADABLE_VALUE"
+      ],
+      "overall_confidence_bp": 7000
+    },
+    "schema_version": "2",
+    "statement": null,
+    "tax_evidence": {
+      "attestation": {
+        "confidence_bp": 9800,
+        "expiry_date": null,
+        "reference": null,
+        "status": "NOT_APPLICABLE"
+      },
+      "exemptions": []
+    },
+    "totals": {
+      "penalties_xof": null,
+      "total_ht": null,
+      "total_ttc": 25000,
+      "total_vat": null
+    }
+  },
+  "pack_provenance": {
+    "content_hash": "sha256:b6d12c6538741995c48b9c1a4065c58ce2a6cf6e3a0ba03ab2d135c655b5f8b2",
+    "pack_id": "ci-2026-v1",
+    "pack_version": "1.1.0"
+  },
+  "record_schema_version": "2",
+  "source_schema_version": "2",
+  "tenant_country_code": "CI",
+  "validation": {
+    "certified_amounts_check": "NOT_APPLICABLE",
+    "flags": [
+      {
+        "code": "MODEL_QUALITY_FLAG",
+        "detail": "UNREADABLE_VALUE",
+        "field_path": "quality.flags"
+      },
+      {
+        "code": "UNREADABLE_VALUE",
+        "detail": "valeur illisible, laissée à null",
+        "field_path": "parties.supplier.tax_identifiers[0].value"
+      }
+    ],
+    "lines_sum_check": "UNKNOWN",
+    "statement_balance_check": "NOT_APPLICABLE",
+    "status": "FLAGGED",
+    "totals_check": "UNKNOWN",
+    "totals_difference_xof": null
+  }
+}

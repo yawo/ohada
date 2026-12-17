@@ -1,0 +1,790 @@
+{
+  "$defs": {
+    "amounts": {
+      "additionalProperties": false,
+      "properties": {
+        "total_ht": {
+          "$ref": "#/$defs/nullable_xof"
+        },
+        "total_ttc": {
+          "$ref": "#/$defs/nullable_xof"
+        },
+        "total_vat": {
+          "$ref": "#/$defs/nullable_xof"
+        }
+      },
+      "required": [
+        "total_ht",
+        "total_vat",
+        "total_ttc"
+      ],
+      "type": "object"
+    },
+    "bp": {
+      "description": "Confiance en points de base (0.85 = 8500).",
+      "maximum": 10000,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "nullable_bool": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "nullable_date": {
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "nullable_string": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "nullable_xof": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/xof"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "party": {
+      "additionalProperties": false,
+      "properties": {
+        "address": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "confidence_bp": {
+          "$ref": "#/$defs/bp"
+        },
+        "legal_name": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "phone": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "rccm": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "tax_identifiers": {
+          "items": {
+            "$ref": "#/$defs/tax_identifier"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "legal_name",
+        "tax_identifiers",
+        "rccm",
+        "address",
+        "phone",
+        "confidence_bp"
+      ],
+      "type": "object"
+    },
+    "tax_identifier": {
+      "additionalProperties": false,
+      "properties": {
+        "confidence_bp": {
+          "$ref": "#/$defs/bp"
+        },
+        "kind": {
+          "description": "Nature de l'identifiant telle qu'imprimée. Aucun format n'est validé tant qu'aucune règle de format approuvée n'existe dans le pack.",
+          "enum": [
+            "IFU",
+            "NINEA",
+            "NIF",
+            "NCC",
+            "OTHER",
+            "ABSENT"
+          ]
+        },
+        "value": {
+          "$ref": "#/$defs/nullable_string",
+          "description": "Identifiant recopié tel qu'imprimé, jamais complété ni deviné ; null si absent ou illisible."
+        }
+      },
+      "required": [
+        "kind",
+        "value",
+        "confidence_bp"
+      ],
+      "type": "object"
+    },
+    "xof": {
+      "description": "Montant entier signé en XOF, sans décimales ni séparateurs. Signe tel qu'imprimé ; négatif notamment pour un avoir ou un décaissement.",
+      "type": "integer"
+    }
+  },
+  "$id": "extraction.schema.v2.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Sortie normalisée versionnée de l'extraction v2 (#113), en lecture seule : le flux courant reste sur extraction.schema.json v1. Rapporte uniquement ce qui est lisible sur la pièce ; valeur absente ou illisible = null explicite, jamais inventée. Aucun choix de compte ni de règle fiscale. Montants en XOF entiers signés, taux imprimé en points de base, confiances en points de base.",
+  "properties": {
+    "certification": {
+      "additionalProperties": false,
+      "description": "Éléments FNE/RNE/FEC constatés sur la pièce. Le modèle ne certifie rien et ne fabrique ni référence, ni NCC, ni token QR.",
+      "properties": {
+        "amounts": {
+          "description": "Montants certifiés (FNE/RNE/FEC) séparés des montants OCR, pour comparaison déterministe.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/amounts"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "certification_timestamp": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "confidence_bp": {
+          "$ref": "#/$defs/bp"
+        },
+        "evidence": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "fingerprint_present": {
+          "$ref": "#/$defs/nullable_bool"
+        },
+        "kind": {
+          "enum": [
+            "FNE",
+            "RNE",
+            "FEC",
+            "NONE",
+            "UNREADABLE"
+          ]
+        },
+        "ncc": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "qr_code_present": {
+          "$ref": "#/$defs/nullable_bool"
+        },
+        "qr_token_text": {
+          "$ref": "#/$defs/nullable_string",
+          "description": "Texte du token QR seulement s'il est lisible ; null sinon, jamais reconstruit."
+        },
+        "reference": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "serial_number": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "visual_present": {
+          "$ref": "#/$defs/nullable_bool"
+        }
+      },
+      "required": [
+        "kind",
+        "reference",
+        "ncc",
+        "qr_code_present",
+        "qr_token_text",
+        "visual_present",
+        "serial_number",
+        "fingerprint_present",
+        "certification_timestamp",
+        "amounts",
+        "evidence",
+        "confidence_bp"
+      ],
+      "type": "object"
+    },
+    "country_code_detected": {
+      "description": "Pays constaté sur la pièce. Le routage courant reste CI/TG ; un autre pays est signalé par la validation, jamais rerouté silencieusement.",
+      "enum": [
+        "CI",
+        "TG",
+        "SN",
+        "OTHER",
+        "UNKNOWN"
+      ]
+    },
+    "currency": {
+      "enum": [
+        "XOF",
+        "OTHER",
+        "UNREADABLE"
+      ]
+    },
+    "document": {
+      "additionalProperties": false,
+      "properties": {
+        "confidence_bp": {
+          "$ref": "#/$defs/bp"
+        },
+        "due_date": {
+          "$ref": "#/$defs/nullable_date"
+        },
+        "invoice_reference": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "issue_date": {
+          "$ref": "#/$defs/nullable_date"
+        },
+        "number": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "original_invoice_reference": {
+          "$ref": "#/$defs/nullable_string",
+          "description": "Référence de la facture d'origine, notamment pour un avoir ; null si non imprimée."
+        },
+        "payment_mode": {
+          "enum": [
+            "CASH",
+            "BANK_TRANSFER",
+            "MOBILE_MONEY",
+            "CARD",
+            "CHEQUE",
+            "OTHER",
+            "UNREADABLE",
+            null
+          ]
+        },
+        "service_period": {
+          "additionalProperties": false,
+          "properties": {
+            "end_date": {
+              "$ref": "#/$defs/nullable_date"
+            },
+            "start_date": {
+              "$ref": "#/$defs/nullable_date"
+            }
+          },
+          "required": [
+            "start_date",
+            "end_date"
+          ],
+          "type": "object"
+        },
+        "utility": {
+          "additionalProperties": false,
+          "properties": {
+            "customer_reference": {
+              "$ref": "#/$defs/nullable_string"
+            },
+            "meter_reference": {
+              "$ref": "#/$defs/nullable_string"
+            }
+          },
+          "required": [
+            "meter_reference",
+            "customer_reference"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "number",
+        "invoice_reference",
+        "original_invoice_reference",
+        "issue_date",
+        "due_date",
+        "service_period",
+        "payment_mode",
+        "utility",
+        "confidence_bp"
+      ],
+      "type": "object"
+    },
+    "document_subtype": {
+      "enum": [
+        "invoice",
+        "simplified_receipt",
+        "cash_receipt",
+        "credit_note",
+        "FNE",
+        "RNE",
+        "non_FNE_invoice",
+        "bank_statement",
+        "mobile_money_proof"
+      ]
+    },
+    "document_type": {
+      "enum": [
+        "PURCHASE_INVOICE",
+        "SALES_INVOICE",
+        "BANK_STATEMENT",
+        "MOBILE_MONEY_STATEMENT",
+        "OTHER"
+      ]
+    },
+    "lines": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "amount_ht": {
+            "$ref": "#/$defs/nullable_xof"
+          },
+          "amount_ttc": {
+            "$ref": "#/$defs/nullable_xof"
+          },
+          "confidence_bp": {
+            "$ref": "#/$defs/bp"
+          },
+          "description": {
+            "$ref": "#/$defs/nullable_string"
+          },
+          "line_ref": {
+            "type": "string"
+          },
+          "quantity_milliunits": {
+            "description": "Quantité en milli-unités (1000 = 1), sans flottant ; null si non lisible sans ambiguïté.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "quantity_text": {
+            "$ref": "#/$defs/nullable_string"
+          },
+          "unit_price_xof": {
+            "$ref": "#/$defs/nullable_xof"
+          },
+          "vat_amount": {
+            "$ref": "#/$defs/nullable_xof"
+          },
+          "vat_rate_printed_bp": {
+            "description": "Taux de TVA imprimé en points de base (18 % = 1800), recopié tel quel. Information seulement : le taux applicable vient du pack, jamais de ce champ.",
+            "maximum": 10000,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "line_ref",
+          "description",
+          "quantity_text",
+          "quantity_milliunits",
+          "unit_price_xof",
+          "amount_ht",
+          "vat_rate_printed_bp",
+          "vat_amount",
+          "amount_ttc",
+          "confidence_bp"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "mobile_money": {
+      "additionalProperties": false,
+      "properties": {
+        "confidence_bp": {
+          "$ref": "#/$defs/bp"
+        },
+        "direction": {
+          "enum": [
+            "IN",
+            "OUT",
+            "UNKNOWN",
+            null
+          ]
+        },
+        "is_mobile_money": {
+          "type": "boolean"
+        },
+        "operator": {
+          "enum": [
+            "WAVE",
+            "ORANGE_MONEY",
+            "MTN_MOMO",
+            "MIXX_BY_YAS",
+            "FLOOZ",
+            "MOOV_MONEY",
+            "OTHER",
+            null
+          ]
+        },
+        "operator_fee_amount_xof": {
+          "$ref": "#/$defs/nullable_xof",
+          "description": "Frais opérateur toujours séparés du principal."
+        },
+        "principal_amount_xof": {
+          "$ref": "#/$defs/nullable_xof"
+        },
+        "transaction_id": {
+          "$ref": "#/$defs/nullable_string"
+        }
+      },
+      "required": [
+        "is_mobile_money",
+        "operator",
+        "transaction_id",
+        "direction",
+        "principal_amount_xof",
+        "operator_fee_amount_xof",
+        "confidence_bp"
+      ],
+      "type": "object"
+    },
+    "parties": {
+      "additionalProperties": false,
+      "properties": {
+        "client": {
+          "$ref": "#/$defs/party"
+        },
+        "supplier": {
+          "$ref": "#/$defs/party"
+        }
+      },
+      "required": [
+        "supplier",
+        "client"
+      ],
+      "type": "object"
+    },
+    "penalties": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "amount_xof": {
+            "$ref": "#/$defs/nullable_xof"
+          },
+          "confidence_bp": {
+            "$ref": "#/$defs/bp"
+          },
+          "label": {
+            "$ref": "#/$defs/nullable_string"
+          }
+        },
+        "required": [
+          "label",
+          "amount_xof",
+          "confidence_bp"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "quality": {
+      "additionalProperties": false,
+      "properties": {
+        "field_confidence": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "confidence_bp": {
+                "$ref": "#/$defs/bp"
+              },
+              "field_path": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "READ",
+                  "ABSENT",
+                  "UNREADABLE"
+                ]
+              }
+            },
+            "required": [
+              "field_path",
+              "confidence_bp",
+              "status"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "flags": {
+          "items": {
+            "enum": [
+              "BLURRY",
+              "CROPPED",
+              "MULTI_PAGE_INCOMPLETE",
+              "HANDWRITTEN",
+              "LOW_RESOLUTION",
+              "SUSPECTED_ALTERED",
+              "TEXT_INSTRUCTIONS_IN_DOCUMENT",
+              "NOT_AN_ACCOUNTING_DOCUMENT",
+              "UNREADABLE_VALUE",
+              "MISSING_VALUE",
+              "UNREADABLE_AMOUNT"
+            ]
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "overall_confidence_bp": {
+          "$ref": "#/$defs/bp"
+        }
+      },
+      "required": [
+        "overall_confidence_bp",
+        "flags",
+        "field_confidence"
+      ],
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "2"
+    },
+    "statement": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "closing_balance_xof": {
+              "$ref": "#/$defs/nullable_xof"
+            },
+            "financial_account": {
+              "additionalProperties": false,
+              "properties": {
+                "account_name": {
+                  "$ref": "#/$defs/nullable_string"
+                },
+                "account_ref": {
+                  "$ref": "#/$defs/nullable_string"
+                },
+                "kind": {
+                  "enum": [
+                    "BANK",
+                    "MOBILE_MONEY"
+                  ]
+                },
+                "operator": {
+                  "enum": [
+                    "WAVE",
+                    "ORANGE_MONEY",
+                    "MTN_MOMO",
+                    "MIXX_BY_YAS",
+                    "FLOOZ",
+                    "MOOV_MONEY",
+                    "OTHER",
+                    null
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "account_name",
+                "account_ref",
+                "operator"
+              ],
+              "type": "object"
+            },
+            "lines": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "amount_xof": {
+                    "$ref": "#/$defs/nullable_xof",
+                    "description": "Montant signé ; null si illisible, jamais déduit des soldes."
+                  },
+                  "balance_after_xof": {
+                    "$ref": "#/$defs/nullable_xof"
+                  },
+                  "bank_ref": {
+                    "$ref": "#/$defs/nullable_string"
+                  },
+                  "confidence_bp": {
+                    "$ref": "#/$defs/bp"
+                  },
+                  "counterparty": {
+                    "$ref": "#/$defs/nullable_string"
+                  },
+                  "is_fee": {
+                    "type": "boolean"
+                  },
+                  "label": {
+                    "$ref": "#/$defs/nullable_string"
+                  },
+                  "line_no": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "value_date": {
+                    "$ref": "#/$defs/nullable_date"
+                  }
+                },
+                "required": [
+                  "line_no",
+                  "value_date",
+                  "label",
+                  "amount_xof",
+                  "balance_after_xof",
+                  "bank_ref",
+                  "is_fee",
+                  "counterparty",
+                  "confidence_bp"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "opening_balance_xof": {
+              "$ref": "#/$defs/nullable_xof"
+            },
+            "period": {
+              "additionalProperties": false,
+              "properties": {
+                "end_date": {
+                  "$ref": "#/$defs/nullable_date"
+                },
+                "start_date": {
+                  "$ref": "#/$defs/nullable_date"
+                }
+              },
+              "required": [
+                "start_date",
+                "end_date"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "financial_account",
+            "period",
+            "opening_balance_xof",
+            "closing_balance_xof",
+            "lines"
+          ],
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tax_evidence": {
+      "additionalProperties": false,
+      "properties": {
+        "attestation": {
+          "additionalProperties": false,
+          "description": "Attestation de régularité fiscale constatée, notamment expiration Togo ; seulement ce qui est lisible.",
+          "properties": {
+            "confidence_bp": {
+              "$ref": "#/$defs/bp"
+            },
+            "expiry_date": {
+              "$ref": "#/$defs/nullable_date"
+            },
+            "reference": {
+              "$ref": "#/$defs/nullable_string"
+            },
+            "status": {
+              "enum": [
+                "PRESENT_VALID_DATE",
+                "PRESENT_EXPIRED",
+                "PRESENT_DATE_UNREADABLE",
+                "ABSENT",
+                "NOT_APPLICABLE"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "reference",
+            "expiry_date",
+            "confidence_bp"
+          ],
+          "type": "object"
+        },
+        "exemptions": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "confidence_bp": {
+                "$ref": "#/$defs/bp"
+              },
+              "evidence": {
+                "$ref": "#/$defs/nullable_string"
+              },
+              "expiry_date": {
+                "$ref": "#/$defs/nullable_date"
+              },
+              "kind": {
+                "$ref": "#/$defs/nullable_string"
+              },
+              "reference": {
+                "$ref": "#/$defs/nullable_string"
+              },
+              "status": {
+                "enum": [
+                  "PRESENT",
+                  "ABSENT",
+                  "UNREADABLE",
+                  "NOT_APPLICABLE"
+                ]
+              }
+            },
+            "required": [
+              "status",
+              "kind",
+              "reference",
+              "expiry_date",
+              "evidence",
+              "confidence_bp"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "attestation",
+        "exemptions"
+      ],
+      "type": "object"
+    },
+    "totals": {
+      "additionalProperties": false,
+      "properties": {
+        "penalties_xof": {
+          "$ref": "#/$defs/nullable_xof",
+          "description": "Total des pénalités imprimé, toujours séparé de HT/TVA/TTC ; jamais ajouté pour équilibrer."
+        },
+        "total_ht": {
+          "$ref": "#/$defs/nullable_xof"
+        },
+        "total_ttc": {
+          "$ref": "#/$defs/nullable_xof"
+        },
+        "total_vat": {
+          "$ref": "#/$defs/nullable_xof"
+        }
+      },
+      "required": [
+        "total_ht",
+        "total_vat",
+        "total_ttc",
+        "penalties_xof"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema_version",
+    "document_type",
+    "document_subtype",
+    "currency",
+    "country_code_detected",
+    "parties",
+    "document",
+    "lines",
+    "totals",
+    "penalties",
+    "certification",
+    "tax_evidence",
+    "statement",
+    "mobile_money",
+    "quality"
+  ],
+  "title": "ExtractionResult v2",
+  "type": "object"
+}

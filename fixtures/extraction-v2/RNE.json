@@ -1,0 +1,122 @@
+{
+  "schema_version": "2",
+  "document_type": "PURCHASE_INVOICE",
+  "document_subtype": "RNE",
+  "currency": "XOF",
+  "country_code_detected": "CI",
+  "parties": {
+    "supplier": {
+      "legal_name": "Fournisseur Fictif CI RNE",
+      "tax_identifiers": [
+        {
+          "kind": "NCC",
+          "value": "FC0000109X",
+          "confidence_bp": 9800
+        }
+      ],
+      "rccm": "RCCM-FICTIF-CI-009",
+      "address": "Rue Fictive, Abidjan, Côte d’Ivoire",
+      "phone": null,
+      "confidence_bp": 9800
+    },
+    "client": {
+      "legal_name": null,
+      "tax_identifiers": [],
+      "rccm": null,
+      "address": null,
+      "phone": null,
+      "confidence_bp": 9800
+    }
+  },
+  "document": {
+    "number": "RECU-FICTIF-CI-V2-RNE",
+    "invoice_reference": "RECU-FICTIF-CI-V2-RNE",
+    "original_invoice_reference": null,
+    "issue_date": "2026-03-12",
+    "due_date": null,
+    "service_period": {
+      "start_date": null,
+      "end_date": null
+    },
+    "payment_mode": "CASH",
+    "utility": {
+      "meter_reference": null,
+      "customer_reference": null
+    },
+    "confidence_bp": 9800
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Vente fictive RNE",
+      "quantity_text": "1",
+      "quantity_milliunits": 1000,
+      "unit_price_xof": 80000,
+      "amount_ht": 80000,
+      "vat_rate_printed_bp": 1800,
+      "vat_amount": 14400,
+      "amount_ttc": 94400,
+      "confidence_bp": 9800
+    }
+  ],
+  "totals": {
+    "total_ht": 80000,
+    "total_vat": 14400,
+    "total_ttc": 94400,
+    "penalties_xof": null
+  },
+  "penalties": [],
+  "certification": {
+    "kind": "RNE",
+    "reference": "RNE-FICTIVE-CI-V2-001",
+    "ncc": "FC0000109X",
+    "qr_code_present": true,
+    "qr_token_text": "TOKEN-QR-FICTIF-CI-RNE-001",
+    "visual_present": true,
+    "serial_number": "2026-RNE-000101",
+    "fingerprint_present": null,
+    "certification_timestamp": "2026-03-12T11:00:00Z",
+    "amounts": {
+      "total_ht": 80000,
+      "total_vat": 14400,
+      "total_ttc": 94400
+    },
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE QR RNE fictif.",
+    "confidence_bp": 9800
+  },
+  "tax_evidence": {
+    "attestation": {
+      "status": "NOT_APPLICABLE",
+      "reference": null,
+      "expiry_date": null,
+      "confidence_bp": 9800
+    },
+    "exemptions": []
+  },
+  "statement": null,
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount_xof": null,
+    "operator_fee_amount_xof": null,
+    "confidence_bp": 9800
+  },
+  "quality": {
+    "overall_confidence_bp": 9800,
+    "flags": [],
+    "field_confidence": [
+      {
+        "field_path": "document.issue_date",
+        "confidence_bp": 9800,
+        "status": "READ"
+      },
+      {
+        "field_path": "totals.total_ttc",
+        "confidence_bp": 9800,
+        "status": "READ"
+      }
+    ]
+  }
+}

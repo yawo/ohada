@@ -1,0 +1,44 @@
+# Fragments de prompt d'extraction v2 (#113), Côte d'Ivoire.
+# Extraction uniquement : recopier ce qui est lisible, `null` si absent
+# ou illisible, ne décider ni compte, ni taux, ni déduction, ni dispense.
+version: 1
+country: CI
+fragments:
+  invoice: >-
+    Facture : identités légales fournisseur et client, identifiants fiscaux
+    tels qu'imprimés (dont NCC si présent), RCCM, adresse, téléphone,
+    références, dates, période de service, mode de paiement, lignes
+    détaillées, HT, taux imprimé en points de base, TVA, TTC et pénalités
+    en montants séparés. Ne déduis aucun champ absent.
+  simplified_receipt: >-
+    Reçu simplifié : fournisseur, date, lignes lisibles et TTC imprimé.
+    Si HT, taux ou TVA ne sont pas imprimés, laisse-les à null sans les
+    recalculer.
+  cash_receipt: >-
+    Reçu espèces : fournisseur, date, montant TTC et mode de paiement
+    seulement s'ils sont imprimés. Ne transforme pas le reçu en facture et
+    n'invente ni HT ni TVA.
+  credit_note: >-
+    Avoir : référence de l'avoir, référence de la facture d'origine si elle
+    est imprimée, lignes et totaux avec le signe tel qu'imprimé. Ne change
+    pas le signe et ne fabrique pas la référence d'origine.
+  FNE: >-
+    FNE : référence FNE, NCC, présence du QR et du visuel, texte du token QR
+    seulement s'il est lisible, horodatage de certification et montants FNE
+    séparés des montants OCR. Ne fabrique ni token, ni référence, ni total.
+  RNE: >-
+    RNE : référence RNE, NCC, présence du QR, texte du token QR seulement
+    s'il est lisible, horodatage de certification et montants RNE séparés
+    des montants OCR. Ne fabrique ni token, ni référence, ni total.
+  non_FNE_invoice: >-
+    Facture sans FNE/RNE constatée : décris l'absence d'éléments FNE/RNE
+    dans la preuve, sans conclure à une dispense ni à une conséquence
+    fiscale. Recopie identités, lignes et totaux lisibles.
+  bank_statement: >-
+    Relevé bancaire : compte, période, soldes d'ouverture et de clôture,
+    lignes signées, références et soldes après ligne tels qu'imprimés.
+    Un montant illisible reste null et est signalé.
+  mobile_money_proof: >-
+    Preuve Mobile Money : opérateur, référence de transaction, sens,
+    principal et frais opérateur en montants séparés. N'additionne jamais
+    les frais au principal et ne fabrique aucune référence.
