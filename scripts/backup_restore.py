@@ -173,6 +173,14 @@ def table_exists(url, table, pg_bin_dir=None):
     ) == "t"
 
 
+def parse_tenant_totals(rows):
+    """Parse 'tenant<TAB>debit<TAB>credit' par ligne (sortie psql)."""
+    return {
+        parts[0]: {"debit": int(parts[1]), "credit": int(parts[2])}
+        for parts in (line.split("\t") for line in rows.splitlines() if line)
+    }
+
+
 def verify(url, pg_bin_dir=None):
     """Comptages + sommes de controle, par tenant et au total."""
     tables = dict(CHECKSUM_TABLES)
@@ -215,6 +223,15 @@ def verify(url, pg_bin_dir=None):
     report["journal_lines_totals_xof"] = {
         "debit": int(debit), "credit": int(credit)
     }
+    # Totaux debit/credit par tenant : l'equilibre global ne doit pas
+    # masquer un desequilibre propre a un tenant.
+    rows = psql(
+        url,
+        "SELECT tenant_id, COALESCE(SUM(debit),0), COALESCE(SUM(credit),0) "
+        "FROM journal_lines GROUP BY tenant_id ORDER BY tenant_id;",
+        pg_bin_dir,
+    ).strip()
+    report["journal_lines_totals_by_tenant_xof"] = parse_tenant_totals(rows)
     for name, sql in ISOLATION_CHECKS.items():
         report["isolation_orphans"][name] = int(
             psql_scalar(url, sql + ";", pg_bin_dir)
@@ -501,6 +518,20 @@ def rehearse(admin_url, pg_bin_dir=None, keep=False,
         evidence["migrations_pre_0014"] = apply_pg_migrations(
             urls["src"], pg_bin_dir, upto="0013_document_imputation_suggestions.sql"
         )
+        # Versions reelles de l'instance jetable : la preuve doit dire
+        # sur quelle majeure PostgreSQL et quel pgvector elle a tourne.
+        evidence["server"] = {
+            "postgres_version": psql_scalar(
+                urls["src"], "SHOW server_version;", pg_bin_dir
+            ),
+            "pgvector_version": psql_scalar(
+                urls["src"],
+                "SELECT extversion FROM pg_extension "
+                "WHERE extname = 'vector';",
+                pg_bin_dir,
+            )
+            or None,
+        }
         psql(urls["src"], SEED_FICTIF, pg_bin_dir)
         before_upgrade = verify(urls["src"], pg_bin_dir)
         evidence["before_upgrade"] = before_upgrade
@@ -569,6 +600,14 @@ def rehearse(admin_url, pg_bin_dir=None, keep=False,
         )
 
         # 5. Isolation tenant : orphelins 0 + insertion cross-tenant refusee.
+        for tenant, totals in (
+            after_restore["journal_lines_totals_by_tenant_xof"].items()
+        ):
+            if totals["debit"] != totals["credit"]:
+                raise ToolError(
+                    f"tenant {tenant} desequilibre apres restauration : "
+                    f"{totals}"
+                )
         if any(after_restore["isolation_orphans"].values()):
             raise ToolError("orphelins cross-tenant apres restauration")
         attempt = run(

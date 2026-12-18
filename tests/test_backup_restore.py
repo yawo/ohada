@@ -54,3 +54,12 @@ def test_sha256_file(tmp_path):
     assert backup_restore.sha256_file(path) == (
         "49c5b2158a50d571d49cabbe7a151278a265434b3496a25e85b4df4080970ec2"
     )
+
+
+def test_parse_tenant_totals():
+    rows = "tenant-a\t296180\t296180\ntenant-b\t20000\t20000\n"
+    assert backup_restore.parse_tenant_totals(rows) == {
+        "tenant-a": {"debit": 296180, "credit": 296180},
+        "tenant-b": {"debit": 20000, "credit": 20000},
+    }
+    assert backup_restore.parse_tenant_totals("") == {}

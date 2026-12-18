@@ -66,7 +66,8 @@ python3 scripts/backup_restore.py verify \
   connaissance de cause, jamais en production sans décision explicite).
 - `verify` imprime en JSON, par table : comptage, somme de contrôle
   MD5 des lignes ordonnées, détail par tenant pour les tables métier,
-  totaux débit/crédit XOF des lignes, orphelins cross-tenant (doivent
+  totaux débit/crédit XOF des lignes au total et par tenant,
+  orphelins cross-tenant (doivent
   valoir 0) et migrations appliquées. Comparer ce JSON à celui pris
   avant sauvegarde : ils doivent être identiques.
 
@@ -90,7 +91,8 @@ fin (sauf `--keep`), et enchaîne :
 2. Contrôle doublons 0016 négatif : copie jetable, doublon
    d'extraction fictif inséré, `check-0016` doit le détecter.
    Contrôle propre sur la source : aucun doublon.
-3. Montée 0014 → 0016 : sommes de contrôle des tables métier
+3. Montée 0014 → dernière migration (0017 à ce jour) : sommes de
+   contrôle des tables métier
    inchangées, `proposal_hitl_entries` reprend les 3 propositions
    initiales (extourne et remplacement non bloqués).
 4. `backup` puis `restore` dans une base vide : JSON `verify`
@@ -188,10 +190,54 @@ après restauration) :
 Détail par tenant après restauration : documents A=3/B=1, écritures
 A=4/B=1, lignes A=12/B=2, tâches HITL A=2/B=1.
 
+## Preuves d'exécution — répétition PG17 du 2026-12-18
+
+Rejeu de la répétition du 2026-12-15 sur la majeure de production,
+données 100 % fictives, aucun accès production, aucune base réelle :
+
+- Instance jetable locale **PostgreSQL 17.11**, socket Unix local
+  seul (aucune écoute réseau), **pgvector 0.8.7** (version de
+  production) compilé contre ces binaires ; bases jetables créées
+  puis supprimées par `rehearse`.
+- Commande (URL sans secret, socket local) :
+
+```bash
+REHEARSE_ADMIN_URL='postgresql://postgres@/postgres?host=<socket>&port=<port>' \
+python3 scripts/backup_restore.py --pg-bin-dir <bin-pg17> rehearse
+```
+
+- Résultat : **OK, deux exécutions**, preuves identiques hors noms
+  des bases jetables et empreinte du dump.
+- Historique pré-0014 rejoué : migrations jusqu'à 0013, écriture
+  comptabilisée, son extourne et son remplacement (même
+  `extraction_id`), proposition HITL, relevé fictif, 2 tenants.
+- Contrôle pré-0016 : doublon d'extraction fictif détecté sur copie
+  jetable (`extractions(tenant-a, doc-a1) ×2`), 0 doublon sur la
+  source sans doublon.
+- Montée 0014 → 0017 : sommes de contrôle des tables métier
+  inchangées, 3 propositions initiales reprises dans
+  `proposal_hitl_entries`.
+- Backup : dump custom 93 598 octets, SHA-256 vérifié ; restore
+  dans base vide : JSON `verify` strictement identique avant/après.
+- Comptages et MD5 identiques à la répétition PG16.2 du 2026-12-15
+  (table ci-dessus), `proposal_hitl_entries` 3 lignes
+  `2cf728c68c9ba04f1b7e4f4144e1ca11`, `ingestion_steps` 0 ligne.
+- Totaux débit = crédit par tenant : tenant-a 296 180 XOF,
+  tenant-b 20 000 XOF (total 316 180 XOF).
+- Isolation après restauration : 0 orphelin cross-tenant (5
+  contrôles), insertion écriture tenant-a sur document tenant-b
+  refusée.
+
+La parité de version majeure est donc prouvée pour la procédure
+backup/restore/migrations. Restent hors de cette preuve, suivis
+séparément sur #108 : smoke de déploiement Cloud Run concluant et
+comportement GCS multi-instance en conditions réelles.
+
 ## Limites connues
 
-- Répétition locale PG16.2, production PG17 : rejouer sur PG17
-  (instance jetable ou CI `rust-postgres` étendue) avant pilote.
+- Répétition PG17.11 locale jetable : prouve procédure, migrations
+  et contrôles sur la majeure de production, pas le comportement
+  Cloud SQL managé (rôles, PITR, paramètres d'instance).
 - Le dump logique ne couvre ni les rôles PostgreSQL ni les secrets
   (Secret Manager) ni les objets GCS : trois sauvegardes séparées,
   à dater de façon cohérente.
