@@ -1,0 +1,32 @@
+{
+  "closing_balance_xof": 82000,
+  "currency": "XOF",
+  "document_type": "BANK_STATEMENT",
+  "financial_account": {
+    "account_name": "Compte bancaire fictif pilote Togo",
+    "account_ref": "COMPTE-FICTIF-TG-114",
+    "kind": "BANK",
+    "operator": null
+  },
+  "flags": [],
+  "lines": [
+    {
+      "amount_xof": -118000,
+      "balance_after_xof": 82000,
+      "bank_ref": "REF-FICTIVE-TG-114-001",
+      "confidence_bp": 9999,
+      "counterparty": "Fournisseur Fictif Pilote Togo",
+      "is_fee": false,
+      "label": "Paiement facture fictive FACT-FICTIVE-TG-114-001",
+      "line_no": 1,
+      "value_date": "2026-01-07"
+    }
+  ],
+  "opening_balance_xof": 200000,
+  "overall_confidence_bp": 9999,
+  "period": {
+    "end_date": "2026-01-31",
+    "start_date": "2026-01-01"
+  },
+  "schema_version": "1"
+}
