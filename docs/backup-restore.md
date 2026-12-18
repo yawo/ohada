@@ -65,7 +65,10 @@ python3 scripts/backup_restore.py verify \
 - Refuse une base cible non vide (`--allow-non-empty` seulement en
   connaissance de cause, jamais en production sans décision explicite).
 - `verify` imprime en JSON, par table : comptage, somme de contrôle
-  MD5 des lignes ordonnées, détail par tenant pour les tables métier,
+  MD5 des lignes ordonnées, détail par tenant pour les tables métier
+  (comptage `by_tenant` et somme MD5 `by_tenant_md5` pour documents,
+  écritures, lignes, tâches de revue, lignes de relevé : une égalité
+  globale ne masque pas un déplacement de lignes entre tenants),
   totaux débit/crédit XOF des lignes au total et par tenant,
   orphelins cross-tenant (doivent
   valoir 0) et migrations appliquées. Comparer ce JSON à celui pris
@@ -97,9 +100,15 @@ fin (sauf `--keep`), et enchaîne :
    initiales (extourne et remplacement non bloqués).
 4. `backup` puis `restore` dans une base vide : JSON `verify`
    strictement identique avant/après.
-5. Isolation tenant : 0 orphelin cross-tenant, insertion d'une
-   écriture tenant A pointant sur un document tenant B refusée par
-   les clés étrangères composites.
+5. Sommes de contrôle par tenant (écritures, documents, tâches de
+   revue) comparées avant migration, après migration et après
+   restauration : identiques aux trois étapes.
+6. Isolation tenant : 0 orphelin cross-tenant ; opération autorisée
+   dans le même tenant (écriture tenant A sur document tenant A)
+   réussie puis retirée ; écriture tenant A pointant sur un document
+   tenant B refusée par la contrainte composite nommée
+   `fk_entries_document_tenant` (la répétition exige ce nom dans
+   l'erreur, pas un refus quelconque).
 
 ## Montée de version PostgreSQL avec historique
 
@@ -227,6 +236,25 @@ python3 scripts/backup_restore.py --pg-bin-dir <bin-pg17> rehearse
 - Isolation après restauration : 0 orphelin cross-tenant (5
   contrôles), insertion écriture tenant-a sur document tenant-b
   refusée.
+
+### Complément du 2026-12-18 : sommes par tenant et isolation deux sens
+
+Nouvel essai sur la même instance jetable PostgreSQL **17.11** /
+pgvector **0.8.7**, données fictives, `rehearse` **OK deux fois**,
+preuves identiques hors noms des bases jetables et empreinte du dump
+(93 594 octets). Sommes MD5 par tenant, **identiques avant
+migration, après migration (0014→0017) et après restauration** :
+
+| Table | tenant-a | tenant-b |
+|---|---|---|
+| journal_entries | `7ae587217700eba26d24dd4618274b0d` | `cad18c3bfc07cba72114515e0c15566a` |
+| source_documents | `0c20bff959b0a792332b3f157107ed43` | `a3f625015823f36ba8513c3d6929d205` |
+| hitl_tasks | `96688c9005f95da77b3accd246a16d3a` | `66d05ba2c4491d1c4fef0503f57b93f7` |
+
+Isolation après restauration, deux sens : écriture tenant-a sur
+document tenant-a **acceptée** (insérée puis retirée, sommes
+inchangées) ; écriture tenant-a sur document tenant-b **refusée par
+`fk_entries_document_tenant`** ; 0 orphelin cross-tenant.
 
 La parité de version majeure est donc prouvée pour la procédure
 backup/restore/migrations. Restent hors de cette preuve, suivis

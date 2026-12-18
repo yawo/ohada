@@ -63,3 +63,21 @@ def test_parse_tenant_totals():
         "tenant-b": {"debit": 20000, "credit": 20000},
     }
     assert backup_restore.parse_tenant_totals("") == {}
+
+
+def test_parse_tenant_checksums():
+    rows = "tenant-a\t4\tabc123\ntenant-b\t1\tdef456\n"
+    assert backup_restore.parse_tenant_checksums(rows) == {
+        "tenant-a": {"count": 4, "md5": "abc123"},
+        "tenant-b": {"count": 1, "md5": "def456"},
+    }
+    assert backup_restore.parse_tenant_checksums("") == {}
+
+
+def test_tenant_checksum_tables_cover_entries_documents_hitl():
+    assert {
+        "journal_entries", "source_documents", "hitl_tasks",
+    } <= set(backup_restore.TENANT_CHECKSUM_TABLES)
+    assert backup_restore.CROSS_TENANT_CONSTRAINT == (
+        "fk_entries_document_tenant"
+    )
