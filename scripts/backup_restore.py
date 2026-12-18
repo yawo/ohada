@@ -173,6 +173,35 @@ def table_exists(url, table, pg_bin_dir=None):
     ) == "t"
 
 
+# Contrainte composite qui bloque une ecriture pointant sur le document
+# d'un autre tenant (migration pg 0004). La repetition exige que le
+# refus vienne d'elle, pas d'une erreur quelconque.
+CROSS_TENANT_CONSTRAINT = "fk_entries_document_tenant"
+
+# Tables metier avec somme de controle par tenant : une egalite globale
+# ne doit pas masquer un deplacement de lignes entre tenants.
+TENANT_CHECKSUM_TABLES = (
+    "source_documents", "journal_entries", "journal_lines",
+    "hitl_tasks", "statement_lines",
+)
+
+
+def parse_tenant_checksums(rows):
+    """Parse 'tenant<TAB>count<TAB>md5' par ligne (sortie psql)."""
+    return {
+        parts[0]: {"count": int(parts[1]), "md5": parts[2]}
+        for parts in (line.split("\t") for line in rows.splitlines() if line)
+    }
+
+
+def parse_tenant_totals(rows):
+    """Parse 'tenant<TAB>debit<TAB>credit' par ligne (sortie psql)."""
+    return {
+        parts[0]: {"debit": int(parts[1]), "credit": int(parts[2])}
+        for parts in (line.split("\t") for line in rows.splitlines() if line)
+    }
+
+
 def verify(url, pg_bin_dir=None):
     """Comptages + sommes de controle, par tenant et au total."""
     tables = dict(CHECKSUM_TABLES)
@@ -189,20 +218,24 @@ def verify(url, pg_bin_dir=None):
         )
         count, checksum = row.split("|", 1)
         report["tables"][table] = {"count": int(count), "md5": checksum}
-    # Detail par tenant pour les tables metier.
-    for table in (
-        "source_documents", "journal_entries", "journal_lines",
-        "hitl_tasks", "statement_lines",
-    ):
+    # Detail par tenant pour les tables metier : comptage ET somme de
+    # controle par tenant (ecritures, documents, taches de revue...).
+    for table in TENANT_CHECKSUM_TABLES:
+        expr = CHECKSUM_TABLES[table]
         rows = psql(
             url,
-            f"SELECT tenant_id, count(*) FROM {table} "
+            f"SELECT tenant_id, count(*), "
+            f"COALESCE(md5(string_agg({expr}, E'\\n' ORDER BY {expr})),"
+            f" 'empty') FROM {table} "
             "GROUP BY tenant_id ORDER BY tenant_id;",
             pg_bin_dir,
         ).strip()
+        by_tenant = parse_tenant_checksums(rows)
         report["tables"][table]["by_tenant"] = {
-            line.split("\t")[0]: int(line.split("\t")[1])
-            for line in rows.splitlines() if line
+            tenant: detail["count"] for tenant, detail in by_tenant.items()
+        }
+        report["tables"][table]["by_tenant_md5"] = {
+            tenant: detail["md5"] for tenant, detail in by_tenant.items()
         }
     # Totaux monetaires des lignes (XOF entier).
     row = psql_scalar(
@@ -215,6 +248,15 @@ def verify(url, pg_bin_dir=None):
     report["journal_lines_totals_xof"] = {
         "debit": int(debit), "credit": int(credit)
     }
+    # Totaux debit/credit par tenant : l'equilibre global ne doit pas
+    # masquer un desequilibre propre a un tenant.
+    rows = psql(
+        url,
+        "SELECT tenant_id, COALESCE(SUM(debit),0), COALESCE(SUM(credit),0) "
+        "FROM journal_lines GROUP BY tenant_id ORDER BY tenant_id;",
+        pg_bin_dir,
+    ).strip()
+    report["journal_lines_totals_by_tenant_xof"] = parse_tenant_totals(rows)
     for name, sql in ISOLATION_CHECKS.items():
         report["isolation_orphans"][name] = int(
             psql_scalar(url, sql + ";", pg_bin_dir)
@@ -501,6 +543,20 @@ def rehearse(admin_url, pg_bin_dir=None, keep=False,
         evidence["migrations_pre_0014"] = apply_pg_migrations(
             urls["src"], pg_bin_dir, upto="0013_document_imputation_suggestions.sql"
         )
+        # Versions reelles de l'instance jetable : la preuve doit dire
+        # sur quelle majeure PostgreSQL et quel pgvector elle a tourne.
+        evidence["server"] = {
+            "postgres_version": psql_scalar(
+                urls["src"], "SHOW server_version;", pg_bin_dir
+            ),
+            "pgvector_version": psql_scalar(
+                urls["src"],
+                "SELECT extversion FROM pg_extension "
+                "WHERE extname = 'vector';",
+                pg_bin_dir,
+            )
+            or None,
+        }
         psql(urls["src"], SEED_FICTIF, pg_bin_dir)
         before_upgrade = verify(urls["src"], pg_bin_dir)
         evidence["before_upgrade"] = before_upgrade
@@ -567,10 +623,55 @@ def rehearse(admin_url, pg_bin_dir=None, keep=False,
         evidence["steps"].append(
             "backup/restore : comptages et sommes identiques"
         )
+        # Sommes par tenant (ecritures/documents/taches) aux 3 etapes :
+        # avant migration, apres migration, apres restauration.
+        evidence["tenant_checksums"] = {
+            stage: {
+                table: report["tables"][table]["by_tenant_md5"]
+                for table in (
+                    "journal_entries", "source_documents", "hitl_tasks",
+                )
+            }
+            for stage, report in (
+                ("before_migration", before_upgrade),
+                ("after_migration", after_upgrade),
+                ("after_restore", after_restore),
+            )
+        }
+        stages = list(evidence["tenant_checksums"].values())
+        if not (stages[0] == stages[1] == stages[2]):
+            raise ToolError(
+                "sommes de controle par tenant differentes entre etapes"
+            )
+        evidence["steps"].append(
+            "sommes par tenant identiques avant/apres migration "
+            "et apres restauration"
+        )
 
         # 5. Isolation tenant : orphelins 0 + insertion cross-tenant refusee.
+        for tenant, totals in (
+            after_restore["journal_lines_totals_by_tenant_xof"].items()
+        ):
+            if totals["debit"] != totals["credit"]:
+                raise ToolError(
+                    f"tenant {tenant} desequilibre apres restauration : "
+                    f"{totals}"
+                )
         if any(after_restore["isolation_orphans"].values()):
             raise ToolError("orphelins cross-tenant apres restauration")
+        # Operation autorisee dans le meme tenant : doit reussir
+        # (controle positif, sinon le refus cross-tenant ne prouve rien),
+        # puis etre retiree pour laisser les sommes inchangees.
+        psql(
+            urls["dst"],
+            "INSERT INTO journal_entries (id, tenant_id, journal_code,"
+            " entry_date, description, status, document_id, created_at)"
+            " VALUES ('entry-same-tenant', 'tenant-a', 'HA', '2025-02-07',"
+            " 'meme tenant fictif', 'DRAFT', 'doc-a1',"
+            " '2025-02-07T00:00:00Z');"
+            " DELETE FROM journal_entries WHERE id = 'entry-same-tenant';",
+            pg_bin_dir,
+        )
         attempt = run(
             [
                 pg_tool("psql", pg_bin_dir), "-X", "-qAt",
@@ -588,8 +689,19 @@ def rehearse(admin_url, pg_bin_dir=None, keep=False,
         evidence["cross_tenant_insert_rejected"] = attempt.returncode != 0
         if attempt.returncode == 0:
             raise ToolError("insertion cross-tenant acceptee")
+        if CROSS_TENANT_CONSTRAINT not in (attempt.stderr or ""):
+            raise ToolError(
+                "refus cross-tenant sans la contrainte attendue "
+                f"{CROSS_TENANT_CONSTRAINT} : "
+                + (attempt.stderr or "").strip()[:500]
+            )
+        evidence["isolation"] = {
+            "same_tenant_insert": "OK (inseree puis retiree)",
+            "cross_tenant_rejected_by": CROSS_TENANT_CONSTRAINT,
+        }
         evidence["steps"].append(
-            "isolation tenant : 0 orphelin, insertion cross-tenant refusee"
+            "isolation tenant : 0 orphelin, meme tenant OK, "
+            f"cross-tenant refuse par {CROSS_TENANT_CONSTRAINT}"
         )
         evidence["result"] = "OK"
         return evidence

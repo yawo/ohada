@@ -54,3 +54,30 @@ def test_sha256_file(tmp_path):
     assert backup_restore.sha256_file(path) == (
         "49c5b2158a50d571d49cabbe7a151278a265434b3496a25e85b4df4080970ec2"
     )
+
+
+def test_parse_tenant_totals():
+    rows = "tenant-a\t296180\t296180\ntenant-b\t20000\t20000\n"
+    assert backup_restore.parse_tenant_totals(rows) == {
+        "tenant-a": {"debit": 296180, "credit": 296180},
+        "tenant-b": {"debit": 20000, "credit": 20000},
+    }
+    assert backup_restore.parse_tenant_totals("") == {}
+
+
+def test_parse_tenant_checksums():
+    rows = "tenant-a\t4\tabc123\ntenant-b\t1\tdef456\n"
+    assert backup_restore.parse_tenant_checksums(rows) == {
+        "tenant-a": {"count": 4, "md5": "abc123"},
+        "tenant-b": {"count": 1, "md5": "def456"},
+    }
+    assert backup_restore.parse_tenant_checksums("") == {}
+
+
+def test_tenant_checksum_tables_cover_entries_documents_hitl():
+    assert {
+        "journal_entries", "source_documents", "hitl_tasks",
+    } <= set(backup_restore.TENANT_CHECKSUM_TABLES)
+    assert backup_restore.CROSS_TENANT_CONSTRAINT == (
+        "fk_entries_document_tenant"
+    )
