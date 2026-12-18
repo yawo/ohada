@@ -8,22 +8,36 @@ empreinte `sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad
 
 ## Niveau de rejeu interface
 
-Le frontend n'a pas de jsdom : les composants React ne sont pas
-rendus en test. La revue est rejouée au niveau des chargeurs et
-actions réels de l'écran de validation facture
-(`frontend/src/features/invoices/hitl.ts`, ceux que `HitlDetail`
-consomme) contre un backend fictif à état, dans
-`frontend/tests/pilot-togo-review.test.ts`. Le parcours moteur réel
-(import → extraction → proposition → approbation → POSTED →
-rapprochement) est rejoué dans
+Interface **rendue** : `frontend/tests/pilot-togo-rendered.test.tsx`
+monte le composant réel `HitlDetail` en jsdom (Vitest + Testing
+Library, devDependencies de test uniquement), affiche la facture en
+attente, clique le bouton « Approuver », puis vérifie dans le DOM
+que la même écriture est comptabilisée et que l'audit rendu
+enregistre la décision. Le backend servi par `fetch` mocké est
+fictif à état (mêmes formes que l'API) : ce n'est ni un navigateur
+réel ni le vrai api-server. Le niveau chargeurs/actions reste
+couvert par `frontend/tests/pilot-togo-review.test.ts`, et le
+parcours moteur réel (import → extraction → proposition →
+approbation → POSTED → rapprochement) par
 `pilot_togo_supplier_invoice_end_to_end`
 (`crates/api-server/src/lib.rs`).
+
+Assertions rendues, avant clic : titre
+`Facture fournisseur FACT-FICTIVE-TG-114-001`, `statut PENDING_HITL`,
+motif `HUMAN_VALIDATION_REQUIRED`, fournisseur
+`Fournisseur Fictif Pilote Togo`, montants `100 000 XOF` /
+`118 000 XOF`, badge `IA · 99,99 %`, aucun texte `POSTED` ni
+« Écriture comptabilisée », bouton « Approuver » actif. Après clic :
+résumé « écriture entry-pilot-togo-114 → POSTED » (même identifiant),
+`statut POSTED`, « Écriture comptabilisée », bouton disparu, audit
+rendu `SEND_TO_HITL · system` avant `APPROVE · reviewer-fictif`
+dans le DOM, un seul `POST /hitl/{task_id}/approve`.
 
 Rejouer :
 
 ```bash
 cargo test -p api-server pilot_togo_supplier_invoice_end_to_end -- --nocapture
-cd frontend && npm test
+cd frontend && npm test  # chargeurs/actions + interface rendue (vitest/jsdom)
 ```
 
 ## Trace ordonnée (assertée dans les deux tests)

@@ -47,10 +47,13 @@ en bout (document → extraction → proposition → tâche HITL → écriture
    (pack brouillon, non activé ; le pack v2 de #111 n'est pas utilisé).
 4. **Revue à l'écran** : détail HITL (`GET /hitl/{task_id}`) —
    écriture, motif, proposition et totaux tels que l'écran de
-   validation les consomme, rejouée côté interface par
-   `frontend/tests/pilot-togo-review.test.ts` (chargeurs/actions
-   réels de l'écran, backend fictif à état ; pas de jsdom, donc pas
-   de rendu React). Preuve de la validation humaine avant
+   validation les consomme, rejouée dans l'interface rendue par
+   `frontend/tests/pilot-togo-rendered.test.tsx` (composant réel
+   `HitlDetail` monté en jsdom, facture en attente affichée, clic
+   sur « Approuver », même écriture `POSTED`, audit rendu) et au
+   niveau chargeurs/actions par
+   `frontend/tests/pilot-togo-review.test.ts`, backend fictif à
+   état dans les deux cas. Preuve de la validation humaine avant
    comptabilisation : `evidence-human-validation.md`.
 5. **Reprise + second import** : `POST /documents/{id}/resume` rend
    les mêmes identifiants ; ré-upload des mêmes octets → 409.
@@ -74,9 +77,11 @@ en bout (document → extraction → proposition → tâche HITL → écriture
   celle du moteur si elle apparaît. Tant que la génération
   n'existe pas, la chaîne automatique relevé → suggestion →
   rapprochement n'est pas prouvée.
-- **Revue écran non rendue** : sans jsdom ni capture navigateur, le
-  parcours écran est prouvé au niveau chargeurs/actions + données
-  du détail HITL, pas du rendu visuel.
+- **Revue rendue en jsdom, pas en navigateur réel** : le composant
+  `HitlDetail` est rendu et cliqué en jsdom (Testing Library)
+  contre un backend fictif à état ; pas de capture navigateur ni
+  d'appel au vrai api-server depuis l'interface. Le parcours moteur
+  réel est prouvé côté Rust.
 - **Gate pilote non satisfait par ce scénario** : cabinet et
   expert-comptable local nommés, sign-off écrit, dossier pilote réel
   avec consentement et règles TG validées localement restent hors
