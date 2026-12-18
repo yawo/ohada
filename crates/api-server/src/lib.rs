@@ -5792,7 +5792,7 @@ mod tests {
         }
     }
 
-    struct FixtureSuggestionProvider(core_accounting::EmbeddingModel);
+    struct FixtureSuggestionProvider(core_accounting::EmbeddingModel, &'static str);
 
     impl core_accounting::EmbeddingProvider for FixtureSuggestionProvider {
         fn model(&self) -> &core_accounting::EmbeddingModel {
@@ -5836,7 +5836,7 @@ mod tests {
         ) -> Result<ai_pipeline::imputation::JevScore, ai_pipeline::imputation::ImputationError>
         {
             assert!(extraction["supplier"].get("name").is_none());
-            assert_eq!(extraction["tenant_country"], "CI");
+            assert_eq!(extraction["tenant_country"], self.1);
             Ok(ai_pipeline::imputation::JevScore {
                 line_confidence_bp: choices
                     .iter()
@@ -5865,10 +5865,27 @@ mod tests {
         ingestion.gemini = Arc::new(MockGemini {
             response: extraction.to_owned(),
         });
-        let provider = FixtureSuggestionProvider(core_accounting::EmbeddingModel {
-            name: core_accounting::GEMINI_EMBEDDING_MODEL.into(),
-            version: "test".into(),
-        });
+        ingestion.entry_stage = suggestion_stage("CI")?;
+        Ok(ingestion)
+    }
+
+    fn suggestion_stage(
+        country: &'static str,
+    ) -> Result<
+        Arc<
+            crate::suggestions::SuggestionStage<
+                FixtureSuggestionProvider,
+                FixtureSuggestionProvider,
+            >,
+        >,
+    > {
+        let provider = FixtureSuggestionProvider(
+            core_accounting::EmbeddingModel {
+                name: core_accounting::GEMINI_EMBEDDING_MODEL.into(),
+                version: "test".into(),
+            },
+            country,
+        );
         let catalog = core_accounting::JsonAccountCatalog::from_json(
             r#"{
             "schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
@@ -5887,13 +5904,12 @@ mod tests {
             })
             .collect();
         let provider = Arc::new(provider);
-        ingestion.entry_stage = Arc::new(crate::suggestions::SuggestionStage::new(
+        Ok(Arc::new(crate::suggestions::SuggestionStage::new(
             provider.clone(),
             provider,
             catalog,
             index,
-        ));
-        Ok(ingestion)
+        )))
     }
 
     #[tokio::test]
@@ -7270,6 +7286,382 @@ mod tests {
             .await?;
         assert_eq!(extractions, 0);
         let _ = std::fs::remove_dir_all(&storage_dir);
+        Ok(())
+    }
+
+    // --- Scénario pilote Togo (#114) ---------------------------------
+    //
+    // Données 100 % fictives (`fixtures/pilot-togo/`), environnement
+    // isolé (SQLite mémoire + stockage temporaire, providers mockés) :
+    // import facture TG -> extraction -> proposition -> revue (détail
+    // HITL, données de l'écran de validation) -> comptabilisation
+    // après validation humaine -> import relevé -> rapprochement.
+    // Aucune donnée réelle, aucun brouillon TVA, aucune activation
+    // fiscale : le pack courant reste tg-2026-v1 1.0.0 (brouillon).
+    //
+    // Écart constaté et documenté (fixtures/pilot-togo/README.md) :
+    // aucune génération de suggestions de rapprochement n'existe dans
+    // le moteur (seules des lignes `match_suggestions` semées sont
+    // lues) ; le scénario le prouve (liste vide), sème ensuite la
+    // suggestion déterministe comme précondition explicite, puis
+    // rejoue le rapprochement 1:1 réel. Écran : pas de jsdom, la
+    // revue est couverte au niveau des données du détail HITL.
+
+    const PILOT_TOGO_INVOICE_BYTES: &[u8] =
+        include_bytes!("../../../fixtures/pilot-togo/invoice.pdf.txt");
+    const PILOT_TOGO_STATEMENT_BYTES: &[u8] =
+        include_bytes!("../../../fixtures/pilot-togo/statement.pdf.txt");
+    const PILOT_TOGO_INVOICE_EXTRACTION: &str =
+        include_str!("../../../fixtures/pilot-togo/invoice-extraction.json");
+    const PILOT_TOGO_STATEMENT_EXTRACTION: &str =
+        include_str!("../../../fixtures/pilot-togo/statement-extraction.json");
+    const PILOT_TOGO_PACK_HASH: &str =
+        "sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c";
+
+    fn pilot_pages_contain(pages: &[Vec<u8>], marker: &str) -> bool {
+        pages
+            .iter()
+            .any(|page| String::from_utf8_lossy(page).contains(marker))
+    }
+
+    struct PilotTogoJev;
+
+    impl ai_pipeline::JevClient for PilotTogoJev {
+        fn triage(
+            &self,
+            document: &ai_pipeline::DocumentInput,
+        ) -> Result<ai_pipeline::JevTriage, ai_pipeline::PipelineError> {
+            let document_type = if pilot_pages_contain(&document.pages, "114 STATEMENT") {
+                ai_pipeline::DocumentType::BankStatement
+            } else {
+                ai_pipeline::DocumentType::PurchaseInvoice
+            };
+            Ok(ai_pipeline::JevTriage {
+                is_accounting_document: true,
+                document_type: Some(document_type),
+                complexity: Some(ai_pipeline::DocumentComplexity::Simple),
+            })
+        }
+    }
+
+    struct PilotTogoGemini;
+
+    impl ai_pipeline::GeminiClient for PilotTogoGemini {
+        fn extract(
+            &self,
+            request: ai_pipeline::GeminiRequest<'_>,
+        ) -> Result<String, ai_pipeline::PipelineError> {
+            if pilot_pages_contain(request.pages, "114 STATEMENT") {
+                Ok(PILOT_TOGO_STATEMENT_EXTRACTION.to_owned())
+            } else if pilot_pages_contain(request.pages, "114 INVOICE REJECT") {
+                // Seconde facture fictive, destinée au rejet.
+                Ok(PILOT_TOGO_INVOICE_EXTRACTION
+                    .replace("FACT-FICTIVE-TG-114-001", "FACT-FICTIVE-TG-114-002"))
+            } else {
+                Ok(PILOT_TOGO_INVOICE_EXTRACTION.to_owned())
+            }
+        }
+    }
+
+    fn pilot_togo_ingestion(storage_dir: PathBuf) -> Result<Ingestion> {
+        Ok(Ingestion {
+            storage_dir,
+            jev: Arc::new(PilotTogoJev),
+            gemini: Arc::new(PilotTogoGemini),
+            entry_stage: suggestion_stage("TG")?,
+        })
+    }
+
+    async fn pilot_posted_count(pool: &AnyPool, document_id: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries \
+             WHERE document_id = $1 AND status = 'POSTED'",
+        )
+        .bind(document_id)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    #[tokio::test]
+    async fn pilot_togo_supplier_invoice_end_to_end() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(pilot_togo_ingestion(storage_dir.clone())?)).await?;
+        // tenant-b est le tenant Togo de la fixture de test.
+
+        // 1. Import + extraction + proposition, confiance 9999.
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            PILOT_TOGO_INVOICE_BYTES.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let document = value["document"].clone();
+        let document_id = document["id"].as_str().expect("document id").to_owned();
+        let extraction_id = document["extraction_id"]
+            .as_str()
+            .expect("extraction id")
+            .to_owned();
+        let entry_id = document["entry_id"].as_str().expect("entry id").to_owned();
+        let task_id = document["hitl_task_id"]
+            .as_str()
+            .expect("hitl task id")
+            .to_owned();
+        // 100 % HITL : même à confiance 9999, rien n'est comptabilisé
+        // avant validation humaine.
+        assert_eq!(document["status"], "PENDING_HITL");
+        assert_eq!(pilot_posted_count(&pool, &document_id).await?, 0);
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED");
+        assert_eq!(proposal["lines"][0]["account_code"], "604");
+        assert_eq!(proposal["lines"][0]["amount_xof"], "100000");
+        assert_eq!(proposal["lines"][0]["confidence_bp"], 9999);
+        assert_eq!(proposal["lines"][1]["account_code"], "4452");
+        assert_eq!(proposal["lines"][1]["amount_xof"], "18000");
+        assert_eq!(proposal["lines"][1]["tax_rule_id"], "TG_VAT_STANDARD");
+        assert_eq!(proposal["lines"][2]["account_code"], "401");
+        assert_eq!(proposal["lines"][2]["side"], "CREDIT");
+        assert_eq!(proposal["lines"][2]["amount_xof"], "118000");
+        assert_eq!(proposal["total_debit_xof"], proposal["total_credit_xof"]);
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 1, 1, 1));
+
+        // Preuve de provenance : extraction et proposition portent le
+        // même pack courant, version et empreinte épinglées.
+        let extraction_pack: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT pack_id, pack_version, content_hash FROM extractions WHERE id = $1",
+        )
+        .bind(&extraction_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            extraction_pack,
+            (
+                Some("tg-2026-v1".to_owned()),
+                Some("1.0.0".to_owned()),
+                Some(PILOT_TOGO_PACK_HASH.to_owned()),
+            )
+        );
+        let proposal_pack: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT pack_id, pack_version, content_hash FROM proposal_hitl_entries \
+             WHERE tenant_id = 'tenant-b' AND extraction_id = $1 AND entry_id = $2",
+        )
+        .bind(&extraction_id)
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(proposal_pack, extraction_pack);
+
+        // 2. Revue à l'écran : données du détail HITL (pas de jsdom,
+        // couverture au niveau API/données de l'écran de validation).
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["task"]["id"], task_id);
+        assert_eq!(detail["task"]["entry_id"], entry_id);
+        assert_eq!(detail["task"]["document_id"], document_id);
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        assert_eq!(
+            detail["reasons"][0]["reason_code"],
+            "HUMAN_VALIDATION_REQUIRED"
+        );
+        assert_eq!(detail["entry_proposal"]["status"], "PROPOSED");
+        assert_eq!(detail["entry_proposal"]["total_ttc_xof"], "118000");
+        assert_eq!(pilot_posted_count(&pool, &document_id).await?, 0);
+
+        // 3. Reprise d'ingestion + second import : ni écriture ni
+        // tâche de revue en double, mêmes identifiants.
+        let (status, resumed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/documents/{document_id}/resume"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["document"]["id"], document_id);
+        assert_eq!(resumed["document"]["entry_id"], entry_id);
+        assert_eq!(resumed["document"]["hitl_task_id"], task_id);
+        let (status, _) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            PILOT_TOGO_INVOICE_BYTES.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(ingestion_counts(&pool, &document_id).await?, (1, 1, 1, 1));
+        assert_eq!(pilot_posted_count(&pool, &document_id).await?, 0);
+
+        // 4. Validation humaine -> comptabilisation, audit relié.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Scénario pilote Togo fictif validé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        assert_eq!(approved["entry_id"], entry_id);
+        assert_eq!(pilot_posted_count(&pool, &document_id).await?, 1);
+        let (_, audit) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}/audit")).await;
+        let actions: Vec<&str> = audit["entries"]
+            .as_array()
+            .expect("audit entries")
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert_eq!(actions, ["SEND_TO_HITL", "APPROVE"]);
+
+        // 5. Import du relevé fictif : une ligne -118000 XOF.
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents?financial_account_id=fa-bank-tenant-b",
+            "application/pdf",
+            PILOT_TOGO_STATEMENT_BYTES.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let statement_document = value["document"].clone();
+        assert_eq!(statement_document["status"], "EXTRACTED");
+        assert_eq!(statement_document["statement_lines_count"], 1);
+        let statement_document_id = statement_document["id"]
+            .as_str()
+            .expect("statement document id")
+            .to_owned();
+        let (status, lines) = fetch_json(
+            app.clone(),
+            &tokens.b,
+            "/tenants/tenant-b/financial-accounts/fa-bank-tenant-b/statement-lines",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let line = lines["lines"]
+            .as_array()
+            .expect("statement lines")
+            .iter()
+            .find(|line| line["document_id"] == statement_document_id)
+            .expect("pilot statement line")
+            .clone();
+        let line_id = line["id"].as_str().expect("statement line id").to_owned();
+        assert_eq!(line["amount_xof"], "-118000");
+        assert_eq!(line["match_status"], "UNMATCHED");
+        assert_eq!(line["matched_entry_id"], Value::Null);
+
+        // Écart #114 : aucune suggestion n'est générée par le moteur
+        // pour cette ligne pourtant exactement égale à l'écriture
+        // POSTED ; seules des suggestions semées sont lues.
+        let (status, suggestions) = fetch_json(
+            app.clone(),
+            &tokens.b,
+            &format!("/tenants/tenant-b/match-suggestions?statement_line_id={line_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            suggestions["suggestions"].as_array().map(Vec::len),
+            Some(0),
+            "écart documenté : génération de suggestions absente"
+        );
+
+        // Précondition explicite du scénario (pas un résultat du
+        // moteur) : suggestion déterministe semée, puis rapprochement
+        // 1:1 réel, ligne importée intacte, audit MATCH relié.
+        sqlx::query(
+            "INSERT INTO match_suggestions \
+             (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at) \
+             VALUES ('sug-pilot-togo-114', 'tenant-b', $1, $2, 10000, 'AMOUNT_DATE', 'now')",
+        )
+        .bind(&line_id)
+        .bind(&entry_id)
+        .execute(&pool)
+        .await?;
+        let (status, matched) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/tenants/tenant-b/statement-lines/{line_id}/match"),
+            r#"{"suggestion_id":"sug-pilot-togo-114"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{matched}");
+        assert_eq!(matched["match_status"], "MATCHED");
+        assert_eq!(matched["matched_entry_id"], entry_id);
+        let imported: (i64, String, Option<String>) = sqlx::query_as(
+            "SELECT amount_xof, match_status, matched_entry_id FROM statement_lines WHERE id = $1",
+        )
+        .bind(&line_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            imported,
+            (-118000, "MATCHED".to_owned(), Some(entry_id.clone()))
+        );
+        let match_audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE tenant_id = 'tenant-b' AND action = 'MATCH' AND entity_id = $1",
+        )
+        .bind(&line_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(match_audits, 1);
+
+        // 6. Rejet : une seconde facture fictive rejetée ne crée
+        // aucune écriture comptabilisée.
+        let reject_bytes = String::from_utf8_lossy(PILOT_TOGO_INVOICE_BYTES)
+            .replace("114 INVOICE", "114 INVOICE REJECT")
+            .replace("FACT-FICTIVE-TG-114-001", "FACT-FICTIVE-TG-114-002")
+            .into_bytes();
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            reject_bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let rejected_document = value["document"].clone();
+        assert_eq!(rejected_document["status"], "PENDING_HITL");
+        let rejected_document_id = rejected_document["id"]
+            .as_str()
+            .expect("rejected document id")
+            .to_owned();
+        let rejected_task_id = rejected_document["hitl_task_id"]
+            .as_str()
+            .expect("rejected task id")
+            .to_owned();
+        assert_eq!(pilot_posted_count(&pool, &rejected_document_id).await?, 0);
+        let (status, rejected) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{rejected_task_id}/reject"),
+            r#"{"note":"Scénario pilote Togo fictif rejeté"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{rejected}");
+        assert_eq!(rejected["status"], "REJECTED");
+        assert_eq!(pilot_posted_count(&pool, &rejected_document_id).await?, 0);
+        let (_, audit) =
+            fetch_json(app, &tokens.b, &format!("/hitl/{rejected_task_id}/audit")).await;
+        let actions: Vec<&str> = audit["entries"]
+            .as_array()
+            .expect("audit entries")
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert_eq!(actions, ["SEND_TO_HITL", "REJECT"]);
+
+        let _ = std::fs::remove_dir_all(storage_dir);
         Ok(())
     }
 

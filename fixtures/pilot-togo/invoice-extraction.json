@@ -1,0 +1,61 @@
+{
+  "country_code_detected": "TG",
+  "currency": "XOF",
+  "document": {
+    "confidence_bp": 9999,
+    "due_date": "2026-01-07",
+    "issue_date": "2026-01-05",
+    "number": "FACT-FICTIVE-TG-114-001"
+  },
+  "document_type": "PURCHASE_INVOICE",
+  "e_invoice": {
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "fingerprint_present": null,
+    "fne_visual_present": null,
+    "kind": "NONE",
+    "qr_code_present": false,
+    "serial_number": null
+  },
+  "lines": [
+    {
+      "amount_ht": 100000,
+      "amount_ttc": 118000,
+      "confidence_bp": 9999,
+      "description": "Prestations fictives du scénario pilote Togo",
+      "line_ref": "L1",
+      "quantity_text": "1",
+      "vat_amount": 18000,
+      "vat_rate_printed_pct": 18
+    }
+  ],
+  "mobile_money": {
+    "direction": null,
+    "is_mobile_money": false,
+    "operator": null,
+    "operator_fee_amount": null,
+    "principal_amount": null,
+    "transaction_id": null
+  },
+  "quality": {
+    "flags": [],
+    "overall_confidence_bp": 9999
+  },
+  "schema_version": "1",
+  "supplier": {
+    "address": "Rue Fictive 114, Lomé, Togo",
+    "confidence_bp": 9999,
+    "name": "Fournisseur Fictif Pilote Togo",
+    "tax_id": null,
+    "tax_id_kind": "ABSENT"
+  },
+  "tg_tax_attestation": {
+    "expiry_date": null,
+    "status": "ABSENT"
+  },
+  "totals": {
+    "arithmetic_consistent": true,
+    "total_ht": 100000,
+    "total_ttc": 118000,
+    "total_vat": 18000
+  }
+}
