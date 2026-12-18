@@ -1930,6 +1930,10 @@ async fn insert_statement_lines(
         .await
         .map_err(|_| "statement lines could not be persisted".to_owned())?;
     }
+    // Suggestion 1:1 (#114) dans la même transaction : ligne et
+    // suggestion sont persistées atomiquement, la ligne passe
+    // SUGGESTED sans être rapprochée (confirmation humaine requise).
+    crate::reconciliation::generate_for_document_tx(&mut tx, tenant_id, document_id, now).await?;
     tx.commit()
         .await
         .map_err(|_| "statement lines could not be persisted".to_owned())?;
@@ -2932,6 +2936,11 @@ async fn process_after_extraction(
                     return Ok(IngestionOutcome::AccountConflict);
                 }
             }
+            // Relance sur lignes déjà persistées : génération 1:1
+            // idempotente (#114), aucun doublon si la suggestion
+            // existe déjà ou si la ligne a été rapprochée entre-temps.
+            crate::reconciliation::generate_for_document(pool, tenant_id, document_id, &now_iso())
+                .await?;
             finish_step(
                 pool,
                 tenant_id,
@@ -3021,6 +3030,13 @@ async fn process_after_extraction(
                 .await
                 .map_err(|_| "persistence operation failed".to_owned())?;
                 if lines > 0 {
+                    crate::reconciliation::generate_for_document(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        &now_iso(),
+                    )
+                    .await?;
                     finish_step(
                         pool,
                         tenant_id,

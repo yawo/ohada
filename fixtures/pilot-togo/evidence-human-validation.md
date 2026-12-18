@@ -55,12 +55,21 @@ d'approbation, malgré la confiance 9999. Le rejet de la seconde
 facture fictive (`FACT-FICTIVE-TG-114-002`) laisse zéro écriture
 `POSTED` (audit `SEND_TO_HITL`/`REJECT`).
 
-## Rapprochement — constat
+## Rapprochement — suggestion générée, confirmation humaine
 
-La suggestion de rapprochement utilisée dans le scénario a été
-**injectée par le test** : au 2026-12-18, le produit ne l'a pas
-générée pour la ligne de relevé fictive (-118 000 XOF) pourtant
-exactement égale à l'écriture `POSTED`. Ce constat est gardé dans ce
-compte rendu ; le test n'impose plus l'absence de suggestion — si le
-moteur la génère un jour, le scénario l'utilisera telle quelle. Le
-moteur n'est pas modifié dans cette PR.
+Historique : au 2026-12-18, la suggestion de rapprochement du
+scénario était **injectée par le test**, le produit ne la générait
+pas. La suite #114 (PR dédiée rapprochement 1:1) branche le moteur
+pur existant à l'import du relevé : la suggestion est désormais
+**générée par le produit**, sans injection ni solution de secours,
+et vise l'écriture de paiement fictive comptabilisée
+(`payment-entry.json`, mouvement -118 000 XOF sur 521), pas
+l'écriture de facture du même montant TTC.
+
+Trace assertée : import du relevé → ligne `SUGGESTED` (pas
+`MATCHED`), une seule suggestion `AMOUNT_DATE` score 9000 vers
+l'écriture de paiement, zéro audit `MATCH` avant confirmation ;
+relance d'ingestion et second import → toujours une seule
+suggestion ; confirmation humaine → `MATCHED`, montant importé
+-118 000 intact, un seul audit `MATCH` ; double confirmation
+refusée, aucun second audit.
