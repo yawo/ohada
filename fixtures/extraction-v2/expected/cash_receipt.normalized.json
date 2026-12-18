@@ -1,0 +1,154 @@
+{
+  "extraction": {
+    "certification": {
+      "amounts": null,
+      "certification_timestamp": null,
+      "confidence_bp": 9800,
+      "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+      "fingerprint_present": null,
+      "kind": "NONE",
+      "ncc": null,
+      "qr_code_present": false,
+      "qr_token_text": null,
+      "reference": null,
+      "serial_number": null,
+      "visual_present": false
+    },
+    "country_code_detected": "TG",
+    "currency": "XOF",
+    "document": {
+      "confidence_bp": 9000,
+      "due_date": null,
+      "invoice_reference": null,
+      "issue_date": "2026-04-11",
+      "number": "RECU-FICTIF-TG-V2-001",
+      "original_invoice_reference": null,
+      "payment_mode": "CASH",
+      "service_period": {
+        "end_date": null,
+        "start_date": null
+      },
+      "utility": {
+        "customer_reference": null,
+        "meter_reference": null
+      }
+    },
+    "document_subtype": "cash_receipt",
+    "document_type": "PURCHASE_INVOICE",
+    "lines": [
+      {
+        "amount_ht": 10000,
+        "amount_ttc": 11806,
+        "confidence_bp": 9000,
+        "description": "Achat espèces fictif",
+        "line_ref": "L1",
+        "quantity_milliunits": 1000,
+        "quantity_text": "1",
+        "unit_price_xof": 10000,
+        "vat_amount": 1800,
+        "vat_rate_printed_bp": 1800
+      }
+    ],
+    "mobile_money": {
+      "confidence_bp": 9800,
+      "direction": null,
+      "is_mobile_money": false,
+      "operator": null,
+      "operator_fee_amount_xof": null,
+      "principal_amount_xof": null,
+      "transaction_id": null
+    },
+    "parties": {
+      "client": {
+        "address": null,
+        "confidence_bp": 9800,
+        "legal_name": null,
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": []
+      },
+      "supplier": {
+        "address": "Rue Fictive, Lomé, Togo",
+        "confidence_bp": 9000,
+        "legal_name": "Fournisseur Fictif TG Espèces",
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": [
+          {
+            "confidence_bp": 9000,
+            "kind": "ABSENT",
+            "value": null
+          }
+        ]
+      }
+    },
+    "penalties": [],
+    "quality": {
+      "field_confidence": [
+        {
+          "confidence_bp": 9800,
+          "field_path": "document.issue_date",
+          "status": "READ"
+        },
+        {
+          "confidence_bp": 9800,
+          "field_path": "totals.total_ttc",
+          "status": "READ"
+        }
+      ],
+      "flags": [],
+      "overall_confidence_bp": 9000
+    },
+    "schema_version": "2",
+    "statement": null,
+    "tax_evidence": {
+      "attestation": {
+        "confidence_bp": 9800,
+        "expiry_date": null,
+        "reference": null,
+        "status": "NOT_APPLICABLE"
+      },
+      "exemptions": []
+    },
+    "totals": {
+      "penalties_xof": null,
+      "total_ht": 10000,
+      "total_ttc": 11806,
+      "total_vat": 1800
+    }
+  },
+  "extraction_v2_pack_provenance": {
+    "content_hash": "sha256:ab9da639a5955e24e034ea594ade26c5027338489a2e7b64255bc112b8d61b7a",
+    "country_code": "TG",
+    "pack_id": "extraction-v2-tg",
+    "pack_version": "1.0.0"
+  },
+  "pack_provenance": {
+    "content_hash": "sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c",
+    "pack_id": "tg-2026-v1",
+    "pack_version": "1.0.0"
+  },
+  "record_schema_version": "2",
+  "source_schema_version": "2",
+  "tenant_country_code": "TG",
+  "validation": {
+    "certified_amounts_check": "NOT_APPLICABLE",
+    "flags": [
+      {
+        "code": "TOTALS_INCONSISTENT",
+        "detail": "HT + TVA différent du TTC au-delà de la tolérance de 5 XOF ; montants inchangés",
+        "field_path": "totals"
+      },
+      {
+        "code": "LINE_TOTALS_INCONSISTENT",
+        "detail": "HT + TVA de ligne différent du TTC au-delà de 5 XOF ; montants inchangés",
+        "field_path": "lines[0]"
+      }
+    ],
+    "lines_sum_check": "CONSISTENT",
+    "statement_balance_check": "NOT_APPLICABLE",
+    "status": "FLAGGED",
+    "totals_check": "INCONSISTENT",
+    "totals_difference_xof": 6
+  }
+}

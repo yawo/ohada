@@ -1,0 +1,161 @@
+{
+  "extraction": {
+    "certification": {
+      "amounts": null,
+      "certification_timestamp": null,
+      "confidence_bp": 9800,
+      "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+      "fingerprint_present": null,
+      "kind": "NONE",
+      "ncc": null,
+      "qr_code_present": false,
+      "qr_token_text": null,
+      "reference": null,
+      "serial_number": null,
+      "visual_present": false
+    },
+    "country_code_detected": "TG",
+    "currency": "XOF",
+    "document": {
+      "confidence_bp": 9800,
+      "due_date": null,
+      "invoice_reference": null,
+      "issue_date": null,
+      "number": null,
+      "original_invoice_reference": null,
+      "payment_mode": null,
+      "service_period": {
+        "end_date": null,
+        "start_date": null
+      },
+      "utility": {
+        "customer_reference": null,
+        "meter_reference": null
+      }
+    },
+    "document_subtype": "bank_statement",
+    "document_type": "BANK_STATEMENT",
+    "lines": [],
+    "mobile_money": {
+      "confidence_bp": 9800,
+      "direction": null,
+      "is_mobile_money": false,
+      "operator": null,
+      "operator_fee_amount_xof": null,
+      "principal_amount_xof": null,
+      "transaction_id": null
+    },
+    "parties": {
+      "client": {
+        "address": null,
+        "confidence_bp": 9800,
+        "legal_name": null,
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": []
+      },
+      "supplier": {
+        "address": null,
+        "confidence_bp": 9800,
+        "legal_name": null,
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": []
+      }
+    },
+    "penalties": [],
+    "quality": {
+      "field_confidence": [
+        {
+          "confidence_bp": 9800,
+          "field_path": "document.issue_date",
+          "status": "READ"
+        },
+        {
+          "confidence_bp": 9800,
+          "field_path": "totals.total_ttc",
+          "status": "READ"
+        }
+      ],
+      "flags": [],
+      "overall_confidence_bp": 9700
+    },
+    "schema_version": "2",
+    "statement": {
+      "closing_balance_xof": 60000,
+      "financial_account": {
+        "account_name": "Compte bancaire fictif TG V2 — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+        "account_ref": "COMPTE-FICTIF-TG-V2-001",
+        "kind": "BANK",
+        "operator": null
+      },
+      "lines": [
+        {
+          "amount_xof": 20000,
+          "balance_after_xof": 70000,
+          "bank_ref": "REF-FICTIVE-TG-V2-001",
+          "confidence_bp": 9700,
+          "counterparty": "Client fictif",
+          "is_fee": false,
+          "label": "Virement client fictif",
+          "line_no": 1,
+          "value_date": "2026-02-10"
+        },
+        {
+          "amount_xof": -10000,
+          "balance_after_xof": 60000,
+          "bank_ref": "REF-FICTIVE-TG-V2-002",
+          "confidence_bp": 9700,
+          "counterparty": "Fournisseur fictif",
+          "is_fee": false,
+          "label": "Paiement fournisseur fictif",
+          "line_no": 2,
+          "value_date": "2026-02-20"
+        }
+      ],
+      "opening_balance_xof": 50000,
+      "period": {
+        "end_date": "2026-02-28",
+        "start_date": "2026-02-01"
+      }
+    },
+    "tax_evidence": {
+      "attestation": {
+        "confidence_bp": 9800,
+        "expiry_date": null,
+        "reference": null,
+        "status": "NOT_APPLICABLE"
+      },
+      "exemptions": []
+    },
+    "totals": {
+      "penalties_xof": null,
+      "total_ht": null,
+      "total_ttc": null,
+      "total_vat": null
+    }
+  },
+  "extraction_v2_pack_provenance": {
+    "content_hash": "sha256:ab9da639a5955e24e034ea594ade26c5027338489a2e7b64255bc112b8d61b7a",
+    "country_code": "TG",
+    "pack_id": "extraction-v2-tg",
+    "pack_version": "1.0.0"
+  },
+  "pack_provenance": {
+    "content_hash": "sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c",
+    "pack_id": "tg-2026-v1",
+    "pack_version": "1.0.0"
+  },
+  "record_schema_version": "2",
+  "source_schema_version": "2",
+  "tenant_country_code": "TG",
+  "validation": {
+    "certified_amounts_check": "NOT_APPLICABLE",
+    "flags": [],
+    "lines_sum_check": "NOT_APPLICABLE",
+    "statement_balance_check": "CONSISTENT",
+    "status": "VALID",
+    "totals_check": "NOT_APPLICABLE",
+    "totals_difference_xof": null
+  }
+}

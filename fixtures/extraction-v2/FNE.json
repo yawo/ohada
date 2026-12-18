@@ -1,0 +1,133 @@
+{
+  "schema_version": "2",
+  "document_type": "PURCHASE_INVOICE",
+  "document_subtype": "FNE",
+  "currency": "XOF",
+  "country_code_detected": "CI",
+  "parties": {
+    "supplier": {
+      "legal_name": "Fournisseur Fictif CI FNE",
+      "tax_identifiers": [
+        {
+          "kind": "NCC",
+          "value": "FC0000106X",
+          "confidence_bp": 9800
+        },
+        {
+          "kind": "NIF",
+          "value": "FC0000107X",
+          "confidence_bp": 9800
+        }
+      ],
+      "rccm": "RCCM-FICTIF-CI-006",
+      "address": "Rue Fictive, Abidjan, Côte d’Ivoire",
+      "phone": "+2250000000001",
+      "confidence_bp": 9800
+    },
+    "client": {
+      "legal_name": "Client Fictif CI FNE",
+      "tax_identifiers": [
+        {
+          "kind": "NCC",
+          "value": "FC0000108X",
+          "confidence_bp": 9800
+        }
+      ],
+      "rccm": null,
+      "address": null,
+      "phone": null,
+      "confidence_bp": 9800
+    }
+  },
+  "document": {
+    "number": "FACT-FICTIVE-CI-V2-FNE",
+    "invoice_reference": "FACT-FICTIVE-CI-V2-FNE",
+    "original_invoice_reference": null,
+    "issue_date": "2026-03-10",
+    "due_date": "2026-04-10",
+    "service_period": {
+      "start_date": null,
+      "end_date": null
+    },
+    "payment_mode": "BANK_TRANSFER",
+    "utility": {
+      "meter_reference": null,
+      "customer_reference": null
+    },
+    "confidence_bp": 9800
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Fournitures fictives",
+      "quantity_text": "2",
+      "quantity_milliunits": 2000,
+      "unit_price_xof": 75000,
+      "amount_ht": 150000,
+      "vat_rate_printed_bp": 1800,
+      "vat_amount": 27000,
+      "amount_ttc": 177000,
+      "confidence_bp": 9800
+    }
+  ],
+  "totals": {
+    "total_ht": 150000,
+    "total_vat": 27000,
+    "total_ttc": 177000,
+    "penalties_xof": null
+  },
+  "penalties": [],
+  "certification": {
+    "kind": "FNE",
+    "reference": "FNE-FICTIVE-CI-V2-001",
+    "ncc": "FC0000106X",
+    "qr_code_present": true,
+    "qr_token_text": "TOKEN-QR-FICTIF-CI-FNE-001",
+    "visual_present": true,
+    "serial_number": "2026-000101",
+    "fingerprint_present": null,
+    "certification_timestamp": "2026-03-10T09:30:00Z",
+    "amounts": {
+      "total_ht": 150000,
+      "total_vat": 27000,
+      "total_ttc": 177000
+    },
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE QR et visuel FNE fictifs.",
+    "confidence_bp": 9800
+  },
+  "tax_evidence": {
+    "attestation": {
+      "status": "NOT_APPLICABLE",
+      "reference": null,
+      "expiry_date": null,
+      "confidence_bp": 9800
+    },
+    "exemptions": []
+  },
+  "statement": null,
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount_xof": null,
+    "operator_fee_amount_xof": null,
+    "confidence_bp": 9800
+  },
+  "quality": {
+    "overall_confidence_bp": 9800,
+    "flags": [],
+    "field_confidence": [
+      {
+        "field_path": "document.issue_date",
+        "confidence_bp": 9800,
+        "status": "READ"
+      },
+      {
+        "field_path": "totals.total_ttc",
+        "confidence_bp": 9800,
+        "status": "READ"
+      }
+    ]
+  }
+}

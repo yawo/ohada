@@ -1,0 +1,147 @@
+{
+  "extraction": {
+    "certification": {
+      "amounts": {
+        "total_ht": 80000,
+        "total_ttc": 94400,
+        "total_vat": 14400
+      },
+      "certification_timestamp": "2026-03-12T11:00:00Z",
+      "confidence_bp": 9800,
+      "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE QR RNE fictif.",
+      "fingerprint_present": null,
+      "kind": "RNE",
+      "ncc": "FC0000109X",
+      "qr_code_present": true,
+      "qr_token_text": "TOKEN-QR-FICTIF-CI-RNE-001",
+      "reference": "RNE-FICTIVE-CI-V2-001",
+      "serial_number": "2026-RNE-000101",
+      "visual_present": true
+    },
+    "country_code_detected": "CI",
+    "currency": "XOF",
+    "document": {
+      "confidence_bp": 9800,
+      "due_date": null,
+      "invoice_reference": "RECU-FICTIF-CI-V2-RNE",
+      "issue_date": "2026-03-12",
+      "number": "RECU-FICTIF-CI-V2-RNE",
+      "original_invoice_reference": null,
+      "payment_mode": "CASH",
+      "service_period": {
+        "end_date": null,
+        "start_date": null
+      },
+      "utility": {
+        "customer_reference": null,
+        "meter_reference": null
+      }
+    },
+    "document_subtype": "RNE",
+    "document_type": "PURCHASE_INVOICE",
+    "lines": [
+      {
+        "amount_ht": 80000,
+        "amount_ttc": 94400,
+        "confidence_bp": 9800,
+        "description": "Vente fictive RNE",
+        "line_ref": "L1",
+        "quantity_milliunits": 1000,
+        "quantity_text": "1",
+        "unit_price_xof": 80000,
+        "vat_amount": 14400,
+        "vat_rate_printed_bp": 1800
+      }
+    ],
+    "mobile_money": {
+      "confidence_bp": 9800,
+      "direction": null,
+      "is_mobile_money": false,
+      "operator": null,
+      "operator_fee_amount_xof": null,
+      "principal_amount_xof": null,
+      "transaction_id": null
+    },
+    "parties": {
+      "client": {
+        "address": null,
+        "confidence_bp": 9800,
+        "legal_name": null,
+        "phone": null,
+        "rccm": null,
+        "tax_identifiers": []
+      },
+      "supplier": {
+        "address": "Rue Fictive, Abidjan, Côte d’Ivoire",
+        "confidence_bp": 9800,
+        "legal_name": "Fournisseur Fictif CI RNE",
+        "phone": null,
+        "rccm": "RCCM-FICTIF-CI-009",
+        "tax_identifiers": [
+          {
+            "confidence_bp": 9800,
+            "kind": "NCC",
+            "value": "FC0000109X"
+          }
+        ]
+      }
+    },
+    "penalties": [],
+    "quality": {
+      "field_confidence": [
+        {
+          "confidence_bp": 9800,
+          "field_path": "document.issue_date",
+          "status": "READ"
+        },
+        {
+          "confidence_bp": 9800,
+          "field_path": "totals.total_ttc",
+          "status": "READ"
+        }
+      ],
+      "flags": [],
+      "overall_confidence_bp": 9800
+    },
+    "schema_version": "2",
+    "statement": null,
+    "tax_evidence": {
+      "attestation": {
+        "confidence_bp": 9800,
+        "expiry_date": null,
+        "reference": null,
+        "status": "NOT_APPLICABLE"
+      },
+      "exemptions": []
+    },
+    "totals": {
+      "penalties_xof": null,
+      "total_ht": 80000,
+      "total_ttc": 94400,
+      "total_vat": 14400
+    }
+  },
+  "extraction_v2_pack_provenance": {
+    "content_hash": "sha256:34ec5ed5ec24a83764117366a709f340dbe00ed2dc5300fb7e948f8ab73833fb",
+    "country_code": "CI",
+    "pack_id": "extraction-v2-ci",
+    "pack_version": "1.0.0"
+  },
+  "pack_provenance": {
+    "content_hash": "sha256:1d071fe9fe717b3fbae9b87f44595453cce33653c8cebf3870f98e999cbedc9b",
+    "pack_id": "ci-2026-v1",
+    "pack_version": "1.0.0"
+  },
+  "record_schema_version": "2",
+  "source_schema_version": "2",
+  "tenant_country_code": "CI",
+  "validation": {
+    "certified_amounts_check": "CONSISTENT",
+    "flags": [],
+    "lines_sum_check": "CONSISTENT",
+    "statement_balance_check": "NOT_APPLICABLE",
+    "status": "VALID",
+    "totals_check": "CONSISTENT",
+    "totals_difference_xof": 0
+  }
+}

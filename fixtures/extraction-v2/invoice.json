@@ -1,0 +1,148 @@
+{
+  "schema_version": "2",
+  "document_type": "PURCHASE_INVOICE",
+  "document_subtype": "invoice",
+  "currency": "XOF",
+  "country_code_detected": "TG",
+  "parties": {
+    "supplier": {
+      "legal_name": "Fournisseur Fictif TG V2",
+      "tax_identifiers": [
+        {
+          "kind": "IFU",
+          "value": "FC0000101X",
+          "confidence_bp": 9800
+        },
+        {
+          "kind": "NIF",
+          "value": "FC0000102X",
+          "confidence_bp": 9800
+        }
+      ],
+      "rccm": "RCCM-FICTIF-TG-001",
+      "address": "Rue Fictive, Lomé, Togo",
+      "phone": "+2280000000001",
+      "confidence_bp": 9800
+    },
+    "client": {
+      "legal_name": "Client Fictif TG V2",
+      "tax_identifiers": [
+        {
+          "kind": "NIF",
+          "value": "FC0000103X",
+          "confidence_bp": 9800
+        }
+      ],
+      "rccm": "RCCM-FICTIF-TG-002",
+      "address": "Rue Fictive, Lomé, Togo",
+      "phone": null,
+      "confidence_bp": 9800
+    }
+  },
+  "document": {
+    "number": "FACT-FICTIVE-TG-V2-001",
+    "invoice_reference": "FACT-FICTIVE-TG-V2-001",
+    "original_invoice_reference": null,
+    "issue_date": "2026-04-10",
+    "due_date": "2026-05-10",
+    "service_period": {
+      "start_date": "2026-04-01",
+      "end_date": "2026-04-30"
+    },
+    "payment_mode": "BANK_TRANSFER",
+    "utility": {
+      "meter_reference": "COMPTEUR-FICTIF-001",
+      "customer_reference": "CLIENT-UTIL-FICTIF-001"
+    },
+    "confidence_bp": 9800
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Prestations fictives",
+      "quantity_text": "2",
+      "quantity_milliunits": 2000,
+      "unit_price_xof": 50000,
+      "amount_ht": 100000,
+      "vat_rate_printed_bp": 1800,
+      "vat_amount": 18000,
+      "amount_ttc": 118000,
+      "confidence_bp": 9800
+    }
+  ],
+  "totals": {
+    "total_ht": 100000,
+    "total_vat": 18000,
+    "total_ttc": 118000,
+    "penalties_xof": 5000
+  },
+  "penalties": [
+    {
+      "label": "Pénalité fictive séparée",
+      "amount_xof": 5000,
+      "confidence_bp": 9800
+    }
+  ],
+  "certification": {
+    "kind": "FEC",
+    "reference": "FEC-FICTIVE-TG-V2-001",
+    "ncc": null,
+    "qr_code_present": true,
+    "qr_token_text": "TOKEN-QR-FICTIF-TG-001",
+    "visual_present": null,
+    "serial_number": "FEC-2026-000101",
+    "fingerprint_present": true,
+    "certification_timestamp": "2026-04-10T10:00:00Z",
+    "amounts": {
+      "total_ht": 100000,
+      "total_vat": 18000,
+      "total_ttc": 118000
+    },
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE FEC fictive.",
+    "confidence_bp": 9800
+  },
+  "tax_evidence": {
+    "attestation": {
+      "status": "PRESENT_VALID_DATE",
+      "reference": "ATT-FICTIVE-TG-001",
+      "expiry_date": "2026-12-31",
+      "confidence_bp": 9800
+    },
+    "exemptions": [
+      {
+        "status": "PRESENT",
+        "kind": "EXONERATION_FICTIVE",
+        "reference": "EXO-FICTIVE-TG-001",
+        "expiry_date": "2026-12-31",
+        "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+        "confidence_bp": 9800
+      }
+    ]
+  },
+  "statement": null,
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount_xof": null,
+    "operator_fee_amount_xof": null,
+    "confidence_bp": 9800
+  },
+  "quality": {
+    "overall_confidence_bp": 9800,
+    "flags": [],
+    "field_confidence": [
+      {
+        "field_path": "document.issue_date",
+        "confidence_bp": 9800,
+        "status": "READ"
+      },
+      {
+        "field_path": "totals.total_ttc",
+        "confidence_bp": 9800,
+        "status": "READ"
+      }
+    ]
+  }
+}

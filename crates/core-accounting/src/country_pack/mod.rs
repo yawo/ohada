@@ -105,4 +105,14 @@ pub enum CountryPackError {
         first_pack_id: String,
         second_pack_id: String,
     },
+    #[error(
+        "provenance enregistrée incohérente pour {pack_id}: version {recorded_version} / hash {recorded_hash}, pack actuel {actual_version} / {actual_hash}"
+    )]
+    ProvenanceMismatch {
+        pack_id: String,
+        recorded_version: String,
+        recorded_hash: String,
+        actual_version: String,
+        actual_hash: String,
+    },
 }
