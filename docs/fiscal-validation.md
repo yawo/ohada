@@ -10,7 +10,10 @@ par une.
 
 - **Date du dossier :** 2026-12-10
 - **Périmètre :** `specs/tax_rules_ci.yaml` (version 1), `specs/tax_rules_tg.yaml`
-  (version 1) et `CLAUDE.md` (sections 3 à 5).
+  (version 1), `CLAUDE.md` (sections 3 à 5) et, depuis #111, les mappings TVA
+  des packs brouillons `country-packs/ci/ci-2026-v2/` et
+  `country-packs/tg/tg-2026-v2/` (`vat_account_mappings.yaml`, non activés :
+  le résolveur explicite reste sur `ci-2026-v1` / `tg-2026-v1`).
 - **Règle du projet :** **rien n'est codé en dur sans validation écrite.**
   Toute règle marquée `[À VÉRIFIER]` dans `CLAUDE.md` ou `verified: false`
   dans les fichiers YAML ne doit pas être implémentée en dur sans validation
@@ -279,7 +282,114 @@ règles YAML) et 2 mentions de principe reprises dans l'en-tête.
 
 ---
 
-## 5. Après validation
+## 5. Mappings TVA SYSCOHADA (#111) — en attente, non activés
+
+Mappings en **données de pack** (`vat_account_mappings.yaml` des packs
+brouillons v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
+Chaque mapping est `verified: false`. Au niveau du livre de mappings,
+un mapping non vérifié refuse l'usage automatique
+(`VatAccountMappingBook::automatic_use`) et le routage part en revue
+humaine avec son motif bloquant (`route_automatic`) ; **aucune
+déclaration, même brouillon, ne s'appuie sur un mapping non validé**.
+Les packs brouillons v2 ne sont **pas branchés sur le flux courant** :
+le résolveur explicite reste sur les packs v1, qui ne déclarent aucun
+mapping TVA, et le binaire de production n'injecte aucun autre
+registre de packs.
+Deux tests démontrent le blocage, et seulement ce qui suit. Le test
+d'intégration
+`crates/core-accounting/tests/draft_pack_unverified_vat_mapping.rs`
+injecte un pack brouillon construit dans le test et démontre :
+chargement du manifeste brouillon avec ses contenus, refus d'usage
+automatique de chaque mapping non vérifié, routage en revue humaine
+même à confiance maximale, et motif bloquant sérialisable (code
+`UNVERIFIED_TAX_RULE`, sévérité `BLOCKING`, identifiant du mapping,
+détail). Le test
+`injected_draft_pack_unverified_vat_mappings_block_entry_and_show_in_task_detail`
+(`crates/api-server/src/lib.rs`) injecte un pack brouillon construit
+dans le test — registre de packs substitué pour ce seul test — et le
+fait passer par le parcours normal : soumission d'une écriture de
+vente avec ligne TVA à confiance maximale, bloquée en
+`PENDING_HITL`, puis motif de chaque mapping lu dans le détail réel
+de la tâche de revue (`GET /hitl/:id` : code, sévérité, identifiant
+du mapping, détail). Le même test contrôle que, sans injection, la
+même écriture passe `POSTED` : ni le pack brouillon ni ses règles ne
+sont activés dans le flux courant. Aucun écran HITL n'est démontré.
+Le contrôle de date du pack ne s'applique qu'aux écritures qui
+s'appuient sur lui (référence fiscale explicite, ou ligne TVA avec
+mapping applicable à la date d'écriture) : le test sans injection
+`manual_vat_entry_before_pack_period_without_tax_reference_posts`
+démontre qu'une écriture manuelle TVA valide sans référence fiscale
+ni mapping applicable, datée du 31/12/2025 — avant la période
+d'effet du pack courant 2026 — passe `POSTED` au lieu d'être rejetée
+pour la seule date du pack.
+L'activation
+suppose la validation écrite ci-dessous (reviewer, date, sources et
+dates d'effet enregistrés dans le manifeste de pack), la clôture de la
+période du pack courant, puis une bascule explicite du résolveur.
+
+Recoupement catalogue (`specs/syscohada_accounts.json`, construit par
+recherche croisée, **non certifié expert-comptable** — voir
+`docs/catalogue-sources.md` pour les sources par compte) :
+
+| Rôle | Compte | Libellé catalogue | Au catalogue |
+|---|---|---|---|
+| TVA due (régularisation) | 4441 | État, TVA due (imputable, CREDIT) | oui |
+| Crédit de TVA à reporter | 4449 | État, crédit de TVA à reporter (imputable, DEBIT) | oui |
+| TVA récupérable sur immobilisations | 4451 | TVA récupérable sur immobilisations (imputable, DEBIT) | oui |
+| TVA récupérable sur achats | 4452 | TVA récupérable sur achats (imputable, DEBIT) | oui |
+| TVA récupérable par nature (à préciser) | 4453 | — | **non, absent du catalogue** |
+| TVA récupérable par nature (à préciser) | 4454 | — | **non, absent du catalogue** |
+| TVA collectée/facturée | 4431 | TVA facturée sur ventes (imputable, CREDIT) | oui |
+
+4455/4456 ne sont pas les comptes de régularisation : ne pas les
+utiliser pour la TVA due ou le crédit à reporter. 4453/4454 ne sont
+**pas** ajoutés au catalogue par #111 : libellé exact, nature et
+imputabilité restent à confirmer avant tout usage.
+
+### 5.1 Points à confirmer — Côte d'Ivoire (DGI, expert local CI)
+
+- [ ] **CI_VAT_DUE / CI_VAT_CREDIT_CARRY_FORWARD** — fait générateur,
+  période de régularisation, imputation du crédit reporté, conditions
+  et délai de remboursement éventuel du crédit.
+- [ ] **CI_VAT_RECOVERABLE_*** — périmètre par nature (4451/4452, et
+  libellés/natures exacts de 4453/4454 absents du catalogue) ;
+  conditions de déduction, notamment conséquence exacte de l'absence
+  de FNE/RNE (voir `CI_FNE_VAT_DEDUCTION`, § 2.2).
+- [ ] **CI_VAT_COLLECTED** — périmètre de 4431 par fait générateur :
+  quelles ventes/opérations y sont agrégées, lesquelles non.
+- [ ] Règles CI en attente inchangées : **7 règles `verified: false`**
+  (§ 2 : TVA réduite 9 %, FNE, AIRSI) — aucune n'est activée par #111.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 5.2 Points à confirmer — Togo (OTR, expert local TG)
+
+- [ ] **TG_VAT_DUE / TG_VAT_CREDIT_CARRY_FORWARD** — fait générateur,
+  période de régularisation, imputation du crédit reporté, conditions
+  et délai de remboursement éventuel du crédit.
+- [ ] **TG_VAT_RECOVERABLE_*** — périmètre par nature (4451/4452, et
+  libellés/natures exacts de 4453/4454 absents du catalogue) ;
+  conditions de déduction, notamment FEC/facture normalisée
+  (voir `TG_FEC_REQUIREMENTS`, § 3.2).
+- [ ] **TG_VAT_COLLECTED** — périmètre de 4431 par fait générateur :
+  quelles ventes/opérations y sont agrégées, lesquelles non.
+- [ ] Règles TG en attente inchangées : **6 règles `verified: false`**
+  (§ 3 : seuil TVA, FEC, retenues art. 98/99) — aucune n'est activée
+  par #111.
+  - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 5.3 Arrondis et équilibre
+
+- Montants en **entiers XOF** (arithmétique vérifiée, pas de flottant) ;
+  TVA calculée par ligne depuis les règles versionnées du pack.
+- La **tolérance de 5 XOF** est uniquement un contrôle d'extraction
+  OCR sur les totaux imprimés (`HT + TVA = TTC`) : elle ne tolère
+  jamais un déséquilibre d'écriture ni une dérive de déclaration.
+- Toute écriture est **exactement équilibrée** (débit = crédit) :
+  un écart de **1 XOF** bloque l'écriture.
+
+---
+
+## 6. Après validation
 
 1. Pour chaque item validé : mettre `verified: true` dans le fichier YAML
    concerné, avec la source officielle citée, et retirer le marqueur

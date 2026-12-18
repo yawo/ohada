@@ -11,8 +11,10 @@
 
 use super::{
     validate_country_pack_manifests, CountryPackError, CountryPackManifest, CountryPackStatus,
+    VatAccountMappingBook,
 };
 use crate::model::CountryCode;
+use crate::model::HitlReason;
 use crate::tax::{validate_date, TaxRuleBook};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -33,6 +35,10 @@ pub struct PackProvenance {
 pub struct ResolvedCountryPack {
     manifest: CountryPackManifest,
     tax_rule_book: TaxRuleBook,
+    /// Livre de mappings TVA du pack, si le manifeste en déclare un
+    /// (#111). `None` pour les packs courants v1 : aucun mapping
+    /// n'est alors consulté ni activé dans le flux courant.
+    vat_mapping_book: Option<VatAccountMappingBook>,
 }
 
 impl ResolvedCountryPack {
@@ -42,10 +48,24 @@ impl ResolvedCountryPack {
         manifest: CountryPackManifest,
         tax_rule_book: TaxRuleBook,
     ) -> Result<Self, CountryPackError> {
+        Self::with_vat_mapping_book(manifest, tax_rule_book, None)
+    }
+
+    /// Comme [`Self::new`], avec le livre de mappings TVA déclaré par
+    /// le manifeste, contrôlé en cohérence (pays, version, statut).
+    pub fn with_vat_mapping_book(
+        manifest: CountryPackManifest,
+        tax_rule_book: TaxRuleBook,
+        vat_mapping_book: Option<VatAccountMappingBook>,
+    ) -> Result<Self, CountryPackError> {
         manifest.validate_tax_rule_book(&tax_rule_book)?;
+        if let Some(book) = &vat_mapping_book {
+            manifest.validate_vat_mapping_book(book)?;
+        }
         Ok(Self {
             manifest,
             tax_rule_book,
+            vat_mapping_book,
         })
     }
 
@@ -55,6 +75,22 @@ impl ResolvedCountryPack {
 
     pub fn tax_rule_book(&self) -> &TaxRuleBook {
         &self.tax_rule_book
+    }
+
+    pub fn vat_mapping_book(&self) -> Option<&VatAccountMappingBook> {
+        self.vat_mapping_book.as_ref()
+    }
+
+    /// Motifs bloquants des mappings TVA non vérifiés du pack résolu
+    /// (#111) : tout traitement fiscal automatique s'appuyant sur ce
+    /// pack part en revue humaine avec ces motifs. Vide si le pack
+    /// ne déclare pas de mappings (flux courant v1) ou s'ils sont
+    /// tous vérifiés.
+    pub fn unverified_vat_mapping_reasons(&self) -> Vec<HitlReason> {
+        self.vat_mapping_book
+            .as_ref()
+            .map(VatAccountMappingBook::hitl_reasons)
+            .unwrap_or_default()
     }
 
     pub fn provenance(&self) -> PackProvenance {
@@ -138,7 +174,31 @@ impl CountryPackResolver {
                         .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
                     let tax_rule_book = TaxRuleBook::from_yaml(tax_yaml)
                         .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
-                    packs.push(ResolvedCountryPack::new(manifest, tax_rule_book)?);
+                    let vat_mapping_book = match &manifest.rule_files.vat_account_mappings {
+                        Some(reference) => {
+                            let bytes = embedded
+                                .files
+                                .iter()
+                                .find(|(path, _)| *path == reference.path)
+                                .map(|(_, bytes)| *bytes)
+                                .ok_or(CountryPackError::MissingRuleFile {
+                                    kind: "vat_account_mappings",
+                                    path: reference.path.clone(),
+                                })?;
+                            let yaml = std::str::from_utf8(bytes).map_err(|error| {
+                                CountryPackError::InvalidVatMappingBook(error.to_string())
+                            })?;
+                            Some(VatAccountMappingBook::from_yaml(yaml).map_err(|error| {
+                                CountryPackError::InvalidVatMappingBook(error.to_string())
+                            })?)
+                        }
+                        None => None,
+                    };
+                    packs.push(ResolvedCountryPack::with_vat_mapping_book(
+                        manifest,
+                        tax_rule_book,
+                        vat_mapping_book,
+                    )?);
                 }
                 Self::from_packs(packs)
             })
@@ -151,6 +211,9 @@ impl CountryPackResolver {
         validate_country_pack_manifests(&manifests)?;
         for pack in &packs {
             pack.manifest.validate_tax_rule_book(&pack.tax_rule_book)?;
+            if let Some(book) = &pack.vat_mapping_book {
+                pack.manifest.validate_vat_mapping_book(book)?;
+            }
         }
         Ok(Self { packs })
     }

@@ -60,6 +60,12 @@ pub struct EntryPolicyContext {
     pub tax_attestation_expires_on: Option<String>,
     /// IDs returned by the applicable, date-resolved tax rules.
     pub unverified_tax_rule_ids: Vec<String>,
+    /// Motifs bloquants déjà résolus par l'appelant depuis le pack
+    /// pays daté (ex. mappings TVA non vérifiés, #111) : ils forcent
+    /// la revue humaine comme les autres motifs, confiance maximale
+    /// comprise. Vide quand le pack résolu n'en porte aucun — cas du
+    /// flux courant, dont le pack ne déclare pas de mappings TVA.
+    pub additional_hitl_reasons: Vec<HitlReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +308,7 @@ pub fn generate_entry(
             Some(rule_id.clone()),
         )?);
     }
+    reasons.extend(context.additional_hitl_reasons.iter().cloned());
 
     let routing = match draft.confidence {
         Some(confidence) => route(confidence, settings.confidence_threshold_bp, reasons),
@@ -577,6 +584,7 @@ mod tests {
             ci_exemption: None,
             tax_attestation_expires_on: None,
             unverified_tax_rule_ids: Vec::new(),
+            additional_hitl_reasons: Vec::new(),
         }
     }
 

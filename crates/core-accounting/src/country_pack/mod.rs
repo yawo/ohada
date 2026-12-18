@@ -9,6 +9,7 @@
 mod manifest;
 mod resolver;
 mod validation;
+mod vat_mappings;
 
 pub use manifest::{
     sha256_content_hash, AccountingRegime, CountryPackCurrency, CountryPackManifest,
@@ -18,6 +19,9 @@ pub use resolver::{
     embedded_pack_status, CountryPackResolver, PackProvenance, ResolvedCountryPack,
 };
 pub use validation::validate_country_pack_manifests;
+pub use vat_mappings::{
+    VatAccountMapping, VatAccountMappingBook, VatMappingError, VatMappingRole, VatMappingUseRefusal,
+};
 
 use thiserror::Error;
 
@@ -76,6 +80,14 @@ pub enum CountryPackError {
     InvalidTaxRuleBook(String),
     #[error("règle non vérifiée dans un pack publié: {0}")]
     UnverifiedRulePublishable(String),
+    #[error("livre de mappings TVA du pays {actual} incompatible avec le pack {expected}")]
+    VatMappingCountryMismatch { expected: String, actual: String },
+    #[error(
+        "version de schéma des mappings TVA incohérente: manifeste {expected}, fichier {actual}"
+    )]
+    VatMappingSchemaVersionMismatch { expected: u32, actual: u32 },
+    #[error("livre de mappings TVA référencé invalide: {0}")]
+    InvalidVatMappingBook(String),
     #[error("identité de pack dupliquée: {country}/{pack_id}@{pack_version}")]
     DuplicatePackIdentity {
         country: String,
