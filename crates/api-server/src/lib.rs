@@ -7556,9 +7556,13 @@ mod tests {
         assert_eq!(line["match_status"], "UNMATCHED");
         assert_eq!(line["matched_entry_id"], Value::Null);
 
-        // Écart #114 : aucune suggestion n'est générée par le moteur
-        // pour cette ligne pourtant exactement égale à l'écriture
-        // POSTED ; seules des suggestions semées sont lues.
+        // Rapprochement : au 2026-12-18, le produit ne génère pas de
+        // suggestion pour cette ligne pourtant exactement égale à
+        // l'écriture POSTED ; la suggestion utilisée ci-dessous est
+        // donc injectée par le test, pas générée par le produit.
+        // Constat gardé dans le compte rendu (fixtures/pilot-togo/),
+        // pas imposé ici : si le moteur génère un jour la suggestion,
+        // le scénario l'utilise telle quelle.
         let (status, suggestions) = fetch_json(
             app.clone(),
             &tokens.b,
@@ -7566,30 +7570,38 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            suggestions["suggestions"].as_array().map(Vec::len),
-            Some(0),
-            "écart documenté : génération de suggestions absente"
-        );
-
-        // Précondition explicite du scénario (pas un résultat du
-        // moteur) : suggestion déterministe semée, puis rapprochement
-        // 1:1 réel, ligne importée intacte, audit MATCH relié.
-        sqlx::query(
-            "INSERT INTO match_suggestions \
-             (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at) \
-             VALUES ('sug-pilot-togo-114', 'tenant-b', $1, $2, 10000, 'AMOUNT_DATE', 'now')",
-        )
-        .bind(&line_id)
-        .bind(&entry_id)
-        .execute(&pool)
-        .await?;
+        let generated_id = suggestions["suggestions"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["candidate_entry_id"] == entry_id)
+            })
+            .and_then(|item| item["id"].as_str())
+            .map(str::to_owned);
+        let suggestion_id = match generated_id {
+            Some(id) => id,
+            None => {
+                // Précondition explicite du scénario (pas un résultat
+                // du produit) : suggestion injectée par le test.
+                sqlx::query(
+                    "INSERT INTO match_suggestions \
+                     (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at) \
+                     VALUES ('sug-pilot-togo-114', 'tenant-b', $1, $2, 10000, 'AMOUNT_DATE', 'now')",
+                )
+                .bind(&line_id)
+                .bind(&entry_id)
+                .execute(&pool)
+                .await?;
+                "sug-pilot-togo-114".to_owned()
+            }
+        };
         let (status, matched) = fetch_json_req(
             app.clone(),
             &tokens.b,
             "POST",
             &format!("/tenants/tenant-b/statement-lines/{line_id}/match"),
-            r#"{"suggestion_id":"sug-pilot-togo-114"}"#,
+            &format!(r#"{{"suggestion_id":"{suggestion_id}"}}"#),
         )
         .await?;
         assert_eq!(status, StatusCode::OK, "{matched}");

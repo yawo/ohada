@@ -47,8 +47,11 @@ en bout (document → extraction → proposition → tâche HITL → écriture
    (pack brouillon, non activé ; le pack v2 de #111 n'est pas utilisé).
 4. **Revue à l'écran** : détail HITL (`GET /hitl/{task_id}`) —
    écriture, motif, proposition et totaux tels que l'écran de
-   validation les consomme. Pas de jsdom dans le frontend : la revue
-   est couverte au niveau des données/API, pas du rendu.
+   validation les consomme, rejouée côté interface par
+   `frontend/tests/pilot-togo-review.test.ts` (chargeurs/actions
+   réels de l'écran, backend fictif à état ; pas de jsdom, donc pas
+   de rendu React). Preuve de la validation humaine avant
+   comptabilisation : `evidence-human-validation.md`.
 5. **Reprise + second import** : `POST /documents/{id}/resume` rend
    les mêmes identifiants ; ré-upload des mêmes octets → 409.
    Compteurs inchangés : 1 extraction, 1 écriture, 1 tâche, 1 marqueur.
@@ -62,20 +65,18 @@ en bout (document → extraction → proposition → tâche HITL → écriture
 
 ## Écarts constatés (non corrigés ici)
 
-- **Génération de suggestions de rapprochement absente** : pour la
-  ligne de relevé pourtant exactement égale à l'écriture `POSTED`,
-  `GET /tenants/{id}/match-suggestions` rend une liste vide. Aucun
-  code du moteur n'insère dans `match_suggestions` (seuls les tests
-  et la baseline en sèment) ; le rapprochement 1:1 exige une
-  suggestion préexistante et la ventilation exige au moins deux
-  parties. Le scénario prouve la liste vide, sème ensuite la
-  suggestion déterministe comme précondition explicite — ce n'est
-  pas un résultat du moteur — puis rejoue le rapprochement réel.
-  Tant que la génération n'existe pas, la chaîne automatique
-  relevé → suggestion → rapprochement n'est pas prouvée.
+- **Suggestion de rapprochement injectée, non générée** : au
+  2026-12-18, le produit ne génère pas de suggestion pour la ligne
+  de relevé pourtant exactement égale à l'écriture `POSTED` ; la
+  suggestion utilisée par le scénario est injectée par le test, ce
+  n'est pas un résultat du produit. Constat gardé dans ce compte
+  rendu ; le test n'impose pas l'absence de suggestion et utilisera
+  celle du moteur si elle apparaît. Tant que la génération
+  n'existe pas, la chaîne automatique relevé → suggestion →
+  rapprochement n'est pas prouvée.
 - **Revue écran non rendue** : sans jsdom ni capture navigateur, le
-  parcours écran est prouvé au niveau des données du détail HITL,
-  pas du rendu visuel.
+  parcours écran est prouvé au niveau chargeurs/actions + données
+  du détail HITL, pas du rendu visuel.
 - **Gate pilote non satisfait par ce scénario** : cabinet et
   expert-comptable local nommés, sign-off écrit, dossier pilote réel
   avec consentement et règles TG validées localement restent hors
