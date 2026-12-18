@@ -3692,32 +3692,47 @@ async fn submit_journal_entry(
     }
     // Résolution pack datée (#110) : pays du tenant, pack explicite,
     // date d'écriture. Hors période d'effet, rejet explicite plutôt
-    // que réinterprétation avec un autre pack. Le pack est résolu
-    // dès qu'une ligne référence une règle fiscale ou porte de la
-    // TVA (#111) : ses mappings TVA non vérifiés, s'il en déclare,
-    // bloquent alors le traitement automatique. Les packs courants
-    // v1 n'en déclarent aucun : rien n'est activé dans le flux
-    // courant. Sans référence fiscale ni ligne TVA, aucun livre
-    // n'est nécessaire.
+    // que réinterprétation avec un autre pack, mais seulement quand
+    // l'écriture s'appuie sur le pack : référence fiscale explicite,
+    // ou ligne TVA avec mapping applicable à sa date (#111), dont
+    // les mappings non vérifiés bloquent alors le traitement
+    // automatique. Une écriture manuelle sans référence fiscale ni
+    // mapping applicable (packs courants v1, qui n'en déclarent
+    // aucun, ou date hors période d'effet du pack) n'est jamais
+    // rejetée pour la seule date du pack : rien n'est activé dans
+    // le flux courant.
     let has_vat_line = draft_lines
         .iter()
         .any(|line| matches!(line.role, LineRole::VatInput | LineRole::VatOutput));
-    let (tax_rule_book, vat_mapping_reasons) =
-        if referenced_tax_rule_ids.is_empty() && !has_vat_line {
-            (
-                TaxRuleBook::for_country(tenant.country).map_err(|_| ApiError::internal())?,
-                Vec::new(),
-            )
+    let (tax_rule_book, vat_mapping_reasons) = if referenced_tax_rule_ids.is_empty()
+        && !has_vat_line
+    {
+        (
+            TaxRuleBook::for_country(tenant.country).map_err(|_| ApiError::internal())?,
+            Vec::new(),
+        )
+    } else {
+        let embedded;
+        let resolver = match &state.country_pack_resolver {
+            Some(injected) => injected.as_ref(),
+            None => {
+                embedded = core_accounting::country_pack::CountryPackResolver::embedded()
+                    .map_err(|_| ApiError::internal())?;
+                embedded
+            }
+        };
+        // Lecture non datée du pack explicite : elle dit seulement
+        // s'il déclare des mappings TVA. Sans référence fiscale et
+        // sans mapping déclaré, aucun contrôle de date du pack ne
+        // s'applique à l'écriture manuelle.
+        let explicit = resolver
+            .explicit_pack(tenant.country)
+            .map_err(|_| ApiError::internal())?;
+        if referenced_tax_rule_ids.is_empty()
+            && (!has_vat_line || explicit.vat_mapping_book().is_none())
+        {
+            (explicit.tax_rule_book().clone(), Vec::new())
         } else {
-            let embedded;
-            let resolver = match &state.country_pack_resolver {
-                Some(injected) => injected.as_ref(),
-                None => {
-                    embedded = core_accounting::country_pack::CountryPackResolver::embedded()
-                        .map_err(|_| ApiError::internal())?;
-                    embedded
-                }
-            };
             match resolver.resolve_explicit(tenant.country, &request.entry_date) {
                 Ok(pack) => (
                     pack.tax_rule_book().clone(),
@@ -3732,12 +3747,22 @@ async fn submit_journal_entry(
                 }
                 Err(core_accounting::country_pack::CountryPackError::PackNotEffectiveOnDate {
                     ..
+                }) if referenced_tax_rule_ids.is_empty() => {
+                    // Ligne TVA sans référence fiscale et pack hors
+                    // période d'effet à la date d'écriture : aucun
+                    // mapping n'est applicable, l'écriture manuelle
+                    // n'est pas rejetée pour la date du pack.
+                    (explicit.tax_rule_book().clone(), Vec::new())
+                }
+                Err(core_accounting::country_pack::CountryPackError::PackNotEffectiveOnDate {
+                    ..
                 }) => {
                     return Err(bad_request("tax rule not applicable on entry date"));
                 }
                 Err(_) => return Err(ApiError::internal()),
             }
-        };
+        }
+    };
     let unverified_tax_rule_ids = tax_rule_book
         .validate_references(&referenced_tax_rule_ids, &request.entry_date)
         .map_err(|error| match error {
@@ -10261,6 +10286,32 @@ rules:
                 format!("Motif de test {id} : validation expert en attente.")
             );
         }
+        Ok(())
+    }
+
+    /// #111, sans injection : une écriture manuelle TVA valide,
+    /// sans référence fiscale ni mapping applicable, datée du
+    /// 31/12/2025 — avant la période d'effet du pack courant 2026,
+    /// qui ne déclare aucun mapping — n'est pas rejetée pour la
+    /// seule date du pack et passe `POSTED`.
+    #[tokio::test]
+    async fn manual_vat_entry_before_pack_period_without_tax_reference_posts() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let (status, value) = fetch_json_req(
+            app,
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"VE","entry_date":"2025-12-31","description":"Vente TVA manuelle 2025",
+                "confidence_bp":10000,
+                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                         {"account_code":"4431","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT"},
+                         {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        assert_eq!(value["status"], "POSTED");
+        assert_eq!(value["entry_date"], "2025-12-31");
         Ok(())
     }
 

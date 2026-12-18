@@ -297,6 +297,30 @@ impl CountryPackResolver {
         Ok(pack)
     }
 
+    /// Retrouve le pack d'origine d'une provenance déjà enregistrée :
+    /// même `pack_id`, même `pack_version` et même `content_hash`,
+    /// sans contrôle de date. Toute divergence est refusée
+    /// explicitement plutôt que réinterprétée avec le pack actuel.
+    pub fn resolve_provenance(
+        &self,
+        country: CountryCode,
+        provenance: &PackProvenance,
+    ) -> Result<&ResolvedCountryPack, CountryPackError> {
+        let pack = self.resolve_named(country, &provenance.pack_id)?;
+        if pack.manifest.pack_version != provenance.pack_version
+            || pack.manifest.content_hash != provenance.content_hash
+        {
+            return Err(CountryPackError::ProvenanceMismatch {
+                pack_id: provenance.pack_id.clone(),
+                recorded_version: provenance.pack_version.clone(),
+                recorded_hash: provenance.content_hash.clone(),
+                actual_version: pack.manifest.pack_version.clone(),
+                actual_hash: pack.manifest.content_hash.clone(),
+            });
+        }
+        Ok(pack)
+    }
+
     pub fn packs(&self) -> &[ResolvedCountryPack] {
         &self.packs
     }
@@ -396,6 +420,65 @@ mod tests {
                     assert_eq!(before.hitl_reasons, after.hitl_reasons);
                 }
             }
+        }
+    }
+
+    /// Valeurs épinglées des packs que le flux v1 utilise (#113) :
+    /// les ajouts v2 vivent hors pack et ne doivent changer ni la
+    /// version ni le hash enregistrés en provenance.
+    const PINNED_V1_PACKS: [(CountryCode, &str, &str, &str); 2] = [
+        (
+            CountryCode::Ci,
+            "ci-2026-v1",
+            "1.0.0",
+            "sha256:1d071fe9fe717b3fbae9b87f44595453cce33653c8cebf3870f98e999cbedc9b",
+        ),
+        (
+            CountryCode::Tg,
+            "tg-2026-v1",
+            "1.0.0",
+            "sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c",
+        ),
+    ];
+
+    #[test]
+    fn v1_packs_keep_exact_pinned_version_and_hash() {
+        let resolver = CountryPackResolver::embedded().expect("embedded packs load");
+        for (country, pack_id, version, hash) in PINNED_V1_PACKS {
+            let pack = resolver.explicit_pack(country).expect("explicit pack");
+            assert_eq!(pack.manifest.pack_id, pack_id);
+            assert_eq!(pack.manifest.pack_version, version);
+            assert_eq!(pack.manifest.content_hash, hash);
+            assert_eq!(pack.provenance().pack_version, version);
+            assert_eq!(pack.provenance().content_hash, hash);
+            // Aucun ajout v2 référencé par le manifeste v1.
+            assert!(pack.manifest.rule_files.prompt_rules.is_none());
+        }
+    }
+
+    #[test]
+    fn recorded_provenance_still_resolves_to_original_pack() {
+        let resolver = CountryPackResolver::embedded().expect("embedded packs load");
+        for (country, pack_id, version, hash) in PINNED_V1_PACKS {
+            // Provenance telle qu'enregistrée avant les ajouts v2.
+            let recorded = PackProvenance {
+                pack_id: pack_id.to_owned(),
+                pack_version: version.to_owned(),
+                content_hash: hash.to_owned(),
+            };
+            let pack = resolver
+                .resolve_provenance(country, &recorded)
+                .expect("recorded provenance resolves");
+            assert_eq!(pack.provenance(), recorded);
+
+            let mut diverged = recorded;
+            diverged.content_hash =
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_owned();
+            assert!(matches!(
+                resolver.resolve_provenance(country, &diverged),
+                Err(CountryPackError::ProvenanceMismatch { .. })
+            ));
         }
     }
 

@@ -314,6 +314,14 @@ de la tâche de revue (`GET /hitl/:id` : code, sévérité, identifiant
 du mapping, détail). Le même test contrôle que, sans injection, la
 même écriture passe `POSTED` : ni le pack brouillon ni ses règles ne
 sont activés dans le flux courant. Aucun écran HITL n'est démontré.
+Le contrôle de date du pack ne s'applique qu'aux écritures qui
+s'appuient sur lui (référence fiscale explicite, ou ligne TVA avec
+mapping applicable à la date d'écriture) : le test sans injection
+`manual_vat_entry_before_pack_period_without_tax_reference_posts`
+démontre qu'une écriture manuelle TVA valide sans référence fiscale
+ni mapping applicable, datée du 31/12/2025 — avant la période
+d'effet du pack courant 2026 — passe `POSTED` au lieu d'être rejetée
+pour la seule date du pack.
 L'activation
 suppose la validation écrite ci-dessous (reviewer, date, sources et
 dates d'effet enregistrés dans le manifeste de pack), la clôture de la

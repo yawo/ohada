@@ -1,0 +1,118 @@
+{
+  "schema_version": "2",
+  "document_type": "PURCHASE_INVOICE",
+  "document_subtype": "cash_receipt",
+  "currency": "XOF",
+  "country_code_detected": "TG",
+  "parties": {
+    "supplier": {
+      "legal_name": "Fournisseur Fictif TG Espèces",
+      "tax_identifiers": [
+        {
+          "kind": "ABSENT",
+          "value": null,
+          "confidence_bp": 9000
+        }
+      ],
+      "rccm": null,
+      "address": "Rue Fictive, Lomé, Togo",
+      "phone": null,
+      "confidence_bp": 9000
+    },
+    "client": {
+      "legal_name": null,
+      "tax_identifiers": [],
+      "rccm": null,
+      "address": null,
+      "phone": null,
+      "confidence_bp": 9800
+    }
+  },
+  "document": {
+    "number": "RECU-FICTIF-TG-V2-001",
+    "invoice_reference": null,
+    "original_invoice_reference": null,
+    "issue_date": "2026-04-11",
+    "due_date": null,
+    "service_period": {
+      "start_date": null,
+      "end_date": null
+    },
+    "payment_mode": "CASH",
+    "utility": {
+      "meter_reference": null,
+      "customer_reference": null
+    },
+    "confidence_bp": 9000
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Achat espèces fictif",
+      "quantity_text": "1",
+      "quantity_milliunits": 1000,
+      "unit_price_xof": 10000,
+      "amount_ht": 10000,
+      "vat_rate_printed_bp": 1800,
+      "vat_amount": 1800,
+      "amount_ttc": 11806,
+      "confidence_bp": 9000
+    }
+  ],
+  "totals": {
+    "total_ht": 10000,
+    "total_vat": 1800,
+    "total_ttc": 11806,
+    "penalties_xof": null
+  },
+  "penalties": [],
+  "certification": {
+    "kind": "NONE",
+    "reference": null,
+    "ncc": null,
+    "qr_code_present": false,
+    "qr_token_text": null,
+    "visual_present": false,
+    "serial_number": null,
+    "fingerprint_present": null,
+    "certification_timestamp": null,
+    "amounts": null,
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "confidence_bp": 9800
+  },
+  "tax_evidence": {
+    "attestation": {
+      "status": "NOT_APPLICABLE",
+      "reference": null,
+      "expiry_date": null,
+      "confidence_bp": 9800
+    },
+    "exemptions": []
+  },
+  "statement": null,
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount_xof": null,
+    "operator_fee_amount_xof": null,
+    "confidence_bp": 9800
+  },
+  "quality": {
+    "overall_confidence_bp": 9000,
+    "flags": [],
+    "field_confidence": [
+      {
+        "field_path": "document.issue_date",
+        "confidence_bp": 9800,
+        "status": "READ"
+      },
+      {
+        "field_path": "totals.total_ttc",
+        "confidence_bp": 9800,
+        "status": "READ"
+      }
+    ]
+  }
+}

@@ -1,0 +1,136 @@
+{
+  "schema_version": "2",
+  "document_type": "BANK_STATEMENT",
+  "document_subtype": "bank_statement",
+  "currency": "XOF",
+  "country_code_detected": "TG",
+  "parties": {
+    "supplier": {
+      "legal_name": null,
+      "tax_identifiers": [],
+      "rccm": null,
+      "address": null,
+      "phone": null,
+      "confidence_bp": 9800
+    },
+    "client": {
+      "legal_name": null,
+      "tax_identifiers": [],
+      "rccm": null,
+      "address": null,
+      "phone": null,
+      "confidence_bp": 9800
+    }
+  },
+  "document": {
+    "number": null,
+    "invoice_reference": null,
+    "original_invoice_reference": null,
+    "issue_date": null,
+    "due_date": null,
+    "service_period": {
+      "start_date": null,
+      "end_date": null
+    },
+    "payment_mode": null,
+    "utility": {
+      "meter_reference": null,
+      "customer_reference": null
+    },
+    "confidence_bp": 9800
+  },
+  "lines": [],
+  "totals": {
+    "total_ht": null,
+    "total_vat": null,
+    "total_ttc": null,
+    "penalties_xof": null
+  },
+  "penalties": [],
+  "certification": {
+    "kind": "NONE",
+    "reference": null,
+    "ncc": null,
+    "qr_code_present": false,
+    "qr_token_text": null,
+    "visual_present": false,
+    "serial_number": null,
+    "fingerprint_present": null,
+    "certification_timestamp": null,
+    "amounts": null,
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "confidence_bp": 9800
+  },
+  "tax_evidence": {
+    "attestation": {
+      "status": "NOT_APPLICABLE",
+      "reference": null,
+      "expiry_date": null,
+      "confidence_bp": 9800
+    },
+    "exemptions": []
+  },
+  "statement": {
+    "financial_account": {
+      "kind": "BANK",
+      "account_name": "Compte bancaire fictif TG V2 — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+      "account_ref": "COMPTE-FICTIF-TG-V2-001",
+      "operator": null
+    },
+    "period": {
+      "start_date": "2026-02-01",
+      "end_date": "2026-02-28"
+    },
+    "opening_balance_xof": 50000,
+    "closing_balance_xof": 60000,
+    "lines": [
+      {
+        "line_no": 1,
+        "value_date": "2026-02-10",
+        "label": "Virement client fictif",
+        "amount_xof": 20000,
+        "balance_after_xof": 70000,
+        "bank_ref": "REF-FICTIVE-TG-V2-001",
+        "is_fee": false,
+        "counterparty": "Client fictif",
+        "confidence_bp": 9700
+      },
+      {
+        "line_no": 2,
+        "value_date": "2026-02-20",
+        "label": "Paiement fournisseur fictif",
+        "amount_xof": -10000,
+        "balance_after_xof": 60000,
+        "bank_ref": "REF-FICTIVE-TG-V2-002",
+        "is_fee": false,
+        "counterparty": "Fournisseur fictif",
+        "confidence_bp": 9700
+      }
+    ]
+  },
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount_xof": null,
+    "operator_fee_amount_xof": null,
+    "confidence_bp": 9800
+  },
+  "quality": {
+    "overall_confidence_bp": 9700,
+    "flags": [],
+    "field_confidence": [
+      {
+        "field_path": "document.issue_date",
+        "confidence_bp": 9800,
+        "status": "READ"
+      },
+      {
+        "field_path": "totals.total_ttc",
+        "confidence_bp": 9800,
+        "status": "READ"
+      }
+    ]
+  }
+}

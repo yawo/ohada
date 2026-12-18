@@ -1,0 +1,136 @@
+{
+  "schema_version": "2",
+  "document_type": "MOBILE_MONEY_STATEMENT",
+  "document_subtype": "mobile_money_proof",
+  "currency": "XOF",
+  "country_code_detected": "TG",
+  "parties": {
+    "supplier": {
+      "legal_name": "Opérateur Mobile Money Fictif TG",
+      "tax_identifiers": [],
+      "rccm": null,
+      "address": null,
+      "phone": null,
+      "confidence_bp": 9700
+    },
+    "client": {
+      "legal_name": null,
+      "tax_identifiers": [],
+      "rccm": null,
+      "address": null,
+      "phone": null,
+      "confidence_bp": 9800
+    }
+  },
+  "document": {
+    "number": "TX-FICTIVE-TG-V2-001",
+    "invoice_reference": null,
+    "original_invoice_reference": null,
+    "issue_date": "2026-03-05",
+    "due_date": null,
+    "service_period": {
+      "start_date": null,
+      "end_date": null
+    },
+    "payment_mode": "MOBILE_MONEY",
+    "utility": {
+      "meter_reference": null,
+      "customer_reference": null
+    },
+    "confidence_bp": 9700
+  },
+  "lines": [],
+  "totals": {
+    "total_ht": null,
+    "total_vat": null,
+    "total_ttc": null,
+    "penalties_xof": null
+  },
+  "penalties": [],
+  "certification": {
+    "kind": "NONE",
+    "reference": null,
+    "ncc": null,
+    "qr_code_present": false,
+    "qr_token_text": null,
+    "visual_present": false,
+    "serial_number": null,
+    "fingerprint_present": null,
+    "certification_timestamp": null,
+    "amounts": null,
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "confidence_bp": 9800
+  },
+  "tax_evidence": {
+    "attestation": {
+      "status": "NOT_APPLICABLE",
+      "reference": null,
+      "expiry_date": null,
+      "confidence_bp": 9800
+    },
+    "exemptions": []
+  },
+  "statement": {
+    "financial_account": {
+      "kind": "MOBILE_MONEY",
+      "account_name": "Portefeuille Mobile Money fictif TG V2 — FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+      "account_ref": "PORTEFEUILLE-FICTIF-TG-V2-001",
+      "operator": "MIXX_BY_YAS"
+    },
+    "period": {
+      "start_date": "2026-03-01",
+      "end_date": "2026-03-31"
+    },
+    "opening_balance_xof": 50000,
+    "closing_balance_xof": 39900,
+    "lines": [
+      {
+        "line_no": 1,
+        "value_date": "2026-03-05",
+        "label": "Transfert sortant fictif",
+        "amount_xof": -10000,
+        "balance_after_xof": 40000,
+        "bank_ref": "TX-FICTIVE-TG-V2-001",
+        "is_fee": false,
+        "counterparty": "Destinataire fictif",
+        "confidence_bp": 9700
+      },
+      {
+        "line_no": 2,
+        "value_date": "2026-03-05",
+        "label": "Frais opérateur fictifs",
+        "amount_xof": -100,
+        "balance_after_xof": 39900,
+        "bank_ref": "TX-FICTIVE-TG-V2-001-FEE",
+        "is_fee": true,
+        "counterparty": null,
+        "confidence_bp": 9700
+      }
+    ]
+  },
+  "mobile_money": {
+    "is_mobile_money": true,
+    "operator": "MIXX_BY_YAS",
+    "transaction_id": "TX-FICTIVE-TG-V2-001",
+    "direction": "OUT",
+    "principal_amount_xof": 10000,
+    "operator_fee_amount_xof": 100,
+    "confidence_bp": 9700
+  },
+  "quality": {
+    "overall_confidence_bp": 9700,
+    "flags": [],
+    "field_confidence": [
+      {
+        "field_path": "document.issue_date",
+        "confidence_bp": 9800,
+        "status": "READ"
+      },
+      {
+        "field_path": "totals.total_ttc",
+        "confidence_bp": 9800,
+        "status": "READ"
+      }
+    ]
+  }
+}

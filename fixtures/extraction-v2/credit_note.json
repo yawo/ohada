@@ -1,0 +1,124 @@
+{
+  "schema_version": "2",
+  "document_type": "PURCHASE_INVOICE",
+  "document_subtype": "credit_note",
+  "currency": "XOF",
+  "country_code_detected": "CI",
+  "parties": {
+    "supplier": {
+      "legal_name": "Fournisseur Fictif CI Avoir",
+      "tax_identifiers": [
+        {
+          "kind": "NCC",
+          "value": "FC0000104X",
+          "confidence_bp": 9800
+        }
+      ],
+      "rccm": "RCCM-FICTIF-CI-004",
+      "address": "Rue Fictive, Abidjan, Côte d’Ivoire",
+      "phone": null,
+      "confidence_bp": 9800
+    },
+    "client": {
+      "legal_name": "Client Fictif CI Avoir",
+      "tax_identifiers": [
+        {
+          "kind": "NCC",
+          "value": "FC0000105X",
+          "confidence_bp": 9800
+        }
+      ],
+      "rccm": null,
+      "address": null,
+      "phone": null,
+      "confidence_bp": 9800
+    }
+  },
+  "document": {
+    "number": "AVOIR-FICTIF-CI-V2-001",
+    "invoice_reference": "AVOIR-FICTIF-CI-V2-001",
+    "original_invoice_reference": "FACT-FICTIVE-CI-V2-ORIGINE",
+    "issue_date": "2026-03-20",
+    "due_date": null,
+    "service_period": {
+      "start_date": null,
+      "end_date": null
+    },
+    "payment_mode": "BANK_TRANSFER",
+    "utility": {
+      "meter_reference": null,
+      "customer_reference": null
+    },
+    "confidence_bp": 9800
+  },
+  "lines": [
+    {
+      "line_ref": "L1",
+      "description": "Retour fictif",
+      "quantity_text": "1",
+      "quantity_milliunits": 1000,
+      "unit_price_xof": -50000,
+      "amount_ht": -50000,
+      "vat_rate_printed_bp": 1800,
+      "vat_amount": -9000,
+      "amount_ttc": -59000,
+      "confidence_bp": 9800
+    }
+  ],
+  "totals": {
+    "total_ht": -50000,
+    "total_vat": -9000,
+    "total_ttc": -59000,
+    "penalties_xof": null
+  },
+  "penalties": [],
+  "certification": {
+    "kind": "NONE",
+    "reference": null,
+    "ncc": null,
+    "qr_code_present": false,
+    "qr_token_text": null,
+    "visual_present": false,
+    "serial_number": null,
+    "fingerprint_present": null,
+    "certification_timestamp": null,
+    "amounts": null,
+    "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+    "confidence_bp": 9800
+  },
+  "tax_evidence": {
+    "attestation": {
+      "status": "NOT_APPLICABLE",
+      "reference": null,
+      "expiry_date": null,
+      "confidence_bp": 9800
+    },
+    "exemptions": []
+  },
+  "statement": null,
+  "mobile_money": {
+    "is_mobile_money": false,
+    "operator": null,
+    "transaction_id": null,
+    "direction": null,
+    "principal_amount_xof": null,
+    "operator_fee_amount_xof": null,
+    "confidence_bp": 9800
+  },
+  "quality": {
+    "overall_confidence_bp": 9800,
+    "flags": [],
+    "field_confidence": [
+      {
+        "field_path": "document.issue_date",
+        "confidence_bp": 9800,
+        "status": "READ"
+      },
+      {
+        "field_path": "totals.total_ttc",
+        "confidence_bp": 9800,
+        "status": "READ"
+      }
+    ]
+  }
+}

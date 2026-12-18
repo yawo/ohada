@@ -1,0 +1,173 @@
+{
+  "extraction": {
+    "certification": {
+      "amounts": {
+        "total_ht": 100000,
+        "total_ttc": 118000,
+        "total_vat": 18000
+      },
+      "certification_timestamp": "2026-04-10T10:00:00Z",
+      "confidence_bp": 9800,
+      "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE FEC fictive.",
+      "fingerprint_present": true,
+      "kind": "FEC",
+      "ncc": null,
+      "qr_code_present": true,
+      "qr_token_text": "TOKEN-QR-FICTIF-TG-001",
+      "reference": "FEC-FICTIVE-TG-V2-001",
+      "serial_number": "FEC-2026-000101",
+      "visual_present": null
+    },
+    "country_code_detected": "TG",
+    "currency": "XOF",
+    "document": {
+      "confidence_bp": 9800,
+      "due_date": "2026-05-10",
+      "invoice_reference": "FACT-FICTIVE-TG-V2-001",
+      "issue_date": "2026-04-10",
+      "number": "FACT-FICTIVE-TG-V2-001",
+      "original_invoice_reference": null,
+      "payment_mode": "BANK_TRANSFER",
+      "service_period": {
+        "end_date": "2026-04-30",
+        "start_date": "2026-04-01"
+      },
+      "utility": {
+        "customer_reference": "CLIENT-UTIL-FICTIF-001",
+        "meter_reference": "COMPTEUR-FICTIF-001"
+      }
+    },
+    "document_subtype": "invoice",
+    "document_type": "PURCHASE_INVOICE",
+    "lines": [
+      {
+        "amount_ht": 100000,
+        "amount_ttc": 118000,
+        "confidence_bp": 9800,
+        "description": "Prestations fictives",
+        "line_ref": "L1",
+        "quantity_milliunits": 2000,
+        "quantity_text": "2",
+        "unit_price_xof": 50000,
+        "vat_amount": 18000,
+        "vat_rate_printed_bp": 1800
+      }
+    ],
+    "mobile_money": {
+      "confidence_bp": 9800,
+      "direction": null,
+      "is_mobile_money": false,
+      "operator": null,
+      "operator_fee_amount_xof": null,
+      "principal_amount_xof": null,
+      "transaction_id": null
+    },
+    "parties": {
+      "client": {
+        "address": "Rue Fictive, Lomé, Togo",
+        "confidence_bp": 9800,
+        "legal_name": "Client Fictif TG V2",
+        "phone": null,
+        "rccm": "RCCM-FICTIF-TG-002",
+        "tax_identifiers": [
+          {
+            "confidence_bp": 9800,
+            "kind": "NIF",
+            "value": "FC0000103X"
+          }
+        ]
+      },
+      "supplier": {
+        "address": "Rue Fictive, Lomé, Togo",
+        "confidence_bp": 9800,
+        "legal_name": "Fournisseur Fictif TG V2",
+        "phone": "+2280000000001",
+        "rccm": "RCCM-FICTIF-TG-001",
+        "tax_identifiers": [
+          {
+            "confidence_bp": 9800,
+            "kind": "IFU",
+            "value": "FC0000101X"
+          },
+          {
+            "confidence_bp": 9800,
+            "kind": "NIF",
+            "value": "FC0000102X"
+          }
+        ]
+      }
+    },
+    "penalties": [
+      {
+        "amount_xof": 5000,
+        "confidence_bp": 9800,
+        "label": "Pénalité fictive séparée"
+      }
+    ],
+    "quality": {
+      "field_confidence": [
+        {
+          "confidence_bp": 9800,
+          "field_path": "document.issue_date",
+          "status": "READ"
+        },
+        {
+          "confidence_bp": 9800,
+          "field_path": "totals.total_ttc",
+          "status": "READ"
+        }
+      ],
+      "flags": [],
+      "overall_confidence_bp": 9800
+    },
+    "schema_version": "2",
+    "statement": null,
+    "tax_evidence": {
+      "attestation": {
+        "confidence_bp": 9800,
+        "expiry_date": "2026-12-31",
+        "reference": "ATT-FICTIVE-TG-001",
+        "status": "PRESENT_VALID_DATE"
+      },
+      "exemptions": [
+        {
+          "confidence_bp": 9800,
+          "evidence": "FIXTURE FICTIVE - AUCUNE DONNEE REELLE",
+          "expiry_date": "2026-12-31",
+          "kind": "EXONERATION_FICTIVE",
+          "reference": "EXO-FICTIVE-TG-001",
+          "status": "PRESENT"
+        }
+      ]
+    },
+    "totals": {
+      "penalties_xof": 5000,
+      "total_ht": 100000,
+      "total_ttc": 118000,
+      "total_vat": 18000
+    }
+  },
+  "extraction_v2_pack_provenance": {
+    "content_hash": "sha256:ab9da639a5955e24e034ea594ade26c5027338489a2e7b64255bc112b8d61b7a",
+    "country_code": "TG",
+    "pack_id": "extraction-v2-tg",
+    "pack_version": "1.0.0"
+  },
+  "pack_provenance": {
+    "content_hash": "sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c",
+    "pack_id": "tg-2026-v1",
+    "pack_version": "1.0.0"
+  },
+  "record_schema_version": "2",
+  "source_schema_version": "2",
+  "tenant_country_code": "TG",
+  "validation": {
+    "certified_amounts_check": "CONSISTENT",
+    "flags": [],
+    "lines_sum_check": "CONSISTENT",
+    "statement_balance_check": "NOT_APPLICABLE",
+    "status": "VALID",
+    "totals_check": "CONSISTENT",
+    "totals_difference_xof": 0
+  }
+}
