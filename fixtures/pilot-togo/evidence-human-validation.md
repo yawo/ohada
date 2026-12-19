@@ -118,7 +118,14 @@ l'interface : suggestion générée par le produit vers le paiement
 fictif de la #126, sans injection ; confirmation dans l'interface →
 `MATCHED`, un seul audit `MATCH` (compté en base SQLite, aucun
 endpoint API ne l'expose), montant importé -118000 inchangé. Rejeu
-réimport + re-confirmation : refusés, aucun doublon. Limite honnête :
+réimport + re-confirmation : le réimport reçoit précisément le refus
+pour doublon (409, `duplicate document`, `document_id` du relevé
+d'origine), compteurs écritures/rapprochements/audits inchangés,
+aucun doublon. Ports éphémères et jeton nonce par exécution : les
+réponses de démarrage viennent des processus lancés par le test
+(silence vérifié avant lancement, jeton étranger refusé 401, module
+Vite pointant sur l'origine API du run). Stockage des documents
+dans le répertoire temporaire de la base, nettoyé avec elle. Limite honnête :
 le binaire de production ne sert pas ce parcours en local (legacy :
 entry stage différé, aucune tâche HITL ; Vertex : endpoints Google
 codés en dur) — blocage signalé sans modifier le moteur, harnais

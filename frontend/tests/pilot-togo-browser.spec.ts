@@ -11,16 +11,45 @@
 // (prérequis une fois : `npx playwright install chromium`).
 
 import { spawn, type ChildProcess } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { expect, test } from "@playwright/test"
 
-const API = "http://127.0.0.1:3100"
-const FRONTEND = "http://127.0.0.1:5173"
+// Ports éphémères + nonce par exécution : les réponses de démarrage
+// doivent venir des processus lancés par ce test, jamais d'un
+// service déjà présent sur un port fixe.
+const NONCE = randomUUID()
 const TENANT = "pilote-togo"
-const TOKEN = "pilote-togo-browser-token-fictif"
+const TOKEN = `pilote-togo-browser-token-fictif-${NONCE}`
+let API = ""
+let FRONTEND = ""
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address()
+      const port = typeof address === "object" && address ? address.port : 0
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+async function assertPortSilent(url: string): Promise<void> {
+  let answered = false
+  try {
+    await fetch(url, { signal: AbortSignal.timeout(1_000) })
+    answered = true
+  } catch {
+    // connexion refusée attendue : rien n'écoute encore
+  }
+  if (answered) throw new Error(`service déjà présent sur ${url}`)
+}
 const ACCOUNT_ID = "fa-banque-pilote-togo"
 const repoRoot = path.resolve(import.meta.dirname, "..", "..")
 const fixtures = path.join(repoRoot, "fixtures", "pilot-togo")
@@ -29,6 +58,7 @@ let apiServer: ChildProcess
 let vite: ChildProcess
 let workDir: string
 let dbPath: string
+let storageDir: string
 
 async function waitFor(url: string, label: string): Promise<void> {
   const deadline = Date.now() + 240_000
@@ -72,8 +102,18 @@ function dbCount(sql: string, ...params: string[]): number {
 }
 
 test.beforeAll(async () => {
+  const apiPort = await freePort()
+  const frontendPort = await freePort()
+  API = `http://127.0.0.1:${apiPort}`
+  FRONTEND = `http://127.0.0.1:${frontendPort}`
+  // Rien ne doit déjà répondre sur ces ports avant le lancement.
+  await assertPortSilent(`${API}/healthz`)
+  await assertPortSilent(FRONTEND)
   workDir = mkdtempSync(path.join(tmpdir(), "ohada-pilot-browser-"))
   dbPath = path.join(workDir, "pilot.db")
+  // Stockage documents dans le même répertoire temporaire que la
+  // base : nettoyé avec elle en afterAll.
+  storageDir = path.join(workDir, "storage")
   apiServer = spawn(
     "cargo",
     [
@@ -84,9 +124,11 @@ test.beforeAll(async () => {
       cwd: repoRoot,
       env: {
         ...process.env,
-        PILOT_BROWSER_API_PORT: "3100",
+        PILOT_BROWSER_API_PORT: String(apiPort),
         PILOT_BROWSER_FRONTEND_ORIGIN: FRONTEND,
         PILOT_BROWSER_DB_PATH: dbPath,
+        PILOT_BROWSER_STORAGE_DIR: storageDir,
+        PILOT_BROWSER_TOKEN: TOKEN,
       },
       stdio: "inherit",
       detached: true,
@@ -94,7 +136,7 @@ test.beforeAll(async () => {
   )
   vite = spawn(
     "npx",
-    ["vite", "--host", "127.0.0.1", "--port", "5173", "--strictPort"],
+    ["vite", "--host", "127.0.0.1", "--port", String(frontendPort), "--strictPort"],
     {
       cwd: path.join(repoRoot, "frontend"),
       env: { ...process.env, VITE_API_URL: API },
@@ -104,6 +146,17 @@ test.beforeAll(async () => {
   )
   await waitFor(`${API}/healthz`, "api-server")
   await waitFor(FRONTEND, "frontend")
+  // Identité des processus lancés : seul notre api-server connaît le
+  // jeton nonce de cette exécution ; seul notre Vite sert le module
+  // de config pointant sur notre origine API éphémère.
+  const identity = await apiJson("GET", "/hitl")
+  expect(identity.status).toBe(200)
+  const foreign = await fetch(`${API}/hitl`, {
+    headers: { authorization: "Bearer jeton-etranger" },
+  })
+  expect(foreign.status).toBe(401)
+  const configModule = await (await fetch(`${FRONTEND}/src/api/config.ts`)).text()
+  expect(configModule).toContain(API)
 })
 
 test.afterAll(async () => {
@@ -117,6 +170,9 @@ test.afterAll(async () => {
     }
   }
   rmSync(workDir, { recursive: true, force: true })
+  // Base et stockage documents nettoyés ensemble, aucun résidu.
+  expect(existsSync(workDir)).toBe(false)
+  expect(existsSync(storageDir)).toBe(false)
 })
 
 test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", async ({ page }) => {
@@ -143,7 +199,7 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
   const paymentEntryId: string = payment.json.id
 
   // 1. Import de la facture depuis l'interface.
-  await page.goto("/upload")
+  await page.goto(`${FRONTEND}/upload`)
   await page.locator('input[type="file"]').setInputFiles({
     name: "facture-fictive-tg-114.pdf",
     mimeType: "application/pdf",
@@ -205,7 +261,7 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
   expect(tasks.json.tasks).toHaveLength(0)
 
   // 3. Import du relevé depuis l'interface, compte financier choisi.
-  await page.goto("/upload")
+  await page.goto(`${FRONTEND}/upload`)
   await page.locator('input[type="file"]').setInputFiles({
     name: "releve-fictif-tg-114.pdf",
     mimeType: "application/pdf",
@@ -214,8 +270,19 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
   await page
     .getByLabel(/Compte financier du relevé/)
     .selectOption(ACCOUNT_ID)
+  const statementImport = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname === "/documents",
+  )
   await page.getByRole("button", { name: "Envoyer la pièce" }).click()
+  const statementResponse = await statementImport
+  expect(statementResponse.status()).toBe(201)
+  const statementDocumentId: string = (await statementResponse.json()).document.id
   await expect(page.getByText("Extraction terminée.")).toBeVisible()
+  // Le fichier importé est stocké sous le répertoire temporaire.
+  const stored = readdirSync(path.join(storageDir, TENANT))
+  expect(stored.length).toBeGreaterThan(0)
   await page.getByRole("link", { name: /Voir les lignes de relevé/ }).click()
 
   // L'application propose le paiement, sans injection : suggestion
@@ -271,7 +338,7 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
   ).toBe(1)
 
   // 4. Rejeu : réimport du relevé et re-confirmation, aucun doublon.
-  await page.goto("/upload")
+  await page.goto(`${FRONTEND}/upload`)
   await page.locator('input[type="file"]').setInputFiles({
     name: "releve-fictif-tg-114.pdf",
     mimeType: "application/pdf",
@@ -280,7 +347,19 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
   await page
     .getByLabel(/Compte financier du relevé/)
     .selectOption(ACCOUNT_ID)
+  const reimport = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      new URL(response.url()).pathname === "/documents",
+  )
   await page.getByRole("button", { name: "Envoyer la pièce" }).click()
+  const reimportResponse = await reimport
+  // Refus pour doublon précis : 409, code et document d'origine.
+  expect(reimportResponse.status()).toBe(409)
+  expect(await reimportResponse.json()).toEqual({
+    error: "duplicate document",
+    document_id: statementDocumentId,
+  })
   await expect(page.getByRole("alert")).toBeVisible()
 
   const reconfirm = await apiJson(

@@ -7973,7 +7973,15 @@ mod tests {
         run_migrations(&database_url).await?;
         let pool = connect_database(&database_url).await?;
         seed_accounts(&pool).await?;
-        let storage_dir = test_storage_dir();
+        // Stockage documents dans le répertoire temporaire du test
+        // navigateur (même dossier que la base) : nettoyé avec elle.
+        let storage_dir = std::env::var("PILOT_BROWSER_STORAGE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| test_storage_dir());
+        // Jeton unique par exécution : prouve que les réponses de
+        // démarrage viennent bien du processus lancé par le test.
+        let token = std::env::var("PILOT_BROWSER_TOKEN")
+            .unwrap_or_else(|_| "pilote-togo-browser-token-fictif".to_owned());
         let state = AppState::new(
             pool.clone(),
             b"pilote-togo-browser-hash-key-fictive-114".to_vec(),
@@ -7985,7 +7993,7 @@ mod tests {
             .bootstrap_tokens(vec![TenantCredential {
                 tenant_id: "pilote-togo".to_owned(),
                 actor_id: "reviewer-fictif".to_owned(),
-                token: "pilote-togo-browser-token-fictif".to_owned(),
+                token,
                 scopes: vec![ApiScope::Admin],
                 country_code: Some(CountryCode::Tg),
             }])
