@@ -28,6 +28,13 @@
 //!   fichier) ; entre imports, la réservation active
 //!   `match_entry_claims` (migration 0018) exclut toute écriture
 //!   déjà proposée ou rapprochée ailleurs, y compris en concurrence.
+//! - les réservations sont prises dans un ordre stable par
+//!   identifiant d'écriture, jamais dans l'ordre des lignes : deux
+//!   imports simultanés dont les lignes sont en ordre inverse
+//!   réservent dans le même ordre et ne s'interbloquent pas. Les
+//!   autres chemins qui réservent (confirmation 1:1, allocations)
+//!   ne prennent qu'une seule réservation, donc aucun ordre à
+//!   aligner de leur côté.
 
 use core_accounting::{
     reconcile, EntryCandidate, EntryStatus, ReconciliationResult, StatementLine, Xof,
@@ -277,6 +284,22 @@ pub(crate) async fn generate_for_document_tx(
     // confirmation concurrente a déjà réservé l'écriture, cette
     // ligne reste simplement UNMATCHED, sans suggestion, et
     // l'import n'échoue pas.
+    //
+    // Ordre de réservation stable par identifiant d'écriture, pas
+    // par ordre des lignes du fichier : deux imports simultanés en
+    // ordre de lignes inverse réservent alors dans le même ordre.
+    // Sans ce tri, chacun peut détenir la réservation que l'autre
+    // attend (insertion spéculative PostgreSQL) et la base avorte
+    // l'un des deux imports en interblocage. Le tri ne change pas
+    // le résultat : les propositions ambiguës inter-lignes sont
+    // déjà écartées, et à écriture égale l'ordre des lignes est un
+    // simple départage déterministe.
+    proposals.sort_by(|(line_a, suggestion_a), (line_b, suggestion_b)| {
+        suggestion_a
+            .candidate_entry_id
+            .cmp(&suggestion_b.candidate_entry_id)
+            .then_with(|| line_a.cmp(line_b))
+    });
     let mut generated = 0usize;
     for (line_id, suggestion) in proposals {
         if lines_per_entry

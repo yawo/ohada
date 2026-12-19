@@ -85,3 +85,15 @@ un seul audit, le perdant reçoit un 409 ; une suggestion dont le
 paiement a été extourné depuis sa création est refusée à la
 confirmation, sans audit, et une écriture de remplacement reste
 proposable et confirmable.
+
+Ordre de réservation (reprise #114) : les réservations sont prises
+dans un ordre stable par identifiant d'écriture, pas dans l'ordre
+des lignes du relevé, pour éviter l'interblocage entre deux
+imports simultanés en ordre inverse. Deux tests PostgreSQL sur les
+vrais chemins d'import (`POST /documents`, providers mockés,
+relevés multilignes fictifs en ordre inverse, exécutés en CI
+`rust-postgres`) le vérifient : import contre import — les deux
+imports aboutissent, une seule suggestion active par écriture,
+aucun `MATCH` ; import contre confirmation — les deux aboutissent,
+jamais deux suggestions actives ni deux `MATCH` pour la même
+écriture, au plus un audit `MATCH`, montants importés intacts.

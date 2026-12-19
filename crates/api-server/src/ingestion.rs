@@ -179,6 +179,25 @@ pub struct Ingestion {
 }
 
 impl Ingestion {
+    /// Build an ingestion stack with explicit provider clients and
+    /// the deferred entry stage (no entry generation). Used by the
+    /// PostgreSQL concurrency tests (#114) to exercise the real
+    /// statement-import path (`POST /documents` -> extraction ->
+    /// statement lines -> 1:1 suggestions) with mocked providers;
+    /// production wiring stays [`Ingestion::from_env`].
+    pub fn new(
+        storage_dir: PathBuf,
+        jev: Arc<dyn JevClient + Send + Sync>,
+        gemini: Arc<dyn GeminiClient + Send + Sync>,
+    ) -> Self {
+        Self {
+            storage_dir,
+            jev,
+            gemini,
+            entry_stage: Arc::new(DeferredEntryStage),
+        }
+    }
+
     /// Build the production ingestion stack from the environment:
     /// `OHADA_AI_PROVIDER=vertex` uses Cloud Run identity and a validated catalog snapshot.
     /// Legacy mode retains its Jev and Gemini Developer API configuration.
