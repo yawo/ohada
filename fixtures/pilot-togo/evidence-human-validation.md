@@ -102,3 +102,24 @@ avec des `bank_ref` identiques sur le même compte, l'anti-doublon
 d'import `idx_stmt_bank_ref` rejette le second relevé comme un
 doublon de lignes, avant la génération des suggestions — la
 course testée porte sur les réservations d'écriture.
+
+Navigateur réel (#114, suite) : `frontend/tests/pilot-togo-browser.spec.ts`
+(Playwright, Chromium réel) rejoue le dossier dans l'interface réelle
+connectée au vrai routeur api-server local (migrations réelles, SQLite
+temporaire, CORS origine exacte) ; seuls l'OCR et l'IA sont simulés, aux
+frontières providers du harnais Rust test-only
+`pilot_togo_browser_server`. Commande : `cd frontend && npm run
+test:browser` (une fois : `npx playwright install chromium`). Résultat
+local 2026-12-19 : 1 passed. Facture importée depuis l'interface,
+aucune écriture comptabilisée avant le clic « Approuver » (seul le
+paiement fictif semé est `POSTED`), puis même écriture `POSTED`, audit
+`SEND_TO_HITL`/`APPROVE` rendu sur la même tâche. Relevé importé depuis
+l'interface : suggestion générée par le produit vers le paiement
+fictif de la #126, sans injection ; confirmation dans l'interface →
+`MATCHED`, un seul audit `MATCH` (compté en base SQLite, aucun
+endpoint API ne l'expose), montant importé -118000 inchangé. Rejeu
+réimport + re-confirmation : refusés, aucun doublon. Limite honnête :
+le binaire de production ne sert pas ce parcours en local (legacy :
+entry stage différé, aucune tâche HITL ; Vertex : endpoints Google
+codés en dur) — blocage signalé sans modifier le moteur, harnais
+test-only sur le vrai routeur. Hors workflows CI, rejeu manuel.
