@@ -21,13 +21,20 @@
 //! - candidat `POSTED` (filtré par le moteur pur), non extourné, non
 //!   déjà rapproché, ventilé ou proposé pour une autre ligne ;
 //! - un seul candidat à la règle la plus forte : à égalité, aucune
-//!   suggestion n'est persistée, l'arbitrage reste humain.
+//!   suggestion n'est persistée, l'arbitrage reste humain ;
+//! - une écriture n'est proposée qu'à une seule ligne : si deux
+//!   lignes du même import correspondent à la même écriture, rien
+//!   n'est proposé pour elle (l'humain tranche, pas l'ordre du
+//!   fichier) ; entre imports, la réservation active
+//!   `match_entry_claims` (migration 0018) exclut toute écriture
+//!   déjà proposée ou rapprochée ailleurs, y compris en concurrence.
 
 use core_accounting::{
     reconcile, EntryCandidate, EntryStatus, ReconciliationResult, StatementLine, Xof,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Any, AnyPool, Row, Transaction};
+use std::collections::HashMap;
 
 const PERSISTENCE_ERROR: &str = "statement lines could not be persisted";
 
@@ -84,7 +91,14 @@ pub(crate) async fn generate_for_document_tx(
     .await
     .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
 
-    let mut generated = 0usize;
+    // Phase 1 : calculer, sans rien persister, la correspondance de
+    // chaque ligne éligible. Une écriture qui correspond à deux
+    // lignes du même import n'est proposée à aucune : l'humain
+    // tranche, pas l'ordre du fichier. Le comptage porte sur les
+    // correspondances du moteur (candidat unique ou candidats à
+    // égalité), donc le résultat est indépendant de l'ordre.
+    let mut proposals: Vec<(String, core_accounting::MatchSuggestion)> = Vec::new();
+    let mut lines_per_entry: HashMap<String, usize> = HashMap::new();
     for line in &lines {
         let line_id: String = line
             .try_get("id")
@@ -173,10 +187,17 @@ pub(crate) async fn generate_for_document_tx(
                AND NOT EXISTS (SELECT 1 FROM statement_line_allocations a \
                     WHERE a.tenant_id = e.tenant_id \
                       AND a.journal_entry_id = e.id) \
+               AND NOT EXISTS (SELECT 1 FROM match_entry_claims c \
+                    WHERE c.tenant_id = e.tenant_id \
+                      AND c.candidate_entry_id = e.id) \
                AND NOT EXISTS (SELECT 1 FROM match_suggestions s \
+                    JOIN statement_lines sl \
+                      ON sl.tenant_id = s.tenant_id \
+                     AND sl.id = s.statement_line_id \
                     WHERE s.tenant_id = e.tenant_id \
                       AND s.candidate_entry_id = e.id \
-                      AND s.statement_line_id <> $5) \
+                      AND s.statement_line_id <> $5 \
+                      AND sl.match_status IN ('SUGGESTED', 'MATCHED')) \
              ORDER BY e.entry_date, e.id",
         )
         .bind(tenant_id)
@@ -226,17 +247,67 @@ pub(crate) async fn generate_for_document_tx(
             reference: None,
             is_fee: false,
         };
-        // Seul le candidat unique est persisté. `Suggested`
+        // Seul le candidat unique sera persisté. `Suggested`
         // (plusieurs candidats à égalité) ne produit aucune
-        // suggestion : l'ambiguïté reste à arbitrer par un humain,
-        // elle n'est pas tranchée par l'ordre des lignes.
-        let suggestion = match reconcile(&statement, &candidates, window_days) {
-            Ok(ReconciliationResult::AutoMatch(suggestion)) => suggestion,
-            Ok(ReconciliationResult::Suggested(_) | ReconciliationResult::Unmatched) => {
-                continue;
+        // suggestion, mais ses candidats comptent dans le
+        // comptage inter-lignes : une écriture qui correspond
+        // aussi à une autre ligne n'est proposée à aucune.
+        match reconcile(&statement, &candidates, window_days) {
+            Ok(ReconciliationResult::AutoMatch(suggestion)) => {
+                *lines_per_entry
+                    .entry(suggestion.candidate_entry_id.clone())
+                    .or_insert(0) += 1;
+                proposals.push((line_id, suggestion));
             }
+            Ok(ReconciliationResult::Suggested(suggestions)) => {
+                for suggestion in suggestions {
+                    *lines_per_entry
+                        .entry(suggestion.candidate_entry_id)
+                        .or_insert(0) += 1;
+                }
+            }
+            Ok(ReconciliationResult::Unmatched) => {}
             Err(_) => return Err(PERSISTENCE_ERROR.to_owned()),
-        };
+        }
+    }
+
+    // Phase 2 : persister les propositions sans ambiguïté
+    // inter-lignes. La réservation active (0018) est insérée en
+    // premier, en ON CONFLICT DO NOTHING : si un import ou une
+    // confirmation concurrente a déjà réservé l'écriture, cette
+    // ligne reste simplement UNMATCHED, sans suggestion, et
+    // l'import n'échoue pas.
+    let mut generated = 0usize;
+    for (line_id, suggestion) in proposals {
+        if lines_per_entry
+            .get(&suggestion.candidate_entry_id)
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            continue;
+        }
+        let claim = sqlx::query(
+            "INSERT INTO match_entry_claims \
+             (tenant_id, candidate_entry_id, statement_line_id, suggestion_id, created_at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (tenant_id, candidate_entry_id) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(&suggestion.candidate_entry_id)
+        .bind(&line_id)
+        .bind(suggestion_id(
+            tenant_id,
+            &line_id,
+            &suggestion.candidate_entry_id,
+        ))
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+        if claim.rows_affected() == 0 {
+            continue;
+        }
 
         sqlx::query(
             "INSERT INTO match_suggestions \

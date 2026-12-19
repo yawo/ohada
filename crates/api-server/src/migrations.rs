@@ -110,6 +110,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0017_country_pack_provenance.sql",
         include_str!("../../../migrations/0017_country_pack_provenance.sql"),
     ),
+    (
+        "0018_match_entry_claims.sql",
+        include_str!("../../../migrations/0018_match_entry_claims.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -186,6 +190,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0017_country_pack_provenance.sql",
         include_str!("../../../migrations/0017_country_pack_provenance.sql"),
+    ),
+    (
+        "0018_match_entry_claims.sql",
+        include_str!("../../../migrations/0018_match_entry_claims.sql"),
     ),
 ];
 
@@ -475,6 +483,202 @@ mod tests {
     async fn unknown_database_scheme_is_rejected() {
         assert!(run_migrations("mysql://localhost/ohada").await.is_err());
         assert!(run_migrations("").await.is_err());
+    }
+
+    /// Base SQLite migree jusqu'a 0017 (sans 0018, sans sqlite-vec),
+    /// prete a recevoir un historique pre-0018.
+    async fn pool_before_0018(name: &str) -> Result<(sqlx::SqlitePool, std::path::PathBuf)> {
+        let dir = std::env::temp_dir().join(format!("ohada-migration-0018-{name}.db"));
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        sqlx::query(&format!(
+            "CREATE TABLE {MIGRATION_TABLE} (version TEXT PRIMARY KEY)"
+        ))
+        .execute(&pool)
+        .await?;
+        for (version, sql) in SQLITE_MIGRATIONS {
+            if *version == SQLITE_VEC_MIGRATION || *version == "0018_match_entry_claims.sql" {
+                continue;
+            }
+            let rebuild = TABLE_REBUILD_MIGRATIONS.contains(version);
+            if rebuild {
+                sqlx::query("PRAGMA foreign_keys=OFF")
+                    .execute(&pool)
+                    .await?;
+            }
+            sqlx::raw_sql(&migration_sql(version, sql))
+                .execute(&pool)
+                .await
+                .with_context(|| format!("applying migration {version}"))?;
+            if rebuild {
+                sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
+            }
+        }
+        Ok((pool, dir))
+    }
+
+    /// Historique fictif pre-0018 : une suggestion active (ligne
+    /// SUGGESTED), un rapprochement MATCHED, une suggestion inactive
+    /// (ligne UNMATCHED). `violating` ajoute une seconde ligne
+    /// SUGGESTED proposant la meme ecriture que la premiere.
+    async fn seed_pre_0018_history(pool: &sqlx::SqlitePool, violating: bool) -> Result<()> {
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-tg', 'Cabinet fictif', 'TG', 'now');
+             INSERT INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('401', 'Fournisseurs', 4, 'CREDIT', 1),
+                    ('521', 'Banques', 5, 'DEBIT', 1);
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-tg', 'BQ', 'Journal de banque', 'BANK');
+             INSERT INTO source_documents
+               (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+             VALUES ('doc-hist', 'tenant-tg', 'UPLOAD', '', 'sha-hist', 'application/pdf', 'now');
+             INSERT INTO financial_accounts
+               (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at)
+             VALUES ('fa-hist', 'tenant-tg', 'BANK', 'banque fictive', '521', 'BQ', 'now');
+             INSERT INTO journal_entries
+               (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('entry-suggested', 'tenant-tg', 'BQ', '2026-01-07', 'paiement fictif', 'PENDING_HITL', 'now'),
+                    ('entry-matched', 'tenant-tg', 'BQ', '2026-01-07', 'paiement fictif', 'PENDING_HITL', 'now'),
+                    ('entry-inactive', 'tenant-tg', 'BQ', '2026-01-07', 'paiement fictif', 'PENDING_HITL', 'now');
+             INSERT INTO journal_lines
+               (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+             VALUES ('jl-s1', 'entry-suggested', 1, '401', 118000, 0, 'THIRD_PARTY', 'tenant-tg'),
+                    ('jl-s2', 'entry-suggested', 2, '521', 0, 118000, 'PRINCIPAL', 'tenant-tg'),
+                    ('jl-m1', 'entry-matched', 1, '401', 118000, 0, 'THIRD_PARTY', 'tenant-tg'),
+                    ('jl-m2', 'entry-matched', 2, '521', 0, 118000, 'PRINCIPAL', 'tenant-tg'),
+                    ('jl-i1', 'entry-inactive', 1, '401', 118000, 0, 'THIRD_PARTY', 'tenant-tg'),
+                    ('jl-i2', 'entry-inactive', 2, '521', 0, 118000, 'PRINCIPAL', 'tenant-tg');
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-07';
+             INSERT INTO statement_lines
+               (id, tenant_id, financial_account_id, document_id, line_no, value_date,
+                label, amount_xof, bank_ref, match_status, matched_entry_id, created_at)
+             VALUES ('sl-suggested', 'tenant-tg', 'fa-hist', 'doc-hist', 1, '2026-01-07',
+                     'paiement fictif', -118000, 'REF-H1', 'SUGGESTED', NULL, 'now'),
+                    ('sl-matched', 'tenant-tg', 'fa-hist', 'doc-hist', 2, '2026-01-07',
+                     'paiement fictif', -118000, 'REF-H2', 'MATCHED', 'entry-matched', 'now'),
+                    ('sl-inactive', 'tenant-tg', 'fa-hist', 'doc-hist', 3, '2026-01-07',
+                     'paiement fictif', -118000, 'REF-H3', 'UNMATCHED', NULL, 'now');
+             INSERT INTO match_suggestions
+               (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+             VALUES ('sug-hist-1', 'tenant-tg', 'sl-suggested', 'entry-suggested', 9000, 'AMOUNT_DATE', 'now'),
+                    ('sug-hist-2', 'tenant-tg', 'sl-matched', 'entry-matched', 9000, 'AMOUNT_DATE', 'now'),
+                    ('sug-hist-3', 'tenant-tg', 'sl-inactive', 'entry-inactive', 9000, 'AMOUNT_DATE', 'now');",
+        )
+        .execute(pool)
+        .await?;
+        if violating {
+            sqlx::raw_sql(
+                "INSERT INTO statement_lines
+                   (id, tenant_id, financial_account_id, document_id, line_no, value_date,
+                    label, amount_xof, bank_ref, match_status, matched_entry_id, created_at)
+                 VALUES ('sl-violating', 'tenant-tg', 'fa-hist', 'doc-hist', 4, '2026-01-07',
+                         'paiement fictif', -118000, 'REF-H4', 'SUGGESTED', NULL, 'now');
+                 INSERT INTO match_suggestions
+                   (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+                 VALUES ('sug-hist-4', 'tenant-tg', 'sl-violating', 'entry-suggested', 9000, 'AMOUNT_DATE', 'now');",
+            )
+            .execute(pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_0018_backfills_active_claims_over_existing_history() -> Result<()> {
+        let (pool, dir) = pool_before_0018("backfill").await?;
+        seed_pre_0018_history(&pool, false).await?;
+        let (_, sql) = SQLITE_MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == "0018_match_entry_claims.sql")
+            .expect("0018 listed");
+        sqlx::raw_sql(&migration_sql("0018_match_entry_claims.sql", sql))
+            .execute(&pool)
+            .await?;
+
+        // Reservations : SUGGESTED + MATCHED, pas la suggestion inactive.
+        let claims: Vec<(String, String)> = sqlx::query_as(
+            "SELECT candidate_entry_id, statement_line_id FROM match_entry_claims \
+             ORDER BY candidate_entry_id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            claims,
+            vec![
+                ("entry-matched".to_owned(), "sl-matched".to_owned()),
+                ("entry-suggested".to_owned(), "sl-suggested".to_owned()),
+            ]
+        );
+        // Historique intact et utilisable.
+        let suggestions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM match_suggestions")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(suggestions, 3);
+        let matched: (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT match_status, matched_entry_id, amount_xof FROM statement_lines \
+             WHERE id = 'sl-matched'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            matched,
+            (
+                "MATCHED".to_owned(),
+                Some("entry-matched".to_owned()),
+                -118000
+            )
+        );
+        // Relance complete : idempotente, 0018 deja enregistree.
+        pool.close().await;
+        let file_url = format!("sqlite:{}", dir.display());
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let applied = applied_versions(&file_url).await?;
+        assert!(applied.contains("0018_match_entry_claims.sql"));
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_0018_refuses_history_violating_uniqueness() -> Result<()> {
+        let (pool, dir) = pool_before_0018("violating").await?;
+        seed_pre_0018_history(&pool, true).await?;
+        let (_, sql) = SQLITE_MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == "0018_match_entry_claims.sql")
+            .expect("0018 listed");
+        // Meme ecriture proposee a deux lignes SUGGESTED : la
+        // migration echoue en entier, rien n'est modifie en silence.
+        let result = sqlx::raw_sql(&migration_sql("0018_match_entry_claims.sql", sql))
+            .execute(&pool)
+            .await;
+        assert!(
+            result.is_err(),
+            "0018 doit refuser l'historique en violation"
+        );
+        // La transaction de migration reste ouverte sur erreur :
+        // le runner propage et ferme, ce qui rollback. Meme geste ici.
+        sqlx::query("ROLLBACK").execute(&pool).await?;
+        let claims_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name = 'match_entry_claims'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(claims_table, 0, "rollback complet de la migration");
+        let suggestions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM match_suggestions")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(suggestions, 4, "historique intact apres refus");
+        pool.close().await;
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
     }
 
     /// Lit `_schema_migrations` d'une base SQLite deja migree.

@@ -73,3 +73,15 @@ relance d'ingestion et second import → toujours une seule
 suggestion ; confirmation humaine → `MATCHED`, montant importé
 -118 000 intact, un seul audit `MATCH` ; double confirmation
 refusée, aucun second audit.
+
+Unicité écriture <-> ligne (reprise #114) : deux lignes du même
+import correspondant à la même écriture ne reçoivent aucune
+proposition, dans les deux ordres de fichier ; entre imports, la
+réservation active `match_entry_claims` (migration 0018) bloque la
+seconde proposition jusqu'à libération par ignore ; deux
+confirmations simultanées sur PostgreSQL (test `pg_smoke` dédié,
+exécuté en CI `rust-postgres`) ne produisent qu'un seul `MATCH` et
+un seul audit, le perdant reçoit un 409 ; une suggestion dont le
+paiement a été extourné depuis sa création est refusée à la
+confirmation, sans audit, et une écriture de remplacement reste
+proposable et confirmable.

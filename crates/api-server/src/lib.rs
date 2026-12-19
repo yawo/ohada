@@ -964,6 +964,91 @@ async fn match_statement_line(
     if entry_status.as_deref() != Some("POSTED") {
         return Err(conflict("candidate entry is not posted"));
     }
+    // Revalidation a la confirmation (#114) : une suggestion devenue
+    // invalide depuis sa creation est refusee, sans audit MATCH et
+    // sans changer l'etat de la ligne. Cas : paiement extourne
+    // depuis, deja rapproche ou ventile sur une autre ligne.
+    // (Statut non POSTED et tenant sont deja controles ci-dessus :
+    // suggestion et ecriture sont lues dans le tenant du chemin.)
+    let stale: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM journal_entries r \
+         WHERE r.tenant_id = $1 AND r.reverses_entry_id = $2 \
+           AND r.status = 'POSTED'",
+    )
+    .bind(&tenant_id)
+    .bind(&candidate_entry_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if stale > 0 {
+        return Err(conflict("candidate entry has been reversed"));
+    }
+    let claimed_elsewhere: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statement_lines m \
+         WHERE m.tenant_id = $1 AND m.matched_entry_id = $2 AND m.id <> $3 \
+           AND m.match_status = 'MATCHED'",
+    )
+    .bind(&tenant_id)
+    .bind(&candidate_entry_id)
+    .bind(&line_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if claimed_elsewhere > 0 {
+        return Err(conflict("candidate entry is already matched"));
+    }
+    let allocated_elsewhere: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statement_line_allocations a \
+         WHERE a.tenant_id = $1 AND a.journal_entry_id = $2 \
+           AND a.statement_line_id <> $3",
+    )
+    .bind(&tenant_id)
+    .bind(&candidate_entry_id)
+    .bind(&line_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if allocated_elsewhere > 0 {
+        return Err(conflict("candidate entry is already allocated"));
+    }
+    // Reservation active (0018) : si l'ecriture est reservee pour
+    // une autre ligne (suggestion generee ailleurs, ou confirmation
+    // concurrente gagnee), refus. Sans reservation (suggestion
+    // historique), on la cree ici : ON CONFLICT DO NOTHING tranche
+    // la course entre deux confirmations sans avorter la
+    // transaction, le perdant recoit un 409 clair.
+    let claim_line: Option<String> = sqlx::query_scalar(
+        "SELECT statement_line_id FROM match_entry_claims \
+         WHERE tenant_id = $1 AND candidate_entry_id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&candidate_entry_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match claim_line.as_deref() {
+        Some(owner) if owner != line_id => {
+            return Err(conflict(
+                "candidate entry is already proposed to another line",
+            ));
+        }
+        Some(_) => {}
+        None => {
+            let claimed = sqlx::query(
+                "INSERT INTO match_entry_claims \
+                 (tenant_id, candidate_entry_id, statement_line_id, suggestion_id, created_at) \
+                 VALUES ($1, $2, $3, $4, CAST(CURRENT_TIMESTAMP AS TEXT)) \
+                 ON CONFLICT (tenant_id, candidate_entry_id) DO NOTHING",
+            )
+            .bind(&tenant_id)
+            .bind(&candidate_entry_id)
+            .bind(&line_id)
+            .bind(&request.suggestion_id)
+            .execute(&mut *tx)
+            .await?;
+            if claimed.rows_affected() == 0 {
+                return Err(conflict(
+                    "candidate entry is already proposed to another line",
+                ));
+            }
+        }
+    }
     // Principal net des frais : apres une separation de frais, l'ecriture
     // candidate doit egaler le montant de la ligne moins les frais deja
     // separes, pas le montant complet (sinon les frais seraient comptes
@@ -1012,7 +1097,16 @@ async fn match_statement_line(
     .bind(&tenant_id)
     .bind(&line_id)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(|error| {
+        // Index unique partiel 0018 : une autre ligne est deja
+        // MATCHED sur cette ecriture (course perdue).
+        if is_unique_violation(&error) {
+            conflict("candidate entry is already matched")
+        } else {
+            error.into()
+        }
+    })?;
     if updated.rows_affected() == 0 {
         return Err(conflict("statement line is not matchable"));
     }
@@ -1061,6 +1155,16 @@ async fn ignore_statement_line(
     }
     sqlx::query(
         "UPDATE statement_lines SET match_status = 'IGNORED', matched_entry_id = NULL          WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(&tenant_id)
+    .bind(&line_id)
+    .execute(&mut *tx)
+    .await?;
+    // Liberation des reservations actives (0018) : l'ecriture
+    // proposee a cette ligne redevient proposable a une autre.
+    sqlx::query(
+        "DELETE FROM match_entry_claims \
+         WHERE tenant_id = $1 AND statement_line_id = $2",
     )
     .bind(&tenant_id)
     .bind(&line_id)
@@ -1469,6 +1573,43 @@ async fn allocate_statement_line(
         .execute(&mut *tx)
         .await?;
         let first_entry_id = request.allocations[0].entry_id.clone();
+        // Reservation active (0018) sur l'ecriture rapprochee :
+        // si elle est proposee/rapprochee pour une autre ligne,
+        // la ventilation est refusee (409), rien n'est persiste.
+        let claim_line: Option<String> = sqlx::query_scalar(
+            "SELECT statement_line_id FROM match_entry_claims \
+             WHERE tenant_id = $1 AND candidate_entry_id = $2",
+        )
+        .bind(&tenant_id)
+        .bind(&first_entry_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match claim_line.as_deref() {
+            Some(owner) if owner != line_id => {
+                return Err(conflict(
+                    "candidate entry is already proposed to another line",
+                ));
+            }
+            Some(_) => {}
+            None => {
+                let claimed = sqlx::query(
+                    "INSERT INTO match_entry_claims \
+                     (tenant_id, candidate_entry_id, statement_line_id, suggestion_id, created_at) \
+                     VALUES ($1, $2, $3, NULL, CAST(CURRENT_TIMESTAMP AS TEXT)) \
+                     ON CONFLICT (tenant_id, candidate_entry_id) DO NOTHING",
+                )
+                .bind(&tenant_id)
+                .bind(&first_entry_id)
+                .bind(&line_id)
+                .execute(&mut *tx)
+                .await?;
+                if claimed.rows_affected() == 0 {
+                    return Err(conflict(
+                        "candidate entry is already proposed to another line",
+                    ));
+                }
+            }
+        }
         let updated = sqlx::query(
             "UPDATE statement_lines SET match_status = 'MATCHED', matched_entry_id = $1          WHERE tenant_id = $2 AND id = $3 AND match_status = 'SUGGESTED'",
         )
@@ -1476,7 +1617,14 @@ async fn allocate_statement_line(
         .bind(&tenant_id)
         .bind(&line_id)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| {
+            if is_unique_violation(&error) {
+                conflict("candidate entry is already matched")
+            } else {
+                error.into()
+            }
+        })?;
         if updated.rows_affected() == 0 {
             return Err(conflict("statement line is not allocatable"));
         }
@@ -4349,6 +4497,19 @@ mod tests {
         .await?;
         sqlx::raw_sql(include_str!(
             "../../../migrations/0017_country_pack_provenance.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        // Parent key of the composite FKs of 0018, as created by
+        // migration 0007 on the real schema.
+        sqlx::raw_sql(
+            "CREATE UNIQUE INDEX uq_statement_lines_tenant_id \
+             ON statement_lines (tenant_id, id);",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0018_match_entry_claims.sql"
         ))
         .execute(&pool)
         .await?;
@@ -7960,6 +8121,349 @@ mod tests {
         .await?;
         let document_id = recon_seed_statement_line(&pool, "opposite").await?;
         recon_assert_no_suggestion(&pool, &document_id).await
+    }
+
+    // --- Unicité écriture <-> ligne (#114, reprise) ----------------
+    //
+    // Une écriture n'est proposée qu'à une seule ligne : deux lignes
+    // correspondant à la même écriture => aucune proposition, quel
+    // que soit l'ordre du fichier. Réservation active en base
+    // (0018), libération à l'ignore, confirmation revalidée.
+
+    async fn recon_seed_two_lines(
+        pool: &AnyPool,
+        suffix: &str,
+        reversed_order: bool,
+    ) -> Result<String> {
+        let document_id = format!("doc-recon-{suffix}");
+        sqlx::query("INSERT INTO source_documents (id, tenant_id) VALUES ($1, 'tenant-b')")
+            .bind(&document_id)
+            .execute(pool)
+            .await?;
+        // Mêmes deux lignes fictives ; seul l'ordre dans le fichier
+        // (line_no) change entre les deux variantes.
+        let labels = if reversed_order {
+            ["Paiement fictif B", "Paiement fictif A"]
+        } else {
+            ["Paiement fictif A", "Paiement fictif B"]
+        };
+        for (index, label) in labels.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO statement_lines \
+                 (id, tenant_id, financial_account_id, document_id, line_no, value_date, \
+                  label, amount_xof, bank_ref, created_at) \
+                 VALUES ($1, 'tenant-b', 'fa-bank-tenant-b', $2, $3, '2026-01-07', \
+                         $4, -118000, $5, 'now')",
+            )
+            .bind(format!("sl-recon-{suffix}-{}", index + 1))
+            .bind(&document_id)
+            .bind(i32::try_from(index + 1).expect("line number"))
+            .bind(label)
+            .bind(format!("REF-RECON-{suffix}-{}", index + 1))
+            .execute(pool)
+            .await?;
+        }
+        Ok(document_id)
+    }
+
+    #[tokio::test]
+    async fn reconciliation_1_to_1_two_lines_same_entry_no_suggestion_any_order() -> Result<()> {
+        for (suffix, reversed_order) in [("two-lines", false), ("two-lines-rev", true)] {
+            let (_app, pool, _tokens) = test_app().await?;
+            recon_seed_entry(
+                &pool,
+                "entry-recon-shared",
+                "tenant-b",
+                "POSTED",
+                RECON_PAYMENT_LINES,
+            )
+            .await?;
+            let document_id = recon_seed_two_lines(&pool, suffix, reversed_order).await?;
+            let generated = crate::reconciliation::generate_for_document(
+                &pool,
+                "tenant-b",
+                &document_id,
+                "2026-01-07T00:00:00Z",
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+            assert_eq!(generated, 0, "ordre inverse={reversed_order}");
+            let suggestions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM match_suggestions \n                 WHERE tenant_id = 'tenant-b' AND candidate_entry_id = 'entry-recon-shared'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(suggestions, 0);
+            let claims: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM match_entry_claims WHERE tenant_id = 'tenant-b'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(claims, 0);
+            let unmatched: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM statement_lines \
+                 WHERE document_id = $1 AND match_status = 'UNMATCHED'",
+            )
+            .bind(&document_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(unmatched, 2, "les deux lignes restent a arbitrer");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconciliation_1_to_1_claim_blocks_second_import_until_ignored() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        recon_seed_entry(
+            &pool,
+            "entry-recon-claimed",
+            "tenant-b",
+            "POSTED",
+            RECON_PAYMENT_LINES,
+        )
+        .await?;
+        let first_doc = recon_seed_statement_line(&pool, "claim-first").await?;
+        let generated = crate::reconciliation::generate_for_document(
+            &pool,
+            "tenant-b",
+            &first_doc,
+            "2026-01-07T00:00:00Z",
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(generated, 1);
+
+        // Second import, même montant : l'écriture est déjà réservée
+        // pour la première ligne, aucune proposition.
+        let second_doc = recon_seed_statement_line(&pool, "claim-second").await?;
+        recon_assert_no_suggestion(&pool, &second_doc).await?;
+
+        // Garde en base : une seconde réservation de la même
+        // écriture est physiquement refusée.
+        let duplicate_claim = sqlx::query(
+            "INSERT INTO match_entry_claims \
+             (tenant_id, candidate_entry_id, statement_line_id, suggestion_id, created_at) \
+             VALUES ('tenant-b', 'entry-recon-claimed', 'sl-recon-claim-second', NULL, 'now')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(duplicate_claim.is_err(), "unicite reservation (0018)");
+
+        // L'humain ignore la première ligne : réservation libérée,
+        // la seconde ligne peut recevoir la proposition.
+        let response = request(
+            app,
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-recon-claim-first/ignore",
+            r#"{"note":"doublon fictif"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let generated = crate::reconciliation::generate_for_document(
+            &pool,
+            "tenant-b",
+            &second_doc,
+            "2026-01-07T00:00:00Z",
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(generated, 1);
+        let candidate: String = sqlx::query_scalar(
+            "SELECT candidate_entry_id FROM match_suggestions \
+             WHERE tenant_id = 'tenant-b' AND statement_line_id = 'sl-recon-claim-second'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(candidate, "entry-recon-claimed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn match_confirmation_refuses_reversed_payment_then_replacement_works() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        recon_seed_entry(
+            &pool,
+            "entry-recon-stale",
+            "tenant-b",
+            "POSTED",
+            RECON_PAYMENT_LINES,
+        )
+        .await?;
+        let document_id = recon_seed_statement_line(&pool, "stale").await?;
+        let generated = crate::reconciliation::generate_for_document(
+            &pool,
+            "tenant-b",
+            &document_id,
+            "2026-01-07T00:00:00Z",
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(generated, 1);
+        let suggestion_id: String = sqlx::query_scalar(
+            "SELECT id FROM match_suggestions \
+             WHERE tenant_id = 'tenant-b' AND statement_line_id = 'sl-recon-stale'",
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        // Le paiement est extourné après la création de la suggestion.
+        sqlx::query(
+            "INSERT INTO journal_entries \
+             (id, tenant_id, journal_code, entry_date, description, status, \
+              reverses_entry_id, created_at) \
+             VALUES ('entry-recon-stale-reversal', 'tenant-b', 'BQ', '2026-01-08', \
+                     'extourne fictive #114', 'POSTED', 'entry-recon-stale', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+
+        let response = request(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-recon-stale/match",
+            &format!(r#"{{"suggestion_id":"{suggestion_id}"}}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        // État cohérent : ligne toujours SUGGESTED, montant importé
+        // intact, aucun audit MATCH.
+        let line: (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT match_status, amount_xof, matched_entry_id FROM statement_lines \
+             WHERE id = 'sl-recon-stale'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line, ("SUGGESTED".to_owned(), -118000, None));
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-b' AND action = 'MATCH'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audits, 0);
+
+        // Cycle de vie : une nouvelle écriture de paiement (remplacement)
+        // reste proposable et confirmable sur une nouvelle ligne.
+        recon_seed_entry(
+            &pool,
+            "entry-recon-replacement",
+            "tenant-b",
+            "POSTED",
+            RECON_PAYMENT_LINES,
+        )
+        .await?;
+        let replacement_doc = recon_seed_statement_line(&pool, "replacement").await?;
+        let generated = crate::reconciliation::generate_for_document(
+            &pool,
+            "tenant-b",
+            &replacement_doc,
+            "2026-01-07T00:00:00Z",
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(generated, 1);
+        let replacement_suggestion: (String, String) = sqlx::query_as(
+            "SELECT id, candidate_entry_id FROM match_suggestions \
+             WHERE tenant_id = 'tenant-b' AND statement_line_id = 'sl-recon-replacement'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(replacement_suggestion.1, "entry-recon-replacement");
+        let response = request(
+            app,
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-recon-replacement/match",
+            &format!(r#"{{"suggestion_id":"{}"}}"#, replacement_suggestion.0),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-b' AND action = 'MATCH'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audits, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn match_confirmation_refuses_entry_already_matched_elsewhere() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        recon_seed_entry(
+            &pool,
+            "entry-recon-double",
+            "tenant-b",
+            "POSTED",
+            RECON_PAYMENT_LINES,
+        )
+        .await?;
+        // Suggestions historiques semées sur deux lignes, sans
+        // réservation (état pré-0018) : la première confirmation
+        // gagne, la seconde est refusée.
+        let first_doc = recon_seed_statement_line(&pool, "double-first").await?;
+        let second_doc = recon_seed_statement_line(&pool, "double-second").await?;
+        let _ = (first_doc, second_doc);
+        for (suggestion, line) in [
+            ("sug-recon-double-1", "sl-recon-double-first"),
+            ("sug-recon-double-2", "sl-recon-double-second"),
+        ] {
+            sqlx::query(
+                "INSERT INTO match_suggestions \
+                 (id, tenant_id, statement_line_id, candidate_entry_id, score, \
+                  rule_applied, created_at) \
+                 VALUES ($1, 'tenant-b', $2, 'entry-recon-double', 9000, 'AMOUNT_DATE', 'now')",
+            )
+            .bind(suggestion)
+            .bind(line)
+            .execute(&pool)
+            .await?;
+        }
+        let response = request(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-recon-double-first/match",
+            r#"{"suggestion_id":"sug-recon-double-1"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = request(
+            app,
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-recon-double-second/match",
+            r#"{"suggestion_id":"sug-recon-double-2"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let matched: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statement_lines \
+             WHERE tenant_id = 'tenant-b' AND match_status = 'MATCHED' \
+               AND matched_entry_id = 'entry-recon-double'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(matched, 1);
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-b' AND action = 'MATCH'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audits, 1);
+        // Garde en base : même un UPDATE direct ne peut pas créer un
+        // second MATCHED sur la même écriture (index partiel 0018).
+        let direct = sqlx::query(
+            "UPDATE statement_lines \
+             SET match_status = 'MATCHED', matched_entry_id = 'entry-recon-double' \
+             WHERE id = 'sl-recon-double-second'",
+        )
+        .execute(&pool)
+        .await;
+        assert!(direct.is_err(), "index unique partiel MATCHED (0018)");
+        Ok(())
     }
 
     fn step_view<'a>(document: &'a Value, step: &str) -> &'a Value {

@@ -74,7 +74,13 @@ en bout (document → extraction → proposition → tâche HITL → écriture
    de la facture ne suffit pas : sans mouvement de trésorerie
    exact, aucune suggestion (cas négatifs testés : aucun candidat,
    deux candidats à égalité, candidat non comptabilisé, autre
-   tenant, signe opposé).
+   tenant, signe opposé, deux lignes correspondant à la même
+   écriture — aucune proposition, quel que soit l'ordre du
+   fichier). Une écriture n'est proposée qu'à une seule ligne :
+   réservation active en base (migration 0018), libérée si la
+   ligne est ignorée ; la confirmation revalide la suggestion
+   (paiement extourné depuis ou déjà rapproché ailleurs → refus
+   sans audit `MATCH`).
 8. **Rejet** : seconde facture fictive rejetée → `REJECTED`, zéro
    écriture `POSTED` pour ce document, audit `SEND_TO_HITL`/`REJECT`.
 
