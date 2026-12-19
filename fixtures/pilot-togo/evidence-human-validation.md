@@ -97,3 +97,8 @@ imports aboutissent, une seule suggestion active par écriture,
 aucun `MATCH` ; import contre confirmation — les deux aboutissent,
 jamais deux suggestions actives ni deux `MATCH` pour la même
 écriture, au plus un audit `MATCH`, montants importés intacts.
+Les deux relevés portent des références bancaires distinctes :
+avec des `bank_ref` identiques sur le même compte, l'anti-doublon
+d'import `idx_stmt_bank_ref` rejette le second relevé comme un
+doublon de lignes, avant la génération des suggestions — la
+course testée porte sur les réservations d'écriture.

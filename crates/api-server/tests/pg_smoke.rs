@@ -889,10 +889,26 @@ impl ai_pipeline::GeminiClient for StatementGemini {
             .pages
             .iter()
             .any(|page| String::from_utf8_lossy(page).contains("IMPORT-REVERSED"));
+        // References bancaires distinctes par releve : ce sont deux
+        // releves differents portant les memes montants, pas le meme
+        // releve importe deux fois. Avec des `bank_ref` identiques
+        // sur le meme compte, l'anti-doublon d'import
+        // `idx_stmt_bank_ref` (migration 0003) rejette le second
+        // import en violation d'unicite — y compris en sequentiel,
+        // sans aucun interblocage — et le document finit `ERROR`
+        // avant meme la generation des suggestions. La course
+        // testee ici porte sur les reservations d'ecriture, pas sur
+        // le dedoublonnage des lignes.
         let lines: [(&str, i64); 2] = if reversed {
-            [("REF-FICTIVE-B", -22000), ("REF-FICTIVE-A", -11000)]
+            [
+                ("REF-FICTIVE-B-REVERSED", -22000),
+                ("REF-FICTIVE-A-REVERSED", -11000),
+            ]
         } else {
-            [("REF-FICTIVE-A", -11000), ("REF-FICTIVE-B", -22000)]
+            [
+                ("REF-FICTIVE-A-NORMAL", -11000),
+                ("REF-FICTIVE-B-NORMAL", -22000),
+            ]
         };
         Ok(statement_extraction_json(&lines))
     }
