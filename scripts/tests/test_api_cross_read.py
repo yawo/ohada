@@ -5,7 +5,8 @@ Deux vrais processus API (ports distincts) partagent une base SQLite
 jetable et un répertoire de stockage de test. Un document fictif est
 importé par l'API A, téléchargé par l'API B sous le même identifiant,
 puis renvoyé à l'identique par B : le second envoi doit répondre 409
-sans créer de doublon, et l'original doit rester lisible.
+sans créer de doublon (nombre et identifiants du catalogue SQLite
+inchangés avant/après réimport), et l'original doit rester lisible.
 
 Aucun appel externe : les fournisseurs IA (triage/extraction) sont
 remplacés par un faux serveur HTTP local, via `JEV_API_URL` /
@@ -27,6 +28,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -88,6 +90,54 @@ def check(condition: bool, message: str) -> None:
     if not condition:
         raise CheckFailure(message)
     print(f"  ok: {message}")
+
+
+def catalogue_ids(db_path: Path) -> list[str]:
+    """Identifiants documents du tenant, lus dans le catalogue SQLite."""
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        rows = conn.execute(
+            "SELECT id FROM source_documents WHERE tenant_id = ? ORDER BY id",
+            (TENANT,),
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def cleanup(
+    processes: list[subprocess.Popen],
+    providers: ThreadingHTTPServer | None,
+    workdir: Path | None,
+) -> list[str]:
+    """Nettoie tout, même après échec ; retourne les erreurs rencontrées."""
+    errors: list[str] = []
+    for process in processes:
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)
+            if process.poll() is None:
+                errors.append(f"processus API pid {process.pid} toujours vivant")
+        except Exception as error:  # noqa: BLE001 - signaler, pas masquer
+            errors.append(f"arrêt processus pid {process.pid} : {error}")
+    if providers is not None:
+        try:
+            providers.shutdown()
+            providers.server_close()
+        except Exception as error:  # noqa: BLE001
+            errors.append(f"arrêt faux fournisseurs : {error}")
+    if workdir is not None:
+        try:
+            shutil.rmtree(workdir)
+        except FileNotFoundError:
+            pass
+        except Exception as error:  # noqa: BLE001
+            errors.append(f"suppression {workdir} : {error}")
+        if workdir.exists():
+            errors.append(f"répertoire temporaire toujours présent : {workdir}")
+    return errors
 
 
 class FakeProviders(BaseHTTPRequestHandler):
@@ -188,13 +238,15 @@ def main() -> int:
     binary = build_binary(repo)
     check(binary.is_file(), f"binaire API présent : {binary}")
 
-    providers = ThreadingHTTPServer(("127.0.0.1", 0), FakeProviders)
-    threading.Thread(target=providers.serve_forever, daemon=True).start()
-    provider_url = f"http://127.0.0.1:{providers.server_address[1]}"
-
-    workdir = Path(tempfile.mkdtemp(prefix="ohada-cross-read-"))
+    providers: ThreadingHTTPServer | None = None
+    workdir: Path | None = None
     processes: list[subprocess.Popen] = []
+    failure: BaseException | None = None
     try:
+        providers = ThreadingHTTPServer(("127.0.0.1", 0), FakeProviders)
+        threading.Thread(target=providers.serve_forever, daemon=True).start()
+        provider_url = f"http://127.0.0.1:{providers.server_address[1]}"
+        workdir = Path(tempfile.mkdtemp(prefix="ohada-cross-read-"))
         storage = workdir / "storage"
         storage.mkdir()
         env = {
@@ -264,6 +316,12 @@ def main() -> int:
         )
         check(payload == DOCUMENT, "octets téléchargés par B identiques aux octets envoyés")
 
+        ids_before = catalogue_ids(workdir / "cross-read.db")
+        check(
+            ids_before == [document_id],
+            f"catalogue avant réimport : {len(ids_before)} document(s) {ids_before}",
+        )
+
         status, payload = http(
             "POST", f"{base_b}/documents", body=DOCUMENT,
             content_type="application/pdf",
@@ -272,7 +330,13 @@ def main() -> int:
         duplicate = json.loads(payload)
         check(
             duplicate.get("document_id") == document_id,
-            "409 référence l'identifiant d'origine : aucun doublon créé",
+            "409 référence l'identifiant d'origine",
+        )
+        ids_after = catalogue_ids(workdir / "cross-read.db")
+        check(
+            ids_after == ids_before,
+            f"catalogue après réimport inchangé : {len(ids_after)} document(s) "
+            f"{ids_after} (avant : {len(ids_before)} {ids_before})",
         )
 
         status, payload = http(
@@ -290,19 +354,19 @@ def main() -> int:
         ]
         check(not unexpected, f"aucun appel fournisseur inattendu : {FakeProviders.calls}")
         print("PASS: lecture croisée A -> B, doublon refusé, original intact")
-        return 0
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=10)
-        providers.shutdown()
-        shutil.rmtree(workdir, ignore_errors=True)
-        print(f"nettoyage: processus arrêtés, {workdir} supprimé")
+    except BaseException as error:  # nettoyage même si démarrage/test échoue
+        failure = error
+    cleanup_errors = cleanup(processes, providers, workdir)
+    if cleanup_errors:
+        for error in cleanup_errors:
+            print(f"ÉCHEC NETTOYAGE: {error}", file=sys.stderr)
+        raise CheckFailure(
+            "nettoyage incomplet : " + "; ".join(cleanup_errors)
+        ) from failure
+    print("nettoyage: processus arrêtés, répertoire temporaire supprimé")
+    if failure is not None:
+        raise failure
+    return 0
 
 
 if __name__ == "__main__":
