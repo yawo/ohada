@@ -29,6 +29,7 @@ MIGRATIONS = {
         ROOT / "migrations/sqlite/0015_hitl_reason_human_validation_sqlite.sql",
         ROOT / "migrations/0016_durable_ingestion.sql",
         ROOT / "migrations/0017_country_pack_provenance.sql",
+        ROOT / "migrations/0018_match_entry_claims.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -49,6 +50,7 @@ MIGRATIONS = {
         ROOT / "migrations/pg/0015_hitl_reason_human_validation_pg.sql",
         ROOT / "migrations/0016_durable_ingestion.sql",
         ROOT / "migrations/0017_country_pack_provenance.sql",
+        ROOT / "migrations/0018_match_entry_claims.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

@@ -55,12 +55,50 @@ d'approbation, malgré la confiance 9999. Le rejet de la seconde
 facture fictive (`FACT-FICTIVE-TG-114-002`) laisse zéro écriture
 `POSTED` (audit `SEND_TO_HITL`/`REJECT`).
 
-## Rapprochement — constat
+## Rapprochement — suggestion générée, confirmation humaine
 
-La suggestion de rapprochement utilisée dans le scénario a été
-**injectée par le test** : au 2026-12-18, le produit ne l'a pas
-générée pour la ligne de relevé fictive (-118 000 XOF) pourtant
-exactement égale à l'écriture `POSTED`. Ce constat est gardé dans ce
-compte rendu ; le test n'impose plus l'absence de suggestion — si le
-moteur la génère un jour, le scénario l'utilisera telle quelle. Le
-moteur n'est pas modifié dans cette PR.
+Historique : au 2026-12-18, la suggestion de rapprochement du
+scénario était **injectée par le test**, le produit ne la générait
+pas. La suite #114 (PR dédiée rapprochement 1:1) branche le moteur
+pur existant à l'import du relevé : la suggestion est désormais
+**générée par le produit**, sans injection ni solution de secours,
+et vise l'écriture de paiement fictive comptabilisée
+(`payment-entry.json`, mouvement -118 000 XOF sur 521), pas
+l'écriture de facture du même montant TTC.
+
+Trace assertée : import du relevé → ligne `SUGGESTED` (pas
+`MATCHED`), une seule suggestion `AMOUNT_DATE` score 9000 vers
+l'écriture de paiement, zéro audit `MATCH` avant confirmation ;
+relance d'ingestion et second import → toujours une seule
+suggestion ; confirmation humaine → `MATCHED`, montant importé
+-118 000 intact, un seul audit `MATCH` ; double confirmation
+refusée, aucun second audit.
+
+Unicité écriture <-> ligne (reprise #114) : deux lignes du même
+import correspondant à la même écriture ne reçoivent aucune
+proposition, dans les deux ordres de fichier ; entre imports, la
+réservation active `match_entry_claims` (migration 0018) bloque la
+seconde proposition jusqu'à libération par ignore ; deux
+confirmations simultanées sur PostgreSQL (test `pg_smoke` dédié,
+exécuté en CI `rust-postgres`) ne produisent qu'un seul `MATCH` et
+un seul audit, le perdant reçoit un 409 ; une suggestion dont le
+paiement a été extourné depuis sa création est refusée à la
+confirmation, sans audit, et une écriture de remplacement reste
+proposable et confirmable.
+
+Ordre de réservation (reprise #114) : les réservations sont prises
+dans un ordre stable par identifiant d'écriture, pas dans l'ordre
+des lignes du relevé, pour éviter l'interblocage entre deux
+imports simultanés en ordre inverse. Deux tests PostgreSQL sur les
+vrais chemins d'import (`POST /documents`, providers mockés,
+relevés multilignes fictifs en ordre inverse, exécutés en CI
+`rust-postgres`) le vérifient : import contre import — les deux
+imports aboutissent, une seule suggestion active par écriture,
+aucun `MATCH` ; import contre confirmation — les deux aboutissent,
+jamais deux suggestions actives ni deux `MATCH` pour la même
+écriture, au plus un audit `MATCH`, montants importés intacts.
+Les deux relevés portent des références bancaires distinctes :
+avec des `bank_ref` identiques sur le même compte, l'anti-doublon
+d'import `idx_stmt_bank_ref` rejette le second relevé comme un
+doublon de lignes, avant la génération des suggestions — la
+course testée porte sur les réservations d'écriture.

@@ -698,3 +698,570 @@ async fn pg_smoke_country_pack_provenance() -> Result<()> {
     tx.rollback().await?;
     Ok(())
 }
+
+/// Concurrence reelle PostgreSQL (#114) : deux confirmations
+/// simultanees de la meme ecriture de paiement, via deux
+/// suggestions historiques (sans reservation prealable) sur deux
+/// lignes differentes. La reservation active (0018, INSERT ...
+/// ON CONFLICT DO NOTHING) et l'index unique partiel MATCHED
+/// garantissent un seul MATCH : un 200, un 409 clair, un seul
+/// audit MATCH, montants importes intacts. Meme garde que celle
+/// qui tranche deux imports simultanes ou un import pendant une
+/// confirmation (la generation reserve avant de suggerer).
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_reconciliation_concurrent_confirmations_single_match() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    assert_eq!(seed_accounts(&pool).await?, 280);
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-pg-race-{s}");
+    let doc = format!("doc-race-{s}");
+    let account = format!("fa-bank-race-{s}");
+    let entry = format!("entry-race-{s}");
+    let line1 = format!("sl-race-1-{s}");
+    let line2 = format!("sl-race-2-{s}");
+    let suggestion1 = format!("sug-race-1-{s}");
+    let suggestion2 = format!("sug-race-2-{s}");
+
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet PG course fictif', 'TG', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'BQ', 'Journal de banque', 'BANK');
+         INSERT INTO source_documents
+         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+         VALUES ('{doc}', '{tenant}', 'UPLOAD', '', 'sha-pg-race-{s}', 'application/pdf', 'now');
+         INSERT INTO financial_accounts
+         (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at)
+         VALUES ('{account}', '{tenant}', 'BANK', 'banque fictive', '521', 'BQ', 'now');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('{entry}', '{tenant}', 'BQ', '2026-01-07', 'paiement fictif', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+         VALUES ('jl-race-1-{s}', '{entry}', 1, '401', 118000, 0, 'THIRD_PARTY', '{tenant}'),
+                ('jl-race-2-{s}', '{entry}', 2, '521', 0, 118000, 'PRINCIPAL', '{tenant}');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-07'
+         WHERE id = '{entry}';
+         INSERT INTO statement_lines
+         (id, tenant_id, financial_account_id, document_id, line_no, value_date, label, amount_xof, bank_ref, created_at)
+         VALUES ('{line1}', '{tenant}', '{account}', '{doc}', 1, '2026-01-07', 'paiement fictif A', -118000, 'REF-RACE-A-{s}', 'now'),
+                ('{line2}', '{tenant}', '{account}', '{doc}', 2, '2026-01-07', 'paiement fictif B', -118000, 'REF-RACE-B-{s}', 'now');
+         INSERT INTO match_suggestions
+         (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+         VALUES ('{suggestion1}', '{tenant}', '{line1}', '{entry}', 9000, 'AMOUNT_DATE', 'now'),
+                ('{suggestion2}', '{tenant}', '{line2}', '{entry}', 9000, 'AMOUNT_DATE', 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let token = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "pg-race".to_owned(),
+            token: token.clone(),
+            scopes: vec![ApiScope::Admin],
+            country_code: None,
+        }])
+        .await?;
+    let app = router(state);
+
+    // Depart synchronise : les deux confirmations partent ensemble,
+    // sur des connexions differentes du pool.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for (line, suggestion) in [(&line1, &suggestion1), (&line2, &suggestion2)] {
+        let app = app.clone();
+        let token = token.clone();
+        let barrier = barrier.clone();
+        let uri = format!("/tenants/{tenant}/statement-lines/{line}/match");
+        let body = format!(r#"{{"suggestion_id":"{suggestion}"}}"#);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            request(app, &token, "POST", &uri, &body).await
+        }));
+    }
+    let mut statuses = Vec::new();
+    for handle in handles {
+        let (status, _value) = handle.await??;
+        statuses.push(status);
+    }
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        vec![StatusCode::OK, StatusCode::CONFLICT],
+        "exactement une confirmation gagne"
+    );
+
+    let matched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statement_lines \
+         WHERE tenant_id = $1 AND match_status = 'MATCHED' AND matched_entry_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&entry)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(matched, 1, "jamais deux MATCH pour la meme ecriture");
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE tenant_id = $1 AND action = 'MATCH'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audits, 1, "un seul audit MATCH");
+    let claims: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM match_entry_claims \
+         WHERE tenant_id = $1 AND candidate_entry_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&entry)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(claims, 1);
+    let amounts: Vec<i64> = sqlx::query_scalar(
+        "SELECT amount_xof FROM statement_lines WHERE tenant_id = $1 ORDER BY line_no",
+    )
+    .bind(&tenant)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(amounts, vec![-118000, -118000], "montants importes intacts");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Concurrence reelle PostgreSQL sur les vrais chemins d'import (#114) :
+// POST /documents (providers mockes) -> extraction releve multiligne ->
+// lignes + suggestions 1:1 dans la transaction d'import.
+//
+// Deux ecritures de paiement POSTED distinctes (mouvements -11000 et
+// -22000 sur le compte de tresorerie 521) ; chaque releve importe
+// contient les deux lignes, l'un en ordre normal, l'autre en ordre
+// inverse. Sans ordre de reservation stable par identifiant
+// d'ecriture, les deux imports peuvent se tenir mutuellement la
+// reservation que l'autre attend et PostgreSQL avorte l'un des deux
+// en interblocage. Avec le tri, les deux imports aboutissent, une
+// ecriture n'a jamais deux suggestions actives ni deux MATCH, et les
+// lignes perdantes restent UNMATCHED sans suggestion.
+// ---------------------------------------------------------------------
+
+struct StatementJev;
+
+impl ai_pipeline::JevClient for StatementJev {
+    fn triage(
+        &self,
+        _document: &ai_pipeline::DocumentInput,
+    ) -> Result<ai_pipeline::JevTriage, ai_pipeline::PipelineError> {
+        Ok(ai_pipeline::JevTriage {
+            is_accounting_document: true,
+            document_type: Some(ai_pipeline::DocumentType::BankStatement),
+            complexity: Some(ai_pipeline::DocumentComplexity::Simple),
+        })
+    }
+}
+
+/// Gemini mocke : releve multiligne fictif, ordre des lignes choisi
+/// par le marqueur du document importe. La barriere synchronise les
+/// deux acteurs juste avant leurs sections critiques (insertion des
+/// lignes + reservations pour un import, confirmation pour l'autre).
+struct StatementGemini {
+    barrier: std::sync::Arc<std::sync::Barrier>,
+}
+
+impl ai_pipeline::GeminiClient for StatementGemini {
+    fn extract(
+        &self,
+        request: ai_pipeline::GeminiRequest<'_>,
+    ) -> Result<String, ai_pipeline::PipelineError> {
+        self.barrier.wait();
+        let reversed = request
+            .pages
+            .iter()
+            .any(|page| String::from_utf8_lossy(page).contains("IMPORT-REVERSED"));
+        // References bancaires distinctes par releve : ce sont deux
+        // releves differents portant les memes montants, pas le meme
+        // releve importe deux fois. Avec des `bank_ref` identiques
+        // sur le meme compte, l'anti-doublon d'import
+        // `idx_stmt_bank_ref` (migration 0003) rejette le second
+        // import en violation d'unicite — y compris en sequentiel,
+        // sans aucun interblocage — et le document finit `ERROR`
+        // avant meme la generation des suggestions. La course
+        // testee ici porte sur les reservations d'ecriture, pas sur
+        // le dedoublonnage des lignes.
+        let lines: [(&str, i64); 2] = if reversed {
+            [
+                ("REF-FICTIVE-B-REVERSED", -22000),
+                ("REF-FICTIVE-A-REVERSED", -11000),
+            ]
+        } else {
+            [
+                ("REF-FICTIVE-A-NORMAL", -11000),
+                ("REF-FICTIVE-B-NORMAL", -22000),
+            ]
+        };
+        Ok(statement_extraction_json(&lines))
+    }
+}
+
+fn statement_extraction_json(lines: &[(&str, i64); 2]) -> String {
+    let mut balance = 100000i64;
+    let mut rendered = Vec::new();
+    for (index, (reference, amount)) in lines.iter().enumerate() {
+        balance += amount;
+        rendered.push(format!(
+            r#"{{"line_no":{},"value_date":"2026-01-07","label":"Paiement fictif {}","amount_xof":{},"balance_after_xof":{},"bank_ref":"{}","is_fee":false,"counterparty":"Fournisseur Fictif","confidence_bp":9999}}"#,
+            index + 1,
+            reference,
+            amount,
+            balance,
+            reference
+        ));
+    }
+    format!(
+        r#"{{"schema_version":"1","document_type":"BANK_STATEMENT","currency":"XOF","financial_account":{{"kind":"BANK","account_name":"Compte bancaire fictif","account_ref":"COMPTE-FICTIF","operator":null}},"period":{{"start_date":"2026-01-01","end_date":"2026-01-31"}},"opening_balance_xof":100000,"closing_balance_xof":{},"lines":[{}],"flags":[],"overall_confidence_bp":9999}}"#,
+        balance,
+        rendered.join(",")
+    )
+}
+
+struct ImportRaceSeed {
+    pool: sqlx::AnyPool,
+    app: Router,
+    token: String,
+    tenant: String,
+    account: String,
+    entry_a: String,
+    entry_b: String,
+    storage_dir: std::path::PathBuf,
+}
+
+/// Tenant fictif + compte bancaire + deux paiements POSTED dont les
+/// mouvements (-11000, -22000) correspondent aux lignes des releves
+/// importes. `entry_a` < `entry_b` lexicographiquement : l'ordre
+/// stable de reservation est donc a puis b, quel que soit l'ordre
+/// des lignes du fichier.
+async fn seed_import_race(
+    label: &str,
+    barrier: std::sync::Arc<std::sync::Barrier>,
+) -> Result<Option<ImportRaceSeed>> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(None);
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    assert_eq!(seed_accounts(&pool).await?, 280);
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-pg-{label}-{s}");
+    let account = format!("fa-bank-{label}-{s}");
+    let entry_a = format!("entry-a-{s}");
+    let entry_b = format!("entry-b-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet PG course fictif', 'TG', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'BQ', 'Journal de banque', 'BANK');
+         INSERT INTO financial_accounts
+         (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at)
+         VALUES ('{account}', '{tenant}', 'BANK', 'banque fictive', '521', 'BQ', 'now');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('{entry_a}', '{tenant}', 'BQ', '2026-01-07', 'paiement fictif A', 'PENDING_HITL', 'now'),
+                ('{entry_b}', '{tenant}', 'BQ', '2026-01-07', 'paiement fictif B', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+         VALUES ('jl-a-1-{s}', '{entry_a}', 1, '401', 11000, 0, 'THIRD_PARTY', '{tenant}'),
+                ('jl-a-2-{s}', '{entry_a}', 2, '521', 0, 11000, 'PRINCIPAL', '{tenant}'),
+                ('jl-b-1-{s}', '{entry_b}', 1, '401', 22000, 0, 'THIRD_PARTY', '{tenant}'),
+                ('jl-b-2-{s}', '{entry_b}', 2, '521', 0, 22000, 'PRINCIPAL', '{tenant}');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-01-07'
+         WHERE tenant_id = '{tenant}';"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let storage_dir = std::env::temp_dir().join(format!("ohada-pg-{label}-{s}"));
+    let token = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
+        .with_ingestion(api_server::ingestion::Ingestion::new(
+            storage_dir.clone(),
+            std::sync::Arc::new(StatementJev),
+            std::sync::Arc::new(StatementGemini { barrier }),
+        ));
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "pg-import-race".to_owned(),
+            token: token.clone(),
+            scopes: vec![ApiScope::Admin],
+            country_code: None,
+        }])
+        .await?;
+    Ok(Some(ImportRaceSeed {
+        pool,
+        app: router(state),
+        token,
+        tenant,
+        account,
+        entry_a,
+        entry_b,
+        storage_dir,
+    }))
+}
+
+async fn upload_statement(
+    app: Router,
+    token: &str,
+    account: &str,
+    marker: &str,
+) -> Result<(StatusCode, Value)> {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/documents?financial_account_id={account}"))
+                .header(header::AUTHORIZATION, ["Bearer ", token].concat())
+                .header(header::CONTENT_TYPE, "application/pdf")
+                .body(Body::from(format!("%PDF-1.4 {marker} {}", Uuid::new_v4())))?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Ok((status, value))
+}
+
+/// (reservations, suggestions actives, lignes MATCHED) pour une
+/// ecriture. Suggestion active : ligne SUGGESTED ou MATCHED.
+async fn entry_claim_counts(
+    pool: &sqlx::AnyPool,
+    tenant: &str,
+    entry: &str,
+) -> Result<(i64, i64, i64)> {
+    let claims: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM match_entry_claims \
+         WHERE tenant_id = $1 AND candidate_entry_id = $2",
+    )
+    .bind(tenant)
+    .bind(entry)
+    .fetch_one(pool)
+    .await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM match_suggestions s \
+         JOIN statement_lines l \
+           ON l.tenant_id = s.tenant_id AND l.id = s.statement_line_id \
+         WHERE s.tenant_id = $1 AND s.candidate_entry_id = $2 \
+           AND l.match_status IN ('SUGGESTED', 'MATCHED')",
+    )
+    .bind(tenant)
+    .bind(entry)
+    .fetch_one(pool)
+    .await?;
+    let matched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statement_lines \
+         WHERE tenant_id = $1 AND match_status = 'MATCHED' AND matched_entry_id = $2",
+    )
+    .bind(tenant)
+    .bind(entry)
+    .fetch_one(pool)
+    .await?;
+    Ok((claims, active, matched))
+}
+
+async fn match_audit_count(pool: &sqlx::AnyPool, tenant: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE tenant_id = $1 AND action = 'MATCH'",
+    )
+    .bind(tenant)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn imported_amounts(pool: &sqlx::AnyPool, tenant: &str) -> Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT amount_xof FROM statement_lines WHERE tenant_id = $1 ORDER BY amount_xof",
+    )
+    .bind(tenant)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Import contre import, releves multilignes en ordre inverse :
+/// les deux imports aboutissent (aucun interblocage), chaque
+/// ecriture est proposee a une seule ligne, aucun MATCH sans
+/// confirmation humaine, montants importes intacts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_reconciliation_concurrent_imports_reversed_lines() -> Result<()> {
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let Some(seed) = seed_import_race("imports", barrier).await? else {
+        return Ok(());
+    };
+
+    let mut handles = Vec::new();
+    for marker in ["IMPORT-NORMAL", "IMPORT-REVERSED"] {
+        let app = seed.app.clone();
+        let token = seed.token.clone();
+        let account = seed.account.clone();
+        handles.push(tokio::spawn(async move {
+            upload_statement(app, &token, &account, marker).await
+        }));
+    }
+    for handle in handles {
+        let (status, value) = handle.await??;
+        assert_eq!(status, StatusCode::CREATED, "import concurrent : {value}");
+        assert_eq!(value["document"]["status"], Value::from("EXTRACTED"));
+        assert_eq!(value["document"]["statement_lines_count"], Value::from(2));
+    }
+
+    for entry in [&seed.entry_a, &seed.entry_b] {
+        assert_eq!(
+            entry_claim_counts(&seed.pool, &seed.tenant, entry).await?,
+            (1, 1, 0),
+            "une reservation, une suggestion active, aucun MATCH pour {entry}"
+        );
+    }
+    let statuses: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT match_status, COUNT(*) FROM statement_lines \
+         WHERE tenant_id = $1 GROUP BY match_status ORDER BY match_status",
+    )
+    .bind(&seed.tenant)
+    .fetch_all(&seed.pool)
+    .await?;
+    assert_eq!(
+        statuses,
+        vec![("SUGGESTED".to_owned(), 2), ("UNMATCHED".to_owned(), 2)],
+        "lignes gagnantes proposees, perdantes UNMATCHED sans suggestion"
+    );
+    let suggestions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM match_suggestions WHERE tenant_id = $1")
+            .bind(&seed.tenant)
+            .fetch_one(&seed.pool)
+            .await?;
+    assert_eq!(suggestions, 2, "aucune suggestion en double");
+    assert_eq!(match_audit_count(&seed.pool, &seed.tenant).await?, 0);
+    assert_eq!(
+        imported_amounts(&seed.pool, &seed.tenant).await?,
+        vec![-22000, -22000, -11000, -11000],
+        "montants importes intacts"
+    );
+    let _ = std::fs::remove_dir_all(&seed.storage_dir);
+    Ok(())
+}
+
+/// Import contre confirmation : une suggestion historique (ligne
+/// UNMATCHED, sans reservation) sur l'ecriture A est confirmee
+/// pendant qu'un releve multiligne en ordre inverse est importe.
+/// Les deux operations aboutissent ; selon qui reserve A en
+/// premier, la confirmation gagne (200, un MATCH, un audit) ou
+/// refuse proprement (409, aucun MATCH) ; jamais deux suggestions
+/// actives ni deux MATCH pour la meme ecriture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_reconciliation_import_vs_confirmation_reversed_lines() -> Result<()> {
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let Some(seed) = seed_import_race("import-confirm", barrier.clone()).await? else {
+        return Ok(());
+    };
+
+    // Suggestion historique sur A, sans reservation prealable.
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let doc = format!("doc-hist-{s}");
+    let line = format!("sl-hist-{s}");
+    let suggestion = format!("sug-hist-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO source_documents
+         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+         VALUES ('{doc}', '{}', 'UPLOAD', '', 'sha-hist-{s}', 'application/pdf', 'now');
+         INSERT INTO statement_lines
+         (id, tenant_id, financial_account_id, document_id, line_no, value_date, label, amount_xof, bank_ref, created_at)
+         VALUES ('{line}', '{}', '{}', '{doc}', 1, '2026-01-07', 'paiement fictif historique', -11000, 'REF-HIST-{s}', 'now');
+         INSERT INTO match_suggestions
+         (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at)
+         VALUES ('{suggestion}', '{}', '{line}', '{}', 9000, 'AMOUNT_DATE', 'now');",
+        seed.tenant, seed.tenant, seed.account, seed.tenant, seed.entry_a
+    ))
+    .execute(&seed.pool)
+    .await?;
+
+    let import = {
+        let app = seed.app.clone();
+        let token = seed.token.clone();
+        let account = seed.account.clone();
+        tokio::spawn(
+            async move { upload_statement(app, &token, &account, "IMPORT-REVERSED").await },
+        )
+    };
+    let confirmation = {
+        let app = seed.app.clone();
+        let token = seed.token.clone();
+        let uri = format!("/tenants/{}/statement-lines/{line}/match", seed.tenant);
+        let body = format!(r#"{{"suggestion_id":"{suggestion}"}}"#);
+        tokio::spawn(async move {
+            // Meme point de synchronisation que l'extraction de
+            // l'import : les deux sections critiques partent ensemble.
+            barrier.wait();
+            request(app, &token, "POST", &uri, &body).await
+        })
+    };
+    let (import_status, import_value) = import.await??;
+    assert_eq!(
+        import_status,
+        StatusCode::CREATED,
+        "import pendant confirmation : {import_value}"
+    );
+    assert_eq!(
+        import_value["document"]["statement_lines_count"],
+        Value::from(2)
+    );
+    let (confirmation_status, confirmation_value) = confirmation.await??;
+    assert!(
+        matches!(confirmation_status, StatusCode::OK | StatusCode::CONFLICT),
+        "confirmation gagne ou refuse proprement : {confirmation_status} {confirmation_value}"
+    );
+
+    // B n'est dispute que par l'import : toujours propose, jamais
+    // rapproche sans confirmation.
+    assert_eq!(
+        entry_claim_counts(&seed.pool, &seed.tenant, &seed.entry_b).await?,
+        (1, 1, 0)
+    );
+    let (claims_a, active_a, matched_a) =
+        entry_claim_counts(&seed.pool, &seed.tenant, &seed.entry_a).await?;
+    assert_eq!(claims_a, 1, "une seule reservation pour A");
+    assert_eq!(active_a, 1, "jamais deux suggestions actives pour A");
+    assert!(matched_a <= 1, "jamais deux MATCH pour A");
+    assert_eq!(
+        match_audit_count(&seed.pool, &seed.tenant).await?,
+        matched_a,
+        "un audit MATCH par rapprochement, pas plus"
+    );
+    assert_eq!(
+        confirmation_status == StatusCode::OK,
+        matched_a == 1,
+        "confirmation 200 ssi MATCH effectue, 409 sinon"
+    );
+    assert_eq!(
+        imported_amounts(&seed.pool, &seed.tenant).await?,
+        vec![-22000, -11000, -11000],
+        "montants importes intacts"
+    );
+    let _ = std::fs::remove_dir_all(&seed.storage_dir);
+    Ok(())
+}

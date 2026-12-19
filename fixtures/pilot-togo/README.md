@@ -2,10 +2,11 @@
 
 Scénario reproductible, environnement de test isolé, **données 100 %
 fictives**. Aucune donnée réelle, aucun brouillon de TVA, aucune
-activation fiscale, aucun déploiement. Le moteur, les règles et les
-workflows ne sont pas modifiés : ce dossier et le test associé sont
-les seuls ajouts (plus un paramétrage pays du mock de suggestion
-existant, code de test uniquement).
+activation fiscale, aucun déploiement. Les règles et les
+workflows ne sont pas modifiés. La suite #114
+(rapprochement 1:1) branche le moteur pur existant
+`core_accounting::reconcile` à l'import du relevé : suggestion
+générée par le produit, confirmation humaine toujours requise.
 
 ## Rejouer
 
@@ -25,6 +26,7 @@ tenant Togo de la fixture de test. Aucun appel réseau, aucune clé.
 | `invoice-extraction.json` | Extraction v1 mockée de cette facture, confiance 9999 |
 | `statement.pdf.txt` | Relevé bancaire fictif, solde initial 200 000 XOF |
 | `statement-extraction.json` | Extraction v1 mockée : une ligne -118 000 XOF le 2026-01-07, solde 82 000 XOF |
+| `payment-entry.json` | Écriture de paiement fictive comptabilisée : 401 débit / 521 crédit 118 000 XOF le 2026-01-07 (mouvement -118 000) |
 
 Une seconde facture fictive (`FACT-FICTIVE-TG-114-002`, dérivée en
 test) sert au parcours de rejet.
@@ -60,23 +62,42 @@ en bout (document → extraction → proposition → tâche HITL → écriture
    Compteurs inchangés : 1 extraction, 1 écriture, 1 tâche, 1 marqueur.
 6. **Comptabilisation** : approbation humaine → `POSTED`, audit
    `SEND_TO_HITL` puis `APPROVE` sur la même tâche.
-7. **Relevé + rapprochement** : import du relevé (1 ligne
-   -118 000 XOF `UNMATCHED`), rapprochement 1:1 → `MATCHED` vers
-   l'écriture approuvée, montant importé intact, audit `MATCH`.
+7. **Paiement + relevé + rapprochement 1:1** : écriture de
+   paiement fictive comptabilisée (`payment-entry.json`, mouvement
+   de trésorerie -118 000 sur 521), import du relevé (1 ligne
+   -118 000 XOF) → suggestion **générée par le produit** à l'import
+   (ligne `SUGGESTED`, candidate = écriture de paiement, règle
+   `AMOUNT_DATE`, score 9000, sans injection ni secours), relance
+   d'ingestion et second import sans doublon, confirmation humaine
+   → `MATCHED`, montant importé intact, audit `MATCH` unique,
+   double confirmation refusée sans second audit. Le montant TTC
+   de la facture ne suffit pas : sans mouvement de trésorerie
+   exact, aucune suggestion (cas négatifs testés : aucun candidat,
+   deux candidats à égalité, candidat non comptabilisé, autre
+   tenant, signe opposé, deux lignes correspondant à la même
+   écriture — aucune proposition, quel que soit l'ordre du
+   fichier). Une écriture n'est proposée qu'à une seule ligne :
+   réservation active en base (migration 0018), libérée si la
+   ligne est ignorée ; la confirmation revalide la suggestion
+   (paiement extourné depuis ou déjà rapproché ailleurs → refus
+   sans audit `MATCH`).
 8. **Rejet** : seconde facture fictive rejetée → `REJECTED`, zéro
    écriture `POSTED` pour ce document, audit `SEND_TO_HITL`/`REJECT`.
 
 ## Écarts constatés (non corrigés ici)
 
-- **Suggestion de rapprochement injectée, non générée** : au
-  2026-12-18, le produit ne génère pas de suggestion pour la ligne
-  de relevé pourtant exactement égale à l'écriture `POSTED` ; la
-  suggestion utilisée par le scénario est injectée par le test, ce
-  n'est pas un résultat du produit. Constat gardé dans ce compte
-  rendu ; le test n'impose pas l'absence de suggestion et utilisera
-  celle du moteur si elle apparaît. Tant que la génération
-  n'existe pas, la chaîne automatique relevé → suggestion →
-  rapprochement n'est pas prouvée.
+- **Suggestion de rapprochement : écart résolu par la suite #114** :
+  au 2026-12-18, le produit ne générait pas de suggestion et le
+  scénario l'injectait. La PR dédiée rapprochement 1:1 génère
+  désormais la suggestion à l'import via le moteur pur existant,
+  uniquement pour un candidat unique sans ambiguïté (écriture de
+  paiement `POSTED`, même tenant, sens et montant exacts du
+  mouvement de trésorerie, fenêtre de dates du tenant). Limites
+  assumées : ni split ni frais, pas de règle `SAME_REFERENCE`
+  (aucune référence d'écriture en base), et si un autre compte
+  financier actif partage journal et compte de trésorerie, aucune
+  suggestion n'est émise (les écritures ne portent pas de compte
+  financier, le candidat serait ambigu entre comptes).
 - **Revue rendue en jsdom, pas en navigateur réel** : le composant
   `HitlDetail` est rendu et cliqué en jsdom (Testing Library)
   contre un backend fictif à état ; pas de capture navigateur ni
