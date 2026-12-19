@@ -41,9 +41,14 @@ jobs:
       # --image seul : les variables d'env / secrets déjà posés sur le service sont préservés.
       # Premier déploiement : compte runtime, socket Cloud SQL, secrets, provider Vertex.
       - name: Deploy Cloud Run
+        id: deploy
+        env:
+          SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
         run: |
-          gcloud run deploy "${{ vars.CLOUD_RUN_SERVICE }}" \
+          SUFFIX="gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gcloud run deploy "$SERVICE" \
             --image "$IMAGE" \
+            --revision-suffix "$SUFFIX" \
             --region "${{ vars.GCP_REGION }}" \
             --project "${{ vars.GCP_PROJECT_ID }}" \
             --service-account "ohada-runtime@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com" \
@@ -56,19 +61,45 @@ jobs:
             --add-volume-mount "volume=storage,mount-path=/var/lib/ohada/storage" \
             --allow-unauthenticated \
             --quiet
+          printf 'revision=%s-%s\n' "$SERVICE" "$SUFFIX" >> "$GITHUB_OUTPUT"
 
-      # 403 = service privé (pas d'accès public) : déploiement OK, smoke HTTP
-      # non concluant — on avertit sans faire échouer le workflow.
-      - name: Smoke /health
+      - name: Resolve and verify the health target
+        id: health_target
+        env:
+          SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          REGION: ${{ vars.GCP_REGION }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          REVISION: ${{ steps.deploy.outputs.revision }}
         run: |
-          URL="$(gcloud run services describe "${{ vars.CLOUD_RUN_SERVICE }}" \
-            --region "${{ vars.GCP_REGION }}" --project "${{ vars.GCP_PROJECT_ID }}" \
-            --format='value(status.url)')"
-          CODE="$(curl -sS -o /tmp/health.out -w '%{http_code}' \
-            --retry 5 --retry-delay 5 --retry-all-errors "$URL/health" || echo 000)"
-          echo "GET $URL/health -> $CODE $(cat /tmp/health.out 2>/dev/null)"
-          case "$CODE" in
-            200) ;;
-            403) echo "::warning::Service privé : smoke /health non concluant (403), révision déployée." ;;
-            *) exit 1 ;;
-          esac
+          set -o pipefail
+          URL="$(gcloud run services describe "$SERVICE" --region "$REGION" \
+            --project "$PROJECT" --format=json | bash scripts/cloud_run_smoke.sh target "$REVISION")"
+          printf 'url=%s\n' "$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Mint a Cloud Run ID token just before the probe
+        id: health_auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          export_environment_variables: false
+          token_format: id_token
+          id_token_audience: ${{ steps.health_target.outputs.url }}
+          id_token_include_email: true
+
+      - name: Require authenticated /health 200 on the new revision
+        env:
+          HEALTH_ID_TOKEN: ${{ steps.health_auth.outputs.id_token }}
+          HEALTH_URL: ${{ steps.health_target.outputs.url }}
+          SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+          REGION: ${{ vars.GCP_REGION }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          REVISION: ${{ steps.deploy.outputs.revision }}
+        run: |
+          set -o pipefail
+          bash scripts/cloud_run_smoke.sh probe "$HEALTH_URL"
+          CURRENT_URL="$(gcloud run services describe "$SERVICE" --region "$REGION" \
+            --project "$PROJECT" --format=json | bash scripts/cloud_run_smoke.sh target "$REVISION")"
+          [[ "$CURRENT_URL" == "$HEALTH_URL" ]]
+          echo "Smoke confirmé sur $REVISION."
