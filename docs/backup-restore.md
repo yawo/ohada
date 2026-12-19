@@ -259,7 +259,8 @@ inchangées) ; écriture tenant-a sur document tenant-b **refusée par
 La parité de version majeure est donc prouvée pour la procédure
 backup/restore/migrations. Restent hors de cette preuve, suivis
 séparément sur #108 : smoke de déploiement Cloud Run concluant et
-comportement GCS multi-instance en conditions réelles.
+comportement GCS multi-instance en conditions réelles. Voir le
+[protocole de vérification Cloud Run et GCS](cloud-run-smoke.md).
 
 ## Limites connues
 
