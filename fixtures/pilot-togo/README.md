@@ -14,6 +14,23 @@ générée par le produit, confirmation humaine toujours requise.
 cargo test -p api-server pilot_togo_supplier_invoice_end_to_end -- --nocapture
 ```
 
+Navigateur réel (#114, suite) — Chromium réel, interface réelle
+(Vite dev), vrai routeur api-server local (migrations réelles,
+SQLite temporaire), OCR/IA simulés aux frontières providers :
+
+```bash
+cd frontend
+npx playwright install chromium   # une fois
+npm run test:browser
+```
+
+Le test (`frontend/tests/pilot-togo-browser.spec.ts`) démarre
+lui-même le serveur local (harnais Rust test-only
+`pilot_togo_browser_server`, ignoré par défaut) et Vite, importe
+facture et relevé depuis l'interface, clique « Approuver » puis
+« Rapprocher », et rejoue import + confirmation sans doublon.
+Hors `npm test` et hors workflows CI (inchangés) : rejeu manuel.
+
 Environnement : SQLite en mémoire, stockage documentaire temporaire,
 providers Jev/Gemini mockés (réponses = fixtures de ce dossier),
 tenant Togo de la fixture de test. Aucun appel réseau, aucune clé.
@@ -98,11 +115,18 @@ en bout (document → extraction → proposition → tâche HITL → écriture
   financier actif partage journal et compte de trésorerie, aucune
   suggestion n'est émise (les écritures ne portent pas de compte
   financier, le candidat serait ambigu entre comptes).
-- **Revue rendue en jsdom, pas en navigateur réel** : le composant
-  `HitlDetail` est rendu et cliqué en jsdom (Testing Library)
-  contre un backend fictif à état ; pas de capture navigateur ni
-  d'appel au vrai api-server depuis l'interface. Le parcours moteur
-  réel est prouvé côté Rust.
+- **Navigateur réel contre le vrai routeur, pas le binaire de
+  production** : le test Playwright ci-dessus prouve l'interface
+  réelle contre le vrai routeur api-server local (handlers,
+  migrations, SQLite temporaire), OCR/IA simulés aux frontières
+  providers. Le binaire de production ne peut pas servir ce
+  parcours en local sans changement produit : en mode legacy son
+  entry stage est différé (aucune tâche HITL, donc aucun bouton
+  « Approuver »), et en mode Vertex les endpoints Google et
+  l'identité metadata sont codés en dur, non simulables. Blocage
+  signalé, moteur non modifié ; le harnais test-only réutilise
+  l'ingestion du scénario Rust. Le comptage des audits `MATCH`
+  relit la base SQLite du test, aucun endpoint API ne les expose.
 - **Gate pilote non satisfait par ce scénario** : cabinet et
   expert-comptable local nommés, sign-off écrit, dossier pilote réel
   avec consentement et règles TG validées localement restent hors

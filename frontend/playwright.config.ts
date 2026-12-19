@@ -1,0 +1,18 @@
+import { defineConfig } from "@playwright/test"
+
+// Test navigateur réel du pilote Togo (#114) : Chromium réel,
+// interface réelle (Vite dev), vrai routeur api-server local
+// (migrations réelles, SQLite temporaire), OCR/IA simulés aux
+// frontières providers. Séparé de `npm test` et des workflows CI
+// (inchangés) : rejeu manuel, voir fixtures/pilot-togo/README.md.
+export default defineConfig({
+  testDir: "./tests",
+  testMatch: "pilot-togo-browser.spec.ts",
+  timeout: 180_000,
+  workers: 1,
+  reporter: "list",
+  use: {
+    baseURL: "http://127.0.0.1:5173",
+    trace: "retain-on-failure",
+  },
+})

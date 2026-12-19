@@ -7930,6 +7930,105 @@ mod tests {
         Ok(())
     }
 
+    // --- Pilote Togo navigateur réel (#114) : serveur de test -----
+    //
+    // Sert le vrai routeur api-server (handlers, migrations réelles
+    // sur SQLite temporaire, CORS origine exacte) pour le test
+    // Playwright `frontend/tests/pilot-togo-browser.spec.ts`, qui
+    // pilote un vrai Chromium contre l'interface réelle. Seuls
+    // l'OCR et l'IA sont simulés, aux frontières providers du
+    // scénario pilote (Jev/Gemini/imputation fixtures) ; l'API
+    // OHADA n'est jamais simulée.
+    //
+    // Pourquoi pas le binaire de production : en mode legacy son
+    // entry stage est différé (aucune tâche HITL, donc aucun bouton
+    // « Approuver »), et en mode Vertex les endpoints Google et
+    // l'identité metadata sont codés en dur, non simulables en
+    // local sans changement produit. Ce harnais test-only réutilise
+    // donc exactement l'ingestion du scénario Rust ci-dessus.
+    // Données 100 % fictives, jeton fictif local.
+    //
+    // Rejeu : voir fixtures/pilot-togo/README.md (test:browser).
+    #[tokio::test]
+    #[ignore = "serveur local pour le test navigateur pilote Togo (#114)"]
+    async fn pilot_togo_browser_server() -> Result<()> {
+        let port: u16 = std::env::var("PILOT_BROWSER_API_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3100);
+        let origin = std::env::var("PILOT_BROWSER_FRONTEND_ORIGIN")
+            .unwrap_or_else(|_| "http://127.0.0.1:5173".to_owned());
+        // Chemin fixe optionnel : le test navigateur relit la base
+        // SQLite pour compter les audits MATCH (aucun endpoint API
+        // ne les expose) ; sinon fichier temporaire unique.
+        let db_path = std::env::var("PILOT_BROWSER_DB_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::temp_dir().join(format!(
+                    "ohada-pilot-browser-{}.db",
+                    Uuid::new_v4().simple()
+                ))
+            });
+        let database_url = format!("sqlite://{}?mode=rwc", db_path.display());
+        run_migrations(&database_url).await?;
+        let pool = connect_database(&database_url).await?;
+        seed_accounts(&pool).await?;
+        // Stockage documents dans le répertoire temporaire du test
+        // navigateur (même dossier que la base) : nettoyé avec elle.
+        let storage_dir = std::env::var("PILOT_BROWSER_STORAGE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| test_storage_dir());
+        // Jeton unique par exécution : prouve que les réponses de
+        // démarrage viennent bien du processus lancé par le test.
+        let token = std::env::var("PILOT_BROWSER_TOKEN")
+            .unwrap_or_else(|_| "pilote-togo-browser-token-fictif".to_owned());
+        let state = AppState::new(
+            pool.clone(),
+            b"pilote-togo-browser-hash-key-fictive-114".to_vec(),
+        )?
+        .with_storage_dir(storage_dir.clone())
+        .with_cors_origins(vec![origin])
+        .with_ingestion(pilot_togo_ingestion(storage_dir)?);
+        state
+            .bootstrap_tokens(vec![TenantCredential {
+                tenant_id: "pilote-togo".to_owned(),
+                actor_id: "reviewer-fictif".to_owned(),
+                token,
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(CountryCode::Tg),
+            }])
+            .await?;
+        for journal in seed_default_journals("pilote-togo")? {
+            sqlx::query(
+                "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+                 VALUES ('pilote-togo', $1, $2, $3, 1)",
+            )
+            .bind(&journal.code)
+            .bind(&journal.label)
+            .bind(journal.kind.as_db_str())
+            .execute(&pool)
+            .await?;
+        }
+        sqlx::raw_sql(
+            "INSERT INTO third_parties \
+             (id, tenant_id, kind, name, tax_id, is_resident, created_at) \
+             VALUES ('tp-fournisseur-fictif-tg-114', 'pilote-togo', 'SUPPLIER', \
+                     'Fournisseur Fictif Pilote Togo', 'NIF-FICTIF-TG-114', 1, 'now'); \
+             INSERT INTO financial_accounts \
+             (id, tenant_id, kind, label, external_ref, ledger_account_code, \
+              journal_code, is_active, created_at) \
+             VALUES ('fa-banque-pilote-togo', 'pilote-togo', 'BANK', \
+                     'Compte bancaire fictif pilote Togo', 'COMPTE-FICTIF-TG-114', \
+                     '521', 'BQ', 1, 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+        eprintln!("pilot browser api listening on 127.0.0.1:{port}");
+        axum::serve(listener, router(state)).await?;
+        Ok(())
+    }
+
     // --- Suggestion 1:1 (#114) : cas négatifs ---------------------
     //
     // Chaque cas sème une ligne de relevé fictive -118000 (tenant-b,
