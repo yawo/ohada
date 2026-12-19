@@ -102,9 +102,111 @@ def catalogue_ids(db_path: Path) -> list[str]:
     return [row[0] for row in rows]
 
 
+class FakeProviderServer:
+    """Faux fournisseurs : socket ouvert dès la construction.
+
+    `shutdown()` attend la fin de `serve_forever()` : il ne doit être
+    appelé que si la boucle a effectivement démarré, sinon il bloque
+    indéfiniment. Si le démarrage échoue après l'ouverture du socket,
+    on ferme le socket (`server_close()`) sans attendre la boucle.
+    """
+
+    def __init__(self) -> None:
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeProviders)
+        self.serving = False
+        self.thread: threading.Thread | None = None
+
+    @property
+    def port(self) -> int:
+        return int(self.server.server_address[1])
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self, thread_factory=threading.Thread) -> None:
+        started = threading.Event()
+
+        def serve() -> None:
+            self.serving = True
+            started.set()
+            self.server.serve_forever()
+
+        try:
+            self.thread = thread_factory(target=serve, daemon=True)
+            self.thread.start()
+        except BaseException:
+            # Échec après ouverture du socket, boucle jamais lancée :
+            # fermer le socket, ne jamais appeler shutdown().
+            self.close()
+            raise
+        if not started.wait(timeout=10):
+            self.close()
+            raise CheckFailure("boucle des faux fournisseurs sans démarrage")
+
+    def close(self) -> list[str]:
+        errors: list[str] = []
+        try:
+            if self.serving:
+                self.server.shutdown()
+                self.serving = False
+        except Exception as error:  # noqa: BLE001 - signaler, pas masquer
+            errors.append(f"arrêt faux fournisseurs : {error}")
+        finally:
+            try:
+                self.server.server_close()
+            except Exception as error:  # noqa: BLE001
+                errors.append(f"fermeture socket faux fournisseurs : {error}")
+        return errors
+
+
+def check_provider_startup_failure() -> None:
+    """Échec de démarrage après ouverture du socket, borné à 5 s.
+
+    Reproduit le cas où la boucle de service n'a jamais démarré :
+    le nettoyage doit fermer le socket sans appeler `shutdown()`
+    (qui bloquerait), sortir sans se bloquer et libérer le port.
+    """
+
+    class FailingThread:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("échec de démarrage simulé")
+
+    outcome: dict[str, object] = {}
+
+    def scenario() -> None:
+        providers = FakeProviderServer()
+        outcome["port"] = providers.port
+        try:
+            providers.start(thread_factory=FailingThread)
+        except RuntimeError:
+            outcome["raised"] = True
+        outcome["serving"] = providers.serving
+        outcome["cleanup_errors"] = cleanup([], providers, None)
+
+    worker = threading.Thread(target=scenario, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    check(not worker.is_alive(), "échec démarrage fournisseurs : sortie sans blocage (< 5 s)")
+    check(outcome.get("raised") is True, "échec démarrage fournisseurs : erreur propagée")
+    check(outcome.get("serving") is False, "boucle de service jamais lancée : shutdown() non appelé")
+    check(
+        outcome.get("cleanup_errors") == [],
+        f"nettoyage après échec démarrage : {outcome.get('cleanup_errors')}",
+    )
+    port = int(outcome["port"])  # type: ignore[arg-type]
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+    check(True, f"port {port} libéré après échec de démarrage")
+
+
 def cleanup(
     processes: list[subprocess.Popen],
-    providers: ThreadingHTTPServer | None,
+    providers: FakeProviderServer | None,
     workdir: Path | None,
 ) -> list[str]:
     """Nettoie tout, même après échec ; retourne les erreurs rencontrées."""
@@ -123,11 +225,7 @@ def cleanup(
         except Exception as error:  # noqa: BLE001 - signaler, pas masquer
             errors.append(f"arrêt processus pid {process.pid} : {error}")
     if providers is not None:
-        try:
-            providers.shutdown()
-            providers.server_close()
-        except Exception as error:  # noqa: BLE001
-            errors.append(f"arrêt faux fournisseurs : {error}")
+        errors.extend(providers.close())
     if workdir is not None:
         try:
             shutil.rmtree(workdir)
@@ -238,14 +336,15 @@ def main() -> int:
     binary = build_binary(repo)
     check(binary.is_file(), f"binaire API présent : {binary}")
 
-    providers: ThreadingHTTPServer | None = None
+    providers: FakeProviderServer | None = None
     workdir: Path | None = None
     processes: list[subprocess.Popen] = []
     failure: BaseException | None = None
     try:
-        providers = ThreadingHTTPServer(("127.0.0.1", 0), FakeProviders)
-        threading.Thread(target=providers.serve_forever, daemon=True).start()
-        provider_url = f"http://127.0.0.1:{providers.server_address[1]}"
+        check_provider_startup_failure()
+        providers = FakeProviderServer()
+        providers.start()
+        provider_url = providers.url
         workdir = Path(tempfile.mkdtemp(prefix="ohada-cross-read-"))
         storage = workdir / "storage"
         storage.mkdir()
