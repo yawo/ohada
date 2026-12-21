@@ -28,30 +28,39 @@ pour un essai isolé** tant que la cible n'a pas été explicitement vérifiée.
 Sur un service isolé déjà prêt, un opérateur autorisé peut tester sans
 redéployer, avec une identité existante qui a déjà l'accès et peut émettre un
 jeton pour cette audience. Dans une session shell sans trace `set -x`, après
-avoir fixé `PROJECT`, `REGION`, `SERVICE`, `REVISION` et `INVOKER` à des valeurs
-vérifiées :
+avoir fixé `PROJECT`, `REGION`, `SERVICE` et `REVISION` à des valeurs vérifiées :
 
 ```bash
 set -euo pipefail
 URL=$(gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" \
   --format=json | bash scripts/cloud_run_smoke.sh target "$REVISION")
-ANON=$(curl --disable --proto '=https' --silent --show-error --max-time 10 \
-  --output /dev/null --write-out '%{http_code}' "$URL/health")
-case "$ANON" in 401|403) ;; *) echo "Cible privée non vérifiée : HTTP $ANON"; exit 1 ;; esac
-HEALTH_ID_TOKEN=$(gcloud auth print-identity-token \
-  --impersonate-service-account="$INVOKER" --audiences="$URL" --include-email)
+bash scripts/cloud_run_smoke.sh anon "$URL"
+# Obtenir HEALTH_ID_TOKEN pour aud="$URL" par l'identité approuvée, sans le journaliser.
+: "${HEALTH_ID_TOKEN:?Jeton OIDC pour URL requis}"
 HEALTH_ID_TOKEN="$HEALTH_ID_TOKEN" bash scripts/cloud_run_smoke.sh probe "$URL"
 unset HEALTH_ID_TOKEN
 AFTER=$(gcloud run services describe "$SERVICE" --project "$PROJECT" --region "$REGION" \
   --format=json | bash scripts/cloud_run_smoke.sh target "$REVISION")
 [[ "$AFTER" == "$URL" ]]
-printf 'Révision : %s ; anonyme : %s ; authentifié : 200\n' "$REVISION" "$ANON"
+printf 'Révision : %s\n' "$REVISION"
 ```
 
-Archiver projet/région de test, nom de la révision, codes, date et URL du run.
-Ne pas archiver le jeton. Le contrôle local via jeton n'est pas une preuve
-que l'émission via GitHub Actions fonctionne ; vérifier aussi la chaîne GitHub
-sur un déploiement isolé approuvé avant de valider ce workflow de bout en bout.
+Si l'opérateur n'a que `iam.serviceAccounts.getOpenIdToken` sur le compte
+invocateur dédié, utiliser directement `generateIdToken` avec l'identité
+source approuvée, l'audience exacte et `includeEmail: true`. Le chemin CLI
+`--impersonate-service-account` a déjà demandé `getAccessToken` dans ce
+contexte. Ne pas élargir l'IAM pour contourner ce refus.
+
+Archiver projet/région de test, révision, codes, date et URL du run. Corréler
+le GET 200 au run et à la révision dans les logs Cloud Run, sans archiver le
+jeton. Le 21 décembre 2026, le workflow d'un dépôt d'essai distinct a
+observé 403 sans jeton, puis 200 / `status: ok` avec un jeton issu de GitHub
+OIDC, confirmé dans les logs de la révision privée. Cela ne valide ni la
+fédération de `yawo/ohada`, ni la version de l'action et les étapes de
+`deploy.yml`. Un workflow dédié, sans build, déploiement ni accès au service
+habituel, peut vérifier séparément la fédération du dépôt réel et le même
+contrôle sur une cible privée. Cela ne validerait toujours pas le chemin de
+déploiement complet.
 
 ## 2. Essai GCS entre deux instances de calcul
 
@@ -93,22 +102,53 @@ gcloud run jobs execute "$JOB" --project "$TEST_PROJECT" --region "$TEST_REGION"
 
 Collecter le nom et le lien de l'exécution, le succès des deux index à la
 première tentative, `peer_read` des deux côtés et un même SHA-256 final.
-Après la fin des deux tâches, vérifier via l'API Storage (pas via un cache
-FUSE) qu'il reste exactement trois objets au préfixe de cette exécution et
-aucun `.tmp-*`. Nettoyer uniquement les ressources dédiées approuvées, après
+Après la fin des deux tâches, lire la liste complète des objets actifs sous
+le préfixe `<execution>/` via l'API Storage (pas par le montage ni par une
+liste de pseudo-dossiers). En CLI, avec `EXECUTION` issu du nom d'exécution
+vérifié, sur le seul bucket de test :
+
+```bash
+set -euo pipefail
+[[ ${EXECUTION:-} =~ ^[a-z0-9][a-z0-9-]{0,127}$ ]]
+: "${TEST_PROJECT:?}" "${TEST_BUCKET:?}"
+gcloud storage objects list "gs://$TEST_BUCKET/$EXECUTION/**" \
+  --project "$TEST_PROJECT" --raw --format=json |
+  python3 scripts/gcs_mount_smoke.py --check-inventory "$EXECUTION"
+```
+
+Exiger les trois noms SHA-256 **exacts** et tailles attendues, sans `.tmp-*`
+ni autre objet. Seuls les marqueurs de taille zéro nommés `<execution>/` et
+`<execution>/tenant-fictif/` sont admis, s'ils sont présents. Le 19 décembre
+2026, les tâches Cloud Run ont vérifié les lectures croisées et les SHA ; la
+liste GCS montrait trois objets et ces deux marqueurs. Le comptage brut du
+wrapper n'a pas validé le résultat final. La liste vérifie noms et tailles,
+pas le contenu en dehors du montage : les SHA des octets sont contrôlés par
+les tâches. Nettoyer uniquement les ressources dédiées approuvées, après
 collecte des preuves. Si un renommage échoue ou produit un fichier illisible,
 conserver les preuves et arrêter : ne pas retrouver le vert par des relances
 silencieuses.
 
 **Portée de cette preuve :** deux instances Cloud Run Jobs sur FUSE, pas les
 points d'entrée HTTP de l'application. C'est une observation sur ce type de
-bucket et cette configuration, pas une promesse d'atomicité. Le test
-applicatif complémentaire sur préprod privée et jetable utilise deux
-instances API identifiées dans les logs : lancer le même upload fictif en
-parallèle, obtenir une création et un doublon explicite (jamais un 5xx), lire
-le fichier via l'autre instance et contrôler SHA-256 et une seule ligne en
-base. Une répétition où les deux requêtes arrivent au même conteneur ne compte
-pas. Pas d'appel Gemini réel pour cet exercice.
+bucket et cette configuration, pas une promesse d'atomicité. Le [test #129](https://github.com/yawo/ohada/pull/129)
+a déjà prouvé une lecture croisée et un réimport séquentiel en local (SQLite,
+disque). Il ne valide ni les deux instances Cloud ni le doublon concurrent.
+Le test applicatif complémentaire sur une cible privée et jetable utilise deux
+instances API identifiées dans les logs. Deux services privés distincts, une
+révision et une instance max par service, permettent de choisir A et B sans
+compter sur la répartition du trafic. Utiliser le même digest de l'image et
+le même montage d'un bucket de test, avec les droits en écriture pour l'UID
+de l'application, une base de test partagée (pas deux SQLite locaux), un
+tenant fictif et des fournisseurs OCR/IA simulés. Réserver le jeton Cloud Run
+à `X-Serverless-Authorization` et le jeton du tenant fictif à `Authorization`.
+
+Vérifier d'abord l'upload par A puis le téléchargement par B, octets et SHA-256
+identiques. Pour un autre fichier fictif, lancer simultanément le même upload
+vers A et B : exiger un 201, un 409 qui référence le document créé, jamais un
+5xx, puis la lecture croisée et une seule ligne de base pour ce SHA et ce
+tenant. Conserver les deux révisions et les logs associés, sans jeton ni
+pièce réelle. Une répétition où les deux requêtes arrivent au même conteneur
+ne compte pas. Pas d'appel Gemini réel pour cet exercice.
 
 ## Contrôles locaux (sans accès cloud)
 

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
@@ -48,6 +49,45 @@ def payload(execution: str, owner: str) -> bytes:
     return unit * 1024
 
 
+def valid_execution(execution: str) -> bool:
+    return re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", execution) is not None
+
+
+def check_inventory(execution: str, objects: object) -> None:
+    """Check live raw Storage metadata, not a filesystem or cached FUSE listing."""
+    if not valid_execution(execution):
+        raise ValueError("invalid execution ID")
+    prefix = f"{execution}/tenant-fictif/"
+    blobs = [payload(execution, owner) for owner in ("task-0", "task-1", "same-upload")]
+    expected = {prefix + digest(blob): len(blob) for blob in blobs}
+    markers = {f"{execution}/", prefix}
+    if not isinstance(objects, list):
+        raise ValueError("Storage inventory must be a JSON array")
+    seen = set()
+    for item in objects:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise ValueError("Object name missing from Storage metadata")
+        name = item["name"]
+        size = item.get("size")
+        # Cloud Storage JSON uses a decimal string for the byte count. Accept
+        # an integer too, but not booleans, floats, absent or negative values.
+        if isinstance(size, str) and re.fullmatch(r"[0-9]{1,20}", size):
+            size = int(size)
+        if type(size) is not int or size < 0:
+            raise ValueError("Invalid object size in Storage metadata")
+        if name in seen:
+            raise ValueError(f"Duplicate inventory entry: {name!r}")
+        seen.add(name)
+        if name in markers and size == 0:
+            continue
+        if name not in expected or size != expected[name]:
+            raise ValueError(f"Unexpected object or size: {name!r}")
+    if expected.keys() - seen:
+        raise ValueError("Missing expected probe objects")
+    report("inventory_passed", execution=execution, data_objects=len(expected),
+           directory_markers=len(seen & markers))
+
+
 def run(root: Path, execution: str, index: int, timeout: float) -> None:
     other = 1 - index
     folder = root / execution / "tenant-fictif"
@@ -79,7 +119,17 @@ def main() -> None:
     parser.add_argument("--local-root", type=Path, help="explicit local simulation, not cloud proof")
     parser.add_argument("--local-run", help="same unique ID for both local processes")
     parser.add_argument("--local-task", type=int, choices=(0, 1))
+    parser.add_argument("--check-inventory", metavar="EXECUTION",
+                        help="check raw Storage object metadata (JSON array on stdin)")
     args = parser.parse_args()
+    if args.check_inventory is not None:
+        if any(arg is not None for arg in (args.local_root, args.local_run, args.local_task)):
+            parser.error("inventory check cannot be combined with local task flags")
+        try:
+            check_inventory(args.check_inventory, json.load(sys.stdin))
+        except ValueError as exc:
+            parser.error(str(exc))
+        return
     if args.local_root is None:
         job = os.environ.get("CLOUD_RUN_JOB", "")
         execution = os.environ.get("CLOUD_RUN_EXECUTION", "")
@@ -94,7 +144,7 @@ def main() -> None:
         if os.environ.get("CLOUD_RUN_JOB") or args.local_task is None or not args.local_run:
             parser.error("local simulation requires --local-root, --local-run and --local-task")
         root, execution, index, timeout = args.local_root, args.local_run, args.local_task, 3
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", execution):
+    if not valid_execution(execution):
         parser.error("invalid execution ID")
     run(root, execution, index, timeout)
 
