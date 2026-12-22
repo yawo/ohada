@@ -1,6 +1,6 @@
 # ADR 001 — Politique de comptabilisation au pilote : 100 % HITL et audit des voies d'auto-post
 
-- **Statut :** proposition (à relire par le product owner — critère d'acceptation de l'issue #105). Cet ADR reste une proposition tant qu'il n'est pas approuvé ; il n'autorise aucune comptabilisation automatique.
+- **Statut :** accepté par le responsable produit le 22 décembre 2026 (issue #105). Cette décision ne vaut ni validation fiscale ni feu vert pour le pilote sur données réelles.
 - **Date :** 2026-12-14
 - **Références :** issue #105 ; plan d'architecture rev. 2 (`xfactur-architecture-next-steps-revised.md`, PR #104) ; PR #100 (issue #92, envoi des propositions d'achat en validation humaine) ; PR #102 (issue #93, écran de validation)
 - **Portée :** documentaire. Aucune règle métier, migration, route API ni comportement de production n'est modifié (gate de rollout de l'issue #105). Seul ajout code : un test de la voie 8, rendue `#[cfg(test)]` (accessible uniquement en test, absente du binaire de production).
@@ -71,5 +71,5 @@ Hors périmètre : seeds de test, fixtures et migrations (insertions `POSTED` un
 
 - `CLAUDE.md` §5.4, les commentaires de périmètre de `specs/hitl_policies.yaml` et le plan d'architecture sont alignés sur cette décision (même PR).
 - Les seuils de confiance/montant de `specs/hitl_policies.yaml` ne décident que de l'éligibilité dans `generate_entry`/`route` (voie 3) ; 0,85 est le seuil de confiance par défaut du tenant, réglable par tenant. Ils ne s'appliquent pas aux propositions d'achat IA du pilote, toujours en HITL.
-- Tout travail d'automatisation futur commence par le shadow mode et les gates du §2, dont l'accord explicite du responsable produit, du cabinet et de l'expert-comptable local ; aucun `AUTO_POST` pour une proposition IA avant. Cet ADR reste une proposition.
+- Tout travail d'automatisation futur commence par le shadow mode et les gates du §2, dont l'accord explicite du responsable produit, du cabinet et de l'expert-comptable local ; aucun `AUTO_POST` pour une proposition IA avant.
 - L'implémentation de `BLOCKED` (visibilité en file, non-approuvabilité, rejeu) reste à faire en phase 4 ; d'ici là, une proposition refusée reste hors file, visible dans le détail du document.
