@@ -153,18 +153,31 @@ inchangé. Rejeu :
 
 ```bash
 export OHADA_PG_PASSWORD="$(openssl rand -hex 16)"
-cleanup() { docker rm -f ohada-pg17 >/dev/null 2>&1 || true; }
+OHADA_PG_CONTAINER=""
+cleanup() {
+  if [ -n "$OHADA_PG_CONTAINER" ]; then
+    docker rm -f "$OHADA_PG_CONTAINER" >/dev/null 2>&1 || true
+  fi
+}
 trap cleanup EXIT INT TERM
-docker run --rm -d --name ohada-pg17 \
+OHADA_PG_CONTAINER="$(docker run --rm -d \
   -e POSTGRES_PASSWORD="$OHADA_PG_PASSWORD" \
-  -p 127.0.0.1:5432:5432 pgvector/pgvector:pg17
-until docker exec ohada-pg17 pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
-TEST_DATABASE_URL="postgres://postgres:$OHADA_PG_PASSWORD@127.0.0.1:5432/postgres" \
+  -p 127.0.0.1::5432 pgvector/pgvector:pg17)" || exit 1
+OHADA_PG_PORT="$(docker port "$OHADA_PG_CONTAINER" 5432/tcp \
+  | sed 's/.*://')" || exit 1
+ready=0
+for _ in $(seq 1 60); do
+  if docker exec "$OHADA_PG_CONTAINER" pg_isready -U postgres \
+      >/dev/null 2>&1; then ready=1; break; fi
+  sleep 1
+done
+[ "$ready" = 1 ] || { echo "PostgreSQL pas prêt après 60 s" >&2; exit 1; }
+TEST_DATABASE_URL="postgres://postgres:${OHADA_PG_PASSWORD}@127.0.0.1:${OHADA_PG_PORT}/postgres" \
   cargo test -p api-server --test pg_smoke \
   pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
 ```
 
-Accès local uniquement (`127.0.0.1`), mot de passe généré, conteneur arrêté/nettoyé par `trap` même si le test échoue. Lancé explicitement sans `TEST_DATABASE_URL`, le test échoue avec un message clair au lieu de réussir sans tester PG17. Le stockage temporaire est nettoyé même en erreur ou panique, comme la base jetable.
+Accès local uniquement (`127.0.0.1`, port éphémère), mot de passe généré. Aucun nom fixe : seul l'identifiant du conteneur créé par ce rejeu est nettoyé par `trap`, même si le test échoue ; si `docker run` échoue, le rejeu abandonne sans rien supprimer, et l'attente de démarrage est bornée à 60 s. Lancé explicitement sans `TEST_DATABASE_URL`, le test échoue avec un message clair au lieu de réussir sans tester PG17. Le stockage temporaire est nettoyé même en erreur ou panique, comme la base jetable.
 
 `TEST_DATABASE_URL` pointe sur une base d'administration (droit
 `CREATEDB`) ; en CI, le job `rust-postgres` existant

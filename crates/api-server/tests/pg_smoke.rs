@@ -1280,14 +1280,26 @@ async fn pg_smoke_reconciliation_import_vs_confirmation_reversed_lines() -> Resu
 // nettoyé même si le test échoue — le seul `--rm` ne suffit pas
 // après un lancement détaché) :
 //   export OHADA_PG_PASSWORD="$(openssl rand -hex 16)"
-//   cleanup() { docker rm -f ohada-pg17 >/dev/null 2>&1 || true; }
+//   OHADA_PG_CONTAINER=""
+//   cleanup() {
+//     if [ -n "$OHADA_PG_CONTAINER" ]; then
+//       docker rm -f "$OHADA_PG_CONTAINER" >/dev/null 2>&1 || true
+//     fi
+//   }
 //   trap cleanup EXIT INT TERM
-//   docker run --rm -d --name ohada-pg17 \
+//   OHADA_PG_CONTAINER="$(docker run --rm -d \
 //     -e POSTGRES_PASSWORD="$OHADA_PG_PASSWORD" \
-//     -p 127.0.0.1:5432:5432 pgvector/pgvector:pg17
-//   until docker exec ohada-pg17 pg_isready -U postgres \
-//     >/dev/null 2>&1; do sleep 1; done
-//   TEST_DATABASE_URL="postgres://postgres:$OHADA_PG_PASSWORD@127.0.0.1:5432/postgres" \
+//     -p 127.0.0.1::5432 pgvector/pgvector:pg17)" || exit 1
+//   OHADA_PG_PORT="$(docker port "$OHADA_PG_CONTAINER" 5432/tcp \
+//     | sed 's/.*://')" || exit 1
+//   ready=0
+//   for _ in $(seq 1 60); do
+//     if docker exec "$OHADA_PG_CONTAINER" pg_isready -U postgres \
+//         >/dev/null 2>&1; then ready=1; break; fi
+//     sleep 1
+//   done
+//   [ "$ready" = 1 ] || { echo "PostgreSQL pas prêt après 60 s" >&2; exit 1; }
+//   TEST_DATABASE_URL="postgres://postgres:${OHADA_PG_PASSWORD}@127.0.0.1:${OHADA_PG_PORT}/postgres" \
 //     cargo test -p api-server --test pg_smoke \
 //     pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
 //
