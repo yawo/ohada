@@ -144,9 +144,16 @@ second tenant fictif incluse. Le test SQLite ci-dessus reste
 inchangé :
 
 ```bash
-docker run --rm -d --name ohada-pg17 -e POSTGRES_HOST_AUTH_METHOD=trust \
-  -p 5432:5432 pgvector/pgvector:pg17
-TEST_DATABASE_URL=postgres://postgres@localhost:5432/postgres \
+export OHADA_PG_PASSWORD="$(openssl rand -hex 16)"
+cleanup() { docker rm -f ohada-pg17 >/dev/null 2>&1 || true; }
+trap cleanup EXIT INT TERM
+docker run --rm -d --name ohada-pg17 \
+  -e POSTGRES_PASSWORD="$OHADA_PG_PASSWORD" \
+  -p 127.0.0.1:5432:5432 pgvector/pgvector:pg17
+until docker exec ohada-pg17 pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
+TEST_DATABASE_URL="postgres://postgres:$OHADA_PG_PASSWORD@127.0.0.1:5432/postgres" \
   cargo test -p api-server --test pg_smoke \
   pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
 ```
+
+Accès local uniquement (`127.0.0.1`), mot de passe généré, conteneur arrêté/nettoyé par `trap` même si le test échoue. Lancé explicitement sans `TEST_DATABASE_URL`, le test échoue avec un message clair au lieu de réussir sans tester PG17. Le stockage temporaire est nettoyé même en erreur ou panique, comme la base jetable.

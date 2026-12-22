@@ -1276,10 +1276,18 @@ async fn pg_smoke_reconciliation_import_vs_confirmation_reversed_lines() -> Resu
 // `api_server::test_support`). Le test SQLite
 // `pilot_togo_supplier_invoice_end_to_end` reste inchangé.
 //
-// Rejeu :
-//   docker run --rm -d --name ohada-pg17 -e POSTGRES_HOST_AUTH_METHOD=trust \
-//     -p 5432:5432 pgvector/pgvector:pg17
-//   TEST_DATABASE_URL=postgres://postgres@localhost:5432/postgres \
+// Rejeu (accès local uniquement, authentifié, conteneur arrêté et
+// nettoyé même si le test échoue — le seul `--rm` ne suffit pas
+// après un lancement détaché) :
+//   export OHADA_PG_PASSWORD="$(openssl rand -hex 16)"
+//   cleanup() { docker rm -f ohada-pg17 >/dev/null 2>&1 || true; }
+//   trap cleanup EXIT INT TERM
+//   docker run --rm -d --name ohada-pg17 \
+//     -e POSTGRES_PASSWORD="$OHADA_PG_PASSWORD" \
+//     -p 127.0.0.1:5432:5432 pgvector/pgvector:pg17
+//   until docker exec ohada-pg17 pg_isready -U postgres \
+//     >/dev/null 2>&1; do sleep 1; done
+//   TEST_DATABASE_URL="postgres://postgres:$OHADA_PG_PASSWORD@127.0.0.1:5432/postgres" \
 //     cargo test -p api-server --test pg_smoke \
 //     pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
 //
@@ -1348,10 +1356,14 @@ async fn posted_invoice_count(pool: &sqlx::AnyPool, document_id: &str) -> Result
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
 async fn pg_smoke_pilot_togo_postgres_end_to_end() -> Result<()> {
-    let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
-        return Ok(());
-    };
+    // Lancé explicitement (--ignored), ce rejeu doit échouer sans
+    // TEST_DATABASE_URL : jamais un succès sans avoir testé PG17.
+    let admin_url = std::env::var("TEST_DATABASE_URL").map_err(|_| {
+        anyhow::anyhow!(
+            "TEST_DATABASE_URL absent : le rejeu pilote Togo PostgreSQL 17 \
+             exige une base d'administration (voir la commande de rejeu              ci-dessus), aucun test PG17 n'a été exécuté"
+        )
+    })?;
     assert!(
         admin_url.starts_with("postgres://") || admin_url.starts_with("postgresql://"),
         "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
@@ -1455,6 +1467,15 @@ async fn pilot_togo_postgres_scenario(database_url: String) -> Result<()> {
     .await?;
 
     let storage_dir = std::env::temp_dir().join(format!("ohada-pilot-togo-pg-{s}"));
+    // Nettoyage du stockage temporaire garanti même en erreur ou
+    // panique du scénario (la base jetable est nettoyée hors scénario).
+    struct TempStorageGuard(std::path::PathBuf);
+    impl Drop for TempStorageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _storage_guard = TempStorageGuard(storage_dir.clone());
     let token = Uuid::new_v4().simple().to_string();
     let token_other = Uuid::new_v4().simple().to_string();
     let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
@@ -1748,6 +1769,6 @@ async fn pilot_togo_postgres_scenario(database_url: String) -> Result<()> {
     assert_eq!(imported_amounts(&pool, &tenant).await?, vec![-118000]);
 
     pool.close().await;
-    let _ = std::fs::remove_dir_all(&storage_dir);
+    // Stockage temporaire supprimé par TempStorageGuard (Drop).
     Ok(())
 }
