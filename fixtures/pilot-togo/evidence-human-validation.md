@@ -130,3 +130,41 @@ le binaire de production ne sert pas ce parcours en local (legacy :
 entry stage différé, aucune tâche HITL ; Vertex : endpoints Google
 codés en dur) — blocage signalé sans modifier le moteur, harnais
 test-only sur le vrai routeur. Hors workflows CI, rejeu manuel.
+
+PostgreSQL 17 jetable (#114, suite) : `pg_smoke_pilot_togo_postgres_end_to_end`
+(`crates/api-server/tests/pg_smoke.rs`) rejoue le même dossier fictif
+sur une base PostgreSQL 17 créée pour le test
+(`ohada_pilot_togo_<suffixe>`) puis supprimée dans tous les cas,
+échec ou panique inclus (scénario en tâche, nettoyage
+inconditionnel après capture du résultat). Vrai routeur, migrations
+réelles, seuls l'OCR et l'IA sont simulés (fixtures, frontières
+providers, module `test_support` compilé uniquement en test).
+Assertions : 0 écriture de facture `POSTED` avant approbation ;
+après approbation humaine, 1 écriture équilibrée (débit = crédit =
+118 000) et audit `SEND_TO_HITL`/`APPROVE` lié à la même tâche ;
+suggestion 1:1 produite par l'application vers le paiement fictif,
+confirmation humaine, 1 seul audit `MATCH`, montant importé
+-118 000 inchangé ; réimports facture et relevé refusés en doublon
+exact (409, `duplicate document`, `document_id` d'origine),
+compteurs inchangés ; isolation d'un second tenant fictif
+(document et tâche invisibles en 404, approbation et confirmation
+de rapprochement refusées sans effet). Le test SQLite reste
+inchangé. Rejeu :
+
+```bash
+docker run --rm -d --name ohada-pg17 -e POSTGRES_HOST_AUTH_METHOD=trust \
+  -p 5432:5432 pgvector/pgvector:pg17
+TEST_DATABASE_URL=postgres://postgres@localhost:5432/postgres \
+  cargo test -p api-server --test pg_smoke \
+  pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
+```
+
+`TEST_DATABASE_URL` pointe sur une base d'administration (droit
+`CREATEDB`) ; en CI, le job `rust-postgres` existant
+(pgvector/pg17) l'exécute via `--ignored pg_smoke`, workflows
+inchangés. Aucun Cloud SQL, aucune donnée réelle.
+Résultat local 2026-12-22 : PostgreSQL 17.5 jetable local
+(pgvector installé), test 1 passed ; suite `pg_smoke` complète
+7 passed ; base jetable supprimée après succès comme après les
+échecs intermédiaires de mise au point (seules les bases par
+défaut subsistaient).

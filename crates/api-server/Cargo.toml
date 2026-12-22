@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 
+[features]
+# Mocks pilote Togo pour les tests d'intégration (pg_smoke) ;
+# jamais activée par le binaire de production.
+test-support = []
+
 [dependencies]
 ai-pipeline = { path = "../ai-pipeline" }
 anyhow = "=1.0.95"
@@ -20,4 +25,5 @@ uuid = { version = "=1.12.1", features = ["v4"] }
 sha2 = "=0.10.9"
 
 [dev-dependencies]
+api-server = { path = ".", features = ["test-support"] }
 tower = { version = "=0.5.2", features = ["util"] }

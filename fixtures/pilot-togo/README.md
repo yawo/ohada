@@ -136,3 +136,17 @@ en bout (document → extraction → proposition → tâche HITL → écriture
 
 Voir le commentaire de résultats sur #114 (commande, compteurs de
 tests, CI) joint à la PR qui introduit ce scénario.
+
+PostgreSQL 17 jetable (#114, suite) — même dossier fictif sur une
+base créée pour le test puis supprimée même en échec, vrai routeur
+et migrations réelles, OCR/IA simulés uniquement ; isolation d'un
+second tenant fictif incluse. Le test SQLite ci-dessus reste
+inchangé :
+
+```bash
+docker run --rm -d --name ohada-pg17 -e POSTGRES_HOST_AUTH_METHOD=trust \
+  -p 5432:5432 pgvector/pgvector:pg17
+TEST_DATABASE_URL=postgres://postgres@localhost:5432/postgres \
+  cargo test -p api-server --test pg_smoke \
+  pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
+```
