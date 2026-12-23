@@ -704,7 +704,7 @@ pub async fn connect_database(database_url: &str) -> Result<AnyPool> {
 const ACCOUNTS_CATALOG: &str = include_str!("../../../specs/syscohada_accounts.json");
 
 /// Seede la table `accounts` depuis le catalogue SYSCOHADA embarqué
-/// (`specs/syscohada_accounts.json`, 280 comptes), en upsert idempotent
+/// (`specs/syscohada_accounts.json`, 282 comptes), en upsert idempotent
 /// portable SQLite/PostgreSQL (`ON CONFLICT ... DO UPDATE`, syntaxe
 /// commune aux deux moteurs via sqlx Any).
 ///
@@ -11138,7 +11138,7 @@ mod tests {
     /// Régression prod 2026-12-13 : `accounts` vide (jamais seedée),
     /// écriture rejetée `unknown account` alors que la suggestion
     /// d'imputation lisait le catalogue JSON. Le seed de démarrage doit
-    /// peupler les 280 comptes sur base vierge (vraies migrations),
+    /// peupler les 282 comptes sur base vierge (vraies migrations),
     /// être idempotent, restaurer un libellé altéré, et laisser passer
     /// l'écriture HA 2442/4451/401 du parcours réel.
     #[tokio::test]
@@ -11153,11 +11153,11 @@ mod tests {
             .await?;
         assert_eq!(count, 0, "base vierge : aucun compte avant seed");
 
-        assert_eq!(seed_accounts(&pool).await?, 280);
+        assert_eq!(seed_accounts(&pool).await?, 282);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
             .fetch_one(&pool)
             .await?;
-        assert_eq!(count, 280);
+        assert_eq!(count, 282);
         for code in ["2442", "4451", "401"] {
             let postable: i32 =
                 sqlx::query_scalar("SELECT is_postable FROM accounts WHERE code = $1")
@@ -11172,11 +11172,11 @@ mod tests {
         sqlx::query("UPDATE accounts SET label = 'altéré' WHERE code = '2442'")
             .execute(&pool)
             .await?;
-        assert_eq!(seed_accounts(&pool).await?, 280);
+        assert_eq!(seed_accounts(&pool).await?, 282);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
             .fetch_one(&pool)
             .await?;
-        assert_eq!(count, 280);
+        assert_eq!(count, 282);
         let label: String = sqlx::query_scalar("SELECT label FROM accounts WHERE code = '2442'")
             .fetch_one(&pool)
             .await?;
@@ -11583,14 +11583,15 @@ rules:
 
     /// #111, garde-fou humain sur le chemin normal : le pack réel
     /// `tg-2026-v2` (test fictif uniquement, injecté dans le
-    /// résolveur du test sous l'identifiant explicite TG) porte
-    /// 4453/4454 non vérifiés. Une écriture TVA TG à confiance
-    /// maximale ne comptabilise rien avant décision humaine :
-    /// compteurs POSTED à zéro, tâche HITL ouverte avec les 2
-    /// motifs. Après approbation humaine seulement, l'écriture
-    /// équilibrée passe POSTED.
+    /// résolveur du test sous l'identifiant explicite TG), 7
+    /// mappings vérifiés (confirmation écrite 2026-12-23). Une
+    /// écriture TVA TG à confiance maximale au-dessus du seuil
+    /// montant du tenant ne comptabilise rien avant décision
+    /// humaine : compteurs POSTED inchangés, tâche HITL ouverte
+    /// avec le motif seuil. Après approbation humaine seulement,
+    /// l'écriture équilibrée passe POSTED.
     #[tokio::test]
-    async fn tg_v2_unconfirmed_4453_4454_zero_posting_before_human_approval() -> Result<()> {
+    async fn tg_v2_verified_mappings_zero_posting_before_human_approval() -> Result<()> {
         use core_accounting::country_pack::{
             CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
         };
@@ -11670,9 +11671,9 @@ rules:
             "/tenants/tenant-b/journal-entries",
             r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"Vente TVA TG test fictif",
                 "confidence_bp":10000,
-                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"118000","line_role":"THIRD_PARTY","third_party_id":"tp-supplier-tenant-b"},
-                         {"account_code":"4431","side":"CREDIT","amount_xof":"18000","line_role":"VAT_OUTPUT","tax_rule_id":"TG_VAT_STANDARD"},
-                         {"account_code":"701","side":"CREDIT","amount_xof":"100000","line_role":"OTHER"}]}"#,
+                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180000","line_role":"THIRD_PARTY","third_party_id":"tp-supplier-tenant-b"},
+                         {"account_code":"4431","side":"CREDIT","amount_xof":"180000","line_role":"VAT_OUTPUT","tax_rule_id":"TG_VAT_STANDARD"},
+                         {"account_code":"701","side":"CREDIT","amount_xof":"1000000","line_role":"OTHER"}]}"#,
         )
         .await?;
         assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
@@ -11700,15 +11701,13 @@ rules:
         assert_eq!(detail["task"]["status"], "OPEN");
         assert_eq!(detail["entry"]["status"], "PENDING_HITL");
         let reasons = detail["reasons"].as_array().expect("reasons array");
-        assert_eq!(reasons.len(), 2, "détail : {detail}");
-        for id in ["TG_VAT_RECOVERABLE_OTHER_1", "TG_VAT_RECOVERABLE_OTHER_2"] {
-            let reason = reasons
-                .iter()
-                .find(|reason| reason["policy_id"] == id)
-                .unwrap_or_else(|| panic!("motif {id} dans le détail de la tâche"));
-            assert_eq!(reason["reason_code"], "UNVERIFIED_TAX_RULE");
-            assert_eq!(reason["severity"], "BLOCKING");
-        }
+        // Mappings tous vérifiés : le seul motif bloquant est le
+        // seuil montant du tenant (1 180 000 > 1 000 000), lu dans
+        // le détail réel de la tâche.
+        assert_eq!(reasons.len(), 1, "détail : {detail}");
+        assert_eq!(reasons[0]["policy_id"], "AMOUNT_OVER_THRESHOLD");
+        assert_eq!(reasons[0]["reason_code"], "AMOUNT_OVER_THRESHOLD");
+        assert_eq!(reasons[0]["severity"], "BLOCKING");
 
         // Décision humaine : approbation, puis seulement POSTED.
         let (status, approved) = fetch_json_req(
@@ -11727,8 +11726,8 @@ rules:
             (
                 before.0 + 1,
                 before.1,
-                before.2 + 118_000,
-                before.3 + 118_000
+                before.2 + 1_180_000,
+                before.3 + 1_180_000
             )
         );
         Ok(())

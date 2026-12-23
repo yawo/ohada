@@ -81,8 +81,8 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
     // Seed des comptes au démarrage (régression prod : table vide,
     // `unknown account`) : upsert idempotent sur PostgreSQL aussi,
     // second passage sans doublon.
-    assert_eq!(seed_accounts(&pool).await?, 280);
-    assert_eq!(seed_accounts(&pool).await?, 280);
+    assert_eq!(seed_accounts(&pool).await?, 282);
+    assert_eq!(seed_accounts(&pool).await?, 282);
     let seeded: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM accounts WHERE code IN ('2442', '4451', '401') AND is_postable = 1",
     )
@@ -721,7 +721,7 @@ async fn pg_smoke_reconciliation_concurrent_confirmations_single_match() -> Resu
     );
     run_migrations(&database_url).await?;
     let pool = connect_database(&database_url).await?;
-    assert_eq!(seed_accounts(&pool).await?, 280);
+    assert_eq!(seed_accounts(&pool).await?, 282);
 
     let s = &Uuid::new_v4().simple().to_string()[..12];
     let tenant = format!("tenant-pg-race-{s}");
@@ -965,7 +965,7 @@ async fn seed_import_race(
     );
     run_migrations(&database_url).await?;
     let pool = connect_database(&database_url).await?;
-    assert_eq!(seed_accounts(&pool).await?, 280);
+    assert_eq!(seed_accounts(&pool).await?, 282);
 
     let s = &Uuid::new_v4().simple().to_string()[..12];
     let tenant = format!("tenant-pg-{label}-{s}");

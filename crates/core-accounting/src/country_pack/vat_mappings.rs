@@ -319,7 +319,7 @@ mod tests {
                         .expert_validation
                         .as_ref()
                         .expect("validation TG tracée");
-                    assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-22"));
+                    assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-23"));
                 }
             }
 
@@ -340,15 +340,14 @@ mod tests {
                 CountryCode::Ci => {
                     assert!(book.mappings.iter().all(|mapping| !mapping.verified))
                 }
-                // TG : 5 mappings vérifiés (validation verbale
-                // 2026-12-22) ; 4453/4454 non confirmés explicitement
-                // par l'expert restent non vérifiés.
+                // TG : 7 mappings vérifiés (confirmation écrite
+                // 2026-12-23, 4453/4454 inclus).
                 CountryCode::Tg => assert!(book.mappings.iter().all(|mapping| {
-                    mapping.verified == !matches!(mapping.account_code.as_str(), "4453" | "4454")
+                    mapping.verified
                         && mapping
                             .verification_note
                             .as_deref()
-                            .is_some_and(|note| note.contains("2026-12-22"))
+                            .is_some_and(|note| note.contains("2026-12-23"))
                 })),
             }
             assert!(book
@@ -362,7 +361,7 @@ mod tests {
     fn unverified_mapping_blocks_automatic_use_and_routes_to_hitl_with_reason(
     ) -> Result<(), Box<dyn std::error::Error>> {
         // CI uniquement : les mappings TG sont vérifiés depuis la
-        // validation verbale du 2026-12-22 (#111).
+        // confirmation écrite du 2026-12-23 (#111).
         for mappings_yaml in [CI_V2_MAPPINGS] {
             let book = VatAccountMappingBook::from_yaml(mappings_yaml)?;
             for role in VatMappingRole::REQUIRED {
@@ -392,11 +391,12 @@ mod tests {
     }
 
     #[test]
-    fn tg_verified_mappings_fixture_vat_and_unconfirmed_4453_4454_block(
+    fn tg_verified_mappings_fixture_vat_all_seven_confirmed(
     ) -> Result<(), Box<dyn std::error::Error>> {
         // Flux de test fictif uniquement : le pack tg-2026-v2 chargé
-        // depuis ses fichiers réels, mappings vérifiés (validation
-        // verbale 2026-12-22), usage automatique autorisé par rôle.
+        // depuis ses fichiers réels, 7 mappings vérifiés
+        // (confirmation écrite expert 2026-12-23, 4453/4454 inclus),
+        // usage automatique autorisé par rôle.
         let manifest = CountryPackManifest::from_yaml_with_file_contents(
             TG_V2_MANIFEST,
             v2_files(CountryCode::Tg),
@@ -405,32 +405,32 @@ mod tests {
         assert_eq!(manifest.status, CountryPackStatus::Draft);
         let book = VatAccountMappingBook::from_yaml(TG_V2_MAPPINGS)?;
         for role in VatMappingRole::REQUIRED {
-            match role {
-                // 4453/4454 : non confirmés explicitement par
-                // l'expert, usage automatique refusé.
-                VatMappingRole::VatRecoverableOther1 | VatMappingRole::VatRecoverableOther2 => {
-                    assert!(matches!(
-                        book.automatic_use(role),
-                        Err(VatMappingUseRefusal::Unverified(_))
-                    ));
-                }
-                _ => {
-                    let mapping = book
-                        .automatic_use(role)
-                        .unwrap_or_else(|_| panic!("mapping TG vérifié utilisable pour {role:?}"));
-                    assert!(mapping.verified);
-                }
-            }
+            let mapping = book
+                .automatic_use(role)
+                .unwrap_or_else(|_| panic!("mapping TG vérifié utilisable pour {role:?}"));
+            assert!(mapping.verified);
         }
-        // Garde-fou : les 2 mappings non vérifiés routent en revue
-        // humaine même à confiance maximale, jamais d'auto-post.
-        assert_eq!(book.hitl_reasons().len(), 2);
-        let Routing::Hitl(reasons) =
-            book.route_automatic(ConfidenceBp::new(10_000)?, DEFAULT_CONFIDENCE_THRESHOLD_BP)
-        else {
-            panic!("4453/4454 non vérifiés doivent router en revue humaine");
-        };
-        assert_eq!(reasons.len(), 2);
+        // Libellés exacts confirmés par écrit pour 4453/4454.
+        assert_eq!(
+            book.automatic_use(VatMappingRole::VatRecoverableOther1)
+                .expect("4453 vérifié")
+                .label,
+            "TVA récupérable sur transport"
+        );
+        assert_eq!(
+            book.automatic_use(VatMappingRole::VatRecoverableOther2)
+                .expect("4454 vérifié")
+                .label,
+            "TVA récupérable sur services extérieurs et autres charges"
+        );
+        // Aucun motif bloquant de mapping : le garde-fou humain du
+        // chemin normal est prouvé par le test d'intégration API
+        // (seuil montant), pas par un mapping non vérifié.
+        assert!(book.hitl_reasons().is_empty());
+        assert!(matches!(
+            book.route_automatic(ConfidenceBp::new(10_000)?, DEFAULT_CONFIDENCE_THRESHOLD_BP),
+            Routing::AutoPost
+        ));
 
         // Calcul TVA sur la fixture fictive existante
         // fixtures/extraction/tg-01-nominale.json : HT 100 000,

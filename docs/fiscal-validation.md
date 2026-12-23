@@ -282,47 +282,44 @@ règles YAML) et 2 mentions de principe reprises dans l'en-tête.
 
 ---
 
-## 5. Mappings TVA SYSCOHADA (#111) — TG validé verbalement, test fictif uniquement
+## 5. Mappings TVA SYSCOHADA (#111) — TG confirmé par écrit, test fictif uniquement
 
 Mappings en **données de pack** (`vat_account_mappings.yaml` des packs
 v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
-**Togo :** validation verbale de l'expert-comptable togolais le
-**2026-12-22**, rapportée par le responsable produit ; 5 mappings
-TG sont `verified: true` avec cette référence ; **4453/4454 restent
-`verified: false`** (non confirmés explicitement par l'expert, absents
-du catalogue) et bloquent donc le traitement automatique en revue
-humaine. Confirmation écrite en
-attente) et le pack `tg-2026-v2` est activé pour les **flux de test
-fictifs uniquement** — le résolveur explicite de production reste sur
-`tg-2026-v1`, aucune donnée réelle ni déclaration ne s'appuie sur v2.
-**Côte d'Ivoire :** mappings toujours `verified: false`, non activés. Au niveau du livre de mappings,
-un mapping non vérifié refuse l'usage automatique
-(`VatAccountMappingBook::automatic_use`) et le routage part en revue
-humaine avec son motif bloquant (`route_automatic`) ; **aucune
-déclaration, même brouillon, ne s'appuie sur un mapping non validé**.
-Les packs brouillons v2 ne sont **pas branchés sur le flux courant** :
-le résolveur explicite reste sur les packs v1, qui ne déclarent aucun
-mapping TVA, et le binaire de production n'injecte aucun autre
-registre de packs.
-Deux tests démontrent le blocage, et seulement ce qui suit. Le test
-d'intégration
+**Togo :** confirmation écrite de l'expert-comptable togolais reçue
+le **2026-12-23**, suite à l'échange du 2026-12-22 ; les **7
+mappings TG** (4431/4441/4449/4451/4452/4453/4454) sont
+`verified: true` avec cette référence, `expert_validation` tracée
+au manifeste du pack. Le pack `tg-2026-v2` reste **draft**, activé
+pour les **flux de test fictifs uniquement** — le résolveur
+explicite de production reste sur `tg-2026-v1`, aucune donnée
+réelle ni déclaration ne s'appuie sur v2, et cette confirmation
+n'active **aucun flux réel** par cette PR. Bascule production =
+clôture de la période du pack courant, puis bascule explicite du
+résolveur, sur go explicite du responsable produit.
+**Côte d'Ivoire :** mappings toujours `verified: false`, non
+activés ; au niveau du livre de mappings, un mapping non vérifié
+refuse l'usage automatique (`VatAccountMappingBook::automatic_use`)
+et le routage part en revue humaine avec son motif bloquant
+(`route_automatic`) ; **aucune déclaration, même brouillon, ne
+s'appuie sur un mapping non validé**. Les packs brouillons v2 ne
+sont **pas branchés sur le flux courant** : le résolveur explicite
+reste sur les packs v1, qui ne déclarent aucun mapping TVA, et le
+binaire de production n'injecte aucun autre registre de packs.
+Preuves, et seulement ce qui suit. Le test d'intégration
 `crates/core-accounting/tests/draft_pack_unverified_vat_mapping.rs`
-injecte un pack brouillon construit dans le test et démontre :
-chargement du manifeste brouillon avec ses contenus, refus d'usage
-automatique de chaque mapping non vérifié, routage en revue humaine
-même à confiance maximale, et motif bloquant sérialisable (code
-`UNVERIFIED_TAX_RULE`, sévérité `BLOCKING`, identifiant du mapping,
-détail). Le test
-`injected_draft_pack_unverified_vat_mappings_block_entry_and_show_in_task_detail`
-(`crates/api-server/src/lib.rs`) injecte un pack brouillon construit
-dans le test — registre de packs substitué pour ce seul test — et le
-fait passer par le parcours normal : soumission d'une écriture de
-vente avec ligne TVA à confiance maximale, bloquée en
-`PENDING_HITL`, puis motif de chaque mapping lu dans le détail réel
-de la tâche de revue (`GET /hitl/:id` : code, sévérité, identifiant
-du mapping, détail). Le même test contrôle que, sans injection, la
-même écriture passe `POSTED` : ni le pack brouillon ni ses règles ne
-sont activés dans le flux courant. Aucun écran HITL n'est démontré.
+injecte un pack brouillon construit dans le test et démontre le
+blocage des mappings non vérifiés (cas CI) jusqu'au détail réel de
+la tâche de revue. Le test
+`tg_v2_verified_mappings_zero_posting_before_human_approval`
+(`crates/api-server/src/lib.rs`) injecte le pack réel
+`tg-2026-v2` dans le résolveur du seul test : écriture TVA TG à
+confiance maximale au-dessus du seuil montant du tenant
+(1 180 000 > 1 000 000), bloquée en `PENDING_HITL` avec le motif
+`AMOUNT_OVER_THRESHOLD` lu dans le détail réel de la tâche,
+compteurs POSTED et totaux inchangés avant décision humaine
+(zéro comptabilisation), puis `POSTED` équilibré après
+approbation humaine. Aucun écran HITL n'est démontré.
 Le contrôle de date du pack ne s'applique qu'aux écritures qui
 s'appuient sur lui (référence fiscale explicite, ou ligne TVA avec
 mapping applicable à la date d'écriture) : le test sans injection
@@ -331,14 +328,11 @@ démontre qu'une écriture manuelle TVA valide sans référence fiscale
 ni mapping applicable, datée du 31/12/2025 — avant la période
 d'effet du pack courant 2026 — passe `POSTED` au lieu d'être rejetée
 pour la seule date du pack.
-L'activation
-suppose la validation écrite ci-dessous (reviewer, date, sources et
-dates d'effet enregistrés dans le manifeste de pack), la clôture de la
-période du pack courant, puis une bascule explicite du résolveur.
 
 Recoupement catalogue (`specs/syscohada_accounts.json`, construit par
 recherche croisée, **non certifié expert-comptable** — voir
-`docs/catalogue-sources.md` pour les sources par compte) :
+`docs/catalogue-sources.md` ; 4453/4454 ajoutés sur confirmation
+écrite de l'expert, source tracée par compte) :
 
 | Rôle | Compte | Libellé catalogue | Au catalogue |
 |---|---|---|---|
@@ -346,14 +340,15 @@ recherche croisée, **non certifié expert-comptable** — voir
 | Crédit de TVA à reporter | 4449 | État, crédit de TVA à reporter (imputable, DEBIT) | oui |
 | TVA récupérable sur immobilisations | 4451 | TVA récupérable sur immobilisations (imputable, DEBIT) | oui |
 | TVA récupérable sur achats | 4452 | TVA récupérable sur achats (imputable, DEBIT) | oui |
-| TVA récupérable par nature (à préciser) | 4453 | — | **non, absent du catalogue** |
-| TVA récupérable par nature (à préciser) | 4454 | — | **non, absent du catalogue** |
+| TVA récupérable sur transport | 4453 | TVA récupérable sur transport (imputable, DEBIT) | oui, ajouté 2026-12-23 |
+| TVA récupérable sur services extérieurs | 4454 | TVA récupérable sur services extérieurs et autres charges (imputable, DEBIT) | oui, ajouté 2026-12-23 |
 | TVA collectée/facturée | 4431 | TVA facturée sur ventes (imputable, CREDIT) | oui |
 
 4455/4456 ne sont pas les comptes de régularisation : ne pas les
-utiliser pour la TVA due ou le crédit à reporter. 4453/4454 ne sont
-**pas** ajoutés au catalogue par #111 : libellé exact, nature et
-imputabilité restent à confirmer avant tout usage.
+utiliser pour la TVA due ou le crédit à reporter. Distinction
+stricte 4451/4452/4453/4454 selon la nature de la dépense
+(immobilisations / achats classe 60 / transport charge 61 /
+services extérieurs 62-63).
 
 ### 5.1 Points à confirmer — Côte d'Ivoire (DGI, expert local CI)
 
@@ -361,31 +356,53 @@ imputabilité restent à confirmer avant tout usage.
   période de régularisation, imputation du crédit reporté, conditions
   et délai de remboursement éventuel du crédit.
 - [ ] **CI_VAT_RECOVERABLE_*** — périmètre par nature (4451/4452, et
-  libellés/natures exacts de 4453/4454 absents du catalogue) ;
-  conditions de déduction, notamment conséquence exacte de l'absence
-  de FNE/RNE (voir `CI_FNE_VAT_DEDUCTION`, § 2.2).
+  4453/4454 désormais au catalogue SYSCOHADA mais non confirmés
+  pour la CI) ; conditions de déduction, notamment conséquence
+  exacte de l'absence de FNE/RNE (voir `CI_FNE_VAT_DEDUCTION`, § 2.2).
 - [ ] **CI_VAT_COLLECTED** — périmètre de 4431 par fait générateur :
   quelles ventes/opérations y sont agrégées, lesquelles non.
 - [ ] Règles CI en attente inchangées : **7 règles `verified: false`**
   (§ 2 : TVA réduite 9 %, FNE, AIRSI) — aucune n'est activée par #111.
   - Validé : [ ] — Date : ______ — Validateur : ______
 
-### 5.2 Togo (OTR, expert local TG) — mappings validés verbalement
+### 5.2 Togo (OTR, expert local TG) — confirmation écrite reçue
 
-- [x] **Mappings TVA TG** (4441/4449/4451/4452/4431) — validés
-  verbalement le **2026-12-22** par l'expert-comptable togolais,
-  rapporté par le responsable produit ; `verified: true` dans
-  `country-packs/tg/tg-2026-v2/vat_account_mappings.yaml`,
-  `expert_validation` tracée au manifeste. Confirmation écrite en
-  attente.
-- [ ] **4453/4454** — non confirmés explicitement par l'expert :
-  `verified: false`, absents du catalogue, libellés/natures à
-  confirmer avant tout usage.
+- [x] **Mappings TVA TG** (4431/4441/4449/4451/4452/4453/4454) —
+  confirmés par écrit le **2026-12-23** par l'expert-comptable
+  togolais, suite à l'échange du 2026-12-22 ; `verified: true`
+  dans `country-packs/tg/tg-2026-v2/vat_account_mappings.yaml`,
+  `expert_validation` tracée au manifeste. 4453 (transport,
+  charge 61) et 4454 (services extérieurs et autres charges,
+  62/63) explicitement applicables SYSCOHADA, ajoutés au
+  catalogue.
+- Réserves et conditions rappelées par l'expert dans la
+  confirmation écrite, tracées ici sans marquer les règles
+  correspondantes `verified` au-delà de ce que la confirmation
+  couvre :
+  - **Taux** unique 18 % (CGI art. 195), pas de taux réduit
+    standard — déjà la règle vérifiée `TG_VAT_STANDARD` du pack.
+  - **Seuil d'assujettissement** depuis le 2025-01-01 : obligatoire
+    au-delà de 100 000 000 FCFA de CA annuel ; entreprises déjà
+    assujetties au 2024-12-31 sur l'ancien seuil de 60 M FCFA
+    maintenues trois exercices (jusqu'au 2027-12-31) même sous
+    100 M ; option volontaire sous le seuil, engagement 5 ans.
+    La règle `TG_VAT_TURNOVER_THRESHOLD` reste `verified: false`
+    dans le pack : le paramétrage (transition, option, professions
+    assujetties de plein droit) n'est pas implémenté ni validé
+    comme règle par cette PR.
+  - **Liquidation** à chaque échéance : solde 443 (collectée)
+    contre 445 (déductible) ; positif → crédit 4441 (TVA due),
+    négatif → débit 4449 (crédit à reporter).
+  - **Vigilance** : distinction stricte 4451/4452/4453/4454 ;
+    factures normalisées obligatoires même sous le seuil ;
+    certaines professions (libérales, commissionnaires de
+    transport aérien/maritime…) assujetties de plein droit quel
+    que soit le CA.
 - [ ] Règles TG en attente inchangées : **6 règles `verified: false`**
   (§ 3 : seuil TVA, FEC, retenues art. 98/99) — aucune n'est activée
-  par cette validation des mappings.
-  - Validé verbalement : [x] — Date : 2026-12-22 — Validateur :
-    expert-comptable togolais (rapporté par le responsable produit)
+  par cette confirmation des mappings.
+  - Confirmé par écrit : [x] — Date : 2026-12-23 — Validateur :
+    expert-comptable togolais
 
 ### 5.3 Arrondis et équilibre
 
