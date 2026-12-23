@@ -68,6 +68,9 @@ pub enum ProposalRefusalCode {
     CurrencyNotXof,
     QualityFlagsPresent,
     IssueDateMissing,
+    IssueDateInvalid,
+    PackNotEffectiveOnDate,
+    PackProvenanceMismatch,
     NoLines,
     DuplicateLineRef,
     LineAmountMissing,
@@ -91,7 +94,10 @@ pub struct ProposalRefusal {
 }
 
 impl ProposalRefusal {
-    fn new(code: ProposalRefusalCode, message: impl Into<String>) -> Self {
+    /// Refus motivé sans ligne, construit aussi par l'appelant qui
+    /// résout le pack pays avant le builder (#110 : datation stricte,
+    /// provenance divergente).
+    pub fn new(code: ProposalRefusalCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),

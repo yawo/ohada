@@ -2023,14 +2023,24 @@ async fn task_detail(
                     payload,
                     suggestion,
                     CountryCode::Ci,
-                    context["pack_id"].as_str(),
+                    ingestion::recorded_provenance(
+                        context["pack_id"].as_str(),
+                        context["pack_version"].as_str(),
+                        context["content_hash"].as_str(),
+                    )
+                    .as_ref(),
                     state.country_pack_resolver().map(|r| &**r),
                 ),
                 Some("TG") => ingestion::entry_proposal_json_for_pack_resolver(
                     payload,
                     suggestion,
                     CountryCode::Tg,
-                    context["pack_id"].as_str(),
+                    ingestion::recorded_provenance(
+                        context["pack_id"].as_str(),
+                        context["pack_version"].as_str(),
+                        context["content_hash"].as_str(),
+                    )
+                    .as_ref(),
                     state.country_pack_resolver().map(|r| &**r),
                 ),
                 _ => None,
