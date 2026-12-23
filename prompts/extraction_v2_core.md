@@ -1,4 +1,4 @@
-# Prompt cœur : extraction v2 (lecture seule, hors flux courant v1)
+# Prompt cœur : extraction v2 (#113, activée par sélecteur explicite)
 
 Tu recopies uniquement ce qui est lisible sur la pièce, au format
 `specs/schemas/extraction.schema.v2.json`. Tu ne choisis aucun compte, ne

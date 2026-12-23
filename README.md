@@ -436,6 +436,8 @@ curl http://127.0.0.1:8080/healthz
 | `STORAGE_DIR` | `storage` | Stockage des pièces uploadées (`/var/lib/ohada/storage` dans l'image). |
 | `SQLITE_VEC_PATH` | — | Chemin du `vec0.so` sqlite-vec (migration 0006 SQLite) ; `/usr/local/lib/vec0.so` dans l'image. |
 | `OHADA_AI_PROVIDER` | `legacy` | `vertex` pour le parcours Google. |
+| `OHADA_PROFILE` | `production` | `fictitious-test` active l'extraction v2 par défaut (#113) ; inconnu = démarrage refusé. |
+| `OHADA_EXTRACTION_VERSION` | selon profil | Sélecteur explicite `v1` ou `v2`, indépendant du provider ; retour v1 = `v1` + redémarrage, sans réécrire le persisté. Cf. `docs/extraction-v2.md`. |
 | `GOOGLE_CLOUD_PROJECT` | — | Projet Vertex en mode `vertex`. |
 | `OHADA_VERTEX_CATALOG_PATH`, `OHADA_VERTEX_INDEX_PATH` | — | Catalogue JSON validé et snapshot Gemini requis en mode `vertex`. |
 | `OHADA_VERTEX_GENERATION_MODEL` | `gemini-3.8-flash` | Modèle Vertex pour la génération structurée (triage et extraction). |

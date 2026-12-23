@@ -299,6 +299,27 @@ impl<P: EmbeddingProvider, D: ai_pipeline::imputation::JevImputationClient> Sugg
         country: &str,
         threshold: u16,
     ) -> Result<Suggestion, ImputationError> {
+        // v2 (#113) : vue d'imputation explicite depuis le
+        // normalisé, étiquetée v2, jamais déguisée en brut v1.
+        if payload["extraction_schema_version"] == "2" {
+            let extraction = &payload["normalized"]["extraction"];
+            let flags: Vec<Value> = payload["normalized"]["validation"]["flags"]
+                .as_array()
+                .map(|flags| flags.iter().map(|flag| flag["code"].clone()).collect())
+                .unwrap_or_default();
+            payload = json!({
+                "extraction_schema_version": "2",
+                "document_type": extraction["document_type"],
+                "currency": extraction["currency"],
+                "supplier": {},
+                "lines": extraction["lines"],
+                "totals": {"arithmetic_consistent": matches!(
+                    payload["normalized"]["validation"]["totals_check"].as_str(),
+                    Some("CONSISTENT" | "WITHIN_TOLERANCE")
+                )},
+                "quality": {"flags": flags},
+            });
+        }
         // Minimize sensitive context outside the document extraction step.
         if let Some(supplier) = payload["supplier"].as_object_mut() {
             supplier.remove("name");

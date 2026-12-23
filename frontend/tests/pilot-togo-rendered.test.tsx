@@ -63,6 +63,34 @@ const EXTRACTION = {
   quality: { overall_confidence_bp: 9999, flags: [] },
 }
 
+const EXTRACTION_V2 = {
+  extraction_schema_version: "2",
+  document_type: "PURCHASE_INVOICE",
+  document_subtype: "invoice",
+  normalized: {
+    record_schema_version: "2",
+    source_schema_version: "2",
+    extraction: {
+      schema_version: "2",
+      parties: { supplier: {
+        legal_name: "Fournisseur Fictif Pilote Togo",
+        tax_identifiers: [{ kind: "IFU", value: null, confidence_bp: 9999 }],
+        confidence_bp: 9999,
+      } },
+      document: { number: "FACT-FICTIVE-TG-114-001", issue_date: "2026-01-05", confidence_bp: 9999 },
+      lines: [{ line_ref: "L1", description: "Prestations fictives du scénario pilote Togo",
+        amount_ht: 100000, vat_rate_printed_bp: 1800, vat_amount: 18000,
+        amount_ttc: 118000, confidence_bp: 9999 }],
+      totals: { total_ht: 100000, total_vat: 18000, total_ttc: 118000 },
+      certification: { kind: "NONE", qr_code_present: null, evidence: null },
+      tax_evidence: { attestation: { status: "NOT_APPLICABLE", expiry_date: null } },
+      mobile_money: { is_mobile_money: false },
+      quality: { overall_confidence_bp: 9999, flags: [] },
+    },
+    validation: { status: "VALID", totals_check: "CONSISTENT", flags: [] },
+  },
+}
+
 const SUGGESTION = {
   decision_model: "mock-gemini",
   output: {
@@ -175,7 +203,9 @@ afterEach(() => {
   resetApiClient()
 })
 
-test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", async () => {
+test.each([{ label: "v1", extraction: EXTRACTION }, { label: "v2", extraction: EXTRACTION_V2 }])(
+  "pilote Togo rendu $label : facture en attente, clic Approuver, POSTED + audit",
+  async ({ extraction }) => {
   setApiConfig("ohada_test", "https://ledger.invalid")
   resetApiClient()
   // jsdom ne fournit pas les object URLs du viewer document.
@@ -231,7 +261,12 @@ test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", a
             confidence_bp: 9999,
             tax_context: { source: "AI_PROPOSAL", country: "TG" },
           },
-          extraction: EXTRACTION,
+          extraction,
+          extraction_state: {
+            kind: extraction === EXTRACTION_V2 ? "V2" : "V1",
+            approvable: true,
+            error: null,
+          },
           imputation: [],
           imputation_suggestion: SUGGESTION,
           entry_proposal: PROPOSAL,
@@ -249,7 +284,7 @@ test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", a
       if (path === `/documents/${DOC_ID}`) {
         return Response.json({
           document: { id: DOC_ID, mime_type: "image/png" },
-          extraction: EXTRACTION,
+          extraction,
           entry_proposal: PROPOSAL,
         })
       }
@@ -316,6 +351,7 @@ test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", a
   expect(screen.getAllByText(/100 000 XOF/).length).toBeGreaterThan(0)
   expect(screen.getAllByText(/IA · 99,99 %/).length).toBeGreaterThan(0)
   // Zéro comptabilisation avant le clic, malgré la confiance 9999.
+  expect(screen.queryByText(/Extraction invalide/)).toBeNull()
   expect(screen.queryByText(/POSTED/)).toBeNull()
   expect(screen.queryByText(/Écriture comptabilisée/)).toBeNull()
   expect(seen).not.toContain(`POST /hitl/${TASK_ID}/approve`)
@@ -352,4 +388,77 @@ test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", a
   expect(
     seen.filter((call) => call === `POST /hitl/${TASK_ID}/approve`),
   ).toHaveLength(1)
+  },
+)
+
+// #138 (2e revue) : écran aligné sur extraction_state backend.
+async function renderTaskWithState(state: unknown, extraction: unknown, documentId: string | null) {
+  setApiConfig("ohada_test", "https://ledger.invalid")
+  resetApiClient()
+  URL.createObjectURL = vi.fn(() => "blob:fictif")
+  URL.revokeObjectURL = vi.fn()
+  const seen: string[] = []
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init)
+    const path = new URL(request.url).pathname
+    seen.push(`${request.method} ${path}`)
+    if (path === "/me") return Response.json({ tenant_id: "t", actor: "rev", scopes: ["read", "hitl"] })
+    if (path === `/hitl/${TASK_ID}`) return Response.json({
+      task: { id: TASK_ID, entry_id: ENTRY_ID, document_id: documentId, status: "OPEN",
+        created_at: "2026-01-05T10:00:00Z", resolved_by: null, resolved_at: null, resolution_note: null },
+      entry: { status: "PENDING_HITL", entry_date: "2026-01-05", description: "Écriture fictive",
+        confidence_bp: null, tax_context: null },
+      extraction, extraction_state: state, imputation: [], imputation_suggestion: null,
+      entry_proposal: null, reasons: [], lines: LINES,
+    })
+    if (path === `/documents/${DOC_ID}`) return Response.json({ document: { id: DOC_ID, mime_type: "image/png" } })
+    if (path.endsWith(`/documents/${DOC_ID}/file`))
+      return new Response(new Blob(["fictif"], { type: "image/png" }), { status: 200, headers: { "Content-Type": "image/png" } })
+    if (path === `/hitl/${TASK_ID}/approve`) return Response.json({ task_id: TASK_ID, entry_id: ENTRY_ID, status: "POSTED" })
+    if (path === `/hitl/${TASK_ID}/reject`) return Response.json({ task_id: TASK_ID, entry_id: ENTRY_ID, status: "REJECTED" })
+    if (path === `/hitl/${TASK_ID}/audit`) return Response.json({ task_id: TASK_ID, entries: [] })
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404 })
+  }))
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={queryClient}>
+    <HitlDetail taskId={TASK_ID} tenantId="t" thresholdBp={8500} canWrite onBack={() => {}} />
+  </QueryClientProvider>)
+  return seen
+}
+
+test("tâche manuelle sans OCR : approbation possible à l'écran", async () => {
+  const seen = await renderTaskWithState(
+    { kind: "NONE", approvable: true, error: null }, null, null)
+  expect(await screen.findByText(/Tâche manuelle sans OCR/)).toBeTruthy()
+  const approve = screen.getByRole("button", { name: "Approuver" }) as HTMLButtonElement
+  expect(approve.disabled).toBe(false)
+  expect((screen.getByRole("button", { name: "Corriger les lignes" }) as HTMLButtonElement).disabled).toBe(false)
+  await userEvent.click(approve)
+  await waitFor(() => expect(seen).toContain(`POST /hitl/${TASK_ID}/approve`))
+})
+
+test("v2 incomplet : approuver/corriger bloqués, rejet libre", async () => {
+  const seen = await renderTaskWithState(
+    { kind: "V2", approvable: false, error: "extraction v2 invalide : normalisé mal formé" },
+    { ...EXTRACTION_V2, normalized: null }, DOC_ID)
+  expect(await screen.findByText(/Extraction invalide : extraction v2 invalide/)).toBeTruthy()
+  expect((screen.getByRole("button", { name: "Approuver" }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole("button", { name: "Corriger les lignes" }) as HTMLButtonElement).disabled).toBe(true)
+  const reject = screen.getByRole("button", { name: "Rejeter" }) as HTMLButtonElement
+  expect(reject.disabled).toBe(false)
+  await userEvent.click(reject)
+  await waitFor(() => expect(seen).toContain(`POST /hitl/${TASK_ID}/reject`))
+  expect(seen).not.toContain(`POST /hitl/${TASK_ID}/approve`)
+})
+
+test("v1 illisible à l'écran : alerte de lecture, décisions inchangées", async () => {
+  const seen = await renderTaskWithState(
+    { kind: "V1", approvable: true, error: null },
+    { document: { issue_date: 42 } }, DOC_ID)
+  expect(await screen.findByText(/Lecture OCR v1 impossible à afficher/)).toBeTruthy()
+  expect(screen.queryByText(/Extraction invalide/)).toBeNull()
+  const approve = screen.getByRole("button", { name: "Approuver" }) as HTMLButtonElement
+  expect(approve.disabled).toBe(false)
+  await userEvent.click(approve)
+  await waitFor(() => expect(seen).toContain(`POST /hitl/${TASK_ID}/approve`))
 })

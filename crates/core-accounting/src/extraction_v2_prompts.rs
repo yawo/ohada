@@ -195,6 +195,39 @@ pub struct ExtractionV2PackProvenance {
     pub country_code: CountryCode,
 }
 
+/// Provenances historiques reconnues (#138, 3e revue) : triplets
+/// d'anciennes versions de fragments encore lisibles en relecture.
+/// Vide tant qu'aucune version n'a été remplacée ; ajouter ici, sans
+/// jamais réécrire les extractions persistées, quand les fragments
+/// embarqués changeront de version.
+const HISTORICAL_EXTRACTION_V2_PACK_PROVENANCES: &[(&str, &str, &str, CountryCode)] = &[];
+
+/// Un triplet de fragments est reconnu pour un pays s'il est celui des
+/// fragments embarqués de ce pays ou une provenance historique
+/// enregistrée pour ce pays. Un triplet d'un autre pays, même
+/// cohérent entre ses copies, n'est jamais reconnu.
+pub fn extraction_v2_pack_provenance_recognized(
+    country: CountryCode,
+    provenance: &ExtractionV2PackProvenance,
+) -> bool {
+    if provenance.country_code != country {
+        return false;
+    }
+    if HISTORICAL_EXTRACTION_V2_PACK_PROVENANCES.iter().any(
+        |(pack_id, pack_version, content_hash, historical_country)| {
+            *historical_country == country
+                && provenance.pack_id == *pack_id
+                && provenance.pack_version == *pack_version
+                && provenance.content_hash == *content_hash
+        },
+    ) {
+        return true;
+    }
+    embedded_extraction_v2_prompt_rules(country)
+        .map(|rules| rules.provenance() == *provenance)
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +263,37 @@ mod tests {
                 Err(ExtractionV2PromptError::Invalid(_))
             ));
         }
+    }
+
+    #[test]
+    fn provenance_recognized_only_for_its_country() {
+        let tg = embedded_extraction_v2_prompt_rules(CountryCode::Tg)
+            .expect("tg rules")
+            .provenance();
+        let ci = embedded_extraction_v2_prompt_rules(CountryCode::Ci)
+            .expect("ci rules")
+            .provenance();
+        assert!(extraction_v2_pack_provenance_recognized(
+            CountryCode::Tg,
+            &tg
+        ));
+        assert!(!extraction_v2_pack_provenance_recognized(
+            CountryCode::Tg,
+            &ci
+        ));
+        // Triplet CI déguisé en TG : country_code seul ne suffit pas.
+        let mut disguised = ci.clone();
+        disguised.country_code = CountryCode::Tg;
+        assert!(!extraction_v2_pack_provenance_recognized(
+            CountryCode::Tg,
+            &disguised
+        ));
+        let mut tampered = tg;
+        tampered.content_hash = "sha256:0000".to_owned();
+        assert!(!extraction_v2_pack_provenance_recognized(
+            CountryCode::Tg,
+            &tampered
+        ));
     }
 
     #[test]

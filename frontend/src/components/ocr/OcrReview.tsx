@@ -9,7 +9,7 @@
 import { useEffect, useState } from "react"
 import { getToken } from "@/api/config"
 import { documentFileUrl, formatConfidenceBp, isBelowThreshold } from "@/features/invoices/hitl"
-import type { Extraction } from "@/features/invoices/extraction"
+import type { ExtractionView } from "@/features/invoices/extraction"
 import { formatXof } from "@/lib/money"
 import { cn } from "@/lib/utils"
 import { ConfidenceBadge } from "./ConfidenceBadge"
@@ -129,10 +129,7 @@ function DocumentViewer({
   )
 }
 
-const TG_ATTESTATION_LABELS: Record<
-  Extraction["tg_tax_attestation"]["status"],
-  string
-> = {
+const TG_ATTESTATION_LABELS: Record<string, string> = {
   PRESENT_VALID_DATE: "Présente, date valide",
   PRESENT_EXPIRED: "Présente, expirée",
   PRESENT_DATE_UNREADABLE: "Présente, date illisible",
@@ -155,7 +152,7 @@ export function OcrReview({
   tenantId: string
   documentId: string
   mimeType: string
-  extraction: Extraction | null
+  extraction: ExtractionView | null
   thresholdBp: number
 }) {
   return (
@@ -167,7 +164,7 @@ export function OcrReview({
         <DocumentViewer tenantId={tenantId} documentId={documentId} mimeType={mimeType} />
         <p className="text-xs text-muted-foreground">
           Viewer valeurs-seules : aucune zone surlignée, le schéma
-          d'extraction v1 ne porte pas de coordonnées.
+          d'extraction ne porte pas de coordonnées.
         </p>
       </section>
       <section className="min-w-0 space-y-3" aria-labelledby="ocr-values-title">
@@ -183,30 +180,32 @@ export function OcrReview({
             <div className="grid gap-2 sm:grid-cols-2">
               <Field
                 label="Fournisseur"
-                value={extraction.supplier.name ?? "—"}
-                confidenceBp={extraction.supplier.confidence_bp}
+                value={extraction.supplierName ?? "—"}
+                confidenceBp={extraction.supplierConfidenceBp}
                 thresholdBp={thresholdBp}
               />
               <Field
                 label="NIF / NCC"
                 value={
-                  extraction.supplier.tax_id
-                    ? `${extraction.supplier.tax_id} (${extraction.supplier.tax_id_kind})`
-                    : `Absent (${extraction.supplier.tax_id_kind})`
+                  extraction.taxIds.length > 0
+                    ? extraction.taxIds
+                        .map((t) => (t.value ? `${t.value} (${t.kind})` : `Absent (${t.kind})`))
+                        .join(" · ")
+                    : "Absent"
                 }
-                confidenceBp={extraction.supplier.confidence_bp}
+                confidenceBp={extraction.supplierConfidenceBp}
                 thresholdBp={thresholdBp}
               />
               <Field
                 label="N° de pièce"
-                value={extraction.document.number ?? "—"}
-                confidenceBp={extraction.document.confidence_bp}
+                value={extraction.documentNumber ?? "—"}
+                confidenceBp={extraction.documentConfidenceBp}
                 thresholdBp={thresholdBp}
               />
               <Field
                 label="Date de pièce"
-                value={extraction.document.issue_date ?? "—"}
-                confidenceBp={extraction.document.confidence_bp}
+                value={extraction.issueDate ?? "—"}
+                confidenceBp={extraction.documentConfidenceBp}
                 thresholdBp={thresholdBp}
               />
             </div>
@@ -218,28 +217,28 @@ export function OcrReview({
                 <ul className="space-y-2">
                   {extraction.lines.map((line) => (
                     <li
-                      key={line.line_ref}
+                      key={line.lineRef}
                       className={cn(
                         "rounded-md border p-2 text-sm",
-                        isBelowThreshold(line.confidence_bp, thresholdBp) &&
+                        isBelowThreshold(line.confidenceBp, thresholdBp) &&
                           "border-amber-500 bg-amber-50 dark:bg-amber-950/40",
                       )}
                     >
                       <p className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-medium">
-                          {line.line_ref} · {line.description}
+                          {line.lineRef} · {line.description ?? "—"}
                         </span>
                         <ConfidenceBadge
-                          confidenceBp={line.confidence_bp}
+                          confidenceBp={line.confidenceBp}
                           thresholdBp={thresholdBp}
                         />
                       </p>
                       <p className="mt-1 text-muted-foreground">
-                        HT {formatAmount(line.amount_ht)} · TVA{" "}
-                        {formatAmount(line.vat_amount)} · TTC{" "}
-                        {formatAmount(line.amount_ttc)}
-                        {line.vat_rate_printed_pct !== null &&
-                          ` · TVA imprimée ${line.vat_rate_printed_pct} %`}
+                        HT {formatAmount(line.amountHt)} · TVA{" "}
+                        {formatAmount(line.vatAmount)} · TTC{" "}
+                        {formatAmount(line.amountTtc)}
+                        {line.vatRatePct !== null &&
+                          ` · TVA imprimée ${line.vatRatePct} %`}
                       </p>
                     </li>
                   ))}
@@ -249,11 +248,11 @@ export function OcrReview({
             <div className="rounded-md border p-2 text-sm">
               <p className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium">Totaux</span>
-                {extraction.totals.arithmetic_consistent === false ? (
+                {extraction.totals.coherence === "INCONSISTENT" ? (
                   <span role="alert" className="font-medium text-destructive">
                     HT + TVA ≠ TTC
                   </span>
-                ) : extraction.totals.arithmetic_consistent === true ? (
+                ) : extraction.totals.coherence === "CONSISTENT" ? (
                   <span>HT + TVA = TTC</span>
                 ) : (
                   <span className="text-muted-foreground">
@@ -262,42 +261,55 @@ export function OcrReview({
                 )}
               </p>
               <p className="mt-1 text-muted-foreground">
-                HT {formatAmount(extraction.totals.total_ht)} · TVA{" "}
-                {formatAmount(extraction.totals.total_vat)} · TTC{" "}
-                {formatAmount(extraction.totals.total_ttc)}
+                HT {formatAmount(extraction.totals.totalHt)} · TVA{" "}
+                {formatAmount(extraction.totals.totalVat)} · TTC{" "}
+                {formatAmount(extraction.totals.totalTtc)}
               </p>
             </div>
             <div className="space-y-2 rounded-md border p-2 text-sm">
               <p>
                 <span className="font-medium">Facture électronique : </span>
-                {extraction.e_invoice.kind}
-                {extraction.e_invoice.qr_code_present ? " · QR présent" : " · sans QR"}
-                {" — "}
-                {extraction.e_invoice.evidence}
+                {extraction.eInvoice.kind}
+                {extraction.eInvoice.qrPresent === true
+                  ? " · QR présent"
+                  : extraction.eInvoice.qrPresent === false
+                    ? " · sans QR"
+                    : " · QR inconnu"}
+                {extraction.eInvoice.evidence ? ` — ${extraction.eInvoice.evidence}` : ""}
               </p>
               <p>
                 <span className="font-medium">Attestation fiscale TG : </span>
-                {TG_ATTESTATION_LABELS[extraction.tg_tax_attestation.status]}
-                {extraction.tg_tax_attestation.expiry_date
-                  ? ` (expire le ${extraction.tg_tax_attestation.expiry_date})`
+                {TG_ATTESTATION_LABELS[extraction.attestation.status] ?? extraction.attestation.status}
+                {extraction.attestation.expiryDate
+                  ? ` (expire le ${extraction.attestation.expiryDate})`
                   : ""}
               </p>
-              {extraction.mobile_money.is_mobile_money && (
+              {extraction.mobileMoney.isMobileMoney && (
                 <p>
                   <span className="font-medium">Mobile Money : </span>
-                  principal {formatAmount(extraction.mobile_money.principal_amount)}
+                  principal {formatAmount(extraction.mobileMoney.principalAmount)}
                   {" · frais "}
-                  {formatAmount(extraction.mobile_money.operator_fee_amount)}
+                  {formatAmount(extraction.mobileMoney.operatorFeeAmount)}
                   {" (séparés du principal)"}
                 </p>
               )}
               <p>
                 <span className="font-medium">Qualité : </span>
-                {formatConfidenceBp(extraction.quality.overall_confidence_bp)}
+                {formatConfidenceBp(extraction.quality.overallConfidenceBp)}
                 {extraction.quality.flags.length > 0
                   ? ` · ${extraction.quality.flags.join(", ")}`
                   : " · aucun signalement"}
               </p>
+              {extraction.validationFlags.length > 0 && (
+                <ul className="mt-1 space-y-1">
+                  {extraction.validationFlags.map((flag, index) => (
+                    <li key={`${flag.code}-${index}`}>
+                      <span className="font-medium">{flag.code}</span> ·{" "}
+                      {flag.fieldPath} — {flag.detail}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           </>
         )}

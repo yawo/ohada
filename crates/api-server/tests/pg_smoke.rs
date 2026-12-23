@@ -867,6 +867,7 @@ impl ai_pipeline::JevClient for StatementJev {
             is_accounting_document: true,
             document_type: Some(ai_pipeline::DocumentType::BankStatement),
             complexity: Some(ai_pipeline::DocumentComplexity::Simple),
+            document_subtype: None,
         })
     }
 }

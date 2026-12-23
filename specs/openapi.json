@@ -2347,12 +2347,23 @@
           }
         }
       },
+      "ExtractionState": {
+        "type": "object",
+        "required": ["kind", "approvable", "error"],
+        "description": "État d'extraction décidé par le backend (#138) : NONE manuel sans OCR approuvable, V1, V2 complet approuvable, sinon erreur explicite et approbation/correction bloquées (409), rejet libre",
+        "properties": {
+          "kind": { "type": "string", "enum": ["NONE", "V1", "V2", "INVALID"] },
+          "approvable": { "type": "boolean" },
+          "error": { "type": "string", "nullable": true }
+        }
+      },
       "TaskDetail": {
         "type": "object",
         "required": [
           "task",
           "entry",
           "extraction",
+          "extraction_state",
           "imputation",
           "imputation_suggestion",
           "entry_proposal",
@@ -2367,8 +2378,11 @@
             "$ref": "#/components/schemas/EntryInfo"
           },
           "extraction": {
-            "description": "Payload d'extraction (schema extraction.schema.json)",
+            "description": "Payload d'extraction selon version persistée : v1 brut (extraction.schema.json) ou enveloppe v2 {extraction_schema_version:\"2\", document_type, document_subtype, normalized} (#113), ou null",
             "nullable": true
+          },
+          "extraction_state": {
+            "$ref": "#/components/schemas/ExtractionState"
           },
           "imputation": {
             "type": "array",
@@ -2987,7 +3001,8 @@
           "received_at",
           "triage_status",
           "status",
-          "statement_lines_count"
+          "statement_lines_count",
+          "extraction_state"
         ],
         "properties": {
           "id": {
@@ -3068,6 +3083,9 @@
           "extraction_id": {
             "type": "string",
             "nullable": true
+          },
+          "extraction_state": {
+            "$ref": "#/components/schemas/ExtractionState"
           },
           "confidence_bp": {
             "type": "integer",

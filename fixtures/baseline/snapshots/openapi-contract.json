@@ -127,6 +127,7 @@
     "EntryProposalRefusal",
     "EntryStatus",
     "Error",
+    "ExtractionState",
     "FinancialAccountListResponse",
     "FinancialAccountView",
     "HitlReason",
@@ -174,5 +175,5 @@
     "ThirdPartyView",
     "XofAmount"
   ],
-  "sha256_canonical": "c8d7c4b6d2f89a6b56e4f44ac813bddb012d27581e7a35f9235556d74027f476"
+  "sha256_canonical": "4daa9328c5bb58a37a785b5291ceb8ec116509d38e5dcb640a8cd80bb5cd6a0a"
 }

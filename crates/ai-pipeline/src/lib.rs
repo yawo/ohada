@@ -10,6 +10,7 @@ pub mod extraction_v2;
 pub mod imputation;
 pub mod vertex;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 impl<T: JevClient + ?Sized> JevClient for Arc<T> {
@@ -66,6 +67,8 @@ pub enum PipelineError {
     StatementBalanceMismatch,
     #[error("serialization of extraction result failed")]
     Serialization,
+    #[error("extraction v2 failed: {0}")]
+    ExtractionV2(String),
 }
 
 pub struct ProviderApiKeys {
@@ -200,6 +203,10 @@ pub struct JevTriage {
     pub is_accounting_document: bool,
     pub document_type: Option<DocumentType>,
     pub complexity: Option<DocumentComplexity>,
+    /// Sous-type v2 explicite du tri (#113), `None` si le tri ne le
+    /// distingue pas : la sélection v2 applique alors son défaut
+    /// documenté, jamais un sous-type inventé silencieusement.
+    pub document_subtype: Option<String>,
 }
 
 pub trait JevClient {
@@ -223,7 +230,7 @@ impl GeminiModel {
 
 pub struct GeminiRequest<'a> {
     pub model: GeminiModel,
-    pub system_prompt: &'static str,
+    pub system_prompt: Cow<'a, str>,
     pub user_prompt: String,
     pub schema_json: &'static str,
     pub mime_type: &'a str,
@@ -250,6 +257,7 @@ pub struct SourceDocumentRecord {
     pub document_type: Option<String>,
     pub triage_status: &'static str,
     pub complexity: Option<String>,
+    pub document_subtype: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,7 +357,7 @@ impl<G: GeminiClient> OcrExtractor<G> {
         );
         let raw_json = self.client.extract(GeminiRequest {
             model,
-            system_prompt: EXTRACTION_PROMPT,
+            system_prompt: Cow::Borrowed(EXTRACTION_PROMPT),
             user_prompt,
             schema_json,
             mime_type: &document.mime_type,
@@ -367,6 +375,73 @@ impl<G: GeminiClient> OcrExtractor<G> {
             validate_invoice(&mut payload)?
         };
         Ok((model, payload, confidence_bp))
+    }
+    /// Extraction v2 (#113) : schéma v2, prompt cœur + fragment
+    /// pays/sous-type, validation locale et normalisation. Aucun
+    /// repli v1 en cas d'échec : l'erreur remonte telle quelle.
+    pub fn extract_v2(
+        &self,
+        document: &DocumentInput,
+        document_type: DocumentType,
+        complexity: DocumentComplexity,
+        subtype: extraction_v2::DocumentSubtypeV2,
+        pack: &core_accounting::country_pack::ResolvedCountryPack,
+    ) -> Result<
+        (
+            GeminiModel,
+            Value,
+            extraction_v2::NormalizedExtractionV2,
+            u16,
+        ),
+        PipelineError,
+    > {
+        let model = route_model(document_type, complexity, document.pages.len());
+        let prompt = extraction_v2::extraction_v2_prompt(pack, subtype).ok_or_else(|| {
+            PipelineError::ExtractionV2("fragment de prompt v2 introuvable".to_owned())
+        })?;
+        let user_prompt = format!(
+            "Pays du tenant: {}.\nDate du jour: {}.\nType de document attendu: {}.\nSous-type sélectionné: {}.",
+            document.country_code.as_prompt_value(),
+            document.today,
+            document_type.as_schema_value(),
+            subtype.as_str()
+        );
+        let raw_json = self.client.extract(GeminiRequest {
+            model,
+            system_prompt: Cow::Owned(prompt),
+            user_prompt,
+            schema_json: extraction_v2::EXTRACTION_V2_SCHEMA,
+            mime_type: &document.mime_type,
+            pages: &document.pages,
+        })?;
+        let payload: Value =
+            serde_json::from_str(&raw_json).map_err(|_| PipelineError::InvalidJson)?;
+        let context = extraction_v2::ExtractionV2Context {
+            tenant_country: match document.country_code {
+                CountryCode::Ci => core_accounting::CountryCode::Ci,
+                CountryCode::Tg => core_accounting::CountryCode::Tg,
+            },
+            reference_date: document.today.clone(),
+        };
+        let normalized = extraction_v2::normalize_extraction_v2(&payload, &context, pack)
+            .map_err(|error| PipelineError::ExtractionV2(error.to_string()))?;
+        if normalized.extraction.document_subtype != subtype {
+            return Err(PipelineError::ExtractionV2(format!(
+                "sous-type extrait {} différent du sous-type sélectionné {}",
+                normalized.extraction.document_subtype.as_str(),
+                subtype.as_str()
+            )));
+        }
+        let expected = document_type.as_schema_value();
+        let actual = serde_json::to_value(normalized.extraction.document_type)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if actual != expected {
+            return Err(PipelineError::DocumentTypeMismatch);
+        }
+        let confidence_bp = normalized.extraction.quality.overall_confidence_bp;
+        Ok((model, payload, normalized, confidence_bp))
     }
 }
 
@@ -409,6 +484,11 @@ impl<J: JevClient, G: GeminiClient, R: PipelineRepository> AiPipeline<J, G, R> {
                 None
             }
             .map(str::to_owned),
+            document_subtype: if accepted {
+                triage.document_subtype.clone()
+            } else {
+                None
+            },
         };
         self.repository.insert_source_document(&source)?;
 
@@ -448,6 +528,63 @@ impl<J: JevClient, G: GeminiClient, R: PipelineRepository> AiPipeline<J, G, R> {
             confidence_bp,
         })
     }
+}
+
+/// Sélection explicite du sous-type v2 (#113) : le tri ne distingue
+/// que 4 types larges ; son sous-type, quand il est fourni et
+/// cohérent, fait foi. À défaut, défaut documenté par type large
+/// (facture générique / relevé / preuve Mobile Money), et la réponse
+/// OCR doit porter exactement ce sous-type, sinon refus.
+pub fn select_document_subtype_v2(
+    document_type: DocumentType,
+    triage_subtype: Option<&str>,
+) -> Result<extraction_v2::DocumentSubtypeV2, PipelineError> {
+    use extraction_v2::DocumentSubtypeV2 as Subtype;
+    let parsed = match triage_subtype {
+        None => None,
+        Some("invoice") => Some(Subtype::Invoice),
+        Some("simplified_receipt") => Some(Subtype::SimplifiedReceipt),
+        Some("cash_receipt") => Some(Subtype::CashReceipt),
+        Some("credit_note") => Some(Subtype::CreditNote),
+        Some("FNE") => Some(Subtype::Fne),
+        Some("RNE") => Some(Subtype::Rne),
+        Some("non_FNE_invoice") => Some(Subtype::NonFneInvoice),
+        Some("bank_statement") => Some(Subtype::BankStatement),
+        Some("mobile_money_proof") => Some(Subtype::MobileMoneyProof),
+        Some(other) => {
+            return Err(PipelineError::ExtractionV2(format!(
+                "sous-type de tri inconnu: {other}"
+            )))
+        }
+    };
+    let coherent = match document_type {
+        DocumentType::PurchaseInvoice | DocumentType::SalesInvoice => parsed.map_or(true, |s| {
+            matches!(
+                s,
+                Subtype::Invoice
+                    | Subtype::SimplifiedReceipt
+                    | Subtype::CashReceipt
+                    | Subtype::CreditNote
+                    | Subtype::Fne
+                    | Subtype::Rne
+                    | Subtype::NonFneInvoice
+            )
+        }),
+        DocumentType::BankStatement => parsed.map_or(true, |s| s == Subtype::BankStatement),
+        DocumentType::MobileMoneyStatement => {
+            parsed.map_or(true, |s| s == Subtype::MobileMoneyProof)
+        }
+    };
+    if !coherent {
+        return Err(PipelineError::ExtractionV2(
+            "sous-type de tri incohérent avec le type large".to_owned(),
+        ));
+    }
+    Ok(parsed.unwrap_or(match document_type {
+        DocumentType::PurchaseInvoice | DocumentType::SalesInvoice => Subtype::Invoice,
+        DocumentType::BankStatement => Subtype::BankStatement,
+        DocumentType::MobileMoneyStatement => Subtype::MobileMoneyProof,
+    }))
 }
 
 fn route_model(
@@ -737,13 +874,13 @@ mod tests {
     struct MockGemini {
         response: String,
         last_model: Rc<RefCell<Option<GeminiModel>>>,
-        last_prompt: Rc<RefCell<Option<&'static str>>>,
+        last_prompt: Rc<RefCell<Option<String>>>,
     }
 
     impl GeminiClient for MockGemini {
         fn extract(&self, request: GeminiRequest<'_>) -> Result<String, PipelineError> {
             *self.last_model.borrow_mut() = Some(request.model);
-            *self.last_prompt.borrow_mut() = Some(request.system_prompt);
+            *self.last_prompt.borrow_mut() = Some(request.system_prompt.into_owned());
             Ok(self.response.clone())
         }
     }
@@ -794,6 +931,7 @@ mod tests {
             is_accounting_document: true,
             document_type: Some(document_type),
             complexity: Some(complexity),
+            document_subtype: None,
         }
     }
 
@@ -840,6 +978,7 @@ mod tests {
             is_accounting_document: true,
             document_type: None,
             complexity: None,
+            document_subtype: None,
         };
         // Invalid first response, valid second: accepted, exactly 2 calls.
         let calls = Rc::new(RefCell::new(0));
@@ -885,6 +1024,7 @@ mod tests {
                 is_accounting_document: false,
                 document_type: None,
                 complexity: None,
+                document_subtype: None,
             }),
             mock_gemini(INVOICE),
             repository,
@@ -933,7 +1073,7 @@ mod tests {
             })
         ));
         assert_eq!(*model_observer.borrow(), Some(GeminiModel::Flash));
-        assert_eq!(*prompt_observer.borrow(), Some(EXTRACTION_PROMPT));
+        assert_eq!(prompt_observer.borrow().as_deref(), Some(EXTRACTION_PROMPT));
         assert_eq!(
             repository_observer.records.borrow().as_slice(),
             ["source", "extraction"]

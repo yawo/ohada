@@ -815,11 +815,19 @@ export interface components {
             /** @description Contexte fiscal (JSON libre) */
             tax_context: unknown;
         };
+        /** @description État d'extraction décidé par le backend (#138) : NONE manuel sans OCR approuvable, V1, V2 complet approuvable, sinon erreur explicite et approbation/correction bloquées (409), rejet libre */
+        ExtractionState: {
+            /** @enum {string} */
+            kind: "NONE" | "V1" | "V2" | "INVALID";
+            approvable: boolean;
+            error: string | null;
+        };
         TaskDetail: {
             task: components["schemas"]["TaskInfo"];
             entry: components["schemas"]["EntryInfo"];
-            /** @description Payload d'extraction (schema extraction.schema.json) */
+            /** @description Payload d'extraction selon version persistée : v1 brut (extraction.schema.json) ou enveloppe v2 {extraction_schema_version:"2", document_type, document_subtype, normalized} (#113), ou null */
             extraction: unknown;
+            extraction_state: components["schemas"]["ExtractionState"];
             imputation: components["schemas"]["ImputationRunView"][];
             /** @description Suggestion d'imputation persistee pour l'extraction de la tache (decisions et candidats Top-5 par ligne), ou null pour une tache sans suggestion Vertex. */
             imputation_suggestion: unknown;
@@ -1013,6 +1021,7 @@ export interface components {
             status: "RECEIVED" | "ACCEPTED" | "IGNORED" | "EXTRACTED" | "PENDING_HITL" | "POSTED" | "REJECTED" | "ERROR";
             error_message?: string | null;
             extraction_id?: string | null;
+            extraction_state: components["schemas"]["ExtractionState"];
             confidence_bp?: number | null;
             entry_id?: string | null;
             /** @enum {string|null} */
