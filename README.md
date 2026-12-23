@@ -4,7 +4,7 @@
 
 - [Guide expert-comptable](docs/expert-comptable.md) — flux de travail, contrôles HITL, rapprochement banque / Mobile Money, craintes et FAQ.
 - [Validation fiscale](docs/fiscal-validation.md) — règles fiscales CI/TG et leur état de vérification.
-- [Dossier sourcé tg-2026-v1 vs OTR](docs/country-packs/tg-2026-v1-vs-otr.md) — confrontation du pack draft Togo aux sources officielles, pour validation expert-comptable ; aucune règle validée.
+- [Dossier sourcé tg-2026-v1 vs OTR](docs/country-packs/tg-2026-v1-vs-otr.md) — confrontation du pack draft Togo aux sources officielles, photographie datée du 22 décembre 2026, note de mise à jour du 23 décembre ; ce dossier ne valide aucune règle par lui-même.
 
 ## Lancement local
 
