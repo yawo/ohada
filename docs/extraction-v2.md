@@ -50,3 +50,15 @@
   les extractions v2 restent relues comme v2, avec leurs deux
   triplets de provenance, après le retour à v1.
 - Aucune migration inverse : 0019 est additive et inerte en v1.
+
+## Revue #138
+
+- Écran HITL : chemin v2 explicite (enveloppe normalisée), valeurs,
+  confiances et flags lisibles ; extraction réellement invalide =
+  approbation et correction bloquées côté écran et API, rejet libre.
+- Relevés v2 : solde de clôture ou intermédiaire incohérent =
+  échec métier avant lignes et suggestions, comme en v1, montants
+  inchangés.
+- Config invalide (profil, sélecteur ou provider) : démarrage
+  bloqué, indépendamment des clés provider ; clés absentes seules
+  laissent le serveur démarrer avec ingestion 503.

@@ -166,6 +166,50 @@ test("extraction v1 : valide acceptée, invalide rejetée, sans valeurs inventé
   )
 })
 
+test("extraction v2 : enveloppe explicite lisible, null sans flag rejeté", () => {
+  const envelope = {
+    extraction_schema_version: "2",
+    document_type: "PURCHASE_INVOICE",
+    document_subtype: "invoice",
+    normalized: {
+      record_schema_version: "2",
+      source_schema_version: "2",
+      extraction: {
+        schema_version: "2",
+        parties: { supplier: {
+          legal_name: "Fournisseur Fictif TG V2",
+          tax_identifiers: [{ kind: "IFU", value: "IFU-FICTIF-1", confidence_bp: 9800 }],
+          confidence_bp: 9800,
+        } },
+        document: { number: "FACT-V2-1", issue_date: "2026-04-10", confidence_bp: 9800 },
+        lines: [{ line_ref: "L1", description: null, amount_ht: 100000,
+          vat_rate_printed_bp: 1800, vat_amount: 18000, amount_ttc: 118000,
+          confidence_bp: 9800 }],
+        totals: { total_ht: 100000, total_vat: 18000, total_ttc: 118000 },
+        certification: { kind: "FEC", qr_code_present: null, evidence: null },
+        tax_evidence: { attestation: { status: "PRESENT_VALID_DATE", expiry_date: "2026-12-31" } },
+        mobile_money: { is_mobile_money: false },
+        quality: { overall_confidence_bp: 9800, flags: ["MISSING_VALUE"] },
+      },
+      validation: { status: "FLAGGED", totals_check: "CONSISTENT",
+        flags: [{ code: "MISSING_VALUE", field_path: "parties.supplier.phone", detail: "absent" }] },
+    },
+  }
+  const parsed = parseExtraction(envelope)
+  assert.equal(parsed.ok, true)
+  if (parsed.ok) {
+    assert.equal(parsed.data.version, "2")
+    assert.equal(parsed.data.supplierName, "Fournisseur Fictif TG V2")
+    assert.deepEqual(parsed.data.taxIds, [{ kind: "IFU", value: "IFU-FICTIF-1" }])
+    assert.equal(parsed.data.lines[0]?.description, null)
+    assert.equal(parsed.data.lines[0]?.vatRatePct, 18)
+    assert.equal(parsed.data.eInvoice.qrPresent, null)
+    assert.equal(parsed.data.validationFlags[0]?.code, "MISSING_VALUE")
+  }
+  assert.equal(parseExtraction({ ...envelope, normalized: null }).ok, false)
+  assert.equal(parseExtraction({ ...envelope, extraction_schema_version: "3" }).ok, false)
+})
+
 test("seuil ambre : sous 8500 bp à vérifier, 8500 exact non, null à vérifier", () => {
   assert.equal(isBelowThreshold(8499, 8500), true)
   assert.equal(isBelowThreshold(8500, 8500), false)

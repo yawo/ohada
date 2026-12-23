@@ -128,25 +128,251 @@ export const ExtractionSchema = z.object({
 
 export type Extraction = z.infer<typeof ExtractionSchema>
 
+/** Vue d'affichage commune v1/v2 (#138) : champs nullables, aucune
+ * valeur inventée (QR inconnu ≠ absent, identifiants multiples
+ * conservés, cohérence v2 lue de la validation, pas dérivée). */
+export type ExtractionView = {
+  version: "1" | "2"
+  supplierName: string | null
+  taxIds: { kind: string; value: string | null }[]
+  supplierConfidenceBp: number
+  documentNumber: string | null
+  issueDate: string | null
+  documentConfidenceBp: number
+  lines: {
+    lineRef: string
+    description: string | null
+    amountHt: number | null
+    vatAmount: number | null
+    amountTtc: number | null
+    vatRatePct: number | null
+    confidenceBp: number
+  }[]
+  totals: {
+    totalHt: number | null
+    totalVat: number | null
+    totalTtc: number | null
+    coherence: string
+  }
+  eInvoice: { kind: string; qrPresent: boolean | null; evidence: string | null }
+  attestation: { status: string; expiryDate: string | null }
+  mobileMoney: {
+    isMobileMoney: boolean
+    principalAmount: number | null
+    operatorFeeAmount: number | null
+  }
+  quality: { overallConfidenceBp: number; flags: string[] }
+  validationFlags: { code: string; fieldPath: string; detail: string }[]
+}
+
 export type ExtractionParse =
-  | { ok: true; data: Extraction }
+  | { ok: true; data: ExtractionView }
   | { ok: false; errors: string[] }
 
-/** Valide le payload d'extraction brut ; un payload absent ou invalide n'est jamais affiché comme des valeurs sûres. */
+const PartyV2 = z.object({
+  legal_name: NullableString,
+  tax_identifiers: z.array(
+    z.object({ kind: z.string(), value: NullableString, confidence_bp: Bp }),
+  ),
+  confidence_bp: Bp,
+})
+const ExtractionV2EnvelopeSchema = z.object({
+  extraction_schema_version: z.literal("2"),
+  document_type: z.string(),
+  document_subtype: z.string().nullable().optional(),
+  normalized: z
+    .object({
+      record_schema_version: z.literal("2"),
+      source_schema_version: z.literal("2"),
+      extraction: z.object({
+        schema_version: z.literal("2"),
+        parties: z.object({ supplier: PartyV2 }),
+        document: z.object({
+          number: NullableString,
+          issue_date: NullableString,
+          confidence_bp: Bp,
+        }),
+        lines: z.array(
+          z.object({
+            line_ref: z.string(),
+            description: NullableString,
+            amount_ht: XofOrNull,
+            vat_rate_printed_bp: z.number().int().nullable(),
+            vat_amount: XofOrNull,
+            amount_ttc: XofOrNull,
+            confidence_bp: Bp,
+          }),
+        ),
+        totals: z.object({
+          total_ht: XofOrNull,
+          total_vat: XofOrNull,
+          total_ttc: XofOrNull,
+        }),
+        certification: z.object({
+          kind: z.string(),
+          qr_code_present: z.boolean().nullable(),
+          evidence: NullableString,
+        }),
+        tax_evidence: z.object({
+          attestation: z.object({
+            status: z.string(),
+            expiry_date: NullableString.optional(),
+          }),
+        }),
+        mobile_money: z.object({
+          is_mobile_money: z.boolean(),
+          principal_amount_xof: XofOrNull.optional(),
+          operator_fee_amount_xof: XofOrNull.optional(),
+        }),
+        quality: z.object({
+          overall_confidence_bp: Bp,
+          flags: z.array(z.string()),
+        }),
+      }),
+      validation: z.object({
+        status: z.string(),
+        totals_check: z.string(),
+        flags: z.array(
+          z.object({ code: z.string(), field_path: z.string(), detail: z.string() }),
+        ),
+      }),
+    })
+    .nullable(),
+})
+
+function zodErrors(error: z.ZodError): string[] {
+  return error.issues.map(
+    (issue) => `${issue.path.join(".") || "extraction"} : ${issue.message}`,
+  )
+}
+
+/** Valide selon la version persistée (#138) : v1 brut ou enveloppe
+ * v2 explicite, jamais v2 déguisée en v1. Invalide = erreurs, pas
+ * de valeurs affichées comme sûres. */
 export function parseExtraction(payload: unknown): ExtractionParse {
   if (payload === null || payload === undefined) {
     return { ok: false, errors: ["Aucune extraction disponible."] }
   }
-  const parsed = ExtractionSchema.safeParse(payload)
-  if (!parsed.success) {
+  if (
+    typeof payload === "object" &&
+    (payload as { extraction_schema_version?: unknown }).extraction_schema_version === "2"
+  ) {
+    const parsed = ExtractionV2EnvelopeSchema.safeParse(payload)
+    if (!parsed.success) return { ok: false, errors: zodErrors(parsed.error) }
+    const normalized = parsed.data.normalized
+    if (!normalized) {
+      return { ok: false, errors: ["Extraction v2 sans enregistrement normalisé."] }
+    }
+    const e = normalized.extraction
     return {
-      ok: false,
-      errors: parsed.error.issues.map(
-        (issue) => `${issue.path.join(".") || "extraction"} : ${issue.message}`,
-      ),
+      ok: true,
+      data: {
+        version: "2",
+        supplierName: e.parties.supplier.legal_name,
+        taxIds: e.parties.supplier.tax_identifiers.map((t) => ({
+          kind: t.kind,
+          value: t.value,
+        })),
+        supplierConfidenceBp: e.parties.supplier.confidence_bp,
+        documentNumber: e.document.number,
+        issueDate: e.document.issue_date,
+        documentConfidenceBp: e.document.confidence_bp,
+        lines: e.lines.map((line) => ({
+          lineRef: line.line_ref,
+          description: line.description,
+          amountHt: line.amount_ht,
+          vatAmount: line.vat_amount,
+          amountTtc: line.amount_ttc,
+          vatRatePct:
+            line.vat_rate_printed_bp === null ? null : line.vat_rate_printed_bp / 100,
+          confidenceBp: line.confidence_bp,
+        })),
+        totals: {
+          totalHt: e.totals.total_ht,
+          totalVat: e.totals.total_vat,
+          totalTtc: e.totals.total_ttc,
+          coherence: normalized.validation.totals_check,
+        },
+        eInvoice: {
+          kind: e.certification.kind,
+          qrPresent: e.certification.qr_code_present,
+          evidence: e.certification.evidence,
+        },
+        attestation: {
+          status: e.tax_evidence.attestation.status,
+          expiryDate: e.tax_evidence.attestation.expiry_date ?? null,
+        },
+        mobileMoney: {
+          isMobileMoney: e.mobile_money.is_mobile_money,
+          principalAmount: e.mobile_money.principal_amount_xof ?? null,
+          operatorFeeAmount: e.mobile_money.operator_fee_amount_xof ?? null,
+        },
+        quality: {
+          overallConfidenceBp: e.quality.overall_confidence_bp,
+          flags: e.quality.flags,
+        },
+        validationFlags: normalized.validation.flags.map((flag) => ({
+          code: flag.code,
+          fieldPath: flag.field_path,
+          detail: flag.detail,
+        })),
+      },
     }
   }
-  return { ok: true, data: parsed.data }
+  const parsed = ExtractionSchema.safeParse(payload)
+  if (!parsed.success) return { ok: false, errors: zodErrors(parsed.error) }
+  const e = parsed.data
+  return {
+    ok: true,
+    data: {
+      version: "1",
+      supplierName: e.supplier.name,
+      taxIds: [{ kind: e.supplier.tax_id_kind, value: e.supplier.tax_id }],
+      supplierConfidenceBp: e.supplier.confidence_bp,
+      documentNumber: e.document.number,
+      issueDate: e.document.issue_date,
+      documentConfidenceBp: e.document.confidence_bp,
+      lines: e.lines.map((line) => ({
+        lineRef: line.line_ref,
+        description: line.description,
+        amountHt: line.amount_ht,
+        vatAmount: line.vat_amount,
+        amountTtc: line.amount_ttc,
+        vatRatePct: line.vat_rate_printed_pct,
+        confidenceBp: line.confidence_bp,
+      })),
+      totals: {
+        totalHt: e.totals.total_ht,
+        totalVat: e.totals.total_vat,
+        totalTtc: e.totals.total_ttc,
+        coherence:
+          e.totals.arithmetic_consistent === true
+            ? "CONSISTENT"
+            : e.totals.arithmetic_consistent === false
+              ? "INCONSISTENT"
+              : "UNKNOWN",
+      },
+      eInvoice: {
+        kind: e.e_invoice.kind,
+        qrPresent: e.e_invoice.qr_code_present,
+        evidence: e.e_invoice.evidence,
+      },
+      attestation: {
+        status: e.tg_tax_attestation.status,
+        expiryDate: e.tg_tax_attestation.expiry_date ?? null,
+      },
+      mobileMoney: {
+        isMobileMoney: e.mobile_money.is_mobile_money,
+        principalAmount: e.mobile_money.principal_amount ?? null,
+        operatorFeeAmount: e.mobile_money.operator_fee_amount ?? null,
+      },
+      quality: {
+        overallConfidenceBp: e.quality.overall_confidence_bp,
+        flags: e.quality.flags,
+      },
+      validationFlags: [],
+    },
+  }
 }
 
 const ImputationDecisionLineSchema = z.object({

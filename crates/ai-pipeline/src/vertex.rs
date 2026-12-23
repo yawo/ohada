@@ -672,8 +672,37 @@ mod tests {
     }
 
     #[test]
+    fn vertex_extract_sends_v2_schema_over_http() {
+        let (base, handle) = mock(vec![token_fixture(), generated(json!({"ok":true}))]);
+        let client = mock_client(&base);
+        let out = client
+            .extract(crate::GeminiRequest {
+                model: crate::GeminiModel::Flash,
+                system_prompt: "v2".into(),
+                user_prompt: "pièce fictive".into(),
+                schema_json: crate::extraction_v2::EXTRACTION_V2_SCHEMA,
+                mime_type: "application/pdf",
+                pages: &[],
+            })
+            .unwrap();
+        assert_eq!(out, "{\"ok\":true}");
+        let calls = handle.join().unwrap();
+        let schema = &calls[1].body["generationConfig"]["responseSchema"];
+        assert!(
+            schema["properties"].get("document_subtype").is_some(),
+            "{schema}"
+        );
+        assert!(schema["properties"].get("parties").is_some(), "{schema}");
+        assert!(!schema.to_string().contains("$ref"));
+    }
+
+    #[test]
     fn vertex_compiles_both_extraction_schemas_and_regional_endpoints() {
-        for raw in [crate::EXTRACTION_SCHEMA, crate::STATEMENT_SCHEMA] {
+        for raw in [
+            crate::EXTRACTION_SCHEMA,
+            crate::STATEMENT_SCHEMA,
+            crate::extraction_v2::EXTRACTION_V2_SCHEMA,
+        ] {
             let schema = serde_json::from_str(raw).unwrap();
             let remote = extraction_schema(&crate::clients::inline_refs(&schema).unwrap())
                 .expect("supported schema");

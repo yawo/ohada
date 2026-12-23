@@ -192,17 +192,42 @@ impl ExtractionVersion {
     }
 
     pub fn resolve(profile: Option<&str>, selector: Option<&str>) -> Result<Self, PipelineError> {
+        // Profil toujours validé, même avec sélecteur explicite
+        // (revue #138) : une config invalide ne passe jamais.
+        let profile_default = match profile {
+            None | Some("production") => Self::V1,
+            Some("fictitious-test") => Self::V2,
+            Some(_) => return Err(PipelineError::VertexConfig("OHADA_PROFILE")),
+        };
         match selector {
-            Some("v1") => return Ok(Self::V1),
-            Some("v2") => return Ok(Self::V2),
-            Some(_) => return Err(PipelineError::VertexConfig("OHADA_EXTRACTION_VERSION")),
-            None => {}
+            Some("v1") => Ok(Self::V1),
+            Some("v2") => Ok(Self::V2),
+            Some(_) => Err(PipelineError::VertexConfig("OHADA_EXTRACTION_VERSION")),
+            None => Ok(profile_default),
         }
-        match profile {
-            None | Some("production") => Ok(Self::V1),
-            Some("fictitious-test") => Ok(Self::V2),
-            Some(_) => Err(PipelineError::VertexConfig("OHADA_PROFILE")),
+    }
+
+    /// Validation de démarrage (#138), indépendante du provider :
+    /// profil, sélecteur et provider invalides bloquent le serveur,
+    /// ils ne coupent pas silencieusement l'ingestion.
+    pub fn validate_startup_config(
+        profile: Option<&str>,
+        selector: Option<&str>,
+        provider: Option<&str>,
+    ) -> Result<Self, PipelineError> {
+        let version = Self::resolve(profile, selector)?;
+        match provider {
+            None | Some("legacy") | Some("vertex") => Ok(version),
+            Some(_) => Err(PipelineError::VertexConfig("OHADA_AI_PROVIDER")),
         }
+    }
+
+    pub fn validate_startup_env() -> Result<Self, PipelineError> {
+        Self::validate_startup_config(
+            std::env::var("OHADA_PROFILE").ok().as_deref(),
+            std::env::var("OHADA_EXTRACTION_VERSION").ok().as_deref(),
+            std::env::var("OHADA_AI_PROVIDER").ok().as_deref(),
+        )
     }
 }
 
@@ -2308,6 +2333,28 @@ async fn insert_statement_lines(
             .as_array()
             .ok_or_else(|| "statement extraction has no lines".to_owned())?
     };
+    // v2 (#138) : les refus de solde v1 sont restaurés. Le
+    // normaliseur signale clôture/intermédiaire incohérents ;
+    // échec métier avant toute ligne ou suggestion, montants
+    // inchangés.
+    if is_v2_payload(payload) {
+        let validation = &payload["normalized"]["validation"];
+        let inconsistent = validation["statement_balance_check"] == "INCONSISTENT"
+            || validation["flags"].as_array().is_some_and(|flags| {
+                flags.iter().any(|flag| {
+                    matches!(
+                        flag["code"].as_str(),
+                        Some(
+                            "STATEMENT_BALANCE_INCONSISTENT"
+                                | "STATEMENT_RUNNING_BALANCE_INCONSISTENT"
+                        )
+                    )
+                })
+            });
+        if inconsistent {
+            return Err("statement balance is inconsistent".to_owned());
+        }
+    }
     let mut tx = pool
         .begin()
         .await

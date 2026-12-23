@@ -818,7 +818,7 @@ export interface components {
         TaskDetail: {
             task: components["schemas"]["TaskInfo"];
             entry: components["schemas"]["EntryInfo"];
-            /** @description Payload d'extraction (schema extraction.schema.json) */
+            /** @description Payload d'extraction selon version persistée : v1 brut (extraction.schema.json) ou enveloppe v2 {extraction_schema_version:"2", document_type, document_subtype, normalized} (#113), ou null */
             extraction: unknown;
             imputation: components["schemas"]["ImputationRunView"][];
             /** @description Suggestion d'imputation persistee pour l'extraction de la tache (decisions et candidats Top-5 par ligne), ou null pour une tache sans suggestion Vertex. */

@@ -591,6 +591,63 @@ mod tests {
         ))
         .expect("schema parses");
         assert!(inline_refs(&schema).is_some());
+        let v2: Value = serde_json::from_str(crate::extraction_v2::EXTRACTION_V2_SCHEMA).unwrap();
+        assert!(inline_refs(&v2).is_some());
+    }
+
+    #[test]
+    fn gemini_developer_extract_sends_v2_schema_over_http() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut conn);
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let response = json!({"candidates":[{"content":{"parts":[{"text":"{\"ok\":true}"}]}}]})
+                .to_string();
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
+            body
+        });
+        let client = HttpGeminiClient::new(GeminiApiConfig {
+            base_url: base,
+            api_key: "test-key".into(),
+            flash_model: "flash-test".into(),
+            pro_model: "pro-test".into(),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let out = client
+            .extract(crate::GeminiRequest {
+                model: crate::GeminiModel::Flash,
+                system_prompt: "v2".into(),
+                user_prompt: "pièce fictive".into(),
+                schema_json: crate::extraction_v2::EXTRACTION_V2_SCHEMA,
+                mime_type: "application/pdf",
+                pages: &[],
+            })
+            .unwrap();
+        assert_eq!(out, "{\"ok\":true}");
+        let body = handle.join().unwrap();
+        let schema = &body["generationConfig"]["responseSchema"];
+        assert!(
+            schema["properties"].get("document_subtype").is_some(),
+            "{schema}"
+        );
+        assert!(!schema.to_string().contains("$ref"));
     }
 
     #[test]

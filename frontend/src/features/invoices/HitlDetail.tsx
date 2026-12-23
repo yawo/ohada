@@ -323,8 +323,11 @@ export function HitlDetail({
   const isOpen = data.task.status === "OPEN"
   const busy = resolve.isPending || correcting
   const actionsDisabled = !canWrite || !isOpen || isPosted || busy
+  // Extraction réellement invalide (#138) : approbation et
+  // correction bloquées, rejet toujours possible.
+  const approveDisabled = actionsDisabled || !extraction.ok
   function submitResolution(action: "approve" | "reject") {
-    if (actionsDisabled || resolving.current) return
+    if (actionsDisabled || (action === "approve" && !extraction.ok) || resolving.current) return
     resolving.current = true
     resolve.mutate(action)
   }
@@ -663,7 +666,7 @@ export function HitlDetail({
               <Button
                 type="button"
                 className="flex-1 sm:flex-none"
-                disabled={actionsDisabled}
+                disabled={approveDisabled}
                 onClick={() => submitResolution("approve")}
               >
                 Approuver
@@ -672,7 +675,7 @@ export function HitlDetail({
                 type="button"
                 variant="outline"
                 className="flex-1 sm:flex-none"
-                disabled={actionsDisabled}
+                disabled={approveDisabled}
                 onClick={() => setShowCorrect((current) => !current)}
               >
                 {showCorrect ? "Masquer la correction" : "Corriger les lignes"}

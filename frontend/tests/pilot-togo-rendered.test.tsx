@@ -63,6 +63,34 @@ const EXTRACTION = {
   quality: { overall_confidence_bp: 9999, flags: [] },
 }
 
+const EXTRACTION_V2 = {
+  extraction_schema_version: "2",
+  document_type: "PURCHASE_INVOICE",
+  document_subtype: "invoice",
+  normalized: {
+    record_schema_version: "2",
+    source_schema_version: "2",
+    extraction: {
+      schema_version: "2",
+      parties: { supplier: {
+        legal_name: "Fournisseur Fictif Pilote Togo",
+        tax_identifiers: [{ kind: "IFU", value: null, confidence_bp: 9999 }],
+        confidence_bp: 9999,
+      } },
+      document: { number: "FACT-FICTIVE-TG-114-001", issue_date: "2026-01-05", confidence_bp: 9999 },
+      lines: [{ line_ref: "L1", description: "Prestations fictives du scénario pilote Togo",
+        amount_ht: 100000, vat_rate_printed_bp: 1800, vat_amount: 18000,
+        amount_ttc: 118000, confidence_bp: 9999 }],
+      totals: { total_ht: 100000, total_vat: 18000, total_ttc: 118000 },
+      certification: { kind: "NONE", qr_code_present: null, evidence: null },
+      tax_evidence: { attestation: { status: "NOT_APPLICABLE", expiry_date: null } },
+      mobile_money: { is_mobile_money: false },
+      quality: { overall_confidence_bp: 9999, flags: [] },
+    },
+    validation: { status: "VALID", totals_check: "CONSISTENT", flags: [] },
+  },
+}
+
 const SUGGESTION = {
   decision_model: "mock-gemini",
   output: {
@@ -175,7 +203,9 @@ afterEach(() => {
   resetApiClient()
 })
 
-test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", async () => {
+test.each([{ label: "v1", extraction: EXTRACTION }, { label: "v2", extraction: EXTRACTION_V2 }])(
+  "pilote Togo rendu $label : facture en attente, clic Approuver, POSTED + audit",
+  async ({ extraction }) => {
   setApiConfig("ohada_test", "https://ledger.invalid")
   resetApiClient()
   // jsdom ne fournit pas les object URLs du viewer document.
@@ -231,7 +261,7 @@ test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", a
             confidence_bp: 9999,
             tax_context: { source: "AI_PROPOSAL", country: "TG" },
           },
-          extraction: EXTRACTION,
+          extraction,
           imputation: [],
           imputation_suggestion: SUGGESTION,
           entry_proposal: PROPOSAL,
@@ -249,7 +279,7 @@ test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", a
       if (path === `/documents/${DOC_ID}`) {
         return Response.json({
           document: { id: DOC_ID, mime_type: "image/png" },
-          extraction: EXTRACTION,
+          extraction,
           entry_proposal: PROPOSAL,
         })
       }
@@ -316,6 +346,7 @@ test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", a
   expect(screen.getAllByText(/100 000 XOF/).length).toBeGreaterThan(0)
   expect(screen.getAllByText(/IA · 99,99 %/).length).toBeGreaterThan(0)
   // Zéro comptabilisation avant le clic, malgré la confiance 9999.
+  expect(screen.queryByText(/Extraction invalide/)).toBeNull()
   expect(screen.queryByText(/POSTED/)).toBeNull()
   expect(screen.queryByText(/Écriture comptabilisée/)).toBeNull()
   expect(seen).not.toContain(`POST /hitl/${TASK_ID}/approve`)
@@ -352,4 +383,5 @@ test("pilote Togo rendu : facture en attente, clic Approuver, POSTED + audit", a
   expect(
     seen.filter((call) => call === `POST /hitl/${TASK_ID}/approve`),
   ).toHaveLength(1)
-})
+  },
+)

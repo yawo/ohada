@@ -2367,7 +2367,7 @@
             "$ref": "#/components/schemas/EntryInfo"
           },
           "extraction": {
-            "description": "Payload d'extraction (schema extraction.schema.json)",
+            "description": "Payload d'extraction selon version persistée : v1 brut (extraction.schema.json) ou enveloppe v2 {extraction_schema_version:\"2\", document_type, document_subtype, normalized} (#113), ou null",
             "nullable": true
           },
           "imputation": {
