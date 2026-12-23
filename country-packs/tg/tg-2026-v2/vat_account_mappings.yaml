@@ -55,7 +55,7 @@ mappings:
     account_code: "4453"
     label: "TVA récupérable sur transport"
     verified: true
-    verification_note: "Confirmé par écrit le 2026-12-23 par l'expert-comptable togolais, suite à l'échange du 2026-12-22 (#111) : applicable SYSCOHADA, TVA supportée sur les prestations de services, locations, honoraires, entretien (comptes de charge 62/63)."
+    verification_note: "Confirmé par écrit le 2026-12-23 par l'expert-comptable togolais, suite à l'échange du 2026-12-22 (#111) : applicable SYSCOHADA, TVA récupérable sur transport, TVA supportée sur les frais de transport facturés séparément (compte de charge 61)."
     source: "specs/syscohada_accounts.json (4453, imputable, DEBIT, ajouté sur confirmation écrite expert 2026-12-23) ; docs/fiscal-validation.md"
     scope: "TVA déductible sur frais de transport facturés séparément (charge 61) ; distinction stricte 4451/4452/4453/4454 selon la nature de la dépense."
   - id: TG_VAT_RECOVERABLE_OTHER_2

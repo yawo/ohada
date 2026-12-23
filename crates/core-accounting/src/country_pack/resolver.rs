@@ -148,6 +148,10 @@ const EMBEDDED_PACKS: [EmbeddedPack; 2] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CountryPackResolver {
     packs: Vec<ResolvedCountryPack>,
+    /// Affectations explicites injectées (tests #111 : pack brouillon
+    /// par le parcours normal, provenance réelle). Vide en
+    /// production : l'affectation constante v1 s'applique.
+    explicit_assignments: Vec<(CountryCode, String)>,
 }
 
 impl CountryPackResolver {
@@ -215,7 +219,35 @@ impl CountryPackResolver {
                 pack.manifest.validate_vat_mapping_book(book)?;
             }
         }
-        Ok(Self { packs })
+        Ok(Self {
+            packs,
+            explicit_assignments: Vec::new(),
+        })
+    }
+
+    /// Injecte une affectation explicite pays -> pack nommé (#111,
+    /// test fictif uniquement) : la provenance tamponnée est celle
+    /// du pack réel injecté, jamais un renommage. Le pack doit
+    /// exister dans le registre et appartenir au pays.
+    pub fn with_explicit_assignment(
+        mut self,
+        country: CountryCode,
+        pack_id: &str,
+    ) -> Result<Self, CountryPackError> {
+        self.resolve_named(country, pack_id)?;
+        self.explicit_assignments
+            .retain(|(assigned, _)| *assigned != country);
+        self.explicit_assignments
+            .push((country, pack_id.to_owned()));
+        Ok(self)
+    }
+
+    fn assigned_pack_id(&self, country: CountryCode) -> &str {
+        self.explicit_assignments
+            .iter()
+            .find(|(assigned, _)| *assigned == country)
+            .map(|(_, pack_id)| pack_id.as_str())
+            .unwrap_or_else(|| Self::explicit_pack_id(country))
     }
 
     /// Affectation explicite actuelle par pays. Constante nommée, pas
@@ -260,7 +292,7 @@ impl CountryPackResolver {
         country: CountryCode,
         document_date: &str,
     ) -> Result<&ResolvedCountryPack, CountryPackError> {
-        self.resolve(country, Self::explicit_pack_id(country), document_date)
+        self.resolve(country, self.assigned_pack_id(country), document_date)
     }
 
     /// Pack explicitement affecté au pays, sans contrôle de date.
@@ -272,7 +304,7 @@ impl CountryPackResolver {
         &self,
         country: CountryCode,
     ) -> Result<&ResolvedCountryPack, CountryPackError> {
-        self.resolve_named(country, Self::explicit_pack_id(country))
+        self.resolve_named(country, self.assigned_pack_id(country))
     }
 
     /// Pack nommé explicitement, sans contrôle de date (relecture

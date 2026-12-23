@@ -255,6 +255,8 @@ pub(crate) struct SuggestionStage<P = VertexGemini, D = GeminiDecisions> {
     decisions: Arc<D>,
     catalog: Arc<JsonAccountCatalog>,
     index: Arc<[AccountEmbeddingRecord]>,
+    /// Registre de packs injecté (#111, tests) ; `None` = embarqués.
+    pack_resolver: Option<Arc<core_accounting::country_pack::CountryPackResolver>>,
 }
 
 struct Suggestion {
@@ -277,7 +279,17 @@ impl<P: EmbeddingProvider, D: ai_pipeline::imputation::JevImputationClient> Sugg
             decisions,
             catalog: Arc::new(catalog),
             index: index.into(),
+            pack_resolver: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pack_resolver(
+        mut self,
+        resolver: Arc<core_accounting::country_pack::CountryPackResolver>,
+    ) -> Self {
+        self.pack_resolver = Some(resolver);
+        self
     }
 
     fn suggest(
@@ -408,6 +420,7 @@ impl<
                 decisions: self.decisions.clone(),
                 catalog: self.catalog.clone(),
                 index: self.index.clone(),
+                pack_resolver: self.pack_resolver.clone(),
             };
             let payload_for_suggest = payload.clone();
             let country_code = match country {
@@ -449,7 +462,7 @@ impl<
             if payload["document_type"] != "PURCHASE_INVOICE" {
                 return Ok(None);
             }
-            crate::ingestion::send_proposal_to_hitl(
+            crate::ingestion::send_proposal_to_hitl_with_resolver(
                 pool,
                 tenant_id,
                 document_id,
@@ -459,6 +472,7 @@ impl<
                 country,
                 confidence_bp,
                 now,
+                self.pack_resolver.as_deref(),
             )
             .await
         })

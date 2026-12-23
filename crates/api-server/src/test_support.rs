@@ -175,5 +175,6 @@ pub fn pilot_togo_ingestion(storage_dir: PathBuf) -> anyhow::Result<Ingestion> {
         jev: Arc::new(PilotTogoJev),
         gemini: Arc::new(PilotTogoGemini),
         entry_stage: suggestion_stage("TG")?,
+        pack_resolver: None,
     })
 }

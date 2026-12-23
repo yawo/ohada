@@ -188,6 +188,12 @@ impl AppState {
         self.ingestion.clone()
     }
 
+    pub(crate) fn country_pack_resolver(
+        &self,
+    ) -> Option<&Arc<core_accounting::country_pack::CountryPackResolver>> {
+        self.country_pack_resolver.as_ref()
+    }
+
     /// Provisionne les premiers jetons (`API_TENANT_TOKENS`), uniquement
     /// pour les tenants sans historique de jetons. Si le tenant n'existe
     /// pas encore (premier demarrage : `POST /tenants` exige un admin,
@@ -2013,17 +2019,19 @@ async fn task_detail(
     ) {
         (Some(context), Some(payload), Some(suggestion)) if context["source"] == "AI_PROPOSAL" => {
             match context["country"].as_str() {
-                Some("CI") => ingestion::entry_proposal_json_for_pack(
+                Some("CI") => ingestion::entry_proposal_json_for_pack_resolver(
                     payload,
                     suggestion,
                     CountryCode::Ci,
                     context["pack_id"].as_str(),
+                    state.country_pack_resolver().map(|r| &**r),
                 ),
-                Some("TG") => ingestion::entry_proposal_json_for_pack(
+                Some("TG") => ingestion::entry_proposal_json_for_pack_resolver(
                     payload,
                     suggestion,
                     CountryCode::Tg,
                     context["pack_id"].as_str(),
+                    state.country_pack_resolver().map(|r| &**r),
                 ),
                 _ => None,
             }
@@ -4459,7 +4467,12 @@ mod tests {
         sqlx::query(
             "INSERT INTO accounts (code, label, class, normal_balance, is_postable) VALUES
              ('4431', 'TVA facturée', 4, 'CREDIT', 1),
+             ('4451', 'TVA récupérable sur immobilisations', 4, 'DEBIT', 1),
              ('4452', 'TVA récupérable sur achats', 4, 'DEBIT', 1),
+             ('4453', 'TVA récupérable sur transport', 4, 'DEBIT', 1),
+             ('4454', 'TVA récupérable sur services extérieurs et autres charges', 4, 'DEBIT', 1),
+             ('611', 'Transports sur achats', 6, 'DEBIT', 1),
+             ('622', 'Locations et charges locatives', 6, 'DEBIT', 1),
              ('447', 'État, impôts retenus à la source', 4, 'CREDIT', 1),
              ('55', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
              ('631', 'Frais de services bancaires et assimilés', 6, 'DEBIT', 0),
@@ -5953,10 +5966,11 @@ mod tests {
                 response: INVOICE_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
+            pack_resolver: None,
         }
     }
 
-    struct FixtureSuggestionProvider(core_accounting::EmbeddingModel, &'static str);
+    struct FixtureSuggestionProvider(core_accounting::EmbeddingModel, &'static str, &'static str);
 
     impl core_accounting::EmbeddingProvider for FixtureSuggestionProvider {
         fn model(&self) -> &core_accounting::EmbeddingModel {
@@ -5984,10 +5998,10 @@ mod tests {
                     .iter()
                     .map(|c| c.code.as_str())
                     .collect::<Vec<_>>(),
-                ["604"]
+                [self.2]
             );
             Ok(ai_pipeline::imputation::JevChoice {
-                selected_account: Some("604".into()),
+                selected_account: Some(self.2.into()),
                 rationale: "Choix de test".into(),
                 product_category_hint: None,
             })
@@ -6043,21 +6057,34 @@ mod tests {
             >,
         >,
     > {
-        let provider = FixtureSuggestionProvider(
-            core_accounting::EmbeddingModel {
-                name: core_accounting::GEMINI_EMBEDDING_MODEL.into(),
-                version: "test".into(),
-            },
+        Ok(Arc::new(suggestion_stage_with_catalog(
             country,
-        );
-        let catalog = core_accounting::JsonAccountCatalog::from_json(
             r#"{
             "schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
             {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}},
             {"code":"631","label":"Non postable","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":false,"source":{"page":"1"}},
             {"code":"701","label":"Ventes fictives","class":7,"normal_balance":"CREDIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
             ]}"#,
-        )?;
+            "604",
+        )?))
+    }
+
+    fn suggestion_stage_with_catalog(
+        country: &'static str,
+        catalog_json: &str,
+        selected: &'static str,
+    ) -> Result<
+        crate::suggestions::SuggestionStage<FixtureSuggestionProvider, FixtureSuggestionProvider>,
+    > {
+        let provider = FixtureSuggestionProvider(
+            core_accounting::EmbeddingModel {
+                name: core_accounting::GEMINI_EMBEDDING_MODEL.into(),
+                version: "test".into(),
+            },
+            country,
+            selected,
+        );
+        let catalog = core_accounting::JsonAccountCatalog::from_json(catalog_json)?;
         let index = catalog
             .accounts()
             .iter()
@@ -6068,12 +6095,12 @@ mod tests {
             })
             .collect();
         let provider = Arc::new(provider);
-        Ok(Arc::new(crate::suggestions::SuggestionStage::new(
+        Ok(crate::suggestions::SuggestionStage::new(
             provider.clone(),
             provider,
             catalog,
             index,
-        )))
+        ))
     }
 
     #[tokio::test]
@@ -7421,6 +7448,7 @@ mod tests {
             jev: Arc::new(MockJev(invoice_triage())),
             gemini: Arc::new(FailingGemini),
             entry_stage: Arc::new(FixtureEntryStage),
+            pack_resolver: None,
         };
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         let (status, value) = upload(
@@ -7533,6 +7561,7 @@ mod tests {
             jev: Arc::new(PilotTogoJev),
             gemini: Arc::new(PilotTogoGemini),
             entry_stage: suggestion_stage("TG")?,
+            pack_resolver: None,
         })
     }
 
@@ -8901,6 +8930,7 @@ mod tests {
                 response: STATEMENT_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
+            pack_resolver: None,
         };
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         sqlx::query(
@@ -9010,6 +9040,7 @@ mod tests {
                 response: STATEMENT_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
+            pack_resolver: None,
         }
     }
 
@@ -9413,6 +9444,7 @@ mod tests {
                 response: INVOICE_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
+            pack_resolver: None,
         };
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         let (status, value) = upload(
@@ -9448,6 +9480,7 @@ mod tests {
                 response: STATEMENT_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
+            pack_resolver: None,
         };
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         sqlx::query(
@@ -11583,17 +11616,26 @@ rules:
         Ok(())
     }
 
-    /// #111, garde-fou humain sur le chemin normal : le pack réel
-    /// `tg-2026-v2` (test fictif uniquement, injecté dans le
-    /// résolveur du test sous l'identifiant explicite TG), 7
-    /// mappings vérifiés (confirmation écrite 2026-12-23). Une
-    /// écriture TVA TG à confiance maximale au-dessus du seuil
-    /// montant du tenant ne comptabilise rien avant décision
-    /// humaine : compteurs POSTED inchangés, tâche HITL ouverte
-    /// avec le motif seuil. Après approbation humaine seulement,
-    /// l'écriture équilibrée passe POSTED.
+    /// #111, vrai parcours facture FOURNISSEUR fictive, pack réel
+    /// `tg-2026-v2` injecté test uniquement avec sa vraie identité
+    /// (affectation explicite TG -> tg-2026-v2, aucun renommage) :
+    /// upload -> triage/extraction (providers factices locaux,
+    /// aucun appel externe) -> suggestion compte transport 611 ->
+    /// proposition -> PENDING_HITL, zéro comptabilisation avant
+    /// décision humaine, au-dessous ET au-dessus du seuil montant
+    /// du tenant (1 000 000) -> approbation -> POSTED équilibré.
+    /// Provenance réelle (pack_id/version/content_hash du manifeste
+    /// v2) vérifiée sur extraction, proposition HITL et contexte
+    /// fiscal de l'écriture.
+    ///
+    /// LIMITE franche : le routeur d'ingestion ne ventile pas
+    /// encore la TVA récupérable par nature 4453/4454 ; il ne
+    /// distingue que 4451 (classe 2) et 4452 (sinon). Cette
+    /// facture transport (611) produit donc 4452, pas 4453 : le
+    /// test reflète le comportement réel, il ne prétend pas une
+    /// suggestion 4453/4454.
     #[tokio::test]
-    async fn tg_v2_verified_mappings_zero_posting_before_human_approval() -> Result<()> {
+    async fn tg_v2_supplier_invoice_full_path_zero_posting_before_human_approval() -> Result<()> {
         use core_accounting::country_pack::{
             CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
         };
@@ -11604,7 +11646,7 @@ rules:
             include_str!("../../../country-packs/tg/tg-2026-v2/tax_rules.yaml");
         const TG_V2_MAPPINGS: &str =
             include_str!("../../../country-packs/tg/tg-2026-v2/vat_account_mappings.yaml");
-        let mut manifest = CountryPackManifest::from_yaml_with_file_contents(
+        let manifest = CountryPackManifest::from_yaml_with_file_contents(
             TG_V2_MANIFEST,
             [
                 (
@@ -11627,111 +11669,198 @@ rules:
             ],
         )?;
         assert_eq!(manifest.pack_id, "tg-2026-v2");
-        // Injection test uniquement : le résolveur explicite TG
-        // cherche tg-2026-v1 ; le flux courant embarqué n'est pas
-        // touché et la production reste sur v1.
-        manifest.pack_id = "tg-2026-v1".to_owned();
-        manifest.refresh_content_hash()?;
+        assert_eq!(
+            manifest.status,
+            core_accounting::country_pack::CountryPackStatus::Draft
+        );
+        let expected_provenance = (
+            manifest.pack_id.clone(),
+            manifest.pack_version.clone(),
+            manifest.content_hash.clone(),
+        );
         let pack = ResolvedCountryPack::with_vat_mapping_book(
             manifest,
             TaxRuleBook::from_yaml(TG_V2_TAX_RULES)?,
             Some(VatAccountMappingBook::from_yaml(TG_V2_MAPPINGS)?),
         )?;
-        let resolver = CountryPackResolver::from_packs(vec![pack])?;
-        let (app, pool, tokens) = test_app_with_pack_resolver(resolver).await?;
-
-        let counters = |pool: AnyPool| async move {
-            let posted: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM journal_entries \
-                 WHERE tenant_id = 'tenant-b' AND status = 'POSTED'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            let pending: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM journal_entries \
-                 WHERE tenant_id = 'tenant-b' AND status = 'PENDING_HITL'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            let totals: (i64, i64) = sqlx::query_as(
-                "SELECT CAST(COALESCE(SUM(l.debit), 0) AS BIGINT), \
-                        CAST(COALESCE(SUM(l.credit), 0) AS BIGINT) \
-                 FROM journal_lines l JOIN journal_entries e ON e.id = l.entry_id \
-                 WHERE e.tenant_id = 'tenant-b' AND e.status = 'POSTED'",
-            )
-            .fetch_one(&pool)
-            .await?;
-            Ok::<_, anyhow::Error>((posted, pending, totals.0, totals.1))
-        };
-        let before = counters(pool.clone()).await?;
-
-        // Soumission normale, confiance maximale, montants fixture.
-        let (status, value) = fetch_json_req(
-            app.clone(),
-            &tokens.b,
-            "POST",
-            "/tenants/tenant-b/journal-entries",
-            r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"Vente TVA TG test fictif",
-                "confidence_bp":10000,
-                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180000","line_role":"THIRD_PARTY","third_party_id":"tp-supplier-tenant-b"},
-                         {"account_code":"4431","side":"CREDIT","amount_xof":"180000","line_role":"VAT_OUTPUT","tax_rule_id":"TG_VAT_STANDARD"},
-                         {"account_code":"701","side":"CREDIT","amount_xof":"1000000","line_role":"OTHER"}]}"#,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
-        assert_eq!(value["status"], "PENDING_HITL");
-        let task_id = value["hitl_task_id"]
-            .as_str()
-            .expect("hitl_task_id")
-            .to_owned();
-
-        // Zéro comptabilisation avant décision humaine : POSTED et
-        // totaux inchangés, une seule écriture en attente en plus.
-        assert_eq!(
-            counters(pool.clone()).await?,
-            (before.0, before.1 + 1, before.2, before.3)
+        // Vraie identité v2, affectation explicite injectée test
+        // uniquement ; production reste tg-2026-v1.
+        let resolver = Arc::new(
+            CountryPackResolver::from_packs(vec![pack])?
+                .with_explicit_assignment(CountryCode::Tg, "tg-2026-v2")?,
         );
-        let (status, detail) = fetch_json_req(
-            app.clone(),
-            &tokens.b,
-            "GET",
-            &format!("/hitl/{task_id}"),
-            "",
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(detail["task"]["status"], "OPEN");
-        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
-        let reasons = detail["reasons"].as_array().expect("reasons array");
-        // Mappings tous vérifiés : le seul motif bloquant est le
-        // seuil montant du tenant (1 180 000 > 1 000 000), lu dans
-        // le détail réel de la tâche.
-        assert_eq!(reasons.len(), 1, "détail : {detail}");
-        assert_eq!(reasons[0]["policy_id"], "AMOUNT_OVER_THRESHOLD");
-        assert_eq!(reasons[0]["reason_code"], "AMOUNT_OVER_THRESHOLD");
-        assert_eq!(reasons[0]["severity"], "BLOCKING");
-
-        // Décision humaine : approbation, puis seulement POSTED.
-        let (status, approved) = fetch_json_req(
-            app.clone(),
-            &tokens.b,
-            "POST",
-            &format!("/hitl/{task_id}/approve"),
-            r#"{"note":"Validation humaine test fictif"}"#,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK, "réponse : {approved}");
-        assert_eq!(approved["status"], "POSTED");
-        // Écriture équilibrée comptabilisée une seule fois.
         assert_eq!(
-            counters(pool.clone()).await?,
-            (
-                before.0 + 1,
-                before.1,
-                before.2 + 1_180_000,
-                before.3 + 1_180_000
-            )
+            CountryPackResolver::embedded()?
+                .explicit_pack(CountryCode::Tg)?
+                .manifest()
+                .pack_id,
+            "tg-2026-v1"
         );
+
+        // (HT, TVA 18 %, TTC) : sous le seuil, puis au-dessus.
+        for (ht, vat, ttc) in [
+            (100_000i64, 18_000i64, 118_000i64),
+            (1_000_000, 180_000, 1_180_000),
+        ] {
+            let extraction = format!(
+                r#"{{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+                  "supplier":{{"name":"Transporteur fictif TG","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000}},
+                  "document":{{"number":"F-TG-TRANSPORT-{ttc}","issue_date":"2026-01-05","confidence_bp":9000}},
+                  "lines":[{{"line_ref":"L1","description":"Transport fictif","amount_ht":{ht},"vat_rate_printed_pct":18,
+                    "vat_amount":{vat},"amount_ttc":{ttc},"confidence_bp":9500}}],
+                  "totals":{{"total_ht":{ht},"total_vat":{vat},"total_ttc":{ttc},"arithmetic_consistent":true}},
+                  "e_invoice":{{"kind":"NONE","qr_code_present":false,"evidence":""}},
+                  "tg_tax_attestation":{{"status":"NOT_APPLICABLE"}},
+                  "mobile_money":{{"is_mobile_money":false}},
+                  "quality":{{"overall_confidence_bp":9500,"flags":[]}}}}"#
+            );
+            let storage_dir = test_storage_dir();
+            let mut ingestion = invoice_ingestion(storage_dir.clone());
+            ingestion.gemini = Arc::new(MockGemini {
+                response: extraction,
+            });
+            let stage = Arc::new(
+                suggestion_stage_with_catalog(
+                    "TG",
+                    r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                    {"code":"611","label":"Transports sur achats","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                    ]}"#,
+                    "611",
+                )?
+                .with_pack_resolver(resolver.clone()),
+            );
+            ingestion.entry_stage = stage;
+            let ingestion = ingestion.with_pack_resolver(resolver.clone());
+            let (app, pool, tokens) = test_app_with_ingestion_and_cors(
+                Some(ingestion),
+                Vec::new(),
+                Some((*resolver).clone()),
+            )
+            .await?;
+
+            let counters = |pool: AnyPool| async move {
+                let posted: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM journal_entries \
+                     WHERE tenant_id = 'tenant-b' AND status = 'POSTED'",
+                )
+                .fetch_one(&pool)
+                .await?;
+                let pending: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM journal_entries \
+                     WHERE tenant_id = 'tenant-b' AND status = 'PENDING_HITL'",
+                )
+                .fetch_one(&pool)
+                .await?;
+                let totals: (i64, i64) = sqlx::query_as(
+                    "SELECT CAST(COALESCE(SUM(l.debit), 0) AS BIGINT), \
+                            CAST(COALESCE(SUM(l.credit), 0) AS BIGINT) \
+                     FROM journal_lines l JOIN journal_entries e ON e.id = l.entry_id \
+                     WHERE e.tenant_id = 'tenant-b' AND e.status = 'POSTED'",
+                )
+                .fetch_one(&pool)
+                .await?;
+                Ok::<_, anyhow::Error>((posted, pending, totals.0, totals.1))
+            };
+            let before = counters(pool.clone()).await?;
+
+            // Upload réel par l'endpoint documents, tenant TG.
+            let (status, value) = upload(
+                app.clone(),
+                &tokens.b,
+                "/documents",
+                "application/pdf",
+                format!("%PDF-1.4 facture transport fictive {ttc}").into_bytes(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+            let document = &value["document"];
+            assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+            assert_eq!(
+                document["imputation_suggestion"]["output"]["decisions"][0]["selected_account"],
+                "611"
+            );
+            // Proposition réelle : 611 HT / 4452 TVA (limite routeur,
+            // pas 4453) / 401 TTC, équilibrée exactement.
+            let proposal = &document["entry_proposal"];
+            assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
+            assert_eq!(proposal["lines"][0]["account_code"], "611");
+            assert_eq!(proposal["lines"][0]["amount_xof"], ht.to_string());
+            assert_eq!(proposal["lines"][1]["account_code"], "4452");
+            assert_eq!(proposal["lines"][1]["amount_xof"], vat.to_string());
+            assert_eq!(proposal["lines"][1]["tax_rule_id"], "TG_VAT_STANDARD");
+            assert_eq!(proposal["lines"][2]["account_code"], "401");
+            assert_eq!(proposal["lines"][2]["side"], "CREDIT");
+            assert_eq!(proposal["lines"][2]["amount_xof"], ttc.to_string());
+            assert_eq!(proposal["total_debit_xof"], ttc.to_string());
+            assert_eq!(proposal["total_credit_xof"], ttc.to_string());
+            let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
+            let entry_id = document["entry_id"].as_str().expect("entry").to_owned();
+            let document_id = document["id"].as_str().expect("doc").to_owned();
+
+            // Zéro comptabilisation avant décision humaine, sous
+            // comme au-dessus du seuil.
+            assert_eq!(
+                counters(pool.clone()).await?,
+                (before.0, before.1 + 1, before.2, before.3)
+            );
+
+            // Provenance réelle v2 partout où elle est tracée.
+            let extraction_pack: (String, String, String) = sqlx::query_as(
+                "SELECT pack_id, pack_version, content_hash FROM extractions \
+                 WHERE tenant_id = 'tenant-b' AND document_id = $1",
+            )
+            .bind(&document_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(extraction_pack, expected_provenance);
+            let proposal_pack: (String, String, String) = sqlx::query_as(
+                "SELECT pack_id, pack_version, content_hash FROM proposal_hitl_entries \
+                 WHERE tenant_id = 'tenant-b' AND entry_id = $1",
+            )
+            .bind(&entry_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(proposal_pack, expected_provenance);
+            let tax_context: String =
+                sqlx::query_scalar("SELECT tax_context_json FROM journal_entries WHERE id = $1")
+                    .bind(&entry_id)
+                    .fetch_one(&pool)
+                    .await?;
+            let tax_context: Value = serde_json::from_str(&tax_context)?;
+            assert_eq!(tax_context["pack_id"], expected_provenance.0);
+            assert_eq!(tax_context["pack_version"], expected_provenance.1);
+            assert_eq!(tax_context["content_hash"], expected_provenance.2);
+
+            // Détail HITL réel : tâche ouverte, lignes attendues.
+            let (status, detail) =
+                fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(detail["task"]["status"], "OPEN");
+            assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+            assert_eq!(detail["lines"][0]["account_code"], "611");
+            assert_eq!(detail["lines"][1]["account_code"], "4452");
+            assert_eq!(detail["lines"][1]["debit"], vat.to_string());
+            assert_eq!(detail["lines"][2]["account_code"], "401");
+            assert_eq!(detail["lines"][2]["credit"], ttc.to_string());
+            assert_eq!(detail["entry_proposal"]["lines"][1]["account_code"], "4452");
+
+            // Décision humaine seulement : POSTED équilibré exact.
+            let (status, approved) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{task_id}/approve"),
+                r#"{"note":"Validation humaine test fictif"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "réponse : {approved}");
+            assert_eq!(approved["status"], "POSTED");
+            assert_eq!(
+                counters(pool.clone()).await?,
+                (before.0 + 1, before.1, before.2 + ttc, before.3 + ttc)
+            );
+            std::fs::remove_dir_all(storage_dir)?;
+        }
         Ok(())
     }
 

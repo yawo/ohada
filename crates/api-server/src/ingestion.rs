@@ -176,6 +176,10 @@ pub struct Ingestion {
     pub jev: Arc<dyn JevClient + Send + Sync>,
     pub gemini: Arc<dyn GeminiClient + Send + Sync>,
     pub(crate) entry_stage: Arc<dyn EntryStage + Send + Sync>,
+    /// Registre de packs injecté (#111, tests) ; `None` = packs
+    /// embarqués v1 du flux courant. La production ne l'injecte
+    /// jamais.
+    pub(crate) pack_resolver: Option<Arc<CountryPackResolver>>,
 }
 
 impl Ingestion {
@@ -195,6 +199,24 @@ impl Ingestion {
             jev,
             gemini,
             entry_stage: Arc::new(DeferredEntryStage),
+            pack_resolver: None,
+        }
+    }
+
+    /// Injecte un registre de packs pays (#111, test fictif
+    /// uniquement) : provenance et proposition suivent le pack
+    /// injecté, avec son identité réelle.
+    pub fn with_pack_resolver(mut self, resolver: Arc<CountryPackResolver>) -> Self {
+        self.pack_resolver = Some(resolver);
+        self
+    }
+
+    fn resolver(&self) -> Option<Arc<CountryPackResolver>> {
+        match &self.pack_resolver {
+            Some(resolver) => Some(resolver.clone()),
+            None => CountryPackResolver::embedded()
+                .ok()
+                .map(|resolver| Arc::new(resolver.clone())),
         }
     }
 
@@ -213,6 +235,7 @@ impl Ingestion {
                     jev: vertex.clone(),
                     gemini: vertex,
                     entry_stage: Arc::new(stage),
+                    pack_resolver: None,
                 });
             }
             Ok("legacy") | Err(std::env::VarError::NotPresent) => {}
@@ -224,6 +247,7 @@ impl Ingestion {
             jev: Arc::new(HttpJevClient::from_env()?),
             gemini: Arc::new(HttpGeminiClient::from_env()?),
             entry_stage: Arc::new(DeferredEntryStage),
+            pack_resolver: None,
         })
     }
 }
@@ -1222,12 +1246,26 @@ fn printed_rate_bp(value: &Value) -> Option<u32> {
 /// pack ne donne aucune proposition plutôt qu'une réinterprétation
 /// avec un autre pack ; une date illisible laisse le builder produire
 /// ses refus habituels.
+#[cfg(test)]
 pub(crate) fn build_entry_proposal(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
 ) -> Option<(ProposalOutcome, PackProvenance)> {
-    let resolver = CountryPackResolver::embedded().ok()?;
+    build_entry_proposal_with_resolver(
+        payload,
+        suggestion,
+        country,
+        CountryPackResolver::embedded().ok()?,
+    )
+}
+
+pub(crate) fn build_entry_proposal_with_resolver(
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    resolver: &CountryPackResolver,
+) -> Option<(ProposalOutcome, PackProvenance)> {
     let issue_date = payload["document"]["issue_date"]
         .as_str()
         .unwrap_or_default();
@@ -1253,13 +1291,17 @@ pub(crate) fn build_entry_proposal(
 ///   document daté d'avant l'effet du pack (ex. 31/12/2025) reste
 ///   affiché, et une évolution ultérieure des règles du pack ne
 ///   réinterprète pas l'historique.
-fn build_entry_proposal_for_display(
+fn build_entry_proposal_for_display_opt(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
     pack_id: Option<&str>,
+    injected: Option<&CountryPackResolver>,
 ) -> Option<ProposalOutcome> {
-    let resolver = CountryPackResolver::embedded().ok()?;
+    let resolver = match injected {
+        Some(resolver) => resolver,
+        None => CountryPackResolver::embedded().ok()?,
+    };
     build_entry_proposal_for_display_with_resolver(payload, suggestion, country, pack_id, resolver)
 }
 
@@ -1368,14 +1410,25 @@ fn build_proposal_with_tax_book(
 /// pack nommé daté si connu, résultat historique d'avant la #120 si
 /// la provenance est absente — jamais le pack courant pour une
 /// ancienne ligne (#110).
+#[cfg(test)]
 pub(crate) fn entry_proposal_json_for_pack(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
     pack_id: Option<&str>,
 ) -> Option<Value> {
-    entry_proposal_json(build_entry_proposal_for_display(
-        payload, suggestion, country, pack_id,
+    entry_proposal_json_for_pack_resolver(payload, suggestion, country, pack_id, None)
+}
+
+pub(crate) fn entry_proposal_json_for_pack_resolver(
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    pack_id: Option<&str>,
+    resolver: Option<&CountryPackResolver>,
+) -> Option<Value> {
+    entry_proposal_json(build_entry_proposal_for_display_opt(
+        payload, suggestion, country, pack_id, resolver,
     )?)
 }
 
@@ -1440,6 +1493,7 @@ fn entry_proposal_json(outcome: ProposalOutcome) -> Option<Value> {
 /// par l'extourne ni par l'écriture de remplacement d'une correction,
 /// qui reprennent pourtant le même `extraction_id`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) async fn send_proposal_to_hitl(
     pool: &AnyPool,
     tenant_id: &str,
@@ -1451,6 +1505,34 @@ pub(crate) async fn send_proposal_to_hitl(
     confidence_bp: u16,
     now: &str,
 ) -> Result<Option<EntryStageOutcome>, ApiError> {
+    send_proposal_to_hitl_with_resolver(
+        pool,
+        tenant_id,
+        document_id,
+        extraction_id,
+        payload,
+        suggestion,
+        country,
+        confidence_bp,
+        now,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_proposal_to_hitl_with_resolver(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    extraction_id: &str,
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    confidence_bp: u16,
+    now: &str,
+    injected_resolver: Option<&CountryPackResolver>,
+) -> Result<Option<EntryStageOutcome>, ApiError> {
     // Reprise HITL (#110) : la proposition déjà enregistrée est
     // renvoyée avant tout recalcul. Une ancienne ligne sans
     // provenance, datée d'avant l'effet du pack courant, ne doit pas
@@ -1458,8 +1540,19 @@ pub(crate) async fn send_proposal_to_hitl(
     if let Some(existing) = existing_proposal_outcome(pool, tenant_id, extraction_id).await? {
         return Ok(Some(existing));
     }
+    let embedded;
+    let resolver = match injected_resolver {
+        Some(resolver) => resolver,
+        None => {
+            embedded = match CountryPackResolver::embedded() {
+                Ok(resolver) => resolver,
+                Err(_) => return Ok(None),
+            };
+            embedded
+        }
+    };
     let Some((ProposalOutcome::Proposed(proposal), provenance)) =
-        build_entry_proposal(payload, suggestion, country)
+        build_entry_proposal_with_resolver(payload, suggestion, country, resolver)
     else {
         return Ok(None);
     };
@@ -1685,6 +1778,7 @@ async fn load_document_view(
     pool: &AnyPool,
     tenant_id: &str,
     document_id: &str,
+    resolver: Option<&CountryPackResolver>,
 ) -> Result<Option<DocumentView>, ApiError> {
     let row = sqlx::query(
         "SELECT id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, \
@@ -1738,17 +1832,19 @@ async fn load_document_view(
                     .fetch_optional(pool)
                     .await?;
             match country.as_deref() {
-                Some("CI") => entry_proposal_json_for_pack(
+                Some("CI") => entry_proposal_json_for_pack_resolver(
                     payload,
                     suggestion,
                     CoreCountryCode::Ci,
                     extraction_pack_id.as_deref(),
+                    resolver,
                 ),
-                Some("TG") => entry_proposal_json_for_pack(
+                Some("TG") => entry_proposal_json_for_pack_resolver(
                     payload,
                     suggestion,
                     CoreCountryCode::Tg,
                     extraction_pack_id.as_deref(),
+                    resolver,
                 ),
                 _ => None,
             }
@@ -2144,9 +2240,14 @@ pub(crate) async fn upload_document(
         .await;
         let _ = tx.commit().await;
     }
-    let view = load_document_view(&state.pool, &tenant_id, &document_id)
-        .await?
-        .ok_or_else(ApiError::internal)?;
+    let view = load_document_view(
+        &state.pool,
+        &tenant_id,
+        &document_id,
+        state.country_pack_resolver().map(|r| &**r),
+    )
+    .await?
+    .ok_or_else(ApiError::internal)?;
     Ok((StatusCode::CREATED, Json(document_json(&view))))
 }
 
@@ -2794,10 +2895,19 @@ async fn process_after_triage(
             // pays du tenant, tamponné à l'insertion. L'extraction
             // n'applique pas les règles fiscales ; la proposition,
             // elle, résout le pack à la date du document.
-            let provenance = match CountryPackResolver::embedded()
-                .and_then(|resolver| resolver.explicit_pack(tenant.country))
-            {
-                Ok(pack) => pack.provenance(),
+            let provenance = match ingestion
+                .resolver()
+                .ok_or_else(|| {
+                    core_accounting::country_pack::CountryPackError::UnknownPackId(
+                        "embedded".to_owned(),
+                    )
+                })
+                .and_then(|resolver| {
+                    resolver
+                        .explicit_pack(tenant.country)
+                        .map(|pack| pack.provenance())
+                }) {
+                Ok(provenance) => provenance,
                 Err(_) => {
                     let message = "country pack unavailable".to_owned();
                     fail_step(
@@ -3311,9 +3421,14 @@ pub(crate) async fn resume_document(
     };
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let tenant_id = principal.tenant_id.clone();
-    if load_document_view(&state.pool, &tenant_id, &document_id)
-        .await?
-        .is_none()
+    if load_document_view(
+        &state.pool,
+        &tenant_id,
+        &document_id,
+        state.country_pack_resolver().map(|r| &**r),
+    )
+    .await?
+    .is_none()
     {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "document not found"));
     }
@@ -3379,9 +3494,14 @@ pub(crate) async fn resume_document(
         .await;
         let _ = tx.commit().await;
     }
-    let view = load_document_view(&state.pool, &tenant_id, &document_id)
-        .await?
-        .ok_or_else(ApiError::internal)?;
+    let view = load_document_view(
+        &state.pool,
+        &tenant_id,
+        &document_id,
+        state.country_pack_resolver().map(|r| &**r),
+    )
+    .await?
+    .ok_or_else(ApiError::internal)?;
     let body = document_json(&view);
     if status == StatusCode::CONFLICT {
         return Ok((
@@ -3402,9 +3522,14 @@ pub(crate) async fn get_document(
     Path(document_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
-    let view = load_document_view(&state.pool, &principal.tenant_id, &document_id)
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "document not found"))?;
+    let view = load_document_view(
+        &state.pool,
+        &principal.tenant_id,
+        &document_id,
+        state.country_pack_resolver().map(|r| &**r),
+    )
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "document not found"))?;
     Ok(Json(document_json(&view)))
 }
 
