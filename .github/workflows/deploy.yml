@@ -1,9 +1,14 @@
 # ohada — déploiement Cloud Run depuis GitHub Actions (Workload Identity, 0 clé stockée)
-# Déclenchement manuel pour commencer ; décommenter push/main quand le 1er déploiement est validé.
+# Déclenchement manuel. Ce workflow met à jour un service Cloud Run existant.
 name: deploy
 
 on:
   workflow_dispatch:
+    inputs:
+      catalogue_index:
+        description: 'Versioned snapshot filename in /config, e.g. index-6e461e2.json. Blank keeps the current snapshot.'
+        required: false
+        type: string
   # push:
   #   branches: [main]
 
@@ -20,6 +25,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check snapshot filename
+        env:
+          INDEX_FILE: ${{ inputs.catalogue_index }}
+        shell: bash
+        run: |
+          if [[ -n "$INDEX_FILE" && ! "$INDEX_FILE" =~ ^index-[0-9a-f]{7,40}\.json$ ]]; then
+            echo 'Expected a versioned SYSCOHADA snapshot filename, index-<git sha>.json.' >&2
+            exit 1
+          fi
 
       - id: auth
         uses: google-github-actions/auth@v2
@@ -38,24 +53,21 @@ jobs:
           docker push "$IMAGE"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
-      # --image seul : les variables d'env / secrets déjà posés sur le service sont préservés.
-      # Premier déploiement : compte runtime, socket Cloud SQL, secrets, provider Vertex.
-      - name: Deploy Cloud Run
+      - name: Update existing Cloud Run service
+        env:
+          INDEX_FILE: ${{ inputs.catalogue_index }}
+          SERVICE_NAME: ${{ vars.CLOUD_RUN_SERVICE }}
+          REGION: ${{ vars.GCP_REGION }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+        shell: bash
         run: |
-          gcloud run deploy "${{ vars.CLOUD_RUN_SERVICE }}" \
-            --image "$IMAGE" \
-            --region "${{ vars.GCP_REGION }}" \
-            --project "${{ vars.GCP_PROJECT_ID }}" \
-            --service-account "ohada-runtime@${{ vars.GCP_PROJECT_ID }}.iam.gserviceaccount.com" \
-            --add-cloudsql-instances "${{ vars.GCP_PROJECT_ID }}:${{ vars.GCP_REGION }}:ohada-pg" \
-            --set-secrets "DATABASE_URL=DATABASE_URL:latest,API_TOKEN_HASH_KEY=API_TOKEN_HASH_KEY:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest" \
-            --set-env-vars "OHADA_AI_PROVIDER=vertex,OHADA_DECISIONS_BACKEND=developer,GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }},OHADA_VERTEX_INDEX_PATH=/config/index.json,STORAGE_DIR=/var/lib/ohada/storage,OHADA_VERTEX_GENERATION_LOCATION=us,OHADA_VERTEX_EMBEDDING_LOCATION=${{ vars.GCP_REGION }}" \
-            --add-volume "name=config,type=cloud-storage,bucket=${{ vars.GCP_PROJECT_ID }}-ohada-config,readonly=true" \
-            --add-volume-mount "volume=config,mount-path=/config" \
-            --add-volume "name=storage,type=cloud-storage,bucket=${{ vars.GCP_PROJECT_ID }}-ohada-storage" \
-            --add-volume-mount "volume=storage,mount-path=/var/lib/ohada/storage" \
-            --allow-unauthenticated \
-            --quiet
+          index_args=()
+          if [[ -n "$INDEX_FILE" ]]; then
+            index_args+=(--update-env-vars "OHADA_VERTEX_INDEX_PATH=/config/$INDEX_FILE")
+          fi
+          gcloud run services update "$SERVICE_NAME" \
+            --image "$IMAGE" --region "$REGION" --project "$PROJECT" \
+            "${index_args[@]}" --quiet
 
       # 403 = service privé (pas d'accès public) : déploiement OK, smoke HTTP
       # non concluant — on avertit sans faire échouer le workflow.
