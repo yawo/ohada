@@ -55,6 +55,11 @@
         "entry_status": "POSTED",
         "error_message": null,
         "extraction_id": "ext-invoice-ci-<suffix>",
+        "extraction_state": {
+          "approvable": true,
+          "error": null,
+          "kind": "V1"
+        },
         "hitl_task_id": null,
         "id": "doc-invoice-ci-<suffix>",
         "imputation_suggestion": null,
@@ -83,6 +88,11 @@
         "entry_status": "POSTED",
         "error_message": null,
         "extraction_id": "ext-invoice-tg-<suffix>",
+        "extraction_state": {
+          "approvable": true,
+          "error": null,
+          "kind": "V1"
+        },
         "hitl_task_id": null,
         "id": "doc-invoice-tg-<suffix>",
         "imputation_suggestion": null,
@@ -128,6 +138,11 @@
       },
       "entry_proposal": null,
       "extraction": null,
+      "extraction_state": {
+        "approvable": true,
+        "error": null,
+        "kind": "NONE"
+      },
       "imputation": [],
       "imputation_suggestion": null,
       "lines": [
@@ -194,6 +209,11 @@
       },
       "entry_proposal": null,
       "extraction": null,
+      "extraction_state": {
+        "approvable": true,
+        "error": null,
+        "kind": "NONE"
+      },
       "imputation": [],
       "imputation_suggestion": null,
       "lines": [

@@ -323,11 +323,13 @@ export function HitlDetail({
   const isOpen = data.task.status === "OPEN"
   const busy = resolve.isPending || correcting
   const actionsDisabled = !canWrite || !isOpen || isPosted || busy
-  // Extraction réellement invalide (#138) : approbation et
-  // correction bloquées, rejet toujours possible.
-  const approveDisabled = actionsDisabled || !extraction.ok
+  // État décidé par le backend (#138), source unique écran/API :
+  // manuel sans OCR (NONE) et v1/v2 complets approuvables, v2
+  // incomplet bloqué, rejet toujours possible.
+  const extractionState = data.extraction_state
+  const approveDisabled = actionsDisabled || !extractionState.approvable
   function submitResolution(action: "approve" | "reject") {
-    if (actionsDisabled || (action === "approve" && !extraction.ok) || resolving.current) return
+    if (actionsDisabled || (action === "approve" && !extractionState.approvable) || resolving.current) return
     resolving.current = true
     resolve.mutate(action)
   }
@@ -397,7 +399,12 @@ export function HitlDetail({
         <h2 id="ocr-title" className="font-semibold">
           Pièce et valeurs extraites
         </h2>
-        {!data.task.document_id ? (
+        {extractionState.kind === "NONE" ? (
+          <p className="text-sm text-muted-foreground">
+            Tâche manuelle sans OCR : aucune extraction attendue,
+            approbation et correction possibles.
+          </p>
+        ) : !data.task.document_id ? (
           <p className="text-sm text-muted-foreground">
             Aucune pièce liée à cette tâche.
           </p>
@@ -418,9 +425,9 @@ export function HitlDetail({
               thresholdBp={thresholdBp}
             />
           )}
-          {!extraction.ok && (
+          {!extractionState.approvable && (
             <p role="alert" className="text-sm text-destructive">
-              Extraction invalide : {extraction.errors.join(" ")}
+              Extraction invalide : {extractionState.error}
             </p>
           )}
         </>

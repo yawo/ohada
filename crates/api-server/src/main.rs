@@ -21,6 +21,10 @@ async fn main() -> Result<()> {
         println!("{snapshot}");
         return Ok(());
     }
+    // Config extraction/provider invalide = démarrage bloqué (#138),
+    // avant toute opération DB, indépendamment des clés provider.
+    api_server::ingestion::ExtractionVersion::validate_startup_env()
+        .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
     let address = resolve_bind_address(
         env::var("API_BIND_ADDR").ok().as_deref(),
@@ -48,10 +52,6 @@ async fn main() -> Result<()> {
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
     }
-    // Config extraction/provider invalide = démarrage bloqué (#138),
-    // indépendamment des clés provider absentes (503 ingestion).
-    api_server::ingestion::ExtractionVersion::validate_startup_env()
-        .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     // Without provider credentials, the server still starts,
     // but POST /documents answers 503.
     let storage_dir = env::var("STORAGE_DIR").unwrap_or_else(|_| "storage".to_owned());

@@ -2016,6 +2016,8 @@ async fn task_detail(
                 normalized.as_ref(),
             )
         });
+    let extraction_state =
+        extraction_state_from_row(&row, state.country_pack_resolver().map(|r| &**r));
     let tax_context = row
         .try_get::<Option<String>, _>("tax_context_json")?
         .and_then(|value| serde_json::from_str::<Value>(&value).ok());
@@ -2033,7 +2035,9 @@ async fn task_detail(
         extraction.as_ref(),
         imputation_suggestion.as_ref(),
     ) {
-        (Some(context), Some(payload), Some(suggestion)) if context["source"] == "AI_PROPOSAL" => {
+        (Some(context), Some(payload), Some(suggestion))
+            if context["source"] == "AI_PROPOSAL" && extraction_state.approvable =>
+        {
             match context["country"].as_str() {
                 Some("CI") => ingestion::entry_proposal_json_for_pack_resolver(
                     payload,
@@ -2063,6 +2067,16 @@ async fn task_detail(
             }
         }
         _ => None,
+    };
+    let entry_proposal = if extraction_state.approvable {
+        entry_proposal
+    } else {
+        Some(ingestion::refused_proposal_json(
+            extraction_state
+                .error
+                .as_deref()
+                .unwrap_or("extraction invalide"),
+        ))
     };
     let line_rows = sqlx::query(
         "SELECT l.line_no, l.account_code, l.debit, l.credit, l.line_role, \
@@ -2153,6 +2167,7 @@ async fn task_detail(
             "tax_context": tax_context,
         },
         "extraction": extraction,
+        "extraction_state": extraction_state.to_json(),
         "imputation": imputation,
         "imputation_suggestion": imputation_suggestion,
         "entry_proposal": entry_proposal,
@@ -2243,36 +2258,68 @@ async fn task_row_tx(
 const TASK_DETAIL_QUERY: &str =
     "SELECT t.id, t.entry_id, t.document_id, t.status, t.created_at, t.resolved_by, \
      t.resolved_at, t.resolution_note, e.status AS entry_status, e.entry_date, \
-     e.description, e.confidence_bp, e.extraction_id, e.tax_context_json, x.payload_json, x.schema_version AS extraction_schema_version, n.normalized_json \
+     e.description, e.confidence_bp, e.extraction_id, e.tax_context_json, x.payload_json, x.schema_version AS extraction_schema_version, x.pack_id, x.pack_version, x.content_hash, n.normalized_json, n.record_schema_version, n.fragment_pack_id, n.fragment_pack_version, n.fragment_content_hash \
      FROM hitl_tasks t \
      JOIN journal_entries e ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
      LEFT JOIN extractions x ON x.id = e.extraction_id AND x.tenant_id = e.tenant_id \
      LEFT JOIN extraction_normalized_v2 n ON n.extraction_id = x.id AND n.tenant_id = x.tenant_id \
      WHERE t.tenant_id = $1 AND t.id = $2";
 
-/// #138 : approbation/correction bloquées si l'extraction v2
-/// persistée est réellement invalide (normalisé absent/illisible
-/// ou versions incohérentes). Rejet toujours possible.
-fn ensure_extraction_approvable(row: &sqlx::any::AnyRow) -> Result<(), ApiError> {
-    let schema: Option<String> = row.try_get("extraction_schema_version").ok().flatten();
-    if schema.as_deref() != Some("2") {
-        return Ok(());
-    }
-    let normalized: Option<String> = row.try_get("normalized_json").ok().flatten();
-    let valid = normalized
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<Value>(json).ok())
-        .is_some_and(|n| {
-            n["record_schema_version"] == "2"
-                && n["source_schema_version"] == "2"
-                && n["extraction"]["schema_version"] == "2"
-                && n["validation"].is_object()
-        });
-    if valid {
+/// État d'extraction d'une ligne tâche (#138) : même validateur
+/// pour détail, écran et approve/correct.
+fn extraction_state_from_row(
+    row: &sqlx::any::AnyRow,
+    resolver: Option<&core_accounting::country_pack::CountryPackResolver>,
+) -> ingestion::ExtractionState {
+    let get = |name: &str| row.try_get::<Option<String>, _>(name).ok().flatten();
+    let extraction_id = get("extraction_id");
+    let schema_version = get("extraction_schema_version");
+    let payload_json = get("payload_json");
+    let pack_id = get("pack_id");
+    let pack_version = get("pack_version");
+    let content_hash = get("content_hash");
+    let normalized_json = get("normalized_json");
+    let record_schema_version = get("record_schema_version");
+    let fragment_pack_id = get("fragment_pack_id");
+    let fragment_pack_version = get("fragment_pack_version");
+    let fragment_content_hash = get("fragment_content_hash");
+    ingestion::validate_persisted_extraction(
+        &ingestion::PersistedExtractionParts {
+            extraction_id: extraction_id.as_deref(),
+            schema_version: schema_version.as_deref(),
+            payload_json: payload_json.as_deref(),
+            pack_id: pack_id.as_deref(),
+            pack_version: pack_version.as_deref(),
+            content_hash: content_hash.as_deref(),
+            normalized_json: normalized_json.as_deref(),
+            record_schema_version: record_schema_version.as_deref(),
+            fragment_pack_id: fragment_pack_id.as_deref(),
+            fragment_pack_version: fragment_pack_version.as_deref(),
+            fragment_content_hash: fragment_content_hash.as_deref(),
+        },
+        resolver,
+    )
+}
+
+/// #138 : approbation/correction bloquées si l'état backend dit
+/// non approuvable (v2 incomplet/incohérent). Manuel sans OCR et
+/// v1 approuvables. Rejet toujours possible.
+fn ensure_extraction_approvable(
+    row: &sqlx::any::AnyRow,
+    resolver: Option<&core_accounting::country_pack::CountryPackResolver>,
+) -> Result<(), ApiError> {
+    let state = extraction_state_from_row(row, resolver);
+    if state.approvable {
         Ok(())
     } else {
-        Err(conflict(
-            "extraction v2 invalide : normalisé absent ou incohérent, approbation bloquée",
+        Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{}, approbation bloquée",
+                state
+                    .error
+                    .unwrap_or_else(|| "extraction invalide".to_owned())
+            ),
         ))
     }
 }
@@ -2286,7 +2333,7 @@ async fn approve_task(
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let mut tx = state.pool.begin().await?;
     if let Some(task) = task_row_tx(&mut tx, &principal.tenant_id, &task_id).await? {
-        ensure_extraction_approvable(&task)?;
+        ensure_extraction_approvable(&task, state.country_pack_resolver().map(|r| &**r))?;
     }
     let entry_id = open_pending_entry(&mut tx, &principal.tenant_id, &task_id).await?;
     sqlx::query(
@@ -2385,7 +2432,7 @@ async fn correct_task(
     let before = load_lines(&mut tx, &principal.tenant_id, &entry_id).await?;
 
     if task_status == "OPEN" && entry_status == "PENDING_HITL" {
-        ensure_extraction_approvable(&task)?;
+        ensure_extraction_approvable(&task, state.country_pack_resolver().map(|r| &**r))?;
         sqlx::query("DELETE FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2")
             .bind(&principal.tenant_id)
             .bind(&entry_id)
@@ -4849,6 +4896,40 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(audit_count, 1);
+        Ok(())
+    }
+
+    /// #138 (2e revue) : tâche manuelle sans OCR = NONE
+    /// approuvable, détail + approve + correct alignés.
+    #[tokio::test]
+    async fn manual_task_without_ocr_is_approvable() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        let (status, detail) = fetch_json(app.clone(), &tokens.a, "/hitl/task-tenant-a").await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["extraction"], Value::Null);
+        assert_eq!(detail["extraction_state"]["kind"], "NONE");
+        assert_eq!(detail["extraction_state"]["approvable"], true);
+        assert_eq!(detail["extraction_state"]["error"], Value::Null);
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/hitl/task-tenant-a/approve",
+            r#"{"note":"manuel sans OCR"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        let (status, corrected) = fetch_json_req(
+            app,
+            &tokens.b,
+            "POST",
+            "/hitl/task-tenant-b/correct",
+            r#"{"note":"manuel sans OCR","lines":[{"account_code":"6317","debit":90,"credit":0,"line_role":"VAT_INPUT"},{"account_code":"55","debit":0,"credit":90,"line_role":"THIRD_PARTY"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        assert_eq!(corrected["status"], "POSTED");
         Ok(())
     }
 
@@ -12179,6 +12260,8 @@ rules:
             fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
         assert_eq!(status, StatusCode::OK, "{detail}");
         assert_eq!(detail["extraction"]["extraction_schema_version"], "2");
+        assert_eq!(detail["extraction_state"]["kind"], "V2");
+        assert_eq!(detail["extraction_state"]["approvable"], true);
         assert_eq!(detail["extraction"]["document_subtype"], "invoice");
         assert_eq!(
             detail["extraction"]["normalized"]["extraction"]["parties"]["supplier"]["legal_name"],
@@ -12219,6 +12302,187 @@ rules:
         .bind(&row.7)
         .execute(&pool)
         .await?;
+        // Matrice #138 (2e revue) : chaque pièce v2 manquante ou
+        // divergente bloque détail + approve + correct (409, zéro
+        // POSTED), rejet libre sur tâche clone.
+        let originals_row = sqlx::query(
+            "SELECT e.payload_json, e.pack_id, e.pack_version, e.content_hash, \
+                        n.normalized_json, n.record_schema_version, n.fragment_pack_id, \
+                        n.fragment_content_hash \
+                 FROM extractions e JOIN extraction_normalized_v2 n \
+                   ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+                 WHERE e.tenant_id = 'tenant-b' AND e.document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        let originals: Vec<Option<String>> = [
+            "payload_json",
+            "pack_id",
+            "pack_version",
+            "content_hash",
+            "normalized_json",
+            "record_schema_version",
+            "fragment_pack_id",
+            "fragment_content_hash",
+        ]
+        .iter()
+        .map(|name| originals_row.try_get(*name).ok().flatten())
+        .collect();
+        let mut malformed = normalized.clone();
+        malformed["validation"] = json!("pas un objet");
+        let mut incoherent = normalized.clone();
+        incoherent["extraction"]["parties"]["supplier"]["legal_name"] =
+            json!("Autre Fournisseur Fictif");
+        let mut fragment_divergent = normalized.clone();
+        fragment_divergent["extraction_v2_pack_provenance"]["content_hash"] =
+            json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+        let mutations: Vec<(&str, String)> = vec![
+            (
+                "normalisé mal formé",
+                format!(
+                    "UPDATE extraction_normalized_v2 SET normalized_json = '{}' WHERE tenant_id = 'tenant-b'",
+                    malformed.to_string().replace('\'', "''")
+                ),
+            ),
+            (
+                "brut non conforme",
+                "UPDATE extractions SET payload_json = '{\"schema_version\":\"2\"}' WHERE tenant_id = 'tenant-b'"
+                    .to_owned(),
+            ),
+            (
+                "normalisé incohérent avec brut",
+                format!(
+                    "UPDATE extraction_normalized_v2 SET normalized_json = '{}' WHERE tenant_id = 'tenant-b'",
+                    incoherent.to_string().replace('\'', "''")
+                ),
+            ),
+            (
+                "provenance Country Pack divergente",
+                "UPDATE extractions SET content_hash = 'sha256:0000' WHERE tenant_id = 'tenant-b'"
+                    .to_owned(),
+            ),
+            (
+                "provenance Country Pack absente",
+                "UPDATE extractions SET pack_id = NULL, pack_version = NULL, content_hash = NULL WHERE tenant_id = 'tenant-b'"
+                    .to_owned(),
+            ),
+            (
+                "provenance fragments divergente",
+                format!(
+                    "UPDATE extraction_normalized_v2 SET normalized_json = '{}' WHERE tenant_id = 'tenant-b'",
+                    fragment_divergent.to_string().replace('\'', "''")
+                ),
+            ),
+            (
+                "version normalisé incohérente",
+                "UPDATE extraction_normalized_v2 SET record_schema_version = '1' WHERE tenant_id = 'tenant-b'"
+                    .to_owned(),
+            ),
+        ];
+        for (label, mutation) in mutations {
+            sqlx::query(&mutation).execute(&pool).await?;
+            let (status, detail) =
+                fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{label} : {detail}");
+            assert_eq!(detail["extraction_state"]["approvable"], false, "{label}");
+            assert!(
+                detail["extraction_state"]["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("extraction v2 invalide")),
+                "{label} : {detail}"
+            );
+            assert_eq!(detail["entry_proposal"]["status"], "REFUSED", "{label}");
+            let (status, view) =
+                fetch_json(app.clone(), &tokens.b, &format!("/documents/{document_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{label}");
+            assert_eq!(
+                view["document"]["extraction_state"]["approvable"], false,
+                "{label} document"
+            );
+            assert_eq!(
+                view["document"]["entry_proposal"]["status"], "REFUSED",
+                "{label}"
+            );
+            for action in ["approve", "correct"] {
+                let body = if action == "approve" {
+                    r#"{"note":"ne doit pas passer"}"#
+                } else {
+                    r#"{"note":"ne doit pas passer","lines":[{"account_code":"6317","debit":100,"credit":0,"line_role":"VAT_INPUT"},{"account_code":"55","debit":0,"credit":100,"line_role":"THIRD_PARTY"}]}"#
+                };
+                let (status, blocked) = fetch_json_req(
+                    app.clone(),
+                    &tokens.b,
+                    "POST",
+                    &format!("/hitl/{task_id}/{action}"),
+                    body,
+                )
+                .await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{label} {action} : {blocked}");
+            }
+            let posted: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = 'tenant-b' AND document_id = $1 AND status = 'POSTED'",
+            )
+            .bind(&document_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(posted, 0, "{label}");
+            // Restauration exacte avant le cas suivant.
+            sqlx::query(
+                "UPDATE extractions SET payload_json = $1, pack_id = $2, pack_version = $3, content_hash = $4 WHERE tenant_id = 'tenant-b'",
+            )
+            .bind(&originals[0])
+            .bind(&originals[1])
+            .bind(&originals[2])
+            .bind(&originals[3])
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "UPDATE extraction_normalized_v2 SET normalized_json = $1, record_schema_version = $2, fragment_pack_id = $3, fragment_content_hash = $4 WHERE tenant_id = 'tenant-b'",
+            )
+            .bind(&originals[4])
+            .bind(&originals[5])
+            .bind(&originals[6])
+            .bind(&originals[7])
+            .execute(&pool)
+            .await?;
+        }
+        // Rejet libre même v2 invalide, sur tâche clone terminale.
+        sqlx::query("UPDATE extraction_normalized_v2 SET record_schema_version = '1' WHERE tenant_id = 'tenant-b'")
+            .execute(&pool)
+            .await?;
+        let entry_row: (String, String, String) = sqlx::query_as(
+            "SELECT id, extraction_id, document_id FROM journal_entries WHERE tenant_id = 'tenant-b' AND document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO journal_entries (id, tenant_id, journal_code, entry_date, description, status, extraction_id, document_id, created_at) VALUES ('entry-v2-reject', 'tenant-b', 'HA', '2026-01-05', 'Clone rejet fictif', 'PENDING_HITL', $1, $2, 'now')",
+        )
+        .bind(&entry_row.1)
+        .bind(&entry_row.2)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO hitl_tasks (id, tenant_id, entry_id, document_id, status, created_at) VALUES ('task-v2-reject', 'tenant-b', 'entry-v2-reject', $1, 'OPEN', 'now')",
+        )
+        .bind(&entry_row.2)
+        .execute(&pool)
+        .await?;
+        let (status, rejected) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/hitl/task-v2-reject/reject",
+            r#"{"note":"rejet libre v2 invalide"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{rejected}");
+        assert_eq!(rejected["status"], "REJECTED");
+        sqlx::query("UPDATE extraction_normalized_v2 SET record_schema_version = '2' WHERE tenant_id = 'tenant-b'")
+            .execute(&pool)
+            .await?;
         // Approbation humaine seulement : POSTED équilibré.
         let (status, approved) = fetch_json_req(
             app.clone(),
