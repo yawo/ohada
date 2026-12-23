@@ -82,8 +82,8 @@ use axum::{
 use core_accounting::country_pack::{CountryPackError, CountryPackResolver, PackProvenance};
 use core_accounting::{
     propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode,
-    ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome,
-    PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
+    ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome, ProposalRefusal,
+    ProposalRefusalCode, PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
 };
 #[cfg(test)]
 use core_accounting::{EntryGeneration, EntryStatus};
@@ -1242,16 +1242,18 @@ fn printed_rate_bp(value: &Value) -> Option<u32> {
 /// Les montants viennent de l'extraction, jamais du modèle.
 ///
 /// Nouveau traitement (#110) : pays du tenant, pack explicitement
-/// affecté et date du document. Un document hors période d'effet du
-/// pack ne donne aucune proposition plutôt qu'une réinterprétation
-/// avec un autre pack ; une date illisible laisse le builder produire
-/// ses refus habituels.
+/// affecté et date du document, datation stricte. Date absente ou
+/// invalide : refus explicite demandant la correction de la date,
+/// aucun repli non daté sur le pack courant. Date valide hors
+/// période d'effet : refus explicite, pas de réinterprétation avec
+/// un autre pack. La provenance n'est renvoyée que si le pack a été
+/// résolu à la date du document.
 #[cfg(test)]
 pub(crate) fn build_entry_proposal(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
-) -> Option<(ProposalOutcome, PackProvenance)> {
+) -> Option<(ProposalOutcome, Option<PackProvenance>)> {
     build_entry_proposal_with_resolver(
         payload,
         suggestion,
@@ -1265,25 +1267,63 @@ pub(crate) fn build_entry_proposal_with_resolver(
     suggestion: &Value,
     country: CoreCountryCode,
     resolver: &CountryPackResolver,
-) -> Option<(ProposalOutcome, PackProvenance)> {
+) -> Option<(ProposalOutcome, Option<PackProvenance>)> {
     let issue_date = payload["document"]["issue_date"]
         .as_str()
         .unwrap_or_default();
     let resolved = match resolver.resolve_explicit(country, issue_date) {
         Ok(pack) => pack,
-        Err(CountryPackError::InvalidDate(_)) => resolver.explicit_pack(country).ok()?,
+        Err(CountryPackError::InvalidDate(_)) => {
+            return Some((refused_invalid_issue_date(issue_date), None));
+        }
+        Err(error @ CountryPackError::PackNotEffectiveOnDate { .. }) => {
+            return Some((
+                ProposalOutcome::Refused(vec![ProposalRefusal::new(
+                    ProposalRefusalCode::PackNotEffectiveOnDate,
+                    format!(
+                        "Date d'émission hors période d'effet du pack pays ({error}) : \
+                         aucune proposition, corriger la date ou attendre le pack applicable."
+                    ),
+                )]),
+                None,
+            ));
+        }
         Err(_) => return None,
     };
     let provenance = resolved.provenance();
     let outcome =
         build_proposal_with_tax_book(payload, suggestion, country, resolved.tax_rule_book())?;
-    Some((outcome, provenance))
+    Some((outcome, Some(provenance)))
+}
+
+/// Refus explicite de datation (#110) : date absente ou invalide,
+/// jamais de repli non daté.
+fn refused_invalid_issue_date(issue_date: &str) -> ProposalOutcome {
+    let message = if issue_date.trim().is_empty() {
+        "Date d'émission absente : corriger la date du document, \
+         aucune proposition sans date valide."
+            .to_owned()
+    } else {
+        format!(
+            "Date d'émission invalide ({issue_date}) : corriger la date du document \
+             au format YYYY-MM-DD, aucune proposition sans date valide."
+        )
+    };
+    ProposalOutcome::Refused(vec![ProposalRefusal::new(
+        ProposalRefusalCode::IssueDateInvalid,
+        message,
+    )])
 }
 
 /// Proposition recalculée pour l'affichage (vue document, détail
 /// HITL), selon la provenance enregistrée (#110) :
-/// - provenance présente : pack nommé résolu à la date du document,
-///   contrôle des dates conservé ;
+/// - provenance présente : le pack d'origine est retrouvé par
+///   `resolve_provenance` (`pack_id` + `pack_version` +
+///   `content_hash` vérifiés). Pack manquant ou version/empreinte
+///   divergente : écart signalé en refus explicite, sans recalcul
+///   avec le pack courant ni avec les règles figées. Provenance
+///   exacte : contrôle de date conservé, sans repli non daté
+///   (date absente/invalide ou hors période = refus explicite) ;
 /// - provenance absente (ligne antérieure à la #120) : résultat
 ///   d'avant la #120, calculé avec les règles historiques FIGÉES
 ///   (`TaxRuleBook::historical_for_country`, specs/historical/),
@@ -1295,14 +1335,16 @@ fn build_entry_proposal_for_display_opt(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
-    pack_id: Option<&str>,
+    provenance: Option<&PackProvenance>,
     injected: Option<&CountryPackResolver>,
 ) -> Option<ProposalOutcome> {
     let resolver = match injected {
         Some(resolver) => resolver,
         None => CountryPackResolver::embedded().ok()?,
     };
-    build_entry_proposal_for_display_with_resolver(payload, suggestion, country, pack_id, resolver)
+    build_entry_proposal_for_display_with_resolver(
+        payload, suggestion, country, provenance, resolver,
+    )
 }
 
 /// Même calcul, résolveur injecté : permet au test discriminant de
@@ -1312,21 +1354,43 @@ fn build_entry_proposal_for_display_with_resolver(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
-    pack_id: Option<&str>,
+    provenance: Option<&PackProvenance>,
     resolver: &CountryPackResolver,
 ) -> Option<ProposalOutcome> {
-    match pack_id {
-        Some(pack_id) => {
+    match provenance {
+        Some(provenance) => {
+            let resolved = match resolver.resolve_provenance(country, provenance) {
+                Ok(pack) => pack,
+                Err(error) => {
+                    return Some(ProposalOutcome::Refused(vec![ProposalRefusal::new(
+                        ProposalRefusalCode::PackProvenanceMismatch,
+                        format!(
+                            "Provenance du pack pays divergente ({error}) : \
+                             proposition non recalculée, ni avec le pack courant \
+                             ni avec les règles historiques."
+                        ),
+                    )]));
+                }
+            };
             let issue_date = payload["document"]["issue_date"]
                 .as_str()
                 .unwrap_or_default();
-            let resolved = match resolver.resolve(country, pack_id, issue_date) {
-                Ok(pack) => pack,
+            match resolver.resolve(country, &provenance.pack_id, issue_date) {
+                Ok(_) => {}
                 Err(CountryPackError::InvalidDate(_)) => {
-                    resolver.resolve_named(country, pack_id).ok()?
+                    return Some(refused_invalid_issue_date(issue_date));
+                }
+                Err(error @ CountryPackError::PackNotEffectiveOnDate { .. }) => {
+                    return Some(ProposalOutcome::Refused(vec![ProposalRefusal::new(
+                        ProposalRefusalCode::PackNotEffectiveOnDate,
+                        format!(
+                            "Date d'émission hors période d'effet du pack pays \
+                             enregistré ({error}) : proposition non recalculée."
+                        ),
+                    )]));
                 }
                 Err(_) => return None,
-            };
+            }
             build_proposal_with_tax_book(payload, suggestion, country, resolved.tax_rule_book())
         }
         None => {
@@ -1336,6 +1400,24 @@ fn build_entry_proposal_for_display_with_resolver(
             build_proposal_with_tax_book(payload, suggestion, country, &tax_book)
         }
     }
+}
+
+/// Provenance enregistrée reconstruite depuis ses trois colonnes /
+/// champs. `pack_id` absent = ligne sans provenance (historique
+/// figé). `pack_id` présent mais version ou empreinte absente =
+/// provenance partielle, qui échouera la vérification
+/// `resolve_provenance` et sera signalée, jamais complétée avec le
+/// pack courant.
+pub(crate) fn recorded_provenance(
+    pack_id: Option<&str>,
+    pack_version: Option<&str>,
+    content_hash: Option<&str>,
+) -> Option<PackProvenance> {
+    pack_id.map(|pack_id| PackProvenance {
+        pack_id: pack_id.to_owned(),
+        pack_version: pack_version.unwrap_or_default().to_owned(),
+        content_hash: content_hash.unwrap_or_default().to_owned(),
+    })
 }
 
 fn build_proposal_with_tax_book(
@@ -1415,20 +1497,20 @@ pub(crate) fn entry_proposal_json_for_pack(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
-    pack_id: Option<&str>,
+    provenance: Option<&PackProvenance>,
 ) -> Option<Value> {
-    entry_proposal_json_for_pack_resolver(payload, suggestion, country, pack_id, None)
+    entry_proposal_json_for_pack_resolver(payload, suggestion, country, provenance, None)
 }
 
 pub(crate) fn entry_proposal_json_for_pack_resolver(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
-    pack_id: Option<&str>,
+    provenance: Option<&PackProvenance>,
     resolver: Option<&CountryPackResolver>,
 ) -> Option<Value> {
     entry_proposal_json(build_entry_proposal_for_display_opt(
-        payload, suggestion, country, pack_id, resolver,
+        payload, suggestion, country, provenance, resolver,
     )?)
 }
 
@@ -1438,11 +1520,11 @@ fn entry_proposal_json_for_pack_with_resolver(
     payload: &Value,
     suggestion: &Value,
     country: CoreCountryCode,
-    pack_id: Option<&str>,
+    provenance: Option<&PackProvenance>,
     resolver: &CountryPackResolver,
 ) -> Option<Value> {
     entry_proposal_json(build_entry_proposal_for_display_with_resolver(
-        payload, suggestion, country, pack_id, resolver,
+        payload, suggestion, country, provenance, resolver,
     )?)
 }
 
@@ -1551,7 +1633,7 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
             embedded
         }
     };
-    let Some((ProposalOutcome::Proposed(proposal), provenance)) =
+    let Some((ProposalOutcome::Proposed(proposal), Some(provenance))) =
         build_entry_proposal_with_resolver(payload, suggestion, country, resolver)
     else {
         return Ok(None);
@@ -1794,14 +1876,16 @@ async fn load_document_view(
     };
     let document_type: Option<String> = row.try_get("doc_type")?;
     let extraction = sqlx::query(
-        "SELECT id, confidence_bp, payload_json, pack_id FROM extractions \
+        "SELECT id, confidence_bp, payload_json, pack_id, pack_version, content_hash \
+         FROM extractions \
          WHERE tenant_id = $1 AND document_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(tenant_id)
     .bind(document_id)
     .fetch_optional(pool)
     .await?;
-    let (extraction_id, confidence_bp, extraction_payload, extraction_pack_id) = match extraction {
+    let (extraction_id, confidence_bp, extraction_payload, extraction_provenance) = match extraction
+    {
         Some(extraction) => (
             Some(extraction.try_get::<String, _>("id")?),
             extraction.try_get::<Option<i32>, _>("confidence_bp")?,
@@ -1809,7 +1893,17 @@ async fn load_document_view(
                 .try_get::<String, _>("payload_json")
                 .ok()
                 .and_then(|payload| serde_json::from_str::<Value>(&payload).ok()),
-            extraction.try_get::<Option<String>, _>("pack_id")?,
+            recorded_provenance(
+                extraction
+                    .try_get::<Option<String>, _>("pack_id")?
+                    .as_deref(),
+                extraction
+                    .try_get::<Option<String>, _>("pack_version")?
+                    .as_deref(),
+                extraction
+                    .try_get::<Option<String>, _>("content_hash")?
+                    .as_deref(),
+            ),
         ),
         None => (None, None, None, None),
     };
@@ -1836,14 +1930,14 @@ async fn load_document_view(
                     payload,
                     suggestion,
                     CoreCountryCode::Ci,
-                    extraction_pack_id.as_deref(),
+                    extraction_provenance.as_ref(),
                     resolver,
                 ),
                 Some("TG") => entry_proposal_json_for_pack_resolver(
                     payload,
                     suggestion,
                     CoreCountryCode::Tg,
-                    extraction_pack_id.as_deref(),
+                    extraction_provenance.as_ref(),
                     resolver,
                 ),
                 _ => None,
@@ -3729,7 +3823,7 @@ mod tests {
             &in_period,
             &suggestion,
             CoreCountryCode::Tg,
-            Some("tg-2026-v1"),
+            Some(&tg_pack.provenance()),
             &mutated_resolver,
         )
         .expect("proposal computed with mutated pack");
@@ -3783,18 +3877,32 @@ mod tests {
         assert_eq!(proposal["total_ttc_xof"], "80000");
     }
 
+    /// Provenance exacte du pack TG embarqué, telle qu'enregistrée
+    /// sur une extraction/proposition nouvelle.
+    fn embedded_tg_provenance() -> PackProvenance {
+        CountryPackResolver::embedded()
+            .expect("embedded packs")
+            .explicit_pack(CoreCountryCode::Tg)
+            .expect("tg pack")
+            .provenance()
+    }
+
     #[test]
     fn proposal_with_provenance_keeps_date_control() {
         let (payload, suggestion) = tg_2025_no_vat_invoice();
-        // Avec provenance : le pack nommé est résolu à la date du
-        // document, hors période = pas d'affichage recalculé.
-        assert!(entry_proposal_json_for_pack(
+        let provenance = embedded_tg_provenance();
+        // Avec provenance exacte : contrôle de date conservé, hors
+        // période = refus explicite, pas d'affichage recalculé.
+        let refused = entry_proposal_json_for_pack(
             &payload,
             &suggestion,
             CoreCountryCode::Tg,
-            Some("tg-2026-v1"),
+            Some(&provenance),
         )
-        .is_none());
+        .expect("explicit refusal displayed");
+        assert_eq!(refused["status"], "REFUSED");
+        assert_eq!(refused["refusals"][0]["code"], "PACK_NOT_EFFECTIVE_ON_DATE");
+        assert_eq!(refused["lines"].as_array().map(|l| l.len()), Some(0));
         // Même facture dans la période du pack : affichée, mêmes
         // valeurs attendues qu'avant la #120.
         let mut in_period = payload.clone();
@@ -3803,21 +3911,95 @@ mod tests {
             &in_period,
             &suggestion,
             CoreCountryCode::Tg,
-            Some("tg-2026-v1"),
+            Some(&provenance),
         )
         .expect("proposal with provenance displayed");
         assert_eq!(proposal["status"], "PROPOSED");
         assert_eq!(proposal["lines"][0]["account_code"], "622");
         assert_eq!(proposal["total_ttc_xof"], "80000");
         assert_eq!(proposal["total_vat_xof"], "0");
+        // Date invalide avec provenance exacte : refus explicite,
+        // aucun repli non daté sur le pack nommé.
+        let mut invalid = payload;
+        invalid["document"]["issue_date"] = json!("31/12/2025");
+        let refused = entry_proposal_json_for_pack(
+            &invalid,
+            &suggestion,
+            CoreCountryCode::Tg,
+            Some(&provenance),
+        )
+        .expect("explicit refusal displayed");
+        assert_eq!(refused["status"], "REFUSED");
+        assert_eq!(refused["refusals"][0]["code"], "ISSUE_DATE_INVALID");
+    }
+
+    /// Relecture historique avec provenance (#110) : version ou
+    /// empreinte divergente, pack manquant ou provenance partielle
+    /// = écart signalé en refus explicite, sans recalcul — ni pack
+    /// courant, ni règles figées. Le contrôle : la même facture
+    /// sans provenance (règles figées) et avec provenance exacte
+    /// (dans la période) est bien proposée.
+    #[test]
+    fn display_with_diverged_provenance_is_refused_without_recalculation() {
+        let (payload, suggestion) = tg_2025_no_vat_invoice();
+        let mut in_period = payload.clone();
+        in_period["document"]["issue_date"] = json!("2026-01-05");
+        let exact = embedded_tg_provenance();
+
+        // Contrôles positifs : provenance exacte dans la période et
+        // absence de provenance (règles figées #121) proposent.
+        let proposal = entry_proposal_json_for_pack(
+            &in_period,
+            &suggestion,
+            CoreCountryCode::Tg,
+            Some(&exact),
+        )
+        .expect("exact provenance displayed");
+        assert_eq!(proposal["status"], "PROPOSED");
+        let proposal =
+            entry_proposal_json_for_pack(&payload, &suggestion, CoreCountryCode::Tg, None)
+                .expect("historical proposal displayed");
+        assert_eq!(proposal["status"], "PROPOSED");
+
+        let mut diverged_version = exact.clone();
+        diverged_version.pack_version = "9.9.9".to_owned();
+        let mut diverged_hash = exact.clone();
+        diverged_hash.content_hash = "0".repeat(64);
+        let mut unknown_pack = exact.clone();
+        unknown_pack.pack_id = "tg-2099-v9".to_owned();
+        let partial =
+            recorded_provenance(Some("tg-2026-v1"), None, None).expect("partial provenance kept");
+
+        for diverged in [diverged_version, diverged_hash, unknown_pack, partial] {
+            let refused = entry_proposal_json_for_pack(
+                &in_period,
+                &suggestion,
+                CoreCountryCode::Tg,
+                Some(&diverged),
+            )
+            .expect("divergence signalled");
+            assert_eq!(refused["status"], "REFUSED", "{diverged:?}");
+            assert_eq!(
+                refused["refusals"][0]["code"], "PACK_PROVENANCE_MISMATCH",
+                "{diverged:?}"
+            );
+            assert_eq!(refused["lines"].as_array().map(|l| l.len()), Some(0));
+            assert!(refused["refusals"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("non recalculée")));
+        }
     }
 
     #[test]
     fn new_processing_keeps_date_control_and_provenance() {
         let (payload, suggestion) = tg_2025_no_vat_invoice();
-        // Nouveau traitement daté du 31/12/2025 : refusé par le
-        // contrôle de période, pas de proposition.
-        assert!(build_entry_proposal(&payload, &suggestion, CoreCountryCode::Tg).is_none());
+        // Nouveau traitement daté du 31/12/2025 : refus explicite
+        // hors période, aucune provenance tamponnée.
+        let (outcome, provenance) =
+            build_entry_proposal(&payload, &suggestion, CoreCountryCode::Tg)
+                .expect("explicit refusal");
+        assert!(matches!(outcome, ProposalOutcome::Refused(_)));
+        assert!(provenance.is_none());
         // Dans la période : proposition + provenance du pack explicite.
         let mut in_period = payload.clone();
         in_period["document"]["issue_date"] = json!("2026-01-05");
@@ -3825,8 +4007,62 @@ mod tests {
             build_entry_proposal(&in_period, &suggestion, CoreCountryCode::Tg)
                 .expect("new proposal computed");
         assert!(matches!(outcome, ProposalOutcome::Proposed(_)));
+        let provenance = provenance.expect("dated provenance");
         assert_eq!(provenance.pack_id, "tg-2026-v1");
         assert_eq!(provenance.pack_version, "1.0.0");
+    }
+
+    #[test]
+    fn new_proposal_refuses_absent_invalid_and_out_of_period_dates() {
+        let (payload, suggestion) = tg_2025_no_vat_invoice();
+        // Date valide hors période : refus explicite, pas de repli,
+        // aucune provenance.
+        let (outcome, provenance) =
+            build_entry_proposal(&payload, &suggestion, CoreCountryCode::Tg)
+                .expect("explicit refusal");
+        assert!(provenance.is_none());
+        let ProposalOutcome::Refused(refusals) = outcome else {
+            panic!("out-of-period date must be refused");
+        };
+        assert_eq!(
+            refusals[0].code,
+            ProposalRefusalCode::PackNotEffectiveOnDate
+        );
+        // Date absente : refus explicite demandant correction.
+        let mut absent = payload.clone();
+        absent["document"]
+            .as_object_mut()
+            .expect("document object")
+            .remove("issue_date");
+        let (outcome, provenance) = build_entry_proposal(&absent, &suggestion, CoreCountryCode::Tg)
+            .expect("explicit refusal");
+        assert!(provenance.is_none());
+        let ProposalOutcome::Refused(refusals) = outcome else {
+            panic!("absent date must be refused");
+        };
+        assert_eq!(refusals[0].code, ProposalRefusalCode::IssueDateInvalid);
+        assert!(refusals[0].message.contains("absente"));
+        assert!(refusals[0].message.contains("corriger"));
+        // Date invalide : refus explicite, aucun repli non daté.
+        let mut invalid = payload.clone();
+        invalid["document"]["issue_date"] = json!("31/12/2025");
+        let (outcome, provenance) =
+            build_entry_proposal(&invalid, &suggestion, CoreCountryCode::Tg)
+                .expect("explicit refusal");
+        assert!(provenance.is_none());
+        let ProposalOutcome::Refused(refusals) = outcome else {
+            panic!("invalid date must be refused");
+        };
+        assert_eq!(refusals[0].code, ProposalRefusalCode::IssueDateInvalid);
+        assert!(refusals[0].message.contains("31/12/2025"));
+        // Date valide dans la période : proposition + provenance.
+        let mut in_period = payload;
+        in_period["document"]["issue_date"] = json!("2026-01-05");
+        let (outcome, provenance) =
+            build_entry_proposal(&in_period, &suggestion, CoreCountryCode::Tg)
+                .expect("proposal computed");
+        assert!(matches!(outcome, ProposalOutcome::Proposed(_)));
+        assert!(provenance.is_some());
     }
 
     #[test]
