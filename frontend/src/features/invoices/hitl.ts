@@ -24,6 +24,11 @@ export type CorrectionRequest = components["schemas"]["CorrectionRequest"]
 export type CorrectionLineInput = components["schemas"]["CorrectionLineInput"]
 export type CorrectionResponse = components["schemas"]["CorrectionResponse"]
 export type ResolutionResponse = components["schemas"]["ResolutionResponse"]
+export type ReplayResponse = components["schemas"]["ReplayResponse"]
+export type SourceCorrectionRequest =
+  components["schemas"]["SourceCorrectionRequest"]
+export type SourceCorrectionResponse =
+  components["schemas"]["SourceCorrectionResponse"]
 export type AuditEntry = components["schemas"]["AuditEntry"]
 export type TaskAuditResponse = components["schemas"]["TaskAuditResponse"]
 export type EntryProposal = components["schemas"]["EntryProposal"]
@@ -108,6 +113,40 @@ export function rejectHitlTask(
     client.POST("/hitl/{task_id}/reject", {
       params: { path: { task_id: taskId } },
       body: { note: note ?? null },
+    }),
+  )
+}
+
+/**
+ * POST /hitl/{task_id}/replay (#105) : rejeu explicite d'un dossier
+ * BLOCKED après correction à la source. Cause levée : proposition
+ * liée PENDING_HITL unique (created=true une seule fois) ; rejeu
+ * répété : statut réel de l'écriture liée, created=false ; cause
+ * présente : statut réel du dossier (BLOCKED ou REJECTED).
+ */
+export function replayHitlTask(taskId: string, client: ApiClient = api()) {
+  return callApi(
+    client.POST("/hitl/{task_id}/replay", {
+      params: { path: { task_id: taskId } },
+    }),
+  )
+}
+
+/**
+ * POST /hitl/{task_id}/correct-source (#105) : correction autorisée
+ * à la source — compte d'une ligne dans la suggestion persistée,
+ * sans toucher au brut OCR ni créer d'écriture. Le rejeu explicite
+ * réévalue ensuite.
+ */
+export function correctBlockedSource(
+  taskId: string,
+  body: SourceCorrectionRequest,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.POST("/hitl/{task_id}/correct-source", {
+      params: { path: { task_id: taskId } },
+      body,
     }),
   )
 }

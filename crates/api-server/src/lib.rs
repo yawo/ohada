@@ -787,6 +787,8 @@ pub const API_ROUTES: &[&str] = &[
     "/hitl/:task_id/approve",
     "/hitl/:task_id/correct",
     "/hitl/:task_id/reject",
+    "/hitl/:task_id/replay",
+    "/hitl/:task_id/correct-source",
     "/entries/:id/reverse",
     "/health",
     "/healthz",
@@ -1772,6 +1774,8 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl/:task_id/approve", post(approve_task))
         .route("/hitl/:task_id/correct", post(correct_task))
         .route("/hitl/:task_id/reject", post(reject_task))
+        .route("/hitl/:task_id/replay", post(replay_task))
+        .route("/hitl/:task_id/correct-source", post(correct_source_task))
         .route("/entries/:id/reverse", post(reverse_entry))
         // Alias /health : /healthz est un chemin reserve du frontend Google
         // sur *.run.app (404 avant l'app), inutilisable en sonde Cloud Run.
@@ -1904,7 +1908,7 @@ struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             status,
             message: message.into(),
@@ -1942,11 +1946,23 @@ async fn list_tasks(
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
+    // File HITL : tâches ouvertes + dossiers BLOCKED en tri (#105).
+    // Un dossier BLOCKED n'a pas d'écriture : entry_id null, jamais
+    // d'écriture fictive.
     let rows = sqlx::query(
-        "SELECT t.id, t.entry_id, t.created_at, e.entry_date, e.description, e.confidence_bp \
-         FROM hitl_tasks t JOIN journal_entries e ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
-         WHERE t.tenant_id = $1 AND t.status = 'OPEN' AND e.status = 'PENDING_HITL' \
-         ORDER BY t.created_at, t.id LIMIT $2 OFFSET $3",
+        "SELECT id, entry_id, created_at, entry_date, description, confidence_bp, status FROM ( \
+           SELECT t.id AS id, t.entry_id AS entry_id, t.created_at AS created_at, \
+                  e.entry_date AS entry_date, e.description AS description, \
+                  e.confidence_bp AS confidence_bp, 'OPEN' AS status \
+           FROM hitl_tasks t JOIN journal_entries e \
+             ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
+           WHERE t.tenant_id = $1 AND t.status = 'OPEN' AND e.status = 'PENDING_HITL' \
+           UNION ALL \
+           SELECT b.id, b.linked_entry_id, b.created_at, b.entry_date, \
+                  b.description, b.confidence_bp, 'BLOCKED' \
+           FROM proposal_blocked_cases b \
+           WHERE b.tenant_id = $1 AND b.status = 'BLOCKED' \
+         ) queue ORDER BY created_at, id LIMIT $2 OFFSET $3",
     )
     .bind(&principal.tenant_id)
     .bind(limit)
@@ -1958,11 +1974,12 @@ async fn list_tasks(
         .map(|row| {
             Ok(json!({
                 "id": row.try_get::<String, _>("id")?,
-                "entry_id": row.try_get::<String, _>("entry_id")?,
+                "entry_id": row.try_get::<Option<String>, _>("entry_id")?,
                 "created_at": row.try_get::<String, _>("created_at")?,
-                "entry_date": row.try_get::<String, _>("entry_date")?,
+                "entry_date": row.try_get::<Option<String>, _>("entry_date")?,
                 "description": row.try_get::<String, _>("description")?,
                 "confidence_bp": row.try_get::<Option<i32>, _>("confidence_bp")?,
+                "status": row.try_get::<String, _>("status")?,
             }))
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
@@ -1975,9 +1992,12 @@ async fn count_tasks(
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM hitl_tasks t JOIN journal_entries e \
-         ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
-         WHERE t.tenant_id = $1 AND t.status = 'OPEN' AND e.status = 'PENDING_HITL'",
+        "SELECT (SELECT COUNT(*) FROM hitl_tasks t JOIN journal_entries e \
+                  ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
+                  WHERE t.tenant_id = $1 AND t.status = 'OPEN' \
+                    AND e.status = 'PENDING_HITL') \
+              + (SELECT COUNT(*) FROM proposal_blocked_cases \
+                  WHERE tenant_id = $1 AND status = 'BLOCKED')",
     )
     .bind(&principal.tenant_id)
     .fetch_one(&state.pool)
@@ -1991,9 +2011,10 @@ async fn task_detail(
     Path(task_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
-    let row = task_row(&state.pool, &principal.tenant_id, &task_id)
-        .await?
-        .ok_or_else(not_found)?;
+    let Some(row) = task_row(&state.pool, &principal.tenant_id, &task_id).await? else {
+        // Dossier BLOCKED (#105) : même file, même détail, sans écriture.
+        return blocked_task_detail(&state, &principal.tenant_id, &task_id).await;
+    };
     let entry_id: String = row.try_get("entry_id")?;
     let extraction_id: Option<String> = row.try_get("extraction_id")?;
     let extraction_json: Option<String> = row.try_get("payload_json")?;
@@ -2176,6 +2197,203 @@ async fn task_detail(
     })))
 }
 
+async fn blocked_case_row(
+    pool: &AnyPool,
+    tenant_id: &str,
+    case_id: &str,
+) -> Result<Option<sqlx::any::AnyRow>, ApiError> {
+    Ok(sqlx::query(
+        "SELECT id, document_id, extraction_id, status, description, entry_date, \
+         refusals_json, confidence_bp, created_at, resolved_by, resolved_at, \
+         resolution_note, linked_entry_id, linked_task_id \
+         FROM proposal_blocked_cases WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(case_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Détail d'un dossier BLOCKED (#105) dans la file HITL : statut,
+/// pièce et raisons ; `entry` null et aucune ligne tant qu'aucune
+/// proposition liée n'existe — pas d'écriture fictive.
+async fn blocked_task_detail(
+    state: &AppState,
+    tenant_id: &str,
+    case_id: &str,
+) -> Result<Json<Value>, ApiError> {
+    let row = blocked_case_row(&state.pool, tenant_id, case_id)
+        .await?
+        .ok_or_else(not_found)?;
+    let extraction_id: String = row.try_get("extraction_id")?;
+    // Pièces persistées de l'extraction (#138) : même enveloppe
+    // consommateur et même extraction_state que le détail normal,
+    // pour que l'écran BLOCKED lise le contrat courant. Le contexte
+    // fiscal n'est contrôlé que si une écriture liée existe : un
+    // dossier sans écriture n'a pas de contexte à valider.
+    let parts_row = sqlx::query(
+        "SELECT x.payload_json, x.schema_version AS extraction_schema_version, \
+                x.pack_id, x.pack_version, x.content_hash, n.normalized_json, \
+                n.record_schema_version, n.fragment_pack_id, \
+                n.fragment_pack_version, n.fragment_content_hash, \
+                tn.country_code AS tenant_country_code, \
+                e.tax_context_json \
+         FROM extractions x \
+         JOIN tenants tn ON tn.id = x.tenant_id \
+         LEFT JOIN extraction_normalized_v2 n \
+           ON n.extraction_id = x.id AND n.tenant_id = x.tenant_id \
+         LEFT JOIN journal_entries e \
+           ON e.tenant_id = x.tenant_id AND e.id = $3 \
+         WHERE x.tenant_id = $1 AND x.id = $2",
+    )
+    .bind(tenant_id)
+    .bind(&extraction_id)
+    .bind(row.try_get::<Option<String>, _>("linked_entry_id")?)
+    .fetch_optional(&state.pool)
+    .await?;
+    let part = |name: &str| {
+        parts_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<String>, _>(name).ok().flatten())
+    };
+    let extraction = part("payload_json")
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .map(|payload| {
+            let normalized = part("normalized_json")
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<Value>(json).ok());
+            ingestion::consumer_payload(
+                part("extraction_schema_version").as_deref().unwrap_or("1"),
+                &payload,
+                normalized.as_ref(),
+            )
+        });
+    let linked_entry_id: Option<String> = row.try_get("linked_entry_id")?;
+    let tax_context_json = part("tax_context_json");
+    let extraction_state = ingestion::validate_persisted_extraction(
+        &ingestion::PersistedExtractionParts {
+            extraction_id: Some(&extraction_id),
+            schema_version: part("extraction_schema_version").as_deref(),
+            payload_json: part("payload_json").as_deref(),
+            pack_id: part("pack_id").as_deref(),
+            pack_version: part("pack_version").as_deref(),
+            content_hash: part("content_hash").as_deref(),
+            normalized_json: part("normalized_json").as_deref(),
+            record_schema_version: part("record_schema_version").as_deref(),
+            fragment_pack_id: part("fragment_pack_id").as_deref(),
+            fragment_pack_version: part("fragment_pack_version").as_deref(),
+            fragment_content_hash: part("fragment_content_hash").as_deref(),
+            tenant_country_code: part("tenant_country_code").as_deref(),
+            entry_tax_context_json: linked_entry_id
+                .as_ref()
+                .map(|_| tax_context_json.as_deref()),
+        },
+        state.country_pack_resolver().map(|r| &**r),
+    );
+    let imputation_suggestion = suggestions::load(&state.pool, tenant_id, &extraction_id).await?;
+    let refusals: Value = row
+        .try_get::<String, _>("refusals_json")
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!([]));
+    let reasons = refusals
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|refusal| {
+                    json!({
+                        "reason_code": refusal["code"],
+                        "severity": "BLOCKING",
+                        "policy_id": "ADR_001_BLOCKED",
+                        "detail": {
+                            "message": refusal["message"],
+                            "line_ref": refusal["line_ref"],
+                        },
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let (entry, lines) = match &linked_entry_id {
+        Some(entry_id) => {
+            let entry_row = sqlx::query(
+                "SELECT status, entry_date, description, confidence_bp, tax_context_json \
+                 FROM journal_entries WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant_id)
+            .bind(entry_id)
+            .fetch_optional(&state.pool)
+            .await?;
+            let entry = entry_row
+                .map(|entry| {
+                    Ok::<Value, sqlx::Error>(json!({
+                        "status": entry.try_get::<String, _>("status")?,
+                        "entry_date": entry.try_get::<String, _>("entry_date")?,
+                        "description": entry.try_get::<String, _>("description")?,
+                        "confidence_bp": entry.try_get::<Option<i32>, _>("confidence_bp")?,
+                        "tax_context": entry
+                            .try_get::<Option<String>, _>("tax_context_json")?
+                            .and_then(|text| serde_json::from_str::<Value>(&text).ok()),
+                    }))
+                })
+                .transpose()?;
+            let line_rows = sqlx::query(
+                "SELECT line_no, account_code, debit, credit, line_role, \
+                 third_party_id, label, tax_rule_id FROM journal_lines \
+                 WHERE tenant_id = $1 AND entry_id = $2 ORDER BY line_no",
+            )
+            .bind(tenant_id)
+            .bind(entry_id)
+            .fetch_all(&state.pool)
+            .await?;
+            let lines = line_rows
+                .iter()
+                .map(|line| {
+                    Ok::<Value, sqlx::Error>(json!({
+                        "line_no": line.try_get::<i32, _>("line_no")?,
+                        "account_code": line.try_get::<String, _>("account_code")?,
+                        "debit": line.try_get::<i64, _>("debit")?.to_string(),
+                        "credit": line.try_get::<i64, _>("credit")?.to_string(),
+                        "line_role": line.try_get::<String, _>("line_role")?,
+                        "third_party_id": line.try_get::<Option<String>, _>("third_party_id")?,
+                        "label": line.try_get::<Option<String>, _>("label")?,
+                        "tax_rule_id": line.try_get::<Option<String>, _>("tax_rule_id")?,
+                    }))
+                })
+                .collect::<Result<Vec<_>, sqlx::Error>>()?;
+            (entry, lines)
+        }
+        None => (None, Vec::new()),
+    };
+    Ok(Json(json!({
+        "task": {
+            "id": case_id,
+            "entry_id": linked_entry_id,
+            "document_id": row.try_get::<String, _>("document_id")?,
+            "status": row.try_get::<String, _>("status")?,
+            "created_at": row.try_get::<String, _>("created_at")?,
+            "resolved_by": row.try_get::<Option<String>, _>("resolved_by")?,
+            "resolved_at": row.try_get::<Option<String>, _>("resolved_at")?,
+            "resolution_note": row.try_get::<Option<String>, _>("resolution_note")?,
+            "linked_task_id": row.try_get::<Option<String>, _>("linked_task_id")?,
+        },
+        "entry": entry,
+        "extraction": extraction,
+        "extraction_state": extraction_state.to_json(),
+        "imputation": [],
+        "imputation_suggestion": imputation_suggestion,
+        "entry_proposal": {
+            "status": "REFUSED",
+            "lines": [],
+            "refusals": refusals,
+        },
+        "reasons": reasons,
+        "lines": lines,
+    })))
+}
+
 /// Lecture des entrees `audit_log` liees a une tache HITL (issue #73).
 ///
 /// Exige le scope read. La tache doit appartenir au tenant du jeton
@@ -2190,9 +2408,15 @@ async fn task_audit(
     Path(task_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
-    let _row = task_row(&state.pool, &principal.tenant_id, &task_id)
+    if task_row(&state.pool, &principal.tenant_id, &task_id)
         .await?
-        .ok_or_else(not_found)?;
+        .is_none()
+        && blocked_case_row(&state.pool, &principal.tenant_id, &task_id)
+            .await?
+            .is_none()
+    {
+        return Err(not_found());
+    }
     // `detail_json` est du TEXT dans les deux bases : la liaison avec une
     // entree JOURNAL_ENTRY passe par une recherche de sous-chaine sur le
     // `task_id` serialise. Les caracteres speciaux LIKE du `task_id`
@@ -2206,7 +2430,10 @@ async fn task_audit(
         "SELECT id, actor, action, entity, entity_id, detail_json, at FROM audit_log \
          WHERE tenant_id = $1 AND ((entity = 'HITL_TASK' AND entity_id = $2) \
          OR (entity = 'JOURNAL_ENTRY' AND detail_json LIKE $3 ESCAPE '\\')) \
-         ORDER BY at ASC, CASE WHEN action = 'SEND_TO_HITL' THEN 0 ELSE 1 END, id ASC",
+         ORDER BY at ASC, CASE action WHEN 'SEND_TO_HITL' THEN 0 \
+         WHEN 'SEND_TO_BLOCKED' THEN 0 WHEN 'REPLAY_BLOCKED' THEN 1 \
+         WHEN 'SOURCE_CORRECTED' THEN 2 WHEN 'REPLAY_SUCCEEDED' THEN 3 \
+         ELSE 4 END, id ASC",
     )
     .bind(&principal.tenant_id)
     .bind(&task_id)
@@ -2338,6 +2565,15 @@ async fn approve_task(
     Json(request): Json<ResolutionRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    // BLOCKED (#105) : jamais approuvable, même par l'API.
+    if blocked_case_row(&state.pool, &principal.tenant_id, &task_id)
+        .await?
+        .is_some()
+    {
+        return Err(conflict(
+            "blocked proposal cannot be approved; fix the source and replay",
+        ));
+    }
     let mut tx = state.pool.begin().await?;
     if let Some(task) = task_row_tx(&mut tx, &principal.tenant_id, &task_id).await? {
         ensure_extraction_approvable(&task, state.country_pack_resolver().map(|r| &**r))?;
@@ -2384,6 +2620,51 @@ async fn reject_task(
     Json(request): Json<ResolutionRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    // Dossier BLOCKED (#105) : rejet avec motif obligatoire,
+    // journalisé (motif, acteur, date), sans comptabilisation.
+    // Terminal pour ce dossier ; seul un rejeu explicite crée la suite.
+    if let Some(case) = blocked_case_row(&state.pool, &principal.tenant_id, &task_id).await? {
+        let note = request
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .ok_or_else(|| bad_request("rejection reason is required for a blocked proposal"))?;
+        if case.try_get::<String, _>("status")? != "BLOCKED" {
+            return Err(conflict("blocked case is already resolved"));
+        }
+        let mut tx = state.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE proposal_blocked_cases \
+             SET status = 'REJECTED', resolved_by = $1, \
+                 resolved_at = CAST(CURRENT_TIMESTAMP AS TEXT), resolution_note = $2 \
+             WHERE tenant_id = $3 AND id = $4 AND status = 'BLOCKED'",
+        )
+        .bind(&principal.actor_id)
+        .bind(note)
+        .bind(&principal.tenant_id)
+        .bind(&task_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(conflict("blocked case is already resolved"));
+        }
+        write_audit(
+            &mut tx,
+            &principal,
+            "REJECT_BLOCKED",
+            "HITL_TASK",
+            &task_id,
+            json!({ "note": note, "document_id": case.try_get::<String, _>("document_id")? }),
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(Json(json!({
+            "task_id": task_id,
+            "entry_id": Value::Null,
+            "status": "REJECTED",
+        })));
+    }
     let mut tx = state.pool.begin().await?;
     let entry_id = open_pending_entry(&mut tx, &principal.tenant_id, &task_id).await?;
     sqlx::query(
@@ -2427,6 +2708,15 @@ async fn correct_task(
     Json(request): Json<CorrectionRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    // BLOCKED (#105) : jamais corrigeable en l'état, même par l'API.
+    if blocked_case_row(&state.pool, &principal.tenant_id, &task_id)
+        .await?
+        .is_some()
+    {
+        return Err(conflict(
+            "blocked proposal cannot be corrected; fix the source and replay",
+        ));
+    }
     validate_lines(&request.lines)?;
     let mut tx = state.pool.begin().await?;
     let task = task_row_tx(&mut tx, &principal.tenant_id, &task_id)
@@ -2522,6 +2812,77 @@ async fn correct_task(
         "reversal_entry_id": reversal_id,
         "replacement_entry_id": replacement_id,
     })))
+}
+
+/// Rejeu explicite d'un dossier BLOCKED (#105) : relance la vraie
+/// évaluation après correction à la source. Voir
+/// `ingestion::replay_blocked_case` pour l'idempotence et la
+/// concurrence. Une tâche HITL normale n'est pas rejouable.
+async fn replay_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    let outcome = ingestion::replay_blocked_case(
+        &state.pool,
+        &principal.tenant_id,
+        &task_id,
+        &principal.actor_id,
+        state.country_pack_resolver().map(|r| &**r),
+    )
+    .await?;
+    match outcome {
+        Some(value) => {
+            // Notification seulement quand ce rejeu a créé/liée la
+            // proposition en attente : un rejeu répété (même après
+            // approbation/rejet de la tâche liée) renvoie le statut
+            // réel sans renotifier.
+            if value["created"] == true {
+                if let Some(linked) = value["linked_task_id"].as_str() {
+                    state.notify_pending_hitl(&principal.tenant_id, linked);
+                }
+            }
+            Ok(Json(value))
+        }
+        None => Err(conflict("task is not a blocked proposal")),
+    }
+}
+
+#[derive(Deserialize)]
+struct SourceCorrectionRequest {
+    line_ref: String,
+    account_code: String,
+    note: Option<String>,
+}
+
+/// Correction à la source d'un dossier BLOCKED (#105) : corrige le
+/// compte d'une ligne dans la suggestion persistée, sans toucher au
+/// brut OCR ni créer d'écriture. Voir
+/// `ingestion::correct_blocked_source`. Le rejeu reste explicite et
+/// séparé. Une tâche HITL normale n'est pas concernée (404).
+async fn correct_source_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Json(request): Json<SourceCorrectionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    let outcome = ingestion::correct_blocked_source(
+        &state.pool,
+        &principal.tenant_id,
+        &task_id,
+        &principal.actor_id,
+        &request.line_ref,
+        &request.account_code,
+        request.note.as_deref(),
+        state.country_pack_resolver().map(|r| &**r),
+    )
+    .await?;
+    match outcome {
+        Some(value) => Ok(Json(value)),
+        None => Err(not_found()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -4430,6 +4791,22 @@ mod tests {
         cors_origins: Vec<String>,
         pack_resolver: Option<core_accounting::country_pack::CountryPackResolver>,
     ) -> Result<(Router, AnyPool, TestTokens)> {
+        let (app, pool, tokens, _state) =
+            test_app_with_ingestion_and_cors_state(ingestion, cors_origins, pack_resolver).await?;
+        Ok((app, pool, tokens))
+    }
+
+    async fn test_app_with_ingestion_state(
+        ingestion: Option<ingestion::Ingestion>,
+    ) -> Result<(Router, AnyPool, TestTokens, AppState)> {
+        test_app_with_ingestion_and_cors_state(ingestion, Vec::new(), None).await
+    }
+
+    async fn test_app_with_ingestion_and_cors_state(
+        ingestion: Option<ingestion::Ingestion>,
+        cors_origins: Vec<String>,
+        pack_resolver: Option<core_accounting::country_pack::CountryPackResolver>,
+    ) -> Result<(Router, AnyPool, TestTokens, AppState)> {
         sqlx::any::install_default_drivers();
         let pool = AnyPoolOptions::new()
             .max_connections(1)
@@ -4643,6 +5020,19 @@ mod tests {
         sqlx::raw_sql(include_str!("../../../migrations/0019_extraction_v2.sql"))
             .execute(&pool)
             .await?;
+        // Parent key of the composite FKs of 0020 (hitl_tasks), as
+        // created by migration 0004 on the real schema.
+        sqlx::raw_sql(
+            "CREATE UNIQUE INDEX uq_hitl_tasks_tenant_id \
+             ON hitl_tasks (tenant_id, id);",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0020_proposal_blocked_cases.sql"
+        ))
+        .execute(&pool)
+        .await?;
         for tenant_id in ["tenant-a", "tenant-b"] {
             sqlx::query(
                 "INSERT INTO journal_entries
@@ -4764,7 +5154,7 @@ mod tests {
                 },
             ])
             .await?;
-        Ok((router(state), pool, tokens))
+        Ok((router(state.clone()), pool, tokens, state))
     }
 
     /// Base de test construite par les vraies migrations (fichiers SQL, meme
@@ -6121,7 +6511,15 @@ mod tests {
         }
     }
 
-    struct FixtureSuggestionProvider(core_accounting::EmbeddingModel, &'static str, &'static str);
+    /// (modèle, pays, candidat unique du catalogue fixture, compte
+    /// sélectionné — `None` = abstention du modèle —, confiance bp).
+    struct FixtureSuggestionProvider(
+        core_accounting::EmbeddingModel,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        u16,
+    );
 
     impl core_accounting::EmbeddingProvider for FixtureSuggestionProvider {
         fn model(&self) -> &core_accounting::EmbeddingModel {
@@ -6152,7 +6550,7 @@ mod tests {
                 [self.2]
             );
             Ok(ai_pipeline::imputation::JevChoice {
-                selected_account: Some(self.2.into()),
+                selected_account: self.3.map(str::to_owned),
                 rationale: "Choix de test".into(),
                 product_category_hint: None,
             })
@@ -6171,10 +6569,10 @@ mod tests {
                     .iter()
                     .map(|c| ai_pipeline::imputation::LineConfidence {
                         line_ref: c.line_ref.clone(),
-                        confidence_bp: 9999,
+                        confidence_bp: self.4,
                     })
                     .collect(),
-                overall_confidence_bp: 9999,
+                overall_confidence_bp: self.4,
                 tax_risk_flags: Vec::new(),
                 needs_human_review: false,
                 review_reason: None,
@@ -6227,13 +6625,27 @@ mod tests {
     ) -> Result<
         crate::suggestions::SuggestionStage<FixtureSuggestionProvider, FixtureSuggestionProvider>,
     > {
+        suggestion_stage_with_choice(country, catalog_json, selected, Some(selected), 9999)
+    }
+
+    fn suggestion_stage_with_choice(
+        country: &'static str,
+        catalog_json: &str,
+        candidate: &'static str,
+        selected: Option<&'static str>,
+        confidence_bp: u16,
+    ) -> Result<
+        crate::suggestions::SuggestionStage<FixtureSuggestionProvider, FixtureSuggestionProvider>,
+    > {
         let provider = FixtureSuggestionProvider(
             core_accounting::EmbeddingModel {
                 name: core_accounting::GEMINI_EMBEDDING_MODEL.into(),
                 version: "test".into(),
             },
             country,
+            candidate,
             selected,
+            confidence_bp,
         );
         let catalog = core_accounting::JsonAccountCatalog::from_json(catalog_json)?;
         let index = catalog
@@ -6625,7 +7037,7 @@ mod tests {
             .await
             .map_err(|_| anyhow::anyhow!("entry stage failed"))?;
         let outcome = outcome.unwrap();
-        assert_eq!(outcome.entry_id, document["entry_id"].as_str().unwrap());
+        assert_eq!(outcome.entry_id.as_deref(), document["entry_id"].as_str());
         assert_eq!(
             outcome.hitl_task_id.as_deref(),
             document["hitl_task_id"].as_str()
@@ -6643,7 +7055,8 @@ mod tests {
         assert_eq!(counts, (1, 1));
         std::fs::remove_dir_all(storage_dir)?;
 
-        // Proposition refusée (totaux incohérents) : ni écriture ni tâche.
+        // Proposition refusée (totaux incohérents) : dossier BLOCKED
+        // en tri (#105), ni écriture ni tâche HITL normale.
         let storage_dir = test_storage_dir();
         let refused = INVOICE_EXTRACTION.replace(r#""total_ttc":1180"#, r#""total_ttc":9999"#);
         let (app, pool, tokens) = test_app_with_ingestion(Some(
@@ -6660,9 +7073,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let document = &value["document"];
-        assert_eq!(document["status"], "EXTRACTED");
+        assert_eq!(document["status"], "BLOCKED");
         assert_eq!(document["entry_proposal"]["status"], "REFUSED");
         assert!(document["entry_id"].is_null() && document["hitl_task_id"].is_null());
+        assert!(document["blocked_case_id"].is_string());
         let counts: (i64, i64) = (
             sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE document_id = $1")
                 .bind(document["id"].as_str().unwrap())
@@ -6674,6 +7088,1335 @@ mod tests {
                 .await?,
         );
         assert_eq!(counts, (0, 0));
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// Ingestion dont la suggestion choisit un compte absent du plan
+    /// comptable embarqué (`699999`) : refus dur `ACCOUNT_UNKNOWN`,
+    /// dossier BLOCKED (#105), extraction elle-même valide.
+    fn unknown_account_ingestion(storage_dir: PathBuf) -> Result<Ingestion> {
+        let mut ingestion = invoice_ingestion(storage_dir);
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_catalog(
+            "CI",
+            r#"{
+            "schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+            {"code":"699999","label":"Compte fictif inconnu","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+            ]}"#,
+            "699999",
+        )?);
+        Ok(ingestion)
+    }
+
+    /// Correction à la source (#105) par le chemin produit autorisé
+    /// `POST /hitl/{case}/correct-source` : `extractions` est
+    /// append-only (triggers 0002/0004) et unique par document
+    /// (0016), le payload refusé ne se modifie ni ne se remplace. La
+    /// correction porte sur la suggestion d'imputation persistée :
+    /// compte inconnu `699999` réimputé en `604`, extraction intacte,
+    /// audit `SOURCE_CORRECTED`. Aucun SQL direct de correction.
+    async fn correct_suggestion(app: Router, token: &str, case_id: &str) -> Result<Value> {
+        let (status, corrected) = fetch_json_req(
+            app,
+            token,
+            "POST",
+            &format!("/hitl/{case_id}/correct-source"),
+            r#"{"line_ref":"L1","account_code":"604","note":"compte d'achat corrigé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        assert_eq!(corrected["previous_account_code"], "699999");
+        assert_eq!(corrected["account_code"], "604");
+        Ok(corrected)
+    }
+
+    /// #105 phase 4 : tri BLOCKED complet. Refus dur visible en file
+    /// sans écriture, approve/correct refusés par l'API, rejet sans
+    /// motif refusé, rejeu bloqué sans correction, rejeux concurrents
+    /// après correction à la source = une seule proposition liée
+    /// PENDING_HITL, zéro POSTED avant décision humaine, isolation
+    /// tenant. Puis rejet motivé terminal + rejeu explicite.
+    #[tokio::test]
+    async fn blocked_proposal_triage_reject_and_replay() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(unknown_account_ingestion(storage_dir.clone())?)).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 blocked triage".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let document = value["document"].clone();
+        assert_eq!(document["status"], "BLOCKED");
+        let case_id = document["blocked_case_id"].as_str().unwrap().to_owned();
+        let document_id = document["id"].as_str().unwrap().to_owned();
+        // Aucune écriture, aucune ligne, aucune tâche normale.
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_entries WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM journal_lines), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1)",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts.0, 0);
+        assert_eq!(counts.2, 0);
+        // Visible en file et compté, entry_id null.
+        let (_, list) = fetch_json(app.clone(), &tokens.a, "/hitl").await;
+        let queued = list["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"] == case_id)
+            .expect("dossier BLOCKED en file");
+        assert_eq!(queued["status"], "BLOCKED");
+        assert!(queued["entry_id"].is_null());
+        let (_, count) = fetch_json(app.clone(), &tokens.a, "/hitl/count").await;
+        assert!(count["count"].as_i64().unwrap() >= 2);
+        // Détail : pièce, raisons, entry null, aucune ligne.
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["task"]["status"], "BLOCKED");
+        assert_eq!(detail["task"]["document_id"], document_id);
+        assert!(detail["entry"].is_null());
+        assert_eq!(detail["lines"].as_array().map(Vec::len), Some(0));
+        assert_eq!(detail["entry_proposal"]["status"], "REFUSED");
+        assert!(!detail["reasons"].as_array().unwrap().is_empty());
+        // Contrat #138 sur le détail BLOCKED : extraction_state présent.
+        assert_eq!(detail["extraction_state"]["kind"], "V1");
+        assert_eq!(detail["extraction_state"]["approvable"], true);
+        // Isolation tenant.
+        assert_eq!(
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{case_id}"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        // Ni Approuver ni Corriger, même par l'API.
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{case_id}/approve"),
+                r#"{"note":"go"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{case_id}/correct"),
+                r#"{"note":"fix","lines":[
+                    {"account_code":"604","debit":"1000","credit":"0","line_role":"PRINCIPAL"},
+                    {"account_code":"401","debit":"0","credit":"1000","line_role":"THIRD_PARTY"}]}"#,
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        // Rejet sans motif refusé.
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{case_id}/reject"),
+                r#"{"note":"  "}"#,
+            )
+            .await?
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Rejeu sans correction : toujours BLOCKED, aucune écriture.
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "BLOCKED");
+        assert!(replay["entry_id"].is_null());
+        let entries: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(entries, 0);
+        // Correction à la source par l'API autorisée : validations
+        // (compte inconnu/non imputable/classe interdite/ligne
+        // absente), isolation tenant et scope, extraction intacte.
+        for body in [
+            r#"{"line_ref":"L1","account_code":"699998"}"#,
+            r#"{"line_ref":"L1","account_code":"601"}"#,
+            r#"{"line_ref":"L1","account_code":"7019"}"#,
+            r#"{"line_ref":"L9","account_code":"604"}"#,
+        ] {
+            assert_eq!(
+                fetch_json_req(
+                    app.clone(),
+                    &tokens.a,
+                    "POST",
+                    &format!("/hitl/{case_id}/correct-source"),
+                    body,
+                )
+                .await?
+                .0,
+                StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+        }
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/correct-source"),
+                r#"{"line_ref":"L1","account_code":"604"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.read_a,
+                "POST",
+                &format!("/hitl/{case_id}/correct-source"),
+                r#"{"line_ref":"L1","account_code":"604"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (_, before) = fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}")).await;
+        correct_suggestion(app.clone(), &tokens.a, &case_id).await?;
+        let (_, after) = fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}")).await;
+        assert_eq!(before["extraction"], after["extraction"], "brut OCR intact");
+        assert_eq!(
+            after["imputation_suggestion"]["output"]["decisions"][0]["selected_account"],
+            "604"
+        );
+        assert!(
+            after["entry"].is_null(),
+            "correction sans écriture fabriquée"
+        );
+        // Rejeux concurrents : une seule proposition liée.
+        let uri = format!("/hitl/{case_id}/replay");
+        let (first, second) = tokio::join!(
+            fetch_json_req(app.clone(), &tokens.a, "POST", &uri, ""),
+            fetch_json_req(app.clone(), &tokens.a, "POST", &uri, ""),
+        );
+        let (first, second) = (first?, second?);
+        assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+        assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+        assert_eq!(first.1["status"], "PENDING_HITL");
+        assert_eq!(first.1["entry_id"], second.1["entry_id"]);
+        assert_eq!(first.1["linked_task_id"], second.1["linked_task_id"]);
+        assert_ne!(
+            first.1["created"], second.1["created"],
+            "un seul rejeu crée/notifie, l'autre renvoie la liaison"
+        );
+        let linked_task = first.1["linked_task_id"].as_str().unwrap().to_owned();
+        // Rejeu séquentiel : même liaison, aucun doublon.
+        let (_, replay) = fetch_json_req(app.clone(), &tokens.a, "POST", &uri, "").await?;
+        assert_eq!(replay["linked_task_id"], linked_task);
+        assert_eq!(replay["status"], "PENDING_HITL");
+        assert_eq!(replay["created"], false, "rejeu répété sans renotification");
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_entries WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM journal_entries \
+                      WHERE document_id = $1 AND status = 'POSTED')",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (1, 1, 0), "une proposition liée, zéro POSTED");
+        // Dossier initial conservé, résolu, lié ; audit complet.
+        let (_, detail) = fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}")).await;
+        assert_eq!(detail["task"]["status"], "RESOLVED");
+        assert_eq!(detail["task"]["linked_task_id"], linked_task);
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        let (_, audit) =
+            fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}/audit")).await;
+        let actions: Vec<&str> = audit["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                "SEND_TO_BLOCKED",
+                "REPLAY_BLOCKED",
+                "SOURCE_CORRECTED",
+                "REPLAY_SUCCEEDED"
+            ]
+        );
+        // Décision humaine sur la proposition liée seulement.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{linked_task}/approve"),
+            r#"{"note":"validée"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(approved["status"], "POSTED");
+        // Rejeu répété après approbation : statut réel POSTED,
+        // pas PENDING_HITL, et aucune renotification.
+        let (_, replay) = fetch_json_req(app.clone(), &tokens.a, "POST", &uri, "").await?;
+        assert_eq!(replay["status"], "POSTED");
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["linked_task_id"], linked_task);
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // Rejet motivé : terminal, audité, sans comptabilisation ;
+        // seul le rejeu explicite après correction crée la suite.
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(unknown_account_ingestion(storage_dir.clone())?)).await?;
+        let (_, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 blocked reject".to_vec(),
+        )
+        .await;
+        let case_id = value["document"]["blocked_case_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        let (status, rejected) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/reject"),
+            r#"{"note":"pièce illisible, à redemander"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{rejected}");
+        assert_eq!(rejected["status"], "REJECTED");
+        assert!(rejected["entry_id"].is_null());
+        // Terminal : second rejet et approbation refusés, hors file.
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{case_id}/reject"),
+                r#"{"note":"encore"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{case_id}/approve"),
+                r#"{"note":"go"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        let (_, list) = fetch_json(app.clone(), &tokens.a, "/hitl").await;
+        assert!(!list["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|task| task["id"] == case_id));
+        let (_, audit) =
+            fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}/audit")).await;
+        let reject_entry = audit["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["action"] == "REJECT_BLOCKED")
+            .expect("rejet audité");
+        assert_eq!(
+            reject_entry["detail"]["note"],
+            "pièce illisible, à redemander"
+        );
+        assert!(reject_entry["actor"].is_string() && reject_entry["at"].is_string());
+        let posted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE document_id = $1 AND status = 'POSTED'",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(posted, 0);
+        // Rejeu infructueux sur dossier rejeté : renvoie REJECTED,
+        // n'annonce pas un retour à BLOCKED, aucune écriture.
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "REJECTED");
+        assert_eq!(replay["created"], false);
+        assert!(replay["entry_id"].is_null());
+        // Correction à la source par l'API + rejeu explicite : suite
+        // liée, dossier rejeté conservé tel quel.
+        correct_suggestion(app.clone(), &tokens.a, &case_id).await?;
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "PENDING_HITL");
+        let (_, detail) = fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}")).await;
+        assert_eq!(detail["task"]["status"], "REJECTED");
+        assert_eq!(
+            detail["task"]["resolution_note"],
+            "pièce illisible, à redemander"
+        );
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        // Rejet de la tâche liée puis rejeu répété : statut réel
+        // REJECTED de l'écriture, sans renotification ni doublon.
+        let linked_task = replay["linked_task_id"].as_str().unwrap().to_owned();
+        let (status, rejected) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{linked_task}/reject"),
+            r#"{"note":"non retenue"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{rejected}");
+        let (_, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(replay["status"], "REJECTED");
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["linked_task_id"], linked_task);
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #105 x #138 (rebase) : refus dur sur extraction v2 = dossier
+    /// BLOCKED avec description/date lues dans l'enveloppe v2,
+    /// détail au contrat extraction_state, correction à la source
+    /// sur ligne v2, rejeu sur enveloppe consommateur = une seule
+    /// proposition liée approuvable (contexte fiscal v2 complet),
+    /// zéro POSTED avant décision humaine.
+    #[tokio::test]
+    async fn blocked_v2_triage_correct_source_and_replay() -> Result<()> {
+        let resolver = tg_v2_resolver()?;
+        let mut payload = v2_fixture("invoice");
+        payload["document"]["issue_date"] = json!("2026-01-05");
+        payload["document"]["due_date"] = json!("2026-02-05");
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(CapturingGemini {
+            response: payload.to_string(),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_schema: Arc::new(std::sync::Mutex::new(String::new())),
+            last_prompt: Arc::new(std::sync::Mutex::new(String::new())),
+        });
+        ingestion.entry_stage = Arc::new(
+            suggestion_stage_with_catalog(
+                "TG",
+                r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"699999","label":"Compte fictif inconnu","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+                "699999",
+            )?
+            .with_pack_resolver(resolver.clone()),
+        );
+        let ingestion = ingestion
+            .with_pack_resolver(resolver.clone())
+            .with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+        let (app, pool, tokens) = test_app_with_ingestion_and_cors(
+            Some(ingestion),
+            Vec::new(),
+            Some((*resolver).clone()),
+        )
+        .await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 blocked v2".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let document = value["document"].clone();
+        assert_eq!(document["status"], "BLOCKED", "{document}");
+        let case_id = document["blocked_case_id"].as_str().unwrap().to_owned();
+        let document_id = document["id"].as_str().unwrap().to_owned();
+        // Description/date du dossier lues dans l'enveloppe v2.
+        let (description, entry_date): (String, Option<String>) = sqlx::query_as(
+            "SELECT description, entry_date FROM proposal_blocked_cases WHERE id = $1",
+        )
+        .bind(&case_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            description,
+            "Facture fournisseur Fournisseur Fictif TG V2 FACT-FICTIVE-TG-V2-001"
+        );
+        assert_eq!(entry_date.as_deref(), Some("2026-01-05"));
+        // Détail BLOCKED au contrat #138, sans écriture.
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{case_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["task"]["status"], "BLOCKED");
+        assert!(detail["entry"].is_null());
+        assert_eq!(detail["extraction"]["extraction_schema_version"], "2");
+        assert_eq!(detail["extraction_state"]["kind"], "V2");
+        assert_eq!(detail["extraction_state"]["approvable"], true);
+        assert_eq!(
+            fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/approve"),
+                r#"{"note":"go"}"#,
+            )
+            .await?
+            .0,
+            StatusCode::CONFLICT
+        );
+        // Rejeu sans correction : toujours BLOCKED (vraie évaluation v2).
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "BLOCKED");
+        assert!(replay["entry_id"].is_null());
+        // Correction à la source sur la ligne v2, puis rejeu.
+        let (status, corrected) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{case_id}/correct-source"),
+            r#"{"line_ref":"L1","account_code":"611","note":"transport"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        assert_eq!(corrected["previous_account_code"], "699999");
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "PENDING_HITL");
+        assert_eq!(replay["created"], true);
+        let linked_task = replay["linked_task_id"].as_str().unwrap().to_owned();
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_entries WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM journal_entries \
+                      WHERE document_id = $1 AND status = 'POSTED')",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (1, 1, 0), "une proposition liée, zéro POSTED");
+        // Détail dossier résolu + détail tâche liée : extraction_state
+        // V2 approuvable des deux côtés (contexte fiscal v2 complet).
+        let (_, detail) = fetch_json(app.clone(), &tokens.b, &format!("/hitl/{case_id}")).await;
+        assert_eq!(detail["task"]["status"], "RESOLVED");
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        assert_eq!(detail["entry"]["entry_date"], "2026-01-05");
+        assert_eq!(detail["extraction_state"]["kind"], "V2");
+        assert_eq!(detail["extraction_state"]["approvable"], true);
+        let (_, detail) = fetch_json(app.clone(), &tokens.b, &format!("/hitl/{linked_task}")).await;
+        assert_eq!(detail["extraction_state"]["approvable"], true);
+        // Décision humaine seulement.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{linked_task}/approve"),
+            r#"{"note":"validée"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// Dossier BLOCKED v2 fictif (compte inconnu 699999), même
+    /// montage que `blocked_v2_triage_correct_source_and_replay`,
+    /// avec l'état applicatif pour observer les notifications.
+    async fn blocked_v2_case() -> Result<(
+        Router,
+        AnyPool,
+        TestTokens,
+        AppState,
+        String,
+        String,
+        PathBuf,
+    )> {
+        let resolver = tg_v2_resolver()?;
+        let mut payload = v2_fixture("invoice");
+        payload["document"]["issue_date"] = json!("2026-01-05");
+        payload["document"]["due_date"] = json!("2026-02-05");
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(CapturingGemini {
+            response: payload.to_string(),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_schema: Arc::new(std::sync::Mutex::new(String::new())),
+            last_prompt: Arc::new(std::sync::Mutex::new(String::new())),
+        });
+        ingestion.entry_stage = Arc::new(
+            suggestion_stage_with_catalog(
+                "TG",
+                r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"699999","label":"Compte fictif inconnu","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+                "699999",
+            )?
+            .with_pack_resolver(resolver.clone()),
+        );
+        let ingestion = ingestion
+            .with_pack_resolver(resolver.clone())
+            .with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+        let (app, pool, tokens, state) = test_app_with_ingestion_and_cors_state(
+            Some(ingestion),
+            Vec::new(),
+            Some((*resolver).clone()),
+        )
+        .await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 blocked v2 guard".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["document"]["status"], "BLOCKED", "{value}");
+        let case_id = value["document"]["blocked_case_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        Ok((app, pool, tokens, state, case_id, document_id, storage_dir))
+    }
+
+    /// #105, revue Instinct (rebase) point 1 : le rejeu v2 applique
+    /// la garde #138 avant de créer/lier. Provenance fragments
+    /// divergente en base (simulation d'un état persisté corrompu,
+    /// pas une correction) : détail invalide, correction à la
+    /// source refusée 409, puis après restauration + correction
+    /// produit + nouvelle divergence, rejeu refusé 409 explicite —
+    /// dossier BLOCKED intact, motifs d'origine inchangés, aucune
+    /// écriture, tâche ni notification. Même preuve pour un
+    /// brut/normalisé incohérents.
+    #[tokio::test]
+    async fn blocked_v2_replay_refuses_divergent_provenance_and_incoherent_normalized() -> Result<()>
+    {
+        for corrupt in ["fragment", "incoherent"] {
+            let (app, pool, tokens, state, case_id, document_id, storage_dir) =
+                blocked_v2_case().await?;
+            let mut notifications = state.subscribe_pending_hitl();
+            let original_normalized: String = sqlx::query_scalar(
+                "SELECT normalized_json FROM extraction_normalized_v2 \
+                 WHERE tenant_id = 'tenant-b'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            let original_refusals: String = sqlx::query_scalar(
+                "SELECT refusals_json FROM proposal_blocked_cases WHERE id = $1",
+            )
+            .bind(&case_id)
+            .fetch_one(&pool)
+            .await?;
+            let mut corrupted: Value = serde_json::from_str(&original_normalized)?;
+            match corrupt {
+                "fragment" => {
+                    corrupted["extraction_v2_pack_provenance"]["content_hash"] =
+                        json!("sha256:divergent");
+                }
+                _ => {
+                    corrupted["extraction"]["parties"]["supplier"]["legal_name"] =
+                        json!("Fournisseur Divergent");
+                }
+            }
+            let corrupt_db = |pool: AnyPool, value: String| async move {
+                sqlx::query(
+                    "UPDATE extraction_normalized_v2 SET normalized_json = $1 \
+                     WHERE tenant_id = 'tenant-b'",
+                )
+                .bind(value)
+                .execute(&pool)
+                .await
+            };
+            corrupt_db(pool.clone(), corrupted.to_string()).await?;
+            // Détail : même garde, extraction déclarée invalide.
+            let (_, detail) = fetch_json(app.clone(), &tokens.b, &format!("/hitl/{case_id}")).await;
+            assert_eq!(detail["extraction_state"]["approvable"], false, "{detail}");
+            // Correction à la source alignée sur la même garde : 409,
+            // suggestion inchangée.
+            let (status, refused) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/correct-source"),
+                r#"{"line_ref":"L1","account_code":"611"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{corrupt}: {refused}");
+            let (_, detail) = fetch_json(app.clone(), &tokens.b, &format!("/hitl/{case_id}")).await;
+            assert_eq!(
+                detail["imputation_suggestion"]["output"]["decisions"][0]["selected_account"],
+                "699999"
+            );
+            // Restauration, correction produit, puis divergence à
+            // nouveau : le rejeu refuse avant création/liaison.
+            corrupt_db(pool.clone(), original_normalized.clone()).await?;
+            let (status, corrected) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/correct-source"),
+                r#"{"line_ref":"L1","account_code":"611","note":"transport"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{corrected}");
+            corrupt_db(pool.clone(), corrupted.to_string()).await?;
+            let (status, refused) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/replay"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{corrupt}: {refused}");
+            assert!(
+                refused.to_string().contains("extraction v2 invalide"),
+                "{corrupt}: {refused}"
+            );
+            // Dossier intact : BLOCKED, motifs d'origine, non lié.
+            let (case_status, refusals_json, linked): (String, String, Option<String>) =
+                sqlx::query_as(
+                    "SELECT status, refusals_json, linked_entry_id \
+                     FROM proposal_blocked_cases WHERE id = $1",
+                )
+                .bind(&case_id)
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(case_status, "BLOCKED", "{corrupt}");
+            assert_eq!(refusals_json, original_refusals, "{corrupt}");
+            assert!(linked.is_none(), "{corrupt}");
+            let counts: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM journal_entries WHERE document_id = $1), \
+                        (SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1), \
+                        (SELECT COUNT(*) FROM audit_log WHERE entity_id = $2 \
+                           AND action = 'REPLAY_SUCCEEDED')",
+            )
+            .bind(&document_id)
+            .bind(&case_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(counts, (0, 0, 0), "{corrupt} : rien de créé");
+            assert!(
+                notifications.try_recv().is_err(),
+                "{corrupt} : aucune notification"
+            );
+            std::fs::remove_dir_all(storage_dir)?;
+        }
+        Ok(())
+    }
+
+    /// #105, revue Instinct sur `7422dc7` : en récupération
+    /// (écriture v2 déjà créée mais non liée au dossier), le rejeu
+    /// valide le contexte fiscal réellement persisté sur cette
+    /// écriture, NULL inclus, avant de la lier — pas un contexte
+    /// neuf calculé. Contexte divergent ou absent : 409 explicite,
+    /// dossier BLOCKED et motifs d'origine inchangés, pas de
+    /// liaison, pas d'audit `REPLAY_SUCCEEDED` supplémentaire, pas
+    /// de notification, aucun doublon ; après restauration du
+    /// contexte, la même récupération lie la même écriture.
+    /// Contexte persisté valide : récupération nominale liée,
+    /// approuvable, POSTED seulement après décision humaine.
+    #[tokio::test]
+    async fn blocked_v2_recovery_validates_persisted_tax_context_before_linking() -> Result<()> {
+        for persisted in ["divergent", "null", "valid"] {
+            let (app, pool, tokens, state, case_id, document_id, storage_dir) =
+                blocked_v2_case().await?;
+            let mut notifications = state.subscribe_pending_hitl();
+            let original_refusals: String = sqlx::query_scalar(
+                "SELECT refusals_json FROM proposal_blocked_cases WHERE id = $1",
+            )
+            .bind(&case_id)
+            .fetch_one(&pool)
+            .await?;
+            // Correction produit puis rejeu nominal : écriture et
+            // tâche créées et liées, contexte v2 persisté.
+            let (status, corrected) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/correct-source"),
+                r#"{"line_ref":"L1","account_code":"611","note":"transport"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{persisted}: {corrected}");
+            let (status, replay) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/replay"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{persisted}: {replay}");
+            assert_eq!(replay["status"], "PENDING_HITL", "{persisted}");
+            let entry_id = replay["entry_id"].as_str().unwrap().to_owned();
+            let linked_task = replay["linked_task_id"].as_str().unwrap().to_owned();
+            assert_eq!(notifications.recv().await?.task_id, linked_task);
+            let original_context: Option<String> =
+                sqlx::query_scalar("SELECT tax_context_json FROM journal_entries WHERE id = $1")
+                    .bind(&entry_id)
+                    .fetch_one(&pool)
+                    .await?;
+            assert!(original_context.is_some(), "{persisted}");
+            // Simulation de la récupération : écriture et tâche
+            // existent, dossier revenu BLOCKED non lié (arrêt de
+            // l'ancien rejeu entre création et liaison).
+            sqlx::query(
+                "UPDATE proposal_blocked_cases \
+                 SET status = 'BLOCKED', linked_entry_id = NULL, \
+                     linked_task_id = NULL, resolved_by = NULL, \
+                     resolved_at = NULL \
+                 WHERE id = $1",
+            )
+            .bind(&case_id)
+            .execute(&pool)
+            .await?;
+            // État persisté simulé sur l'écriture à lier.
+            match persisted {
+                "divergent" => {
+                    let mut context: Value =
+                        serde_json::from_str(original_context.as_deref().unwrap())?;
+                    context["content_hash"] = json!("sha256:divergent");
+                    sqlx::query("UPDATE journal_entries SET tax_context_json = $1 WHERE id = $2")
+                        .bind(context.to_string())
+                        .bind(&entry_id)
+                        .execute(&pool)
+                        .await?;
+                }
+                "null" => {
+                    sqlx::query("UPDATE journal_entries SET tax_context_json = NULL WHERE id = $1")
+                        .bind(&entry_id)
+                        .execute(&pool)
+                        .await?;
+                }
+                _ => {}
+            }
+            let (status, replay) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/replay"),
+                "",
+            )
+            .await?;
+            if persisted == "valid" {
+                // Récupération nominale : même écriture liée, pas de
+                // doublon, notification de la tâche liée.
+                assert_eq!(status, StatusCode::OK, "{replay}");
+                assert_eq!(replay["status"], "PENDING_HITL");
+                assert_eq!(replay["entry_id"], entry_id);
+                assert_eq!(replay["linked_task_id"], linked_task);
+                assert_eq!(notifications.recv().await?.task_id, linked_task);
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{persisted}: {replay}");
+                assert!(
+                    replay.to_string().contains("extraction v2 invalide"),
+                    "{persisted}: {replay}"
+                );
+                // Dossier intact : BLOCKED, motifs d'origine, non lié.
+                let (case_status, refusals_json, linked): (String, String, Option<String>) =
+                    sqlx::query_as(
+                        "SELECT status, refusals_json, linked_entry_id \
+                         FROM proposal_blocked_cases WHERE id = $1",
+                    )
+                    .bind(&case_id)
+                    .fetch_one(&pool)
+                    .await?;
+                assert_eq!(case_status, "BLOCKED", "{persisted}");
+                assert_eq!(refusals_json, original_refusals, "{persisted}");
+                assert!(linked.is_none(), "{persisted}");
+                assert!(
+                    notifications.try_recv().is_err(),
+                    "{persisted} : aucune notification"
+                );
+                // Restauration du contexte persisté : la même
+                // récupération réussit ensuite, dossier non coincé.
+                sqlx::query("UPDATE journal_entries SET tax_context_json = $1 WHERE id = $2")
+                    .bind(&original_context)
+                    .bind(&entry_id)
+                    .execute(&pool)
+                    .await?;
+                let (status, replay) = fetch_json_req(
+                    app.clone(),
+                    &tokens.b,
+                    "POST",
+                    &format!("/hitl/{case_id}/replay"),
+                    "",
+                )
+                .await?;
+                assert_eq!(status, StatusCode::OK, "{persisted}: {replay}");
+                assert_eq!(replay["entry_id"], entry_id, "{persisted}");
+                assert_eq!(replay["linked_task_id"], linked_task, "{persisted}");
+                assert_eq!(notifications.recv().await?.task_id, linked_task);
+            }
+            // Une seule écriture, une seule tâche, zéro POSTED avant
+            // décision ; audits REPLAY_SUCCEEDED : création initiale
+            // + liaison de récupération réussie, jamais le refus.
+            let counts: (i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM journal_entries WHERE document_id = $1), \
+                        (SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1), \
+                        (SELECT COUNT(*) FROM journal_entries \
+                           WHERE document_id = $1 AND status = 'POSTED'), \
+                        (SELECT COUNT(*) FROM audit_log WHERE entity_id = $2 \
+                           AND action = 'REPLAY_SUCCEEDED')",
+            )
+            .bind(&document_id)
+            .bind(&case_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(counts, (1, 1, 0, 2), "{persisted}");
+            let (_, detail) =
+                fetch_json(app.clone(), &tokens.b, &format!("/hitl/{linked_task}")).await;
+            assert_eq!(
+                detail["extraction_state"]["approvable"], true,
+                "{persisted}"
+            );
+            let (status, approved) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{linked_task}/approve"),
+                r#"{"note":"validée"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{persisted}: {approved}");
+            assert_eq!(approved["status"], "POSTED", "{persisted}");
+            std::fs::remove_dir_all(storage_dir)?;
+        }
+        Ok(())
+    }
+
+    /// #105, revue Instinct (rebase) point 2, côté rejeu : une
+    /// abstention seule au rejeu est explicite (`abstention_only`),
+    /// sans remplacer les motifs durs d'origine du dossier, sans
+    /// écriture et sans rouvrir un dossier rejeté.
+    #[tokio::test]
+    async fn blocked_replay_abstention_only_keeps_original_hard_refusals() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(unknown_account_ingestion(storage_dir.clone())?)).await?;
+        let (_, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 blocked abstention replay".to_vec(),
+        )
+        .await;
+        let case_id = value["document"]["blocked_case_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        let original_refusals: String =
+            sqlx::query_scalar("SELECT refusals_json FROM proposal_blocked_cases WHERE id = $1")
+                .bind(&case_id)
+                .fetch_one(&pool)
+                .await?;
+        assert!(original_refusals.contains("ACCOUNT_UNKNOWN"));
+        // Le modèle s'abstient désormais (état persisté simulé) :
+        // compte non sélectionné, montants valides.
+        let output: String = sqlx::query_scalar(
+            "SELECT output_json FROM document_imputation_suggestions \
+             WHERE tenant_id = 'tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let mut output: Value = serde_json::from_str(&output)?;
+        output["decisions"][0]["selected_account"] = Value::Null;
+        sqlx::query(
+            "UPDATE document_imputation_suggestions SET output_json = $1 \
+             WHERE tenant_id = 'tenant-a'",
+        )
+        .bind(output.to_string())
+        .execute(&pool)
+        .await?;
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "BLOCKED");
+        assert_eq!(replay["hard_block"], false);
+        assert_eq!(replay["abstention_only"], true);
+        assert_eq!(replay["refusals"][0]["code"], "ACCOUNT_NOT_SELECTED");
+        assert!(replay["entry_id"].is_null());
+        // Motifs d'origine conservés sur le dossier affiché.
+        let refusals_json: String =
+            sqlx::query_scalar("SELECT refusals_json FROM proposal_blocked_cases WHERE id = $1")
+                .bind(&case_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(refusals_json, original_refusals);
+        let (_, detail) = fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}")).await;
+        assert_eq!(
+            detail["entry_proposal"]["refusals"][0]["code"],
+            "ACCOUNT_UNKNOWN"
+        );
+        // Rejet motivé, puis rejeu abstention : REJECTED conservé,
+        // jamais rouvert, aucune écriture.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/reject"),
+            r#"{"note":"à redemander"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "REJECTED");
+        assert_eq!(replay["abstention_only"], true);
+        let entries: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(entries, 0);
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #105, revue Instinct (rebase) point 2, côté ingestion :
+    /// abstention sur une ligne au HT illisible = refus dur, dossier
+    /// BLOCKED créé (la vraie abstention seule, HT lisible, reste
+    /// EXTRACTED sans dossier : test existant ci-dessus).
+    #[tokio::test]
+    async fn abstention_with_unreadable_amount_creates_blocked_case() -> Result<()> {
+        let extraction = INVOICE_EXTRACTION.replace(
+            r#"{"line_ref":"L1","description":"Service","amount_ht":1000,"vat_rate_printed_pct":18,
+        "vat_amount":180,"amount_ttc":1180,"confidence_bp":9500}"#,
+            r#"{"line_ref":"L1","description":"Service","amount_ht":1000,"vat_rate_printed_pct":18,
+        "vat_amount":180,"amount_ttc":1180,"confidence_bp":9500},
+        {"line_ref":"L2","description":"Illisible","amount_ht":null,"vat_rate_printed_pct":null,
+        "vat_amount":null,"amount_ttc":null,"confidence_bp":9500}"#,
+        );
+        assert_ne!(extraction, INVOICE_EXTRACTION);
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: extraction,
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "CI",
+            r#"{
+            "schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+            {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+            ]}"#,
+            "604",
+            None,
+            9999,
+        )?);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app,
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 abstention montant illisible".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "BLOCKED", "{document}");
+        assert!(document["blocked_case_id"].is_string());
+        assert!(document["entry_id"].is_null() && document["hitl_task_id"].is_null());
+        let codes: Vec<&str> = document["entry_proposal"]["refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|refusal| refusal["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"ACCOUNT_NOT_SELECTED"), "{codes:?}");
+        assert!(codes.contains(&"LINE_AMOUNT_MISSING"), "{codes:?}");
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proposal_blocked_cases")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(cases, 1);
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #105 revue Instinct, point 1 : rejeu atomique. Échec injecté
+    /// après création écriture/tâche, avant liaison, dans la
+    /// transaction : rollback complet (aucune écriture, tâche,
+    /// liaison ni audit REPLAY_SUCCEEDED, dossier toujours BLOCKED
+    /// sans claim), puis relance sûre sur la même base = une seule
+    /// proposition liée. Notification : exactement une, au rejeu qui
+    /// crée ; le rejeu répété ne renotifie pas.
+    #[tokio::test]
+    async fn blocked_replay_failure_before_link_rolls_back_and_retry_succeeds() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens, state) =
+            test_app_with_ingestion_state(Some(unknown_account_ingestion(storage_dir.clone())?))
+                .await?;
+        let mut notifications = state.subscribe_pending_hitl();
+        let (_, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 blocked atomic replay".to_vec(),
+        )
+        .await;
+        let case_id = value["document"]["blocked_case_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+        // Notification du dossier BLOCKED à l'ingestion.
+        assert_eq!(notifications.recv().await?.task_id, case_id);
+        correct_suggestion(app.clone(), &tokens.a, &case_id).await?;
+        // Échec avant liaison : rien ne doit subsister.
+        let failed = ingestion::replay_blocked_case_failing_before_link(
+            &pool,
+            "tenant-a",
+            &case_id,
+            "reviewer-a",
+        )
+        .await;
+        assert!(failed.is_err());
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_entries WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM audit_log WHERE entity_id = $2 \
+                       AND action IN ('REPLAY_SUCCEEDED', 'SEND_TO_HITL')), \
+                    (SELECT COUNT(*) FROM proposal_blocked_cases \
+                       WHERE id = $2 AND status = 'BLOCKED' \
+                         AND linked_entry_id IS NULL AND replay_claim IS NULL)",
+        )
+        .bind(&document_id)
+        .bind(&case_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (0, 0, 0, 1), "rollback complet, dossier rejouable");
+        // Relance sûre sur la même base : une seule proposition liée,
+        // une seule notification.
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "PENDING_HITL");
+        assert_eq!(replay["created"], true);
+        let linked_task = replay["linked_task_id"].as_str().unwrap().to_owned();
+        assert_eq!(notifications.recv().await?.task_id, linked_task);
+        // Rejeu répété : même liaison, statut réel, zéro renotification.
+        let (_, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["linked_task_id"], linked_task);
+        assert!(
+            notifications.try_recv().is_err(),
+            "aucune renotification au rejeu répété"
+        );
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_entries WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM journal_entries \
+                      WHERE document_id = $1 AND status = 'POSTED')",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (1, 1, 0));
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #105 revue Instinct, point 3 : abstention, faible confiance /
+    /// seuil de revue et panne d'ingestion ne créent aucun dossier
+    /// BLOCKED. Abstention : document EXTRACTED, motif visible, ni
+    /// écriture ni tâche ni dossier. Faible confiance sous le seuil
+    /// tenant (8500) : proposition valide en PENDING_HITL (revue),
+    /// pas un blocage dur. Panne d'ingestion : ERROR, aucun dossier.
+    #[tokio::test]
+    async fn abstention_low_confidence_and_ingestion_failure_create_no_blocked_case() -> Result<()>
+    {
+        // Abstention : le modèle ne sélectionne aucun compte.
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "CI",
+            r#"{
+            "schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+            {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+            ]}"#,
+            "604",
+            None,
+            9999,
+        )?);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 abstention".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "EXTRACTED");
+        assert!(document["blocked_case_id"].is_null());
+        assert!(document["entry_id"].is_null() && document["hitl_task_id"].is_null());
+        assert_eq!(document["entry_proposal"]["status"], "REFUSED");
+        assert_eq!(
+            document["entry_proposal"]["refusals"][0]["code"],
+            "ACCOUNT_NOT_SELECTED"
+        );
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proposal_blocked_cases")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(cases, 0, "abstention sans dossier BLOCKED");
+        let (_, list) = fetch_json(app, &tokens.a, "/hitl").await;
+        assert!(list["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|task| task["status"] != "BLOCKED"));
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // Faible confiance (1000 bp, sous le seuil de revue 8500) :
+        // proposition valide routée en revue humaine, pas BLOCKED.
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "CI",
+            r#"{
+            "schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+            {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+            ]}"#,
+            "604",
+            Some("604"),
+            1000,
+        )?);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app,
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 faible confiance".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL");
+        assert!(document["blocked_case_id"].is_null());
+        assert!(document["hitl_task_id"].is_string());
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proposal_blocked_cases")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(cases, 0, "faible confiance sans dossier BLOCKED");
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // Panne d'ingestion (extraction en échec) : ERROR, aucun dossier.
+        let storage_dir = test_storage_dir();
+        let mut ingestion = suggestion_ingestion(storage_dir.clone())?;
+        ingestion.gemini = Arc::new(FailingGemini);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (_, value) = upload(
+            app,
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 panne ingestion".to_vec(),
+        )
+        .await;
+        assert_eq!(value["document"]["status"], "ERROR", "{value}");
+        assert!(value["document"]["blocked_case_id"].is_null());
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proposal_blocked_cases")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(cases, 0, "panne d'ingestion sans dossier BLOCKED");
         std::fs::remove_dir_all(storage_dir)?;
         Ok(())
     }
@@ -6767,7 +8510,7 @@ mod tests {
         )
         .await
         .map_err(|_| anyhow::anyhow!("persist_entry_generation failed"))?;
-        assert_eq!(outcome.entry_id, "entry-voie8");
+        assert_eq!(outcome.entry_id.as_deref(), Some("entry-voie8"));
         assert_eq!(outcome.entry_status, "POSTED");
         assert!(outcome.hitl_task_id.is_none());
 
@@ -6964,11 +8707,11 @@ mod tests {
         .await?;
         assert_eq!(
             markers,
-            std::slice::from_ref(&first.entry_id),
+            vec![first.entry_id.clone().unwrap()],
             "marqueur initial seul"
         );
-        assert_ne!(reversal_id, first.entry_id);
-        assert_ne!(replacement_id, first.entry_id);
+        assert_ne!(Some(reversal_id), first.entry_id);
+        assert_ne!(Some(replacement_id.clone()), first.entry_id);
 
         // Second cycle : extourne du remplacement, toujours même
         // extraction_id, toujours pas bloquée.
@@ -7140,7 +8883,7 @@ mod tests {
         .await
         .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
         .unwrap();
-        assert_eq!(outcome.entry_id, "hist-initial");
+        assert_eq!(outcome.entry_id.as_deref(), Some("hist-initial"));
         assert_eq!(outcome.hitl_task_id.as_deref(), Some("hist-task"));
         let tasks: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM hitl_tasks WHERE tenant_id = 'tenant-a' \
@@ -7384,7 +9127,7 @@ mod tests {
         .await
         .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
         .expect("recorded proposal returned on resume");
-        assert_eq!(outcome.entry_id, "entry-legacy-tg");
+        assert_eq!(outcome.entry_id.as_deref(), Some("entry-legacy-tg"));
         assert_eq!(outcome.entry_status, "PENDING_HITL");
         assert_eq!(outcome.hitl_task_id.as_deref(), Some("task-legacy-tg"));
         let entries: i64 = sqlx::query_scalar(

@@ -46,6 +46,8 @@
   "document_invoice_ci": {
     "body": {
       "document": {
+        "blocked_case_id": null,
+        "blocked_status": null,
         "channel": "UPLOAD",
         "confidence_bp": null,
         "document_type": "PURCHASE_INVOICE",
@@ -79,6 +81,8 @@
   "document_invoice_tg": {
     "body": {
       "document": {
+        "blocked_case_id": null,
+        "blocked_status": null,
         "channel": "UPLOAD",
         "confidence_bp": null,
         "document_type": "PURCHASE_INVOICE",
@@ -278,7 +282,8 @@
           "description": "Facture en validation baseline CI",
           "entry_date": "2026-01-06",
           "entry_id": "entry-hitl-ci-<suffix>",
-          "id": "task-hitl-ci-<suffix>"
+          "id": "task-hitl-ci-<suffix>",
+          "status": "OPEN"
         }
       ]
     },
@@ -293,7 +298,8 @@
           "description": "Facture en validation baseline TG",
           "entry_date": "2026-01-06",
           "entry_id": "entry-hitl-tg-<suffix>",
-          "id": "task-hitl-tg-<suffix>"
+          "id": "task-hitl-tg-<suffix>",
+          "status": "OPEN"
         }
       ]
     },

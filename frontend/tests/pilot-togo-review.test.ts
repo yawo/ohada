@@ -246,8 +246,8 @@ test("pilote Togo : revue interface, validation humaine avant POSTED", async () 
   // 2. Détail écran avant décision : PENDING_HITL malgré confiance
   //    9999, zéro POSTED, proposition équilibrée aux montants fictifs.
   const detail = await loadHitlTask(TASK_ID, undefined, client)
-  assert.equal(detail.entry.status, "PENDING_HITL")
-  assert.equal(detail.entry.confidence_bp, 9999)
+  assert.equal(detail.entry?.status, "PENDING_HITL")
+  assert.equal(detail.entry?.confidence_bp, 9999)
   assert.equal(detail.reasons[0]?.reason_code, "HUMAN_VALIDATION_REQUIRED")
   assert.equal(detail.entry_proposal?.total_ht_xof, "100000")
   assert.equal(detail.entry_proposal?.total_vat_xof, "18000")

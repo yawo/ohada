@@ -323,6 +323,7 @@ test("parcours HITL : upload -> OPEN -> approve/correct/reject, audit visible", 
             entry_date: "2026-12-10",
             description: "Achat test",
             confidence_bp: 8100,
+            status: "OPEN",
           },
         ],
       })
@@ -352,7 +353,7 @@ test("parcours HITL : upload -> OPEN -> approve/correct/reject, audit visible", 
   assert.equal(tasks.tasks.length, 1)
   assert.equal(tasks.tasks[0]?.id, "task-1")
   const detail = await loadHitlTask("task-1", undefined, client)
-  assert.equal(detail.entry.status, "PENDING_HITL")
+  assert.equal(detail.entry?.status, "PENDING_HITL")
   assert.equal(detail.reasons.length, 2)
   assert.equal(parseExtraction(detail.extraction).ok, true)
   assert.equal(topCandidates(detail.imputation[0]!).length, 1)

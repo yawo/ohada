@@ -56,7 +56,7 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
           ? "Comptage des tâches ouvertes…"
           : count.isError
             ? `Compteur indisponible : ${count.error.message}`
-            : `${count.data.count} tâche(s) ouverte(s)`}
+            : `${count.data.count} tâche(s) ouverte(s) / dossier(s) bloqué(s)`}
         {" · "}
         seuil de confiance : {thresholdBp} bp
         {" ("}
@@ -84,9 +84,15 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3"
             >
               <div className="min-w-0">
-                <p className="font-medium">{task.description}</p>
+                <p className="font-medium">
+                  {task.description}
+                  {task.status === "BLOCKED" ? " · BLOQUÉ" : ""}
+                </p>
                 <p className="text-xs text-muted-foreground">
-                  Écriture du {task.entry_date} · créée le {task.created_at}
+                  {task.status === "BLOCKED"
+                    ? "Proposition bloquée, en tri : ni approuvable ni corrigeable"
+                    : `Écriture du ${task.entry_date ?? "—"}`}{" "}
+                  · créée le {task.created_at}
                 </p>
               </div>
               <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">

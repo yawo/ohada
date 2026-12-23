@@ -45,7 +45,13 @@
     "/hitl/{task_id}/correct": [
       "post"
     ],
+    "/hitl/{task_id}/correct-source": [
+      "post"
+    ],
     "/hitl/{task_id}/reject": [
+      "post"
+    ],
+    "/hitl/{task_id}/replay": [
       "post"
     ],
     "/me": [
@@ -147,10 +153,13 @@
     "MatchSuggestionListResponse",
     "MatchSuggestionView",
     "MeResponse",
+    "ReplayResponse",
     "ResolutionRequest",
     "ResolutionResponse",
     "ReversalResponse",
     "RotateResponse",
+    "SourceCorrectionRequest",
+    "SourceCorrectionResponse",
     "SplitRequest",
     "SplitResponse",
     "StatementLineAllocation",
@@ -175,5 +184,5 @@
     "ThirdPartyView",
     "XofAmount"
   ],
-  "sha256_canonical": "4daa9328c5bb58a37a785b5291ceb8ec116509d38e5dcb640a8cd80bb5cd6a0a"
+  "sha256_canonical": "998b591d1d534fc61603dc52e7bbb517a91470655753e2cfad9107f8761ee05a"
 }

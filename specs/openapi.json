@@ -392,8 +392,8 @@
     "/hitl": {
       "get": {
         "operationId": "listTasks",
-        "summary": "Taches HITL ouvertes",
-        "description": "Exige le scope read. Liste paginee des taches ouvertes du tenant.",
+        "summary": "Taches HITL ouvertes et dossiers BLOCKED",
+        "description": "Exige le scope read. Liste paginee des taches ouvertes et des dossiers BLOCKED en tri du tenant (#105, entry_id null, jamais approuvables).",
         "security": [
           {
             "bearerAuth": []
@@ -445,7 +445,7 @@
     "/hitl/count": {
       "get": {
         "operationId": "countTasks",
-        "summary": "Nombre de taches HITL ouvertes",
+        "summary": "Nombre de taches HITL ouvertes et dossiers BLOCKED",
         "description": "Exige le scope read. Point de comptage pour le polling.",
         "security": [
           {
@@ -552,7 +552,7 @@
       "post": {
         "operationId": "approveTask",
         "summary": "Approuver une tache HITL",
-        "description": "Exige le scope hitl. L'ecriture passe a POSTED.",
+        "description": "Exige le scope hitl. L'ecriture passe a POSTED. Un dossier BLOCKED est refuse (409) : correction a la source puis rejeu.",
         "security": [
           {
             "bearerAuth": []
@@ -657,7 +657,7 @@
       "post": {
         "operationId": "rejectTask",
         "summary": "Rejeter une tache HITL",
-        "description": "Exige le scope hitl. L'ecriture passe a REJECTED.",
+        "description": "Exige le scope hitl. L'ecriture passe a REJECTED. Pour un dossier BLOCKED, le motif (note) est obligatoire (400 sans motif), journalise, sans comptabilisation.",
         "security": [
           {
             "bearerAuth": []
@@ -688,6 +688,104 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/hitl/{task_id}/replay": {
+      "post": {
+        "operationId": "replayBlockedTask",
+        "summary": "Rejouer un dossier BLOCKED",
+        "description": "Exige le scope hitl. Rejeu atomique et serialise : relance la vraie evaluation apres correction a la source, sans effacer le dossier initial. Cause levee : une seule proposition liee PENDING_HITL, created=true pour le seul rejeu qui la cree/lie (notification unique). Rejeu repete : statut reel de l'ecriture liee (PENDING_HITL, POSTED, REJECTED), created=false, sans renotification. Cause presente : statut reel du dossier (BLOCKED ou REJECTED), raisons a jour, aucune ecriture.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resultat du rejeu",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/hitl/{task_id}/correct-source": {
+      "post": {
+        "operationId": "correctBlockedSource",
+        "summary": "Corriger le compte a la source d'un dossier BLOCKED",
+        "description": "Exige le scope hitl. Plus petit chemin autorise de correction a la source (#105) : corrige le compte selectionne d'une ligne dans la suggestion d'imputation persistee du dossier BLOCKED/REJECTED non lie, sans modifier le brut OCR/extraction et sans creer d'ecriture ni de ligne. Compte valide contre le catalogue SYSCOHADA (existant, imputable, classe d'achat 2/3/6). Ancien compte, confiance et justification du modele conserves dans l'audit SOURCE_CORRECTED. Le rejeu explicite reste separe.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceCorrectionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Correction a la source enregistree et auditee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceCorrectionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -2032,7 +2130,8 @@
           "created_at",
           "entry_date",
           "description",
-          "confidence_bp"
+          "confidence_bp",
+          "status"
         ],
         "properties": {
           "id": {
@@ -2041,7 +2140,8 @@
           },
           "entry_id": {
             "type": "string",
-            "description": "Identifiant TEXT (UUID) de l'ecriture"
+            "nullable": true,
+            "description": "Identifiant TEXT (UUID) de l'ecriture, null pour un dossier BLOCKED sans ecriture"
           },
           "created_at": {
             "type": "string",
@@ -2050,6 +2150,7 @@
           "entry_date": {
             "type": "string",
             "format": "date",
+            "nullable": true,
             "description": "Date d'ecriture YYYY-MM-DD"
           },
           "description": {
@@ -2061,6 +2162,14 @@
             "minimum": 0,
             "maximum": 10000,
             "description": "Confiance en points de base"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "BLOCKED"
+            ],
+            "description": "OPEN : tache en validation ; BLOCKED : dossier en tri, jamais approuvable (#105)"
           }
         }
       },
@@ -2277,7 +2386,8 @@
             "type": "string"
           },
           "entry_id": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "document_id": {
             "type": "string",
@@ -2289,7 +2399,9 @@
               "OPEN",
               "APPROVED",
               "REJECTED",
-              "CORRECTED"
+              "CORRECTED",
+              "BLOCKED",
+              "RESOLVED"
             ]
           },
           "created_at": {
@@ -2306,6 +2418,11 @@
           "resolution_note": {
             "type": "string",
             "nullable": true
+          },
+          "linked_task_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "Tache de la proposition liee apres rejeu BLOCKED reussi"
           }
         }
       },
@@ -2375,7 +2492,13 @@
             "$ref": "#/components/schemas/TaskInfo"
           },
           "entry": {
-            "$ref": "#/components/schemas/EntryInfo"
+            "description": "Ecriture, ou null pour un dossier BLOCKED sans proposition liee (#105)",
+            "nullable": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EntryInfo"
+              }
+            ]
           },
           "extraction": {
             "description": "Payload d'extraction selon version persistée : v1 brut (extraction.schema.json) ou enveloppe v2 {extraction_schema_version:\"2\", document_type, document_subtype, normalized} (#113), ou null",
@@ -2438,12 +2561,139 @@
             "type": "string"
           },
           "entry_id": {
-            "type": "string"
+            "type": "string",
+            "nullable": true
           },
           "status": {
             "type": "string",
             "enum": [
               "POSTED",
+              "REJECTED"
+            ]
+          }
+        }
+      },
+      "ReplayResponse": {
+        "type": "object",
+        "required": [
+          "task_id",
+          "blocked_case_id",
+          "linked_task_id",
+          "entry_id",
+          "status",
+          "created",
+          "hard_block",
+          "abstention_only"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "blocked_case_id": {
+            "type": "string"
+          },
+          "linked_task_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "entry_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "description": "Statut reel : dossier (BLOCKED/REJECTED) si la cause persiste, sinon statut de l'ecriture liee (PENDING_HITL, POSTED apres approbation, REJECTED apres rejet).",
+            "enum": [
+              "BLOCKED",
+              "REJECTED",
+              "PENDING_HITL",
+              "POSTED"
+            ]
+          },
+          "created": {
+            "type": "boolean",
+            "description": "true seulement si ce rejeu a cree/lie la proposition en attente (notification unique) ; false pour un rejeu repete ou infructueux."
+          },
+          "hard_block": {
+            "type": "boolean",
+            "description": "true si le rejeu infructueux porte encore un refus metier dur (motifs du dossier mis a jour) ; false sinon."
+          },
+          "abstention_only": {
+            "type": "boolean",
+            "description": "true si le rejeu ne rend qu'une abstention (compte non selectionne / suggestion absente) : aucune ecriture creee, motifs durs d'origine du dossier conserves, statut inchange (un dossier rejete n'est pas rouvert)."
+          },
+          "refusals": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "line_ref": {
+                  "type": "string",
+                  "nullable": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "SourceCorrectionRequest": {
+        "type": "object",
+        "required": [
+          "line_ref",
+          "account_code"
+        ],
+        "properties": {
+          "line_ref": {
+            "type": "string",
+            "description": "Reference de la ligne extraite a corriger (doit exister dans l'extraction)."
+          },
+          "account_code": {
+            "type": "string",
+            "description": "Compte d'achat SYSCOHADA existant, imputable, classe 2, 3 ou 6."
+          },
+          "note": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "SourceCorrectionResponse": {
+        "type": "object",
+        "required": [
+          "task_id",
+          "blocked_case_id",
+          "line_ref",
+          "previous_account_code",
+          "account_code",
+          "status"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "blocked_case_id": {
+            "type": "string"
+          },
+          "line_ref": {
+            "type": "string"
+          },
+          "previous_account_code": {
+            "type": "string",
+            "nullable": true
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "BLOCKED",
               "REJECTED"
             ]
           }
@@ -3070,6 +3320,7 @@
               "IGNORED",
               "EXTRACTED",
               "PENDING_HITL",
+              "BLOCKED",
               "POSTED",
               "REJECTED",
               "ERROR"
@@ -3111,6 +3362,21 @@
           "hitl_task_id": {
             "type": "string",
             "nullable": true
+          },
+          "blocked_case_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "Dossier BLOCKED en tri (#105), sans ecriture"
+          },
+          "blocked_status": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "BLOCKED",
+              "REJECTED",
+              "RESOLVED",
+              null
+            ]
           },
           "entry_deferred_reason": {
             "type": "string",
