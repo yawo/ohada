@@ -327,14 +327,17 @@ approbation humaine. La provenance réelle du pack
 (`pack_id`/`pack_version`/`content_hash` du manifeste v2) est
 vérifiée sur l'extraction, la proposition HITL et le contexte
 fiscal de l'écriture. Aucun écran HITL n'est démontré.
-**Limite franche : le routeur d'ingestion ne ventile pas encore
-la TVA récupérable par nature 4453/4454.** Il ne distingue que
-4451 (immobilisations, classe 2) et 4452 (sinon) : la facture
-transport du test produit donc 4452, pas 4453. Les mappings
-4453/4454 vérifiés et le catalogue sont prêts, mais aucune
-suggestion 4453/4454 n'est démontrée ni prétendue par cette PR ;
-la ventilation par nature reste à implémenter et prouver
-séparément.
+**Ventilation par nature (#111) : le routeur d'ingestion résout
+le compte de TVA récupérable via les rôles du pack résolu** —
+immobilisations (classe 2), transport facturé séparément
+(charges 61), services extérieurs et autres charges (62/63),
+autres achats sinon ; compte et libellé viennent des données du
+pack, aucun taux ni montant en dur. La facture transport du test
+produit donc 4453. Sans livre de mappings (packs v1 courants,
+affichage historique figé), le comportement antérieur est
+inchangé (4451 classe 2, 4452 sinon) : `tg-2026-v2` reste
+`draft`, le pack par défaut ne bascule pas, et la validation
+humaine comme les blocages existants sont conservés.
 Le contrôle de date du pack ne s'applique qu'aux écritures qui
 s'appuient sur lui (référence fiscale explicite, ou ligne TVA avec
 mapping applicable à la date d'écriture) : le test sans injection
