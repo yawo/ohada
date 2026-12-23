@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "ai-pipeline",
  "anyhow",
+ "api-server",
  "axum",
  "core-accounting",
  "hmac",

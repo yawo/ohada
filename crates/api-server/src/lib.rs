@@ -41,6 +41,8 @@ pub mod ingestion;
 pub mod migrations;
 pub(crate) mod reconciliation;
 mod suggestions;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub use suggestions::build_vertex_catalog_snapshot;
 
 pub use migrations::run_migrations;
