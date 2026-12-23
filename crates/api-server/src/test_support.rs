@@ -48,6 +48,7 @@ impl ai_pipeline::JevClient for PilotTogoJev {
             is_accounting_document: true,
             document_type: Some(document_type),
             complexity: Some(ai_pipeline::DocumentComplexity::Simple),
+            document_subtype: None,
         })
     }
 }
@@ -176,5 +177,6 @@ pub fn pilot_togo_ingestion(storage_dir: PathBuf) -> anyhow::Result<Ingestion> {
         gemini: Arc::new(PilotTogoGemini),
         entry_stage: suggestion_stage("TG")?,
         pack_resolver: None,
+        extraction_version: crate::ingestion::ExtractionVersion::V1,
     })
 }

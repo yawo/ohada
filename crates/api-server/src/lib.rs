@@ -1999,7 +1999,23 @@ async fn task_detail(
     let extraction_json: Option<String> = row.try_get("payload_json")?;
     let extraction = extraction_json
         .as_deref()
-        .and_then(|value| serde_json::from_str::<Value>(value).ok());
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .map(|payload| {
+            let normalized = row
+                .try_get::<Option<String>, _>("normalized_json")
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str::<Value>(&json).ok());
+            ingestion::consumer_payload(
+                row.try_get::<Option<String>, _>("extraction_schema_version")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .unwrap_or("1"),
+                &payload,
+                normalized.as_ref(),
+            )
+        });
     let tax_context = row
         .try_get::<Option<String>, _>("tax_context_json")?
         .and_then(|value| serde_json::from_str::<Value>(&value).ok());
@@ -2227,10 +2243,11 @@ async fn task_row_tx(
 const TASK_DETAIL_QUERY: &str =
     "SELECT t.id, t.entry_id, t.document_id, t.status, t.created_at, t.resolved_by, \
      t.resolved_at, t.resolution_note, e.status AS entry_status, e.entry_date, \
-     e.description, e.confidence_bp, e.extraction_id, e.tax_context_json, x.payload_json \
+     e.description, e.confidence_bp, e.extraction_id, e.tax_context_json, x.payload_json, x.schema_version AS extraction_schema_version, n.normalized_json \
      FROM hitl_tasks t \
      JOIN journal_entries e ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
      LEFT JOIN extractions x ON x.id = e.extraction_id AND x.tenant_id = e.tenant_id \
+     LEFT JOIN extraction_normalized_v2 n ON n.extraction_id = x.id AND n.tenant_id = x.tenant_id \
      WHERE t.tenant_id = $1 AND t.id = $2";
 
 async fn approve_task(
@@ -4538,6 +4555,9 @@ mod tests {
         ))
         .execute(&pool)
         .await?;
+        sqlx::raw_sql(include_str!("../../../migrations/0019_extraction_v2.sql"))
+            .execute(&pool)
+            .await?;
         for tenant_id in ["tenant-a", "tenant-b"] {
             sqlx::query(
                 "INSERT INTO journal_entries
@@ -5965,6 +5985,7 @@ mod tests {
             is_accounting_document: true,
             document_type: Some(ai_pipeline::DocumentType::PurchaseInvoice),
             complexity: Some(ai_pipeline::DocumentComplexity::Simple),
+            document_subtype: None,
         }
     }
 
@@ -5977,6 +5998,7 @@ mod tests {
             }),
             entry_stage: Arc::new(FixtureEntryStage),
             pack_resolver: None,
+            extraction_version: crate::ingestion::ExtractionVersion::V1,
         }
     }
 
@@ -7459,6 +7481,7 @@ mod tests {
             gemini: Arc::new(FailingGemini),
             entry_stage: Arc::new(FixtureEntryStage),
             pack_resolver: None,
+            extraction_version: crate::ingestion::ExtractionVersion::V1,
         };
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         let (status, value) = upload(
@@ -7542,6 +7565,7 @@ mod tests {
                 is_accounting_document: true,
                 document_type: Some(document_type),
                 complexity: Some(ai_pipeline::DocumentComplexity::Simple),
+                document_subtype: None,
             })
         }
     }
@@ -7572,6 +7596,7 @@ mod tests {
             gemini: Arc::new(PilotTogoGemini),
             entry_stage: suggestion_stage("TG")?,
             pack_resolver: None,
+            extraction_version: crate::ingestion::ExtractionVersion::V1,
         })
     }
 
@@ -8935,12 +8960,14 @@ mod tests {
                 is_accounting_document: true,
                 document_type: Some(ai_pipeline::DocumentType::BankStatement),
                 complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+                document_subtype: None,
             })),
             gemini: Arc::new(MockGemini {
                 response: STATEMENT_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
             pack_resolver: None,
+            extraction_version: crate::ingestion::ExtractionVersion::V1,
         };
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         sqlx::query(
@@ -9045,12 +9072,14 @@ mod tests {
                 is_accounting_document: true,
                 document_type: Some(ai_pipeline::DocumentType::BankStatement),
                 complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+                document_subtype: None,
             })),
             gemini: Arc::new(MockGemini {
                 response: STATEMENT_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
             pack_resolver: None,
+            extraction_version: crate::ingestion::ExtractionVersion::V1,
         }
     }
 
@@ -9449,12 +9478,14 @@ mod tests {
                 is_accounting_document: false,
                 document_type: None,
                 complexity: None,
+                document_subtype: None,
             })),
             gemini: Arc::new(MockGemini {
                 response: INVOICE_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
             pack_resolver: None,
+            extraction_version: crate::ingestion::ExtractionVersion::V1,
         };
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         let (status, value) = upload(
@@ -9485,12 +9516,14 @@ mod tests {
                 is_accounting_document: true,
                 document_type: Some(ai_pipeline::DocumentType::BankStatement),
                 complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+                document_subtype: None,
             })),
             gemini: Arc::new(MockGemini {
                 response: STATEMENT_EXTRACTION.to_owned(),
             }),
             entry_stage: Arc::new(FixtureEntryStage),
             pack_resolver: None,
+            extraction_version: crate::ingestion::ExtractionVersion::V1,
         };
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         sqlx::query(
@@ -11870,6 +11903,418 @@ rules:
             );
             std::fs::remove_dir_all(storage_dir)?;
         }
+        Ok(())
+    }
+
+    /// #113 : transport simulé capturant schéma/prompt demandés.
+    struct CapturingGemini {
+        response: String,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        last_schema: Arc<std::sync::Mutex<String>>,
+        last_prompt: Arc<std::sync::Mutex<String>>,
+    }
+
+    impl ai_pipeline::GeminiClient for CapturingGemini {
+        fn extract(
+            &self,
+            request: ai_pipeline::GeminiRequest<'_>,
+        ) -> Result<String, ai_pipeline::PipelineError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.last_schema.lock().unwrap() = request.schema_json.to_owned();
+            *self.last_prompt.lock().unwrap() = request.system_prompt.into_owned();
+            Ok(self.response.clone())
+        }
+    }
+
+    fn tg_v2_resolver() -> Result<Arc<core_accounting::country_pack::CountryPackResolver>> {
+        use core_accounting::country_pack::{
+            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
+        };
+        const MANIFEST: &str = include_str!("../../../country-packs/tg/tg-2026-v2/manifest.yaml");
+        const TAX: &str = include_str!("../../../country-packs/tg/tg-2026-v2/tax_rules.yaml");
+        const MAP: &str =
+            include_str!("../../../country-packs/tg/tg-2026-v2/vat_account_mappings.yaml");
+        let manifest = CountryPackManifest::from_yaml_with_file_contents(
+            MANIFEST,
+            [
+                ("country-packs/tg/tg-2026-v2/tax_rules.yaml", TAX.as_bytes()),
+                (
+                    "country-packs/tg/tg-2026-v2/hitl_policies.yaml",
+                    include_bytes!("../../../country-packs/tg/tg-2026-v2/hitl_policies.yaml")
+                        as &[u8],
+                ),
+                (
+                    "country-packs/tg/tg-2026-v2/journal_codes.yaml",
+                    include_bytes!("../../../country-packs/tg/tg-2026-v2/journal_codes.yaml"),
+                ),
+                (
+                    "country-packs/tg/tg-2026-v2/vat_account_mappings.yaml",
+                    MAP.as_bytes(),
+                ),
+            ],
+        )?;
+        let pack = ResolvedCountryPack::with_vat_mapping_book(
+            manifest,
+            core_accounting::tax::TaxRuleBook::from_yaml(TAX)?,
+            Some(VatAccountMappingBook::from_yaml(MAP)?),
+        )?;
+        Ok(Arc::new(
+            CountryPackResolver::from_packs(vec![pack])?
+                .with_explicit_assignment(CountryCode::Tg, "tg-2026-v2")?,
+        ))
+    }
+
+    fn v2_fixture(subtype: &str) -> Value {
+        let raw = match subtype {
+            "invoice" => include_str!("../../../fixtures/extraction-v2/invoice.json"),
+            "bank_statement" => {
+                include_str!("../../../fixtures/extraction-v2/bank_statement.json")
+            }
+            "mobile_money_proof" => {
+                include_str!("../../../fixtures/extraction-v2/mobile_money_proof.json")
+            }
+            _ => unreachable!(),
+        };
+        serde_json::from_str(raw).unwrap()
+    }
+
+    /// #113, vrai parcours : entrée d'ingestion, transport simulé,
+    /// schéma v2 demandé, brut + normalisé persistés, deux triplets,
+    /// proposition TG équilibrée ventilation #137 (4453), une seule
+    /// tâche HITL, zéro POSTED avant approbation, reprise sans
+    /// doublon, relecture historique après retour à v1.
+    #[tokio::test]
+    async fn extraction_v2_full_ingestion_path_tg() -> Result<()> {
+        let resolver = tg_v2_resolver()?;
+        let mut payload = v2_fixture("invoice");
+        payload["document"]["issue_date"] = json!("2026-01-05");
+        payload["document"]["due_date"] = json!("2026-02-05");
+        payload["lines"][0]["description"] = json!("Transport fictif");
+        // null + flag : téléphone absent conservé, jamais fabriqué.
+        payload["parties"]["supplier"]["phone"] = Value::Null;
+        payload["quality"]["field_confidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(
+                json!({"field_path":"parties.supplier.phone","confidence_bp":0,"status":"ABSENT"}),
+            );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_schema = Arc::new(std::sync::Mutex::new(String::new()));
+        let last_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(CapturingGemini {
+            response: payload.to_string(),
+            calls: calls.clone(),
+            last_schema: last_schema.clone(),
+            last_prompt: last_prompt.clone(),
+        });
+        ingestion.entry_stage = Arc::new(
+            suggestion_stage_with_catalog(
+                "TG",
+                r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"611","label":"Transports sur achats","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+                "611",
+            )?
+            .with_pack_resolver(resolver.clone()),
+        );
+        let ingestion = ingestion
+            .with_pack_resolver(resolver.clone())
+            .with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+        let (app, pool, tokens) = test_app_with_ingestion_and_cors(
+            Some(ingestion),
+            Vec::new(),
+            Some((*resolver).clone()),
+        )
+        .await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture transport fictive v2".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(last_schema.lock().unwrap().contains("extraction.schema.v2"));
+        let prompt = last_prompt.lock().unwrap().clone();
+        assert!(prompt.contains("Fragment extraction v2 TG"), "{prompt}");
+        assert!(prompt.contains("sous-type invoice"), "{prompt}");
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
+        assert_eq!(proposal["lines"][0]["account_code"], "611");
+        assert_eq!(proposal["lines"][1]["account_code"], "4453");
+        assert_eq!(proposal["total_debit_xof"], proposal["total_credit_xof"]);
+        let document_id = document["id"].as_str().unwrap().to_owned();
+        let task_id = document["hitl_task_id"].as_str().unwrap().to_owned();
+        // Brut v2 + normalisé séparé + deux triplets distincts.
+        let row: (String, String, String, String) = sqlx::query_as(
+            "SELECT e.schema_version, e.pack_id, n.fragment_pack_id, n.normalized_json \
+             FROM extractions e JOIN extraction_normalized_v2 n \
+               ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+             WHERE e.tenant_id = 'tenant-b' AND e.document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row.0, "2");
+        assert_eq!(row.1, "tg-2026-v2");
+        assert_eq!(row.2, "extraction-v2-tg");
+        let normalized: Value = serde_json::from_str(&row.3)?;
+        assert_eq!(normalized["pack_provenance"]["pack_id"], "tg-2026-v2");
+        assert_eq!(
+            normalized["extraction_v2_pack_provenance"]["pack_id"],
+            "extraction-v2-tg"
+        );
+        assert_eq!(
+            normalized["extraction"]["parties"]["supplier"]["phone"],
+            Value::Null
+        );
+        // Une seule tâche, zéro POSTED avant décision humaine.
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM hitl_tasks WHERE tenant_id='tenant-b' AND document_id=$1), \
+                    (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-b' AND document_id=$1 AND status='POSTED'), \
+                    (SELECT COUNT(*) FROM extractions WHERE tenant_id='tenant-b' AND document_id=$1)",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (1, 0, 1));
+        // Reprise sans doublon : aucun nouvel appel OCR ni extraction.
+        let (status, resumed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/documents/{document_id}/resume"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let extractions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM extractions WHERE tenant_id='tenant-b' AND document_id=$1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(extractions, 1);
+        // Approbation humaine seulement : POSTED équilibré.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Validation humaine test fictif v2"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        // Relecture historique par version persistée (retour v1 du
+        // sélecteur sans effet sur le stock) : proposition v2 relue.
+        assert_eq!(
+            crate::ingestion::ExtractionVersion::resolve(Some("production"), None).unwrap(),
+            crate::ingestion::ExtractionVersion::V1
+        );
+        let (status, view) =
+            fetch_json(app.clone(), &tokens.b, &format!("/documents/{document_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            view["document"]["entry_proposal"]["lines"][1]["account_code"],
+            "4453"
+        );
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    /// #113 : réponse v2 invalide = erreur persistée, un seul appel,
+    /// aucun repli v1, aucune extraction.
+    #[tokio::test]
+    async fn extraction_v2_invalid_response_no_v1_fallback() -> Result<()> {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(CapturingGemini {
+            response: r#"{"schema_version":"1"}"#.to_owned(),
+            calls: calls.clone(),
+            last_schema: Arc::new(std::sync::Mutex::new(String::new())),
+            last_prompt: Arc::new(std::sync::Mutex::new(String::new())),
+        });
+        let ingestion = ingestion.with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app,
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 v2 invalide fictif".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["document"]["status"], "ERROR", "{value}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let extractions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM extractions")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(extractions, 0);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    /// #113 : relevé bancaire et preuve Mobile Money en v2 par
+    /// l'entrée d'ingestion, lignes persistées depuis le normalisé.
+    #[tokio::test]
+    async fn extraction_v2_statement_and_mobile_money_lines() -> Result<()> {
+        for (subtype, doc_type, kind, code, journal) in [
+            (
+                "bank_statement",
+                ai_pipeline::DocumentType::BankStatement,
+                "BANK",
+                "520",
+                "BQ",
+            ),
+            (
+                "mobile_money_proof",
+                ai_pipeline::DocumentType::MobileMoneyStatement,
+                "MOBILE_MONEY",
+                "550",
+                "MM",
+            ),
+        ] {
+            let storage_dir = test_storage_dir();
+            let ingestion = Ingestion {
+                storage_dir: storage_dir.clone(),
+                jev: Arc::new(MockJev(ai_pipeline::JevTriage {
+                    is_accounting_document: true,
+                    document_type: Some(doc_type),
+                    complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+                    document_subtype: Some(subtype.to_owned()),
+                })),
+                gemini: Arc::new(MockGemini {
+                    response: v2_fixture(subtype).to_string(),
+                }),
+                entry_stage: Arc::new(FixtureEntryStage),
+                pack_resolver: None,
+                extraction_version: crate::ingestion::ExtractionVersion::V2,
+            };
+            let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+            sqlx::query(
+                "INSERT INTO financial_accounts (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at) \
+                 VALUES ('fa-v2', 'tenant-a', $1, 'Compte fictif v2', $2, $3, 'now')",
+            )
+            .bind(kind)
+            .bind(code)
+            .bind(journal)
+            .execute(&pool)
+            .await?;
+            let (status, value) = upload(
+                app,
+                &tokens.a,
+                "/documents?financial_account_id=fa-v2",
+                "application/pdf",
+                format!("%PDF-1.4 {subtype} fictif v2").into_bytes(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{subtype} : {value}");
+            assert_eq!(
+                value["document"]["statement_lines_count"], 2,
+                "{subtype} : {value}"
+            );
+            let schema: String =
+                sqlx::query_scalar("SELECT schema_version FROM extractions LIMIT 1")
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(schema, "2");
+            let _ = std::fs::remove_dir_all(storage_dir);
+        }
+        Ok(())
+    }
+
+    /// #113 : sélecteur explicite validé, défauts par profil.
+    #[test]
+    fn extraction_version_selector_defaults_and_validation() {
+        use crate::ingestion::ExtractionVersion as V;
+        assert_eq!(V::resolve(None, None).unwrap(), V::V1);
+        assert_eq!(V::resolve(Some("production"), None).unwrap(), V::V1);
+        assert_eq!(V::resolve(Some("fictitious-test"), None).unwrap(), V::V2);
+        assert_eq!(
+            V::resolve(Some("fictitious-test"), Some("v1")).unwrap(),
+            V::V1
+        );
+        assert_eq!(V::resolve(Some("production"), Some("v2")).unwrap(), V::V2);
+        assert!(V::resolve(None, Some("v3")).is_err());
+        assert!(V::resolve(Some("inconnu"), None).is_err());
+    }
+
+    /// #113/#136 : date invalide en v2 = refus explicite, aucune
+    /// écriture ni tâche ; provenance divergente à la relecture =
+    /// refus sans recalcul.
+    #[tokio::test]
+    async fn extraction_v2_invalid_date_and_provenance_refused() -> Result<()> {
+        let resolver = tg_v2_resolver()?;
+        let mut payload = v2_fixture("invoice");
+        payload["document"]["issue_date"] = json!("2026-13-01");
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: payload.to_string(),
+        });
+        ingestion.entry_stage = Arc::new(
+            suggestion_stage_with_catalog(
+                "TG",
+                r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"611","label":"Transports sur achats","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+                "611",
+            )?
+            .with_pack_resolver(resolver.clone()),
+        );
+        let ingestion = ingestion
+            .with_pack_resolver(resolver.clone())
+            .with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+        let (app, pool, tokens) = test_app_with_ingestion_and_cors(
+            Some(ingestion),
+            Vec::new(),
+            Some((*resolver).clone()),
+        )
+        .await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 v2 date invalide fictive".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let document = &value["document"];
+        assert_eq!(
+            document["entry_proposal"]["status"], "REFUSED",
+            "{document}"
+        );
+        assert_eq!(
+            document["entry_proposal"]["refusals"][0]["code"],
+            "ISSUE_DATE_INVALID"
+        );
+        assert_eq!(document["hitl_task_id"], Value::Null);
+        let document_id = document["id"].as_str().unwrap().to_owned();
+        // Provenance divergente : relecture refusée, pas recalculée.
+        sqlx::query(
+            "UPDATE extractions SET content_hash = 'sha256:divergent' WHERE document_id = $1",
+        )
+        .bind(&document_id)
+        .execute(&pool)
+        .await?;
+        let (status, view) = fetch_json(app, &tokens.b, &format!("/documents/{document_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            view["document"]["entry_proposal"]["refusals"][0]["code"], "PACK_PROVENANCE_MISMATCH",
+            "{view}"
+        );
+        let _ = std::fs::remove_dir_all(storage_dir);
         Ok(())
     }
 

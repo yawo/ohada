@@ -68,6 +68,7 @@ use crate::{
 use ai_pipeline::{
     clients::{HttpGeminiClient, HttpJevClient},
     decisions::GeminiDecisions,
+    select_document_subtype_v2,
     vertex::VertexGemini,
     DocumentInput, DocumentTriage, GeminiClient, JevClient, OcrExtractor, PipelineError,
     ProviderApiKeys,
@@ -171,6 +172,76 @@ impl EntryStage for DeferredEntryStage {
     }
 }
 
+/// Sélecteur explicite de version d'extraction (#113), indépendant
+/// de `OHADA_AI_PROVIDER` : `OHADA_EXTRACTION_VERSION=v1|v2` fait
+/// foi ; à défaut, le profil test fictif
+/// (`OHADA_PROFILE=fictitious-test`) active v2, tout autre profil
+/// reste v1. Valeur invalide = erreur de démarrage, jamais un repli.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractionVersion {
+    V1,
+    V2,
+}
+
+impl ExtractionVersion {
+    pub fn from_env() -> Result<Self, PipelineError> {
+        Self::resolve(
+            std::env::var("OHADA_PROFILE").ok().as_deref(),
+            std::env::var("OHADA_EXTRACTION_VERSION").ok().as_deref(),
+        )
+    }
+
+    pub fn resolve(profile: Option<&str>, selector: Option<&str>) -> Result<Self, PipelineError> {
+        match selector {
+            Some("v1") => return Ok(Self::V1),
+            Some("v2") => return Ok(Self::V2),
+            Some(_) => return Err(PipelineError::VertexConfig("OHADA_EXTRACTION_VERSION")),
+            None => {}
+        }
+        match profile {
+            None | Some("production") => Ok(Self::V1),
+            Some("fictitious-test") => Ok(Self::V2),
+            Some(_) => Err(PipelineError::VertexConfig("OHADA_PROFILE")),
+        }
+    }
+}
+
+/// Vue consommateur d'une extraction persistée, déterminée par sa
+/// version persistée (#113) : v1 = payload brut v1 ; v2 = enveloppe
+/// explicite portant le normalisé versionné, jamais déguisée en v1.
+pub(crate) fn consumer_payload(
+    schema_version: &str,
+    payload: &Value,
+    normalized: Option<&Value>,
+) -> Value {
+    if schema_version == "2" {
+        json!({
+            "extraction_schema_version": "2",
+            "document_type": payload["document_type"],
+            "document_subtype": payload["document_subtype"],
+            "normalized": normalized,
+        })
+    } else {
+        payload.clone()
+    }
+}
+
+fn is_v2_payload(payload: &Value) -> bool {
+    payload["extraction_schema_version"] == "2"
+}
+
+fn payload_issue_date(payload: &Value) -> &str {
+    if is_v2_payload(payload) {
+        payload["normalized"]["extraction"]["document"]["issue_date"]
+            .as_str()
+            .unwrap_or_default()
+    } else {
+        payload["document"]["issue_date"]
+            .as_str()
+            .unwrap_or_default()
+    }
+}
+
 /// Everything the ingestion endpoints need besides the database pool:
 /// storage location, provider clients, and the entry stage.
 pub struct Ingestion {
@@ -182,6 +253,7 @@ pub struct Ingestion {
     /// embarqués v1 du flux courant. La production ne l'injecte
     /// jamais.
     pub(crate) pack_resolver: Option<Arc<CountryPackResolver>>,
+    pub(crate) extraction_version: ExtractionVersion,
 }
 
 impl Ingestion {
@@ -202,7 +274,14 @@ impl Ingestion {
             gemini,
             entry_stage: Arc::new(DeferredEntryStage),
             pack_resolver: None,
+            extraction_version: ExtractionVersion::V1,
         }
+    }
+
+    /// Sélecteur explicite (#113), tests et profil test fictif.
+    pub fn with_extraction_version(mut self, version: ExtractionVersion) -> Self {
+        self.extraction_version = version;
+        self
     }
 
     /// Injecte un registre de packs pays (#111, test fictif
@@ -226,6 +305,7 @@ impl Ingestion {
     /// `OHADA_AI_PROVIDER=vertex` uses Cloud Run identity and a validated catalog snapshot.
     /// Legacy mode retains its Jev and Gemini Developer API configuration.
     pub fn from_env(storage_dir: PathBuf) -> Result<Self, PipelineError> {
+        let extraction_version = ExtractionVersion::from_env()?;
         match std::env::var("OHADA_AI_PROVIDER").as_deref() {
             Ok("vertex") => {
                 let vertex = Arc::new(VertexGemini::from_env()?);
@@ -238,6 +318,7 @@ impl Ingestion {
                     gemini: vertex,
                     entry_stage: Arc::new(stage),
                     pack_resolver: None,
+                    extraction_version,
                 });
             }
             Ok("legacy") | Err(std::env::VarError::NotPresent) => {}
@@ -250,6 +331,7 @@ impl Ingestion {
             gemini: Arc::new(HttpGeminiClient::from_env()?),
             entry_stage: Arc::new(DeferredEntryStage),
             pack_resolver: None,
+            extraction_version,
         })
     }
 }
@@ -1270,9 +1352,7 @@ pub(crate) fn build_entry_proposal_with_resolver(
     country: CoreCountryCode,
     resolver: &CountryPackResolver,
 ) -> Option<(ProposalOutcome, Option<PackProvenance>)> {
-    let issue_date = payload["document"]["issue_date"]
-        .as_str()
-        .unwrap_or_default();
+    let issue_date = payload_issue_date(payload);
     let resolved = match resolver.resolve_explicit(country, issue_date) {
         Ok(pack) => pack,
         Err(CountryPackError::InvalidDate(_)) => {
@@ -1379,9 +1459,7 @@ fn build_entry_proposal_for_display_with_resolver(
                     )]));
                 }
             };
-            let issue_date = payload["document"]["issue_date"]
-                .as_str()
-                .unwrap_or_default();
+            let issue_date = payload_issue_date(payload);
             match resolver.resolve(country, &provenance.pack_id, issue_date) {
                 Ok(_) => {}
                 Err(CountryPackError::InvalidDate(_)) => {
@@ -1443,22 +1521,6 @@ fn build_proposal_with_tax_book(
     vat_mappings: Option<&VatAccountMappingBook>,
 ) -> Option<ProposalOutcome> {
     let catalog = proposal_catalog()?;
-    let lines = payload["lines"]
-        .as_array()
-        .map(|lines| {
-            lines
-                .iter()
-                .map(|line| ExtractedPurchaseLine {
-                    line_ref: line["line_ref"].as_str().unwrap_or_default().to_owned(),
-                    description: line["description"].as_str().unwrap_or_default().to_owned(),
-                    amount_ht: line["amount_ht"].as_i64(),
-                    vat_rate_printed_bp: printed_rate_bp(&line["vat_rate_printed_pct"]),
-                    vat_amount: line["vat_amount"].as_i64(),
-                    amount_ttc: line["amount_ttc"].as_i64(),
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
     let suggestions = suggestion["output"]["decisions"]
         .as_array()
         .map(|decisions| {
@@ -1478,13 +1540,12 @@ fn build_proposal_with_tax_book(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let input = PurchaseProposalInput {
-        country,
-        issue_date: payload["document"]["issue_date"]
-            .as_str()
-            .map(str::to_owned),
-        currency_is_xof: payload["currency"] == "XOF",
-        quality_flags: payload["quality"]["flags"]
+    let input = if is_v2_payload(payload) {
+        // Consommateur v2 (#113) : le normalisé versionné, lu comme
+        // v2. null et flags conservés, taux imprimé déjà en bp,
+        // aucune valeur fabriquée ni corrigée (5 XOF = contrôle).
+        let extraction = &payload["normalized"]["extraction"];
+        let mut quality_flags: Vec<String> = extraction["quality"]["flags"]
             .as_array()
             .map(|flags| {
                 flags
@@ -1492,13 +1553,111 @@ fn build_proposal_with_tax_book(
                     .filter_map(|flag| flag.as_str().map(str::to_owned))
                     .collect()
             })
-            .unwrap_or_default(),
-        supplier_name: payload["supplier"]["name"].as_str().map(str::to_owned),
-        lines,
-        total_ht: payload["totals"]["total_ht"].as_i64(),
-        total_vat: payload["totals"]["total_vat"].as_i64(),
-        total_ttc: payload["totals"]["total_ttc"].as_i64(),
-        suggestions,
+            .unwrap_or_default();
+        if let Some(flags) = payload["normalized"]["validation"]["flags"].as_array() {
+            // Seuls les flags touchant montants/date/devise bloquent
+            // la proposition ; un champ optionnel absent (null+flag)
+            // reste tracé au normalisé sans refuser l'écriture.
+            quality_flags.extend(flags.iter().filter_map(|flag| {
+                let code = flag["code"].as_str()?;
+                let path = flag["field_path"].as_str().unwrap_or_default();
+                let blocking = matches!(
+                    code,
+                    "NON_XOF_CURRENCY"
+                        | "UNREADABLE_CURRENCY"
+                        | "TOTALS_INCONSISTENT"
+                        | "LINE_TOTALS_INCONSISTENT"
+                        | "LINES_SUM_INCONSISTENT"
+                        | "QUANTITY_UNIT_PRICE_INCONSISTENT"
+                        | "INVALID_DATE"
+                        | "FUTURE_ISSUE_DATE"
+                        | "PACK_NOT_EFFECTIVE_ON_DOCUMENT_DATE"
+                        | "SUBTYPE_DOCUMENT_TYPE_MISMATCH"
+                ) || (matches!(code, "MISSING_VALUE" | "UNREADABLE_VALUE")
+                    && (path.starts_with("totals.")
+                        || path.starts_with("lines")
+                        || path == "document.issue_date"
+                        || path == "parties.supplier.legal_name"));
+                blocking.then(|| code.to_owned())
+            }));
+        }
+        PurchaseProposalInput {
+            country,
+            issue_date: extraction["document"]["issue_date"]
+                .as_str()
+                .map(str::to_owned),
+            currency_is_xof: extraction["currency"] == "XOF",
+            quality_flags,
+            supplier_name: extraction["parties"]["supplier"]["legal_name"]
+                .as_str()
+                .map(str::to_owned),
+            lines: extraction["lines"]
+                .as_array()
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .map(|line| ExtractedPurchaseLine {
+                            line_ref: line["line_ref"].as_str().unwrap_or_default().to_owned(),
+                            description: line["description"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            amount_ht: line["amount_ht"].as_i64(),
+                            vat_rate_printed_bp: line["vat_rate_printed_bp"]
+                                .as_u64()
+                                .and_then(|value| u32::try_from(value).ok()),
+                            vat_amount: line["vat_amount"].as_i64(),
+                            amount_ttc: line["amount_ttc"].as_i64(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            total_ht: extraction["totals"]["total_ht"].as_i64(),
+            total_vat: extraction["totals"]["total_vat"].as_i64(),
+            total_ttc: extraction["totals"]["total_ttc"].as_i64(),
+            suggestions,
+        }
+    } else {
+        PurchaseProposalInput {
+            country,
+            issue_date: payload["document"]["issue_date"]
+                .as_str()
+                .map(str::to_owned),
+            currency_is_xof: payload["currency"] == "XOF",
+            quality_flags: payload["quality"]["flags"]
+                .as_array()
+                .map(|flags| {
+                    flags
+                        .iter()
+                        .filter_map(|flag| flag.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            supplier_name: payload["supplier"]["name"].as_str().map(str::to_owned),
+            lines: payload["lines"]
+                .as_array()
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .map(|line| ExtractedPurchaseLine {
+                            line_ref: line["line_ref"].as_str().unwrap_or_default().to_owned(),
+                            description: line["description"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            amount_ht: line["amount_ht"].as_i64(),
+                            vat_rate_printed_bp: printed_rate_bp(&line["vat_rate_printed_pct"]),
+                            vat_amount: line["vat_amount"].as_i64(),
+                            amount_ttc: line["amount_ttc"].as_i64(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            total_ht: payload["totals"]["total_ht"].as_i64(),
+            total_vat: payload["totals"]["total_vat"].as_i64(),
+            total_ttc: payload["totals"]["total_ttc"].as_i64(),
+            suggestions,
+        }
     };
     Some(propose_purchase_entry_with_vat_mappings(
         &input,
@@ -1661,18 +1820,30 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
     };
     let entry_id = Uuid::new_v4().to_string();
     let task_id = Uuid::new_v4().to_string();
-    let entry_date = payload["document"]["issue_date"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let supplier = payload["supplier"]["name"]
-        .as_str()
-        .unwrap_or_default()
-        .trim();
-    let number = payload["document"]["number"]
-        .as_str()
-        .unwrap_or_default()
-        .trim();
+    let entry_date = payload_issue_date(payload).to_owned();
+    let (supplier, number) = if is_v2_payload(payload) {
+        (
+            payload["normalized"]["extraction"]["parties"]["supplier"]["legal_name"]
+                .as_str()
+                .unwrap_or_default()
+                .trim(),
+            payload["normalized"]["extraction"]["document"]["number"]
+                .as_str()
+                .unwrap_or_default()
+                .trim(),
+        )
+    } else {
+        (
+            payload["supplier"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .trim(),
+            payload["document"]["number"]
+                .as_str()
+                .unwrap_or_default()
+                .trim(),
+        )
+    };
     let description = match (supplier.is_empty(), number.is_empty()) {
         (false, false) => format!("Facture fournisseur {supplier} {number}"),
         (false, true) => format!("Facture fournisseur {supplier}"),
@@ -1694,6 +1865,10 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
         "pack_id": provenance.pack_id.clone(),
         "pack_version": provenance.pack_version.clone(),
         "content_hash": provenance.content_hash.clone(),
+        "extraction_schema_version": if is_v2_payload(payload) { "2" } else { "1" },
+        "fragment_pack_id": payload["normalized"]["extraction_v2_pack_provenance"]["pack_id"],
+        "fragment_pack_version": payload["normalized"]["extraction_v2_pack_provenance"]["pack_version"],
+        "fragment_content_hash": payload["normalized"]["extraction_v2_pack_provenance"]["content_hash"],
     })
     .to_string();
     let mut tx = pool.begin().await?;
@@ -1897,9 +2072,10 @@ async fn load_document_view(
     };
     let document_type: Option<String> = row.try_get("doc_type")?;
     let extraction = sqlx::query(
-        "SELECT id, confidence_bp, payload_json, pack_id, pack_version, content_hash \
-         FROM extractions \
-         WHERE tenant_id = $1 AND document_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1",
+        "SELECT e.id, e.confidence_bp, e.payload_json, e.schema_version, e.pack_id, e.pack_version, e.content_hash, n.normalized_json \
+         FROM extractions e LEFT JOIN extraction_normalized_v2 n \
+           ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+         WHERE e.tenant_id = $1 AND e.document_id = $2 ORDER BY e.created_at DESC, e.id DESC LIMIT 1",
     )
     .bind(tenant_id)
     .bind(document_id)
@@ -1913,7 +2089,22 @@ async fn load_document_view(
             extraction
                 .try_get::<String, _>("payload_json")
                 .ok()
-                .and_then(|payload| serde_json::from_str::<Value>(&payload).ok()),
+                .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
+                .map(|payload| {
+                    let normalized = extraction
+                        .try_get::<Option<String>, _>("normalized_json")
+                        .ok()
+                        .flatten()
+                        .and_then(|json| serde_json::from_str::<Value>(&json).ok());
+                    consumer_payload(
+                        extraction
+                            .try_get::<String, _>("schema_version")
+                            .as_deref()
+                            .unwrap_or("1"),
+                        &payload,
+                        normalized.as_ref(),
+                    )
+                }),
             recorded_provenance(
                 extraction
                     .try_get::<Option<String>, _>("pack_id")?
@@ -2104,9 +2295,19 @@ async fn insert_statement_lines(
     if kind != expected_kind {
         return Err("financial account kind does not match the statement type".to_owned());
     }
-    let lines = payload["lines"]
-        .as_array()
-        .ok_or_else(|| "statement extraction has no lines".to_owned())?;
+    // v2 (#113) : lignes du normalisé, lues comme v2 ; null =
+    // refus explicite ci-dessous, jamais valeur fabriquée.
+    let v2_lines;
+    let lines = if is_v2_payload(payload) {
+        v2_lines = payload["normalized"]["extraction"]["statement"]["lines"].clone();
+        v2_lines
+            .as_array()
+            .ok_or_else(|| "statement extraction has no lines".to_owned())?
+    } else {
+        payload["lines"]
+            .as_array()
+            .ok_or_else(|| "statement extraction has no lines".to_owned())?
+    };
     let mut tx = pool
         .begin()
         .await
@@ -2408,6 +2609,7 @@ struct StoredDocument {
     doc_type: Option<String>,
     triage_status: String,
     complexity: Option<String>,
+    document_subtype: Option<String>,
     financial_account_id: Option<String>,
 }
 
@@ -2418,7 +2620,7 @@ async fn load_stored_document(
 ) -> Result<Option<StoredDocument>, String> {
     let row = sqlx::query(
         "SELECT channel, storage_uri, sha256, mime_type, received_at, doc_type, \
-         triage_status, complexity, financial_account_id FROM source_documents \
+         triage_status, complexity, document_subtype, financial_account_id FROM source_documents \
          WHERE tenant_id = $1 AND id = $2",
     )
     .bind(tenant_id)
@@ -2451,6 +2653,9 @@ async fn load_stored_document(
                 .map_err(|_| "persistence operation failed".to_owned())?,
             complexity: row
                 .try_get("complexity")
+                .map_err(|_| "persistence operation failed".to_owned())?,
+            document_subtype: row
+                .try_get("document_subtype")
                 .map_err(|_| "persistence operation failed".to_owned())?,
             financial_account_id: row
                 .try_get("financial_account_id")
@@ -2527,8 +2732,11 @@ async fn load_persisted_extraction(
     document_id: &str,
 ) -> Result<Option<PersistedExtraction>, String> {
     let row = sqlx::query(
-        "SELECT id, payload_json, confidence_bp FROM extractions \
-         WHERE tenant_id = $1 AND document_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1",
+        "SELECT e.id, e.payload_json, e.schema_version, e.confidence_bp, n.normalized_json \
+         FROM extractions e LEFT JOIN extraction_normalized_v2 n \
+           ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+         WHERE e.tenant_id = $1 AND e.document_id = $2 \
+         ORDER BY e.created_at DESC, e.id DESC LIMIT 1",
     )
     .bind(tenant_id)
     .bind(document_id)
@@ -2544,12 +2752,25 @@ async fn load_persisted_extraction(
     let confidence_bp: Option<i32> = row
         .try_get("confidence_bp")
         .map_err(|_| "persistence operation failed".to_owned())?;
+    let raw: Value = serde_json::from_str(&payload_json)
+        .map_err(|_| "persisted extraction is unreadable".to_owned())?;
+    let normalized = row
+        .try_get::<Option<String>, _>("normalized_json")
+        .map_err(|_| "persistence operation failed".to_owned())?
+        .map(|json| serde_json::from_str::<Value>(&json))
+        .transpose()
+        .map_err(|_| "persisted extraction is unreadable".to_owned())?;
+    let schema_version: String = row
+        .try_get("schema_version")
+        .map_err(|_| "persistence operation failed".to_owned())?;
+    if schema_version == "2" && normalized.is_none() {
+        return Err("persisted extraction v2 without normalized record".to_owned());
+    }
     Ok(Some(PersistedExtraction {
         id: row
             .try_get("id")
             .map_err(|_| "persistence operation failed".to_owned())?,
-        payload: serde_json::from_str(&payload_json)
-            .map_err(|_| "persisted extraction is unreadable".to_owned())?,
+        payload: consumer_payload(&schema_version, &raw, normalized.as_ref()),
         confidence_bp: u16::try_from(confidence_bp.unwrap_or(0)).unwrap_or(0),
     }))
 }
@@ -2797,7 +3018,7 @@ pub(crate) async fn process_document(
             .await
             .map_err(|_| "persistence operation failed".to_owned())?;
         sqlx::query(
-            "UPDATE source_documents SET triage_status = $1, doc_type = $2, complexity = $3 \
+            "UPDATE source_documents SET triage_status = $1, doc_type = $2, complexity = $3, document_subtype = $6 \
              WHERE tenant_id = $4 AND id = $5",
         )
         .bind(if triage.is_accounting_document {
@@ -2809,6 +3030,7 @@ pub(crate) async fn process_document(
         .bind(complexity)
         .bind(tenant_id)
         .bind(document_id)
+        .bind(triage.document_subtype.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(|_| "persistence operation failed".to_owned())?;
@@ -2952,12 +3174,65 @@ async fn process_after_triage(
                 Some("COMPLEX") => ai_pipeline::DocumentComplexity::Complex,
                 _ => ai_pipeline::DocumentComplexity::Simple,
             };
+            // Provenance pack (#110/#113) : pack explicitement
+            // affecté au pays du tenant, résolu avant l'extraction
+            // v2 (la normalisation le lit) et tamponné à l'insertion.
+            let resolver = match ingestion.resolver() {
+                Some(resolver) => resolver,
+                None => {
+                    let message = "country pack unavailable".to_owned();
+                    fail_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        attempt,
+                        &message,
+                        actor,
+                    )
+                    .await?;
+                    return Err(message);
+                }
+            };
+            let pack = match resolver.explicit_pack(tenant.country) {
+                Ok(pack) => pack.clone(),
+                Err(_) => {
+                    let message = "country pack unavailable".to_owned();
+                    fail_step(
+                        pool,
+                        tenant_id,
+                        document_id,
+                        STEP_EXTRACTION,
+                        attempt,
+                        &message,
+                        actor,
+                    )
+                    .await?;
+                    return Err(message);
+                }
+            };
+            let provenance = pack.provenance();
             let gemini = ingestion.gemini.clone();
-            let extracted = spawn_blocking(move || {
-                OcrExtractor::new(gemini).extract(&input, pipeline_type, pipeline_complexity)
+            let version = ingestion.extraction_version;
+            let triage_subtype = document.document_subtype.clone();
+            let extracted = spawn_blocking(move || match version {
+                ExtractionVersion::V1 => OcrExtractor::new(gemini)
+                    .extract(&input, pipeline_type, pipeline_complexity)
+                    .map(|(model, payload, confidence)| (model, payload, None, confidence)),
+                ExtractionVersion::V2 => {
+                    // Sélection explicite du sous-type, un seul appel
+                    // OCR, aucun repli v1 si v2 échoue (#113).
+                    let subtype =
+                        select_document_subtype_v2(pipeline_type, triage_subtype.as_deref())?;
+                    OcrExtractor::new(gemini)
+                        .extract_v2(&input, pipeline_type, pipeline_complexity, subtype, &pack)
+                        .map(|(model, payload, normalized, confidence)| {
+                            (model, payload, Some(normalized), confidence)
+                        })
+                }
             })
             .await;
-            let (model, payload, confidence_bp) = match extracted {
+            let (model, payload, normalized, confidence_bp) = match extracted {
                 Ok(Ok(result)) => result,
                 Ok(Err(error)) => {
                     let message = pipeline_error_message(&error);
@@ -3006,25 +3281,12 @@ async fn process_after_triage(
                     return Err(message);
                 }
             };
-            // Provenance pack (#110) : pack explicitement affecté au
-            // pays du tenant, tamponné à l'insertion. L'extraction
-            // n'applique pas les règles fiscales ; la proposition,
-            // elle, résout le pack à la date du document.
-            let provenance = match ingestion
-                .resolver()
-                .ok_or_else(|| {
-                    core_accounting::country_pack::CountryPackError::UnknownPackId(
-                        "embedded".to_owned(),
-                    )
-                })
-                .and_then(|resolver| {
-                    resolver
-                        .explicit_pack(tenant.country)
-                        .map(|pack| pack.provenance())
-                }) {
-                Ok(provenance) => provenance,
+            let now = now_iso();
+            let schema_version = if normalized.is_some() { "2" } else { "1" };
+            let normalized_json = match normalized.as_ref().map(serde_json::to_string).transpose() {
+                Ok(json) => json,
                 Err(_) => {
-                    let message = "country pack unavailable".to_owned();
+                    let message = "serialization failed".to_owned();
                     fail_step(
                         pool,
                         tenant_id,
@@ -3038,24 +3300,52 @@ async fn process_after_triage(
                     return Err(message);
                 }
             };
-            let now = now_iso();
-            let inserted = sqlx::query(
-                "INSERT INTO extractions \
-                 (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at, \
-                  pack_id, pack_version, content_hash) \
-                 VALUES ($1, $2, $3, $4, '1', $5, $6, $7, $8, $9, $10)",
-            )
-            .bind(&extraction_id)
-            .bind(tenant_id)
-            .bind(document_id)
-            .bind(model_name)
-            .bind(&payload_json)
-            .bind(i32::from(confidence_bp))
-            .bind(&now)
-            .bind(&provenance.pack_id)
-            .bind(&provenance.pack_version)
-            .bind(&provenance.content_hash)
-            .execute(pool)
+            // Brut + normalisé dans une transaction : jamais l'un
+            // sans l'autre, reprise sans doublon (#107/#113).
+            let inserted = async {
+                let mut tx = pool.begin().await?;
+                sqlx::query(
+                    "INSERT INTO extractions \
+                     (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at, \
+                      pack_id, pack_version, content_hash) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                )
+                .bind(&extraction_id)
+                .bind(tenant_id)
+                .bind(document_id)
+                .bind(model_name)
+                .bind(schema_version)
+                .bind(&payload_json)
+                .bind(i32::from(confidence_bp))
+                .bind(&now)
+                .bind(&provenance.pack_id)
+                .bind(&provenance.pack_version)
+                .bind(&provenance.content_hash)
+                .execute(&mut *tx)
+                .await?;
+                if let (Some(normalized), Some(normalized_json)) =
+                    (normalized.as_ref(), normalized_json.as_ref())
+                {
+                    let fragment = &normalized.extraction_v2_pack_provenance;
+                    sqlx::query(
+                        "INSERT INTO extraction_normalized_v2 \
+                         (extraction_id, tenant_id, record_schema_version, normalized_json, \
+                          fragment_pack_id, fragment_pack_version, fragment_content_hash, created_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    )
+                    .bind(&extraction_id)
+                    .bind(tenant_id)
+                    .bind(&normalized.record_schema_version)
+                    .bind(normalized_json)
+                    .bind(&fragment.pack_id)
+                    .bind(&fragment.pack_version)
+                    .bind(&fragment.content_hash)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await
+            }
             .await;
             match inserted {
                 Ok(_) => {
@@ -3071,7 +3361,14 @@ async fn process_after_triage(
                     .await?;
                     PersistedExtraction {
                         id: extraction_id,
-                        payload,
+                        payload: consumer_payload(
+                            schema_version,
+                            &payload,
+                            normalized_json
+                                .as_deref()
+                                .and_then(|json| serde_json::from_str::<Value>(json).ok())
+                                .as_ref(),
+                        ),
                         confidence_bp,
                     }
                 }

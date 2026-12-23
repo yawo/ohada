@@ -1,10 +1,9 @@
-//! Extraction v2 (#113), en lecture seule.
+//! Extraction v2 (#113), branchée sur l'ingestion par sélecteur
+//! explicite (v2 par défaut en profil test fictif, v1 sinon).
 //!
-//! Ce module ajoute le schéma `extraction.schema.v2.json`, une sortie
-//! normalisée versionnée et des contrôles déterministes post-extraction.
-//! Il n'est pas branché sur `OcrExtractor` / `AiPipeline` : le flux
-//! courant continue d'utiliser le schéma v1 et le JSON brut v1 reste
-//! immuable. La bascule vers v2 sera explicite et séparée.
+//! Schéma `extraction.schema.v2.json`, sortie normalisée versionnée
+//! et contrôles déterministes post-extraction. Le brut v2 est
+//! immuable, le normalisé persisté séparément ; aucun repli v1.
 //!
 //! Invariants : montants XOF en `i64`, taux imprimé et confiances en
 //! points de base, valeur absente ou illisible = `null` + flag, aucune

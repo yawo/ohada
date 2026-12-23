@@ -205,6 +205,7 @@ impl crate::JevClient for HttpJevClient {
             is_accounting_document,
             document_type,
             complexity,
+            document_subtype: body["document_subtype"].as_str().map(str::to_owned),
         })
     }
 }
@@ -475,7 +476,7 @@ impl GeminiClient for HttpGeminiClient {
             .post(url)
             .header("x-goog-api-key", &self.config.api_key)
             .json(&json!({
-                "systemInstruction": { "parts": [{ "text": request.system_prompt }] },
+                "systemInstruction": { "parts": [{ "text": request.system_prompt.as_ref() }] },
                 "contents": [{ "role": "user", "parts": parts }],
                 "generationConfig": generation_config,
             }))
