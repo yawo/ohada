@@ -15,10 +15,10 @@ inchangées et restent `verified: false` là où elles l'étaient.
   `$schema`, `schema_version: 1`, `verified: true`, `verification_note`,
   `accounts[]` avec `code`, `label`, `class`, `normal_balance`
   (DEBIT/CREDIT), `system: NORMAL`, `is_postable`, `source.url` par compte.
-- **280 comptes** (192 imputables) : classe 1 = 29, 2 = 33, 3 = 19,
-  4 = 40, 5 = 19, 6 = 65, 7 = 34, 8 = 34, 9 = 7.
+- **282 comptes** (194 imputables) : classe 1 = 29, 2 = 33, 3 = 19,
+  4 = 42, 5 = 19, 6 = 65, 7 = 34, 8 = 34, 9 = 7.
 - Comptes principaux 2-3 chiffres + sous-comptes 4 chiffres bien établis
-  (401, 411, 421, 431, 4431, 4441/4449, 4451/4452, 521, 552, 571, 6019,
+  (401, 411, 421, 431, 4431, 4441/4449, 4451/4452/4453/4454, 521, 552, 571, 6019,
   6051/6052, 6317/6318, 6324, 7019…).
 - Prêt pour `api-server --build-vertex-catalog syscohada_catalogue.json`
   (génération du snapshot embeddings = étape suivante, appels Vertex facturés).
@@ -64,7 +64,21 @@ croisées entre elles.
   `^[1-9][0-9]{0,7}$`, `class` = premier chiffre, source présente : OK.
 - **Vrai code** : test Rust temporaire contre `JsonAccountCatalog::from_json`
   du snapshot (fichier de test supprimé après) : parse OK,
-  `is_verified() == true`, 280 comptes. 1 passed.
+  `is_verified() == true`, 280 comptes à la construction ;
+  282 depuis l'ajout de 4453/4454 (voir ci-dessous). 1 passed.
+
+## Ajout 4453/4454 (2026-12-23, #111)
+
+- **4453** « TVA récupérable sur transport » et **4454** « TVA
+  récupérable sur services extérieurs et autres charges » ajoutés
+  comme comptes imputables (DEBIT), absents du catalogue initial.
+- Source : confirmation écrite de l'expert-comptable togolais
+  reçue le 2026-12-23, suite à l'échange du 2026-12-22, qui les
+  déclare applicables SYSCOHADA (transport facturé séparément,
+  charge 61 ; services extérieurs 62/63) et à créer au catalogue
+  si absents. Source tracée par compte (`source.page`).
+- Le reste du catalogue garde son caveat : recherche croisée,
+  non certifié expert-comptable.
 
 ## Limites et incertitudes connues
 

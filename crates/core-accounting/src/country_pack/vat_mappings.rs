@@ -308,7 +308,20 @@ mod tests {
             assert_eq!(manifest.pack_id, pack_id);
             assert_eq!(manifest.pack_version, "2.0.0");
             assert_eq!(manifest.status, CountryPackStatus::Draft);
-            assert!(manifest.expert_validation.is_none());
+            match country {
+                // CI : aucune validation, mappings toujours non vérifiés.
+                CountryCode::Ci => assert!(manifest.expert_validation.is_none()),
+                // TG : validation verbale du 2026-12-22 rapportée par
+                // le responsable produit (#111), confirmation écrite
+                // en attente ; statut draft = test fictif uniquement.
+                CountryCode::Tg => {
+                    let validation = manifest
+                        .expert_validation
+                        .as_ref()
+                        .expect("validation TG tracée");
+                    assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-23"));
+                }
+            }
 
             let book = VatAccountMappingBook::from_yaml(mappings_yaml).expect("mappings parse");
             assert_eq!(book.country, country);
@@ -323,7 +336,20 @@ mod tests {
                 accounts,
                 ["4441", "4449", "4451", "4452", "4453", "4454", "4431"]
             );
-            assert!(book.mappings.iter().all(|mapping| !mapping.verified));
+            match country {
+                CountryCode::Ci => {
+                    assert!(book.mappings.iter().all(|mapping| !mapping.verified))
+                }
+                // TG : 7 mappings vérifiés (confirmation écrite
+                // 2026-12-23, 4453/4454 inclus).
+                CountryCode::Tg => assert!(book.mappings.iter().all(|mapping| {
+                    mapping.verified
+                        && mapping
+                            .verification_note
+                            .as_deref()
+                            .is_some_and(|note| note.contains("2026-12-23"))
+                })),
+            }
             assert!(book
                 .mappings
                 .iter()
@@ -334,7 +360,9 @@ mod tests {
     #[test]
     fn unverified_mapping_blocks_automatic_use_and_routes_to_hitl_with_reason(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        for mappings_yaml in [CI_V2_MAPPINGS, TG_V2_MAPPINGS] {
+        // CI uniquement : les mappings TG sont vérifiés depuis la
+        // confirmation écrite du 2026-12-23 (#111).
+        for mappings_yaml in [CI_V2_MAPPINGS] {
             let book = VatAccountMappingBook::from_yaml(mappings_yaml)?;
             for role in VatMappingRole::REQUIRED {
                 let Err(VatMappingUseRefusal::Unverified(reason)) = book.automatic_use(role) else {
@@ -359,6 +387,75 @@ mod tests {
                 .iter()
                 .all(|reason| reason.severity == Severity::Blocking));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tg_verified_mappings_fixture_vat_all_seven_confirmed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Flux de test fictif uniquement : le pack tg-2026-v2 chargé
+        // depuis ses fichiers réels, 7 mappings vérifiés
+        // (confirmation écrite expert 2026-12-23, 4453/4454 inclus),
+        // usage automatique autorisé par rôle.
+        let manifest = CountryPackManifest::from_yaml_with_file_contents(
+            TG_V2_MANIFEST,
+            v2_files(CountryCode::Tg),
+        )
+        .expect("tg v2 pack loads");
+        assert_eq!(manifest.status, CountryPackStatus::Draft);
+        let book = VatAccountMappingBook::from_yaml(TG_V2_MAPPINGS)?;
+        for role in VatMappingRole::REQUIRED {
+            let mapping = book
+                .automatic_use(role)
+                .unwrap_or_else(|_| panic!("mapping TG vérifié utilisable pour {role:?}"));
+            assert!(mapping.verified);
+        }
+        // Libellés exacts confirmés par écrit pour 4453/4454.
+        assert_eq!(
+            book.automatic_use(VatMappingRole::VatRecoverableOther1)
+                .expect("4453 vérifié")
+                .label,
+            "TVA récupérable sur transport"
+        );
+        assert_eq!(
+            book.automatic_use(VatMappingRole::VatRecoverableOther2)
+                .expect("4454 vérifié")
+                .label,
+            "TVA récupérable sur services extérieurs et autres charges"
+        );
+        // Aucun motif bloquant de mapping : le garde-fou humain du
+        // chemin normal est prouvé par le test d'intégration API
+        // (seuil montant), pas par un mapping non vérifié.
+        assert!(book.hitl_reasons().is_empty());
+        assert!(matches!(
+            book.route_automatic(ConfidenceBp::new(10_000)?, DEFAULT_CONFIDENCE_THRESHOLD_BP),
+            Routing::AutoPost
+        ));
+
+        // Calcul TVA sur la fixture fictive existante
+        // fixtures/extraction/tg-01-nominale.json : HT 100 000,
+        // TVA imprimée 18 000, TTC 118 000. Le taux vient de la
+        // règle du pack (TG_VAT_STANDARD, vérifiée), pas du test.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/extraction/tg-01-nominale.json"
+        ))?;
+        let ht = fixture["totals"]["total_ht"].as_i64().expect("total_ht");
+        let printed_vat = fixture["totals"]["total_vat"].as_i64().expect("total_vat");
+        let ttc = fixture["totals"]["total_ttc"].as_i64().expect("total_ttc");
+        let tax_book = crate::tax::TaxRuleBook::from_yaml(include_str!(
+            "../../../../country-packs/tg/tg-2026-v2/tax_rules.yaml"
+        ))?;
+        let rule = tax_book.find("TG_VAT_STANDARD").expect("règle TVA TG");
+        assert!(rule.verified);
+        assert_eq!(rule.calculate_tax(Xof(ht))?, Xof(printed_vat));
+        assert_eq!(ht + printed_vat, ttc);
+        // Le mapping récupérable sur achats du pack porte la ligne TVA.
+        assert_eq!(
+            book.automatic_use(VatMappingRole::VatRecoverablePurchases)
+                .expect("4452 vérifié")
+                .account_code,
+            "4452"
+        );
         Ok(())
     }
 

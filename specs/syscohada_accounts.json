@@ -1171,6 +1171,28 @@
       }
     },
     {
+      "code": "4453",
+      "label": "TVA récupérable sur transport",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "page": "Confirmation écrite de l'expert-comptable togolais du 2026-12-23 (#111), suite à l'échange du 2026-12-22"
+      }
+    },
+    {
+      "code": "4454",
+      "label": "TVA récupérable sur services extérieurs et autres charges",
+      "class": 4,
+      "normal_balance": "DEBIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "page": "Confirmation écrite de l'expert-comptable togolais du 2026-12-23 (#111), suite à l'échange du 2026-12-22"
+      }
+    },
+    {
       "code": "447",
       "label": "État, impôts retenus à la source",
       "class": 4,

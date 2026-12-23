@@ -1,12 +1,18 @@
-# Country Pack Togo, brouillon v2 (#111) : mappings TVA
-# SYSCOHADA en données de pack (vat_account_mappings.yaml), tous
-# `verified: false`. NON ACTIVÉ : le résolveur explicite continue de
-# pointer sur tg-2026-v1 (pack courant et historiques intacts) et
-# aucune déclaration ne s'appuie sur ces mappings. Activation =
-# validation écrite de l'expert-comptable local (OTR), clôture de
-# la période du pack courant, puis bascule explicite du résolveur.
-# Les règles fiscales restent celles de v1 (6 règles TG
-# `verified: false` dans tax_rules.yaml, copie à l'octet).
+# Country Pack Togo v2 (#111) : mappings TVA SYSCOHADA en données
+# de pack (vat_account_mappings.yaml), confirmés par écrit le
+# 2026-12-23 par l'expert-comptable togolais (suite à l'échange
+# du 2026-12-22 ; 7 mappings verified: true, 4453/4454 inclus).
+# ACTIVÉ POUR LES FLUX DE TEST FICTIFS UNIQUEMENT : le résolveur
+# explicite de production continue de pointer sur tg-2026-v1 (pack
+# courant et historiques intacts), aucune donnée réelle ni
+# déclaration ne s'appuie sur ce pack, aucune activation en flux
+# réels par cette PR. Bascule production = clôture de la période
+# du pack courant, puis bascule explicite du résolveur, sur go
+# explicite du responsable produit.
+# Les autres règles fiscales restent celles de v1 (6 règles TG
+# `verified: false` dans tax_rules.yaml, copie à l'octet) : la
+# confirmation écrite couvre les comptes TVA et rappelle taux,
+# seuil et liquidation, sans marquer ces règles verified ici.
 manifest_schema_version: 1
 country_code: TG
 pack_id: tg-2026-v2
@@ -15,7 +21,7 @@ finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
 status: draft
-content_hash: "sha256:9dfad6e8a70b31c4814e183719c8c8c88cc1cbe7a71feb2112249867e1c2d9d1"
+content_hash: "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
 currency: XOF
 supported_regimes:
   - NORMAL
@@ -39,5 +45,9 @@ rule_files:
   vat_account_mappings:
     path: country-packs/tg/tg-2026-v2/vat_account_mappings.yaml
     schema_version: 1
-    sha256: "sha256:23ad7e25dc82103f025fd6f9b5318800ae7a6a02eebe0907508683810a156780"
-expert_validation: null
+    sha256: "sha256:dc504f6b15e72122a8cbcc443e3f0b2d042115658169c2241881849b7b674e6d"
+expert_validation:
+  reviewer: "Expert-comptable togolais (confirmation écrite)"
+  reviewed_on: "2026-12-23"
+  sources:
+    - "Confirmation écrite reçue le 2026-12-23 de l'expert-comptable togolais, suite à l'échange du 2026-12-22 (#111) : comptes 4431/4441/4449/4451/4452/4453/4454 confirmés, réserves taux/seuil/liquidation tracées dans docs/fiscal-validation.md"
