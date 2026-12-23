@@ -430,6 +430,15 @@ export function HitlDetail({
               Extraction invalide : {extractionState.error}
             </p>
           )}
+          {extractionState.kind === "V1" && !extraction.ok && (
+            <p role="alert" className="text-sm text-amber-600">
+              Lecture OCR v1 impossible à afficher
+              {extraction.errors.length > 0
+                ? ` : ${extraction.errors.join(" ")}`
+                : ""}
+              . Les décisions autorisées en v1 restent inchangées.
+            </p>
+          )}
         </>
         )}
       </section>

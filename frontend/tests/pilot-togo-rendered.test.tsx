@@ -450,3 +450,15 @@ test("v2 incomplet : approuver/corriger bloqués, rejet libre", async () => {
   await waitFor(() => expect(seen).toContain(`POST /hitl/${TASK_ID}/reject`))
   expect(seen).not.toContain(`POST /hitl/${TASK_ID}/approve`)
 })
+
+test("v1 illisible à l'écran : alerte de lecture, décisions inchangées", async () => {
+  const seen = await renderTaskWithState(
+    { kind: "V1", approvable: true, error: null },
+    { document: { issue_date: 42 } }, DOC_ID)
+  expect(await screen.findByText(/Lecture OCR v1 impossible à afficher/)).toBeTruthy()
+  expect(screen.queryByText(/Extraction invalide/)).toBeNull()
+  const approve = screen.getByRole("button", { name: "Approuver" }) as HTMLButtonElement
+  expect(approve.disabled).toBe(false)
+  await userEvent.click(approve)
+  await waitFor(() => expect(seen).toContain(`POST /hitl/${TASK_ID}/approve`))
+})

@@ -711,6 +711,35 @@ pub fn normalize_extraction_v2_json(
     normalize_extraction_v2(&raw, context, pack)
 }
 
+/// Extraction normalisée attendue depuis le brut (#138, 3e revue) :
+/// le seul écart admis est la mise à `null` d'un champ marqué absent
+/// ou illisible alors qu'une valeur était lue. Tout autre écart —
+/// montant lu devenu `null`, clé disparue, valeur modifiée — n'aurait
+/// pas été produit par le normaliseur. Renvoie aussi les chemins
+/// contredits, qui doivent porter le flag correspondant.
+pub fn expected_normalized_extraction(
+    raw: &Value,
+) -> Result<(Value, Vec<String>), ExtractionV2Error> {
+    validate_extraction_v2_schema(raw)?;
+    let declared: ExtractionV2 = serde_json::from_value(raw.clone())
+        .map_err(|error| ExtractionV2Error::InvalidRecord(error.to_string()))?;
+    for field in &declared.quality.field_confidence {
+        parse_field_path(&field.field_path)
+            .filter(|segments| resolve_field_path(raw, segments).is_some())
+            .ok_or_else(|| ExtractionV2Error::InvalidFieldPath(field.field_path.clone()))?;
+    }
+    let mut sanitized = raw.clone();
+    let mut contradicted_paths = Vec::new();
+    for field in &declared.quality.field_confidence {
+        if field.status != FieldStatusV2::Read
+            && null_value_at_path(&mut sanitized, &field.field_path)
+        {
+            contradicted_paths.push(field.field_path.clone());
+        }
+    }
+    Ok((sanitized, contradicted_paths))
+}
+
 fn country_code_str(country: CountryCode) -> &'static str {
     match country {
         CountryCode::Ci => "CI",

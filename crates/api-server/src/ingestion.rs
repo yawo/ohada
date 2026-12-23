@@ -290,6 +290,13 @@ pub(crate) struct PersistedExtractionParts<'a> {
     pub fragment_pack_id: Option<&'a str>,
     pub fragment_pack_version: Option<&'a str>,
     pub fragment_content_hash: Option<&'a str>,
+    /// Pays du tenant en base, quand l'appelant le connaît : le
+    /// normalisé ne peut pas le redéclarer autrement.
+    pub tenant_country_code: Option<&'a str>,
+    /// Contexte fiscal de l'écriture liée : `None` = pas d'écriture
+    /// à contrôler (vue document sans écriture), `Some(None)` =
+    /// écriture sans contexte, `Some(Some(json))` = contexte relu.
+    pub entry_tax_context_json: Option<Option<&'a str>>,
 }
 
 fn v2_invalid(error: impl Into<String>) -> ExtractionState {
@@ -300,28 +307,13 @@ fn v2_invalid(error: impl Into<String>) -> ExtractionState {
     }
 }
 
-/// Cohérence brut -> normalisé : identique, sauf champs mis à `null`
-/// par la normalisation (statut absent/illisible contradictoire).
-fn normalized_matches_raw(raw: &Value, normalized: &Value) -> bool {
-    match (raw, normalized) {
-        (_, Value::Null) => true,
-        (Value::Object(raw), Value::Object(normalized)) => {
-            raw.len() == normalized.len()
-                && raw.iter().all(|(key, value)| {
-                    normalized
-                        .get(key)
-                        .is_some_and(|other| normalized_matches_raw(value, other))
-                })
-        }
-        (Value::Array(raw), Value::Array(normalized)) => {
-            raw.len() == normalized.len()
-                && raw
-                    .iter()
-                    .zip(normalized)
-                    .all(|(value, other)| normalized_matches_raw(value, other))
-        }
-        _ => raw == normalized,
-    }
+/// Clés exactement attendues dans un objet JSON persisté (#138, 3e
+/// revue) : une clé requise absente ne doit pas devenir un `None`
+/// silencieux à la désérialisation typée.
+fn has_exact_keys(value: &Value, expected: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
+    })
 }
 
 /// Validation unique selon la version persistée (#138) : v1 et
@@ -381,8 +373,49 @@ fn validate_persisted_v2(
     let Some(normalized_json) = parts.normalized_json else {
         return v2_invalid("extraction v2 invalide : normalisé absent");
     };
+    // Clés requises dans le JSON tel que persisté, avant toute
+    // désérialisation en `Option` qui masquerait une clé absente.
+    let normalized_value: Value = match serde_json::from_str(normalized_json) {
+        Ok(value) => value,
+        Err(_) => return v2_invalid("extraction v2 invalide : normalisé mal formé"),
+    };
+    if !has_exact_keys(
+        &normalized_value,
+        &[
+            "record_schema_version",
+            "source_schema_version",
+            "tenant_country_code",
+            "pack_provenance",
+            "extraction_v2_pack_provenance",
+            "extraction",
+            "validation",
+        ],
+    ) || !has_exact_keys(
+        &normalized_value["validation"],
+        &[
+            "status",
+            "flags",
+            "totals_check",
+            "lines_sum_check",
+            "certified_amounts_check",
+            "statement_balance_check",
+            "totals_difference_xof",
+        ],
+    ) || !has_exact_keys(
+        &normalized_value["pack_provenance"],
+        &["pack_id", "pack_version", "content_hash"],
+    ) || !has_exact_keys(
+        &normalized_value["extraction_v2_pack_provenance"],
+        &["pack_id", "pack_version", "content_hash", "country_code"],
+    ) || ai_pipeline::extraction_v2::validate_extraction_v2_schema(
+        &normalized_value["extraction"],
+    )
+    .is_err()
+    {
+        return v2_invalid("extraction v2 invalide : normalisé mal formé ou clé requise absente");
+    }
     let normalized: ai_pipeline::extraction_v2::NormalizedExtractionV2 =
-        match serde_json::from_str(normalized_json) {
+        match serde_json::from_value(normalized_value.clone()) {
             Ok(normalized) => normalized,
             Err(_) => return v2_invalid("extraction v2 invalide : normalisé mal formé"),
         };
@@ -392,12 +425,47 @@ fn validate_persisted_v2(
     {
         return v2_invalid("extraction v2 invalide : versions du normalisé incohérentes");
     }
-    let normalized_extraction = match serde_json::to_value(&normalized.extraction) {
-        Ok(value) => value,
-        Err(_) => return v2_invalid("extraction v2 invalide : normalisé illisible"),
-    };
-    if !normalized_matches_raw(&raw, &normalized_extraction) {
+    // Pays du tenant en base : le normalisé ne le redéclare pas.
+    if let Some(tenant_country) = parts.tenant_country_code {
+        let declared = match normalized.tenant_country_code {
+            CoreCountryCode::Ci => "CI",
+            CoreCountryCode::Tg => "TG",
+        };
+        if declared != tenant_country {
+            return v2_invalid("extraction v2 invalide : pays du normalisé divergent du tenant");
+        }
+    }
+    // Cohérence stricte brut -> normalisé : seul écart admis, la
+    // mise à null d'un champ absent/illisible contredit, avec son
+    // flag. Un montant lu disparu (null ou clé absente) bloque.
+    let (expected_extraction, contradicted_paths) =
+        match ai_pipeline::extraction_v2::expected_normalized_extraction(&raw) {
+            Ok(expected) => expected,
+            Err(_) => {
+                return v2_invalid("extraction v2 invalide : brut non conforme au schéma v2");
+            }
+        };
+    if normalized_value["extraction"] != expected_extraction {
         return v2_invalid("extraction v2 invalide : normalisé incohérent avec le brut");
+    }
+    let flagged_contradictions: Vec<&str> = normalized
+        .validation
+        .flags
+        .iter()
+        .filter(|flag| {
+            flag.code
+                == ai_pipeline::extraction_v2::ValidationFlagCodeV2::FieldValueContradictsStatus
+        })
+        .map(|flag| flag.field_path.as_str())
+        .collect();
+    if flagged_contradictions.len() != contradicted_paths.len()
+        || !contradicted_paths
+            .iter()
+            .all(|path| flagged_contradictions.contains(&path.as_str()))
+    {
+        return v2_invalid(
+            "extraction v2 invalide : flag de contradiction statut/valeur absent ou divergent",
+        );
     }
     // Triplet Country Pack : colonnes complètes = normalisé, résoluble.
     let pack = &normalized.pack_provenance;
@@ -433,19 +501,53 @@ fn validate_persisted_v2(
             "extraction v2 invalide : provenance Country Pack divergente ou inconnue",
         );
     }
-    // Triplet fragments : colonnes complètes = normalisé, même pays.
+    // Triplet fragments : colonnes = normalisé, et provenance
+    // reconnue pour ce pays (embarquée ou historique enregistrée),
+    // pas seulement cohérente entre ses deux copies.
     let fragment = &normalized.extraction_v2_pack_provenance;
     if parts.fragment_pack_id != Some(fragment.pack_id.as_str())
         || parts.fragment_pack_version != Some(fragment.pack_version.as_str())
         || parts.fragment_content_hash != Some(fragment.content_hash.as_str())
-        || fragment.pack_id.is_empty()
-        || fragment.pack_version.is_empty()
-        || fragment.content_hash.is_empty()
-        || fragment.country_code != normalized.tenant_country_code
+        || !core_accounting::extraction_v2_prompts::extraction_v2_pack_provenance_recognized(
+            normalized.tenant_country_code,
+            fragment,
+        )
     {
         return v2_invalid(
-            "extraction v2 invalide : provenance du pack de fragments absente ou divergente",
+            "extraction v2 invalide : provenance du pack de fragments absente, divergente ou non reconnue pour ce pays",
         );
+    }
+    // Contexte fiscal de l'écriture liée : même contrôle que
+    // détail/approve/correct. Absent ou divergent, jamais de repli
+    // sur les règles historiques v1 pour une tâche v2.
+    if let Some(entry_tax_context) = parts.entry_tax_context_json {
+        let context: Value =
+            match entry_tax_context.and_then(|json| serde_json::from_str(json).ok()) {
+                Some(context) => context,
+                None => {
+                    return v2_invalid(
+                    "extraction v2 invalide : contexte fiscal de l'écriture absent ou illisible",
+                );
+                }
+            };
+        let country = match normalized.tenant_country_code {
+            CoreCountryCode::Ci => "CI",
+            CoreCountryCode::Tg => "TG",
+        };
+        if context["source"] != "AI_PROPOSAL"
+            || context["extraction_schema_version"] != "2"
+            || context["country"] != country
+            || context["pack_id"] != pack.pack_id.as_str()
+            || context["pack_version"] != pack.pack_version.as_str()
+            || context["content_hash"] != pack.content_hash.as_str()
+            || context["fragment_pack_id"] != fragment.pack_id.as_str()
+            || context["fragment_pack_version"] != fragment.pack_version.as_str()
+            || context["fragment_content_hash"] != fragment.content_hash.as_str()
+        {
+            return v2_invalid(
+                "extraction v2 invalide : contexte fiscal de l'écriture absent ou divergent de la provenance v2",
+            );
+        }
     }
     ExtractionState {
         kind: "V2",
@@ -2310,6 +2412,34 @@ async fn load_document_view(
         return Ok(None);
     };
     let document_type: Option<String> = row.try_get("doc_type")?;
+    let tenant_country_code: Option<String> =
+        sqlx::query_scalar("SELECT country_code FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_optional(pool)
+            .await?;
+    // Écriture de proposition liée à l'extraction : son contexte
+    // fiscal est contrôlé par le même validateur que
+    // détail/approve/correct, pas celui d'une écriture ultérieure
+    // du même document.
+    let linked_entry = sqlx::query(
+        "SELECT e.tax_context_json, e.extraction_id FROM proposal_hitl_entries p \
+         JOIN journal_entries e ON e.tenant_id = p.tenant_id AND e.id = p.entry_id \
+         JOIN extractions x ON x.tenant_id = p.tenant_id AND x.id = p.extraction_id \
+         WHERE x.tenant_id = $1 AND x.document_id = $2 \
+         ORDER BY x.created_at DESC, x.id DESC LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await?;
+    let linked_entry_extraction_id: Option<String> = linked_entry
+        .as_ref()
+        .and_then(|entry| entry.try_get::<Option<String>, _>("extraction_id").ok())
+        .flatten();
+    let linked_entry_tax_context: Option<String> = linked_entry
+        .as_ref()
+        .and_then(|entry| entry.try_get::<Option<String>, _>("tax_context_json").ok())
+        .flatten();
     let extraction = sqlx::query(
         "SELECT e.id, e.confidence_bp, e.payload_json, e.schema_version, e.pack_id, e.pack_version, e.content_hash, n.normalized_json, n.record_schema_version, n.fragment_pack_id, n.fragment_pack_version, n.fragment_content_hash \
          FROM extractions e LEFT JOIN extraction_normalized_v2 n \
@@ -2406,6 +2536,16 @@ async fn load_document_view(
                             .ok()
                             .flatten()
                             .as_deref(),
+                        tenant_country_code: tenant_country_code.as_deref(),
+                        entry_tax_context_json: match (
+                            linked_entry_extraction_id.as_deref(),
+                            extraction.try_get::<String, _>("id").ok().as_deref(),
+                        ) {
+                            (Some(linked), Some(current)) if linked == current => {
+                                Some(linked_entry_tax_context.as_deref())
+                            }
+                            _ => None,
+                        },
                     },
                     resolver,
                 ),

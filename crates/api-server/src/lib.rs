@@ -2258,8 +2258,9 @@ async fn task_row_tx(
 const TASK_DETAIL_QUERY: &str =
     "SELECT t.id, t.entry_id, t.document_id, t.status, t.created_at, t.resolved_by, \
      t.resolved_at, t.resolution_note, e.status AS entry_status, e.entry_date, \
-     e.description, e.confidence_bp, e.extraction_id, e.tax_context_json, x.payload_json, x.schema_version AS extraction_schema_version, x.pack_id, x.pack_version, x.content_hash, n.normalized_json, n.record_schema_version, n.fragment_pack_id, n.fragment_pack_version, n.fragment_content_hash \
+     e.description, e.confidence_bp, e.extraction_id, e.tax_context_json, x.payload_json, x.schema_version AS extraction_schema_version, x.pack_id, x.pack_version, x.content_hash, n.normalized_json, n.record_schema_version, n.fragment_pack_id, n.fragment_pack_version, n.fragment_content_hash, tn.country_code AS tenant_country_code \
      FROM hitl_tasks t \
+     JOIN tenants tn ON tn.id = t.tenant_id \
      JOIN journal_entries e ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
      LEFT JOIN extractions x ON x.id = e.extraction_id AND x.tenant_id = e.tenant_id \
      LEFT JOIN extraction_normalized_v2 n ON n.extraction_id = x.id AND n.tenant_id = x.tenant_id \
@@ -2283,6 +2284,8 @@ fn extraction_state_from_row(
     let fragment_pack_id = get("fragment_pack_id");
     let fragment_pack_version = get("fragment_pack_version");
     let fragment_content_hash = get("fragment_content_hash");
+    let tenant_country_code = get("tenant_country_code");
+    let tax_context_json = get("tax_context_json");
     ingestion::validate_persisted_extraction(
         &ingestion::PersistedExtractionParts {
             extraction_id: extraction_id.as_deref(),
@@ -2296,6 +2299,10 @@ fn extraction_state_from_row(
             fragment_pack_id: fragment_pack_id.as_deref(),
             fragment_pack_version: fragment_pack_version.as_deref(),
             fragment_content_hash: fragment_content_hash.as_deref(),
+            tenant_country_code: tenant_country_code.as_deref(),
+            // Écriture liée à une extraction : contexte fiscal
+            // contrôlé. Sans extraction (manuel), aucun contrôle.
+            entry_tax_context_json: extraction_id.as_ref().map(|_| tax_context_json.as_deref()),
         },
         resolver,
     )
@@ -12308,7 +12315,10 @@ rules:
         let originals_row = sqlx::query(
             "SELECT e.payload_json, e.pack_id, e.pack_version, e.content_hash, \
                         n.normalized_json, n.record_schema_version, n.fragment_pack_id, \
-                        n.fragment_content_hash \
+                        n.fragment_content_hash, n.fragment_pack_version, \
+                        (SELECT tax_context_json FROM journal_entries \
+                         WHERE tenant_id = 'tenant-b' AND document_id = $1 \
+                         ORDER BY created_at DESC, id DESC LIMIT 1) AS tax_context_json \
                  FROM extractions e JOIN extraction_normalized_v2 n \
                    ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
                  WHERE e.tenant_id = 'tenant-b' AND e.document_id = $1",
@@ -12325,6 +12335,8 @@ rules:
             "record_schema_version",
             "fragment_pack_id",
             "fragment_content_hash",
+            "fragment_pack_version",
+            "tax_context_json",
         ]
         .iter()
         .map(|name| originals_row.try_get(*name).ok().flatten())
@@ -12337,6 +12349,28 @@ rules:
         let mut fragment_divergent = normalized.clone();
         fragment_divergent["extraction_v2_pack_provenance"]["content_hash"] =
             json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+        let mut amount_null = normalized.clone();
+        amount_null["extraction"]["totals"]["total_ttc"] = Value::Null;
+        let mut amount_absent = normalized.clone();
+        amount_absent["extraction"]["totals"]
+            .as_object_mut()
+            .unwrap()
+            .remove("total_ttc");
+        // Triplet fragments CI cohérent entre copies, faux pour TG.
+        let mut fragment_wrong_country = normalized.clone();
+        fragment_wrong_country["extraction_v2_pack_provenance"] = json!({
+            "pack_id": "extraction-v2-ci",
+            "pack_version": "1.0.0",
+            "content_hash": "sha256:34ec5ed5ec24a83764117366a709f340dbe00ed2dc5300fb7e948f8ab73833fb",
+            "country_code": "TG"
+        });
+        let original_tax_context: Value =
+            serde_json::from_str(originals[9].as_deref().unwrap()).unwrap();
+        let mut tax_context_no_pack = original_tax_context.clone();
+        tax_context_no_pack
+            .as_object_mut()
+            .unwrap()
+            .remove("pack_id");
         let mutations: Vec<(&str, String)> = vec![
             (
                 "normalisé mal formé",
@@ -12378,6 +12412,40 @@ rules:
                 "version normalisé incohérente",
                 "UPDATE extraction_normalized_v2 SET record_schema_version = '1' WHERE tenant_id = 'tenant-b'"
                     .to_owned(),
+            ),
+            (
+                "montant lu devenu null",
+                format!(
+                    "UPDATE extraction_normalized_v2 SET normalized_json = '{}' WHERE tenant_id = 'tenant-b'",
+                    amount_null.to_string().replace('\'', "''")
+                ),
+            ),
+            (
+                "montant lu clé absente",
+                format!(
+                    "UPDATE extraction_normalized_v2 SET normalized_json = '{}' WHERE tenant_id = 'tenant-b'",
+                    amount_absent.to_string().replace('\'', "''")
+                ),
+            ),
+            (
+                "fragments mauvais pays copies identiques",
+                format!(
+                    "UPDATE extraction_normalized_v2 SET normalized_json = '{}', fragment_pack_id = 'extraction-v2-ci', fragment_pack_version = '1.0.0', fragment_content_hash = 'sha256:34ec5ed5ec24a83764117366a709f340dbe00ed2dc5300fb7e948f8ab73833fb' WHERE tenant_id = 'tenant-b'",
+                    fragment_wrong_country.to_string().replace('\'', "''")
+                ),
+            ),
+            (
+                "contexte fiscal absent",
+                format!(
+                    "UPDATE journal_entries SET tax_context_json = NULL WHERE tenant_id = 'tenant-b' AND document_id = '{document_id}'"
+                ),
+            ),
+            (
+                "contexte fiscal sans pack_id",
+                format!(
+                    "UPDATE journal_entries SET tax_context_json = '{}' WHERE tenant_id = 'tenant-b' AND document_id = '{document_id}'",
+                    tax_context_no_pack.to_string().replace('\'', "''")
+                ),
             ),
         ];
         for (label, mutation) in mutations {
@@ -12438,12 +12506,20 @@ rules:
             .execute(&pool)
             .await?;
             sqlx::query(
-                "UPDATE extraction_normalized_v2 SET normalized_json = $1, record_schema_version = $2, fragment_pack_id = $3, fragment_content_hash = $4 WHERE tenant_id = 'tenant-b'",
+                "UPDATE extraction_normalized_v2 SET normalized_json = $1, record_schema_version = $2, fragment_pack_id = $3, fragment_content_hash = $4, fragment_pack_version = $5 WHERE tenant_id = 'tenant-b'",
             )
             .bind(&originals[4])
             .bind(&originals[5])
             .bind(&originals[6])
             .bind(&originals[7])
+            .bind(&originals[8])
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "UPDATE journal_entries SET tax_context_json = $1 WHERE tenant_id = 'tenant-b' AND document_id = $2",
+            )
+            .bind(&originals[9])
+            .bind(&document_id)
             .execute(&pool)
             .await?;
         }
