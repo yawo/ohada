@@ -1265,3 +1265,523 @@ async fn pg_smoke_reconciliation_import_vs_confirmation_reversed_lines() -> Resu
     let _ = std::fs::remove_dir_all(&seed.storage_dir);
     Ok(())
 }
+
+// --- Pilote Togo fournisseur sur PostgreSQL 17 jetable (#114) ---
+//
+// Rejeu du dossier fictif de #128 (facture fournisseur Togo,
+// HT 100000 / TVA 18000 / TTC 118000, relevé -118000) sur une
+// base PostgreSQL 17 jetable créée pour le test puis supprimée,
+// même en cas d'échec : vrai routeur, migrations réelles, seuls
+// l'OCR et l'IA sont simulés (fixtures, frontières providers,
+// `api_server::test_support`). Le test SQLite
+// `pilot_togo_supplier_invoice_end_to_end` reste inchangé.
+//
+// Rejeu (accès local uniquement, authentifié, conteneur arrêté et
+// nettoyé même si le test échoue — le seul `--rm` ne suffit pas
+// après un lancement détaché ; sonde TCP bornée, le serveur
+// temporaire d'initialisation sur socket Unix ne la satisfait pas) :
+//   export OHADA_PG_PASSWORD="$(openssl rand -hex 16)"
+//   OHADA_PG_CONTAINER=""
+//   cleanup() {
+//     if [ -n "$OHADA_PG_CONTAINER" ]; then
+//       docker rm -f "$OHADA_PG_CONTAINER" >/dev/null 2>&1 || true
+//     fi
+//   }
+//   trap cleanup EXIT INT TERM
+//   OHADA_PG_CONTAINER="$(docker run --rm -d \
+//     -e POSTGRES_PASSWORD="$OHADA_PG_PASSWORD" \
+//     -p 127.0.0.1::5432 pgvector/pgvector:pg17)" || exit 1
+//   OHADA_PG_PORT="$(docker port "$OHADA_PG_CONTAINER" 5432/tcp \
+//     | sed 's/.*://')" || exit 1
+//   ready=0
+//   for _ in $(seq 1 60); do
+//     if docker exec "$OHADA_PG_CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -t 2 -U postgres \
+//         >/dev/null 2>&1; then ready=1; break; fi
+//     sleep 1
+//   done
+//   [ "$ready" = 1 ] || { echo "PostgreSQL pas prêt après 60 essais" >&2; exit 1; }
+//   TEST_DATABASE_URL="postgres://postgres:${OHADA_PG_PASSWORD}@127.0.0.1:${OHADA_PG_PORT}/postgres" \
+//     cargo test -p api-server --test pg_smoke \
+//     pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
+//
+// `TEST_DATABASE_URL` pointe sur une base d'administration
+// (droit CREATEDB) : le test crée `ohada_pilot_togo_<suffixe>`,
+// y applique les migrations réelles, puis la supprime toujours.
+// En CI, le service rust-postgres (pgvector/pg17) fournit
+// l'administration ; aucun workflow modifié, aucun Cloud SQL.
+
+const PILOT_TOGO_INVOICE_BYTES: &[u8] =
+    include_bytes!("../../../fixtures/pilot-togo/invoice.pdf.txt");
+const PILOT_TOGO_STATEMENT_BYTES: &[u8] =
+    include_bytes!("../../../fixtures/pilot-togo/statement.pdf.txt");
+const PILOT_TOGO_PAYMENT_ENTRY: &str =
+    include_str!("../../../fixtures/pilot-togo/payment-entry.json");
+
+async fn upload_document(
+    app: Router,
+    token: &str,
+    uri: &str,
+    body: Vec<u8>,
+) -> Result<(StatusCode, Value)> {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::AUTHORIZATION, ["Bearer ", token].concat())
+                .header(header::CONTENT_TYPE, "application/pdf")
+                .body(Body::from(body))?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Ok((status, value))
+}
+
+fn database_url_with_name(admin_url: &str, name: &str) -> String {
+    // Remplace le segment base du chemin, query éventuelle conservée.
+    let (base, query) = match admin_url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (admin_url, None),
+    };
+    let trimmed = base.trim_end_matches('/');
+    let prefix = match trimmed.rfind('/') {
+        Some(index) => &trimmed[..=index],
+        None => trimmed,
+    };
+    match query {
+        Some(query) => format!("{prefix}{name}?{query}"),
+        None => format!("{prefix}{name}"),
+    }
+}
+
+async fn posted_invoice_count(pool: &sqlx::AnyPool, document_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM journal_entries \
+         WHERE document_id = $1 AND status = 'POSTED'",
+    )
+    .bind(document_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_pilot_togo_postgres_end_to_end() -> Result<()> {
+    // Lancé explicitement (--ignored), ce rejeu doit échouer sans
+    // TEST_DATABASE_URL : jamais un succès sans avoir testé PG17.
+    let admin_url = std::env::var("TEST_DATABASE_URL").map_err(|_| {
+        anyhow::anyhow!(
+            "TEST_DATABASE_URL absent : le rejeu pilote Togo PostgreSQL 17 \
+             exige une base d'administration (voir la commande de rejeu              ci-dessus), aucun test PG17 n'a été exécuté"
+        )
+    })?;
+    assert!(
+        admin_url.starts_with("postgres://") || admin_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+
+    // Base jetable dédiée : créée ici, supprimée dans tous les cas
+    // (succès, erreur ou panique du scénario, capturée via la tâche).
+    let suffix = &Uuid::new_v4().simple().to_string()[..12];
+    let db_name = format!("ohada_pilot_togo_{suffix}");
+    let admin_pool = connect_database(&admin_url).await?;
+    sqlx::raw_sql(&format!("CREATE DATABASE \"{db_name}\""))
+        .execute(&admin_pool)
+        .await?;
+    let database_url = database_url_with_name(&admin_url, &db_name);
+
+    // spawn_local : le futur sqlx Any n'est pas Send de façon
+    // générale, mais la panique doit être capturée pour garantir
+    // le nettoyage ci-dessous.
+    let local = tokio::task::LocalSet::new();
+    let outcome = local
+        .run_until(async {
+            tokio::task::spawn_local(pilot_togo_postgres_scenario(database_url)).await
+        })
+        .await;
+
+    // Nettoyage inconditionnel : connexions restantes terminées,
+    // base jetable supprimée, même si le scénario a échoué/paniqué.
+    let _ = sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind(&db_name)
+    .execute(&admin_pool)
+    .await;
+    let dropped = sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS \"{db_name}\""))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
+    dropped?;
+
+    match outcome {
+        Ok(result) => result,
+        Err(join_error) => std::panic::resume_unwind(join_error.into_panic()),
+    }
+}
+
+async fn pilot_togo_postgres_scenario(database_url: String) -> Result<()> {
+    // Migrations réelles sur la base jetable, version 17 exigée.
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let version_num: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        version_num / 10000,
+        17,
+        "PostgreSQL 17 exigé, server_version_num={version_num}"
+    );
+    assert_eq!(seed_accounts(&pool).await?, 280);
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("pilote-togo-pg-{s}");
+    let other_tenant = format!("pilote-togo-pg-autre-{s}");
+    let account = format!("fa-banque-pilote-togo-{s}");
+    let third_party = format!("tp-fournisseur-fictif-tg-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Pilote Togo fictif PG', 'TG', 'now'),
+                ('{other_tenant}', 'Autre tenant fictif PG', 'TG', 'now');
+         INSERT INTO third_parties
+         (id, tenant_id, kind, name, tax_id, is_resident, created_at)
+         VALUES ('{third_party}', '{tenant}', 'SUPPLIER',
+                 'Fournisseur Fictif Pilote Togo', 'NIF-FICTIF-TG-114', 1, 'now');
+"
+    ))
+    .execute(&pool)
+    .await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1)",
+        )
+        .bind(&tenant)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&pool)
+        .await?;
+    }
+    // Après les journaux : FK (tenant_id, journal_code).
+    sqlx::query(
+        "INSERT INTO financial_accounts \
+         (id, tenant_id, kind, label, external_ref, ledger_account_code, \
+          journal_code, is_active, created_at) \
+         VALUES ($1, $2, 'BANK', 'Compte bancaire fictif pilote Togo', \
+                 'COMPTE-FICTIF-TG-114', '521', 'BQ', 1, 'now')",
+    )
+    .bind(&account)
+    .bind(&tenant)
+    .execute(&pool)
+    .await?;
+
+    let storage_dir = std::env::temp_dir().join(format!("ohada-pilot-togo-pg-{s}"));
+    // Nettoyage du stockage temporaire garanti même en erreur ou
+    // panique du scénario (la base jetable est nettoyée hors scénario).
+    struct TempStorageGuard(std::path::PathBuf);
+    impl Drop for TempStorageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _storage_guard = TempStorageGuard(storage_dir.clone());
+    let token = Uuid::new_v4().simple().to_string();
+    let token_other = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
+        .with_storage_dir(storage_dir.clone())
+        .with_ingestion(api_server::test_support::pilot_togo_ingestion(
+            storage_dir.clone(),
+        )?);
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "reviewer-fictif".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "reviewer-autre-tenant".to_owned(),
+                token: token_other.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+
+    // 1. Import facture fictive : proposition en revue humaine,
+    // 0 écriture de facture comptabilisée avant approbation,
+    // même à confiance 9999.
+    let (status, value) = upload_document(
+        app.clone(),
+        &token,
+        "/documents",
+        PILOT_TOGO_INVOICE_BYTES.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let document = value["document"].clone();
+    assert_eq!(document["status"], "PENDING_HITL", "{document}");
+    let document_id = document["id"].as_str().expect("document id").to_owned();
+    let entry_id = document["entry_id"].as_str().expect("entry id").to_owned();
+    let task_id = document["hitl_task_id"]
+        .as_str()
+        .expect("hitl task id")
+        .to_owned();
+    assert_eq!(document["entry_proposal"]["status"], "PROPOSED");
+    assert_eq!(
+        document["entry_proposal"]["total_debit_xof"],
+        document["entry_proposal"]["total_credit_xof"]
+    );
+    assert_eq!(posted_invoice_count(&pool, &document_id).await?, 0);
+
+    // Isolation : le second tenant fictif ne voit ni le document
+    // ni la tâche, et son approbation ne comptabilise rien.
+    let (status, _) = request(
+        app.clone(),
+        &token_other,
+        "GET",
+        &format!("/documents/{document_id}"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "document autre tenant");
+    let (status, _) = request(
+        app.clone(),
+        &token_other,
+        "GET",
+        &format!("/hitl/{task_id}"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "tâche autre tenant");
+    let (status, _) = request(
+        app.clone(),
+        &token_other,
+        "POST",
+        &format!("/hitl/{task_id}/approve"),
+        r#"{"note":"autre tenant"}"#,
+    )
+    .await?;
+    // 409 : la revendication conditionnelle de la tâche (scopée
+    // tenant) ne touche aucune ligne pour l'autre tenant.
+    assert_eq!(status, StatusCode::CONFLICT, "approbation autre tenant");
+    assert_eq!(posted_invoice_count(&pool, &document_id).await?, 0);
+
+    // Réimport facture : refus doublon exact, compteurs inchangés.
+    let (status, duplicate) = upload_document(
+        app.clone(),
+        &token,
+        "/documents",
+        PILOT_TOGO_INVOICE_BYTES.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    assert_eq!(duplicate["error"], "duplicate document");
+    assert_eq!(duplicate["document_id"], document_id);
+    assert_eq!(posted_invoice_count(&pool, &document_id).await?, 0);
+
+    // 2. Approbation humaine : 1 écriture équilibrée comptabilisée,
+    // audit lié à la même tâche de revue.
+    let (status, approved) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{task_id}/approve"),
+        r#"{"note":"Pilote Togo fictif PG validé"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], "POSTED");
+    assert_eq!(approved["entry_id"], entry_id);
+    assert_eq!(posted_invoice_count(&pool, &document_id).await?, 1);
+    let (debit, credit): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(debit),0)::bigint, COALESCE(SUM(credit),0)::bigint \
+         FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&entry_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((debit, credit), (118000, 118000), "écriture équilibrée");
+    let (status, audit) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/hitl/{task_id}/audit"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let actions: Vec<&str> = audit["entries"]
+        .as_array()
+        .expect("audit entries")
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .collect();
+    assert_eq!(actions, ["SEND_TO_HITL", "APPROVE"]);
+
+    // 3. Paiement fictif comptabilisé (fixture #126, tiers adapté
+    // au suffixe du run), puis import du relevé : suggestion 1:1
+    // produite par l'application, sans injection.
+    let payment_body =
+        PILOT_TOGO_PAYMENT_ENTRY.replace("tp-fournisseur-fictif-tg-114", &third_party);
+    let (status, payment) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/journal-entries"),
+        &payment_body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{payment}");
+    assert_eq!(payment["status"], "POSTED");
+    let payment_entry_id = payment["id"].as_str().expect("payment id").to_owned();
+    assert_ne!(payment_entry_id, entry_id);
+
+    let (status, value) = upload_document(
+        app.clone(),
+        &token,
+        &format!("/documents?financial_account_id={account}"),
+        PILOT_TOGO_STATEMENT_BYTES.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let statement_document = value["document"].clone();
+    assert_eq!(
+        statement_document["status"], "EXTRACTED",
+        "{statement_document}"
+    );
+    assert_eq!(statement_document["statement_lines_count"], 1);
+    let statement_document_id = statement_document["id"]
+        .as_str()
+        .expect("statement document id")
+        .to_owned();
+
+    let (status, lines) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/financial-accounts/{account}/statement-lines"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{lines}");
+    let line = lines["lines"]
+        .as_array()
+        .expect("statement lines")
+        .iter()
+        .find(|line| line["document_id"] == statement_document_id)
+        .expect("pilot statement line")
+        .clone();
+    let line_id = line["id"].as_str().expect("statement line id").to_owned();
+    assert_eq!(line["amount_xof"], "-118000");
+    assert_eq!(line["match_status"], "SUGGESTED");
+    assert_eq!(line["matched_entry_id"], Value::Null);
+
+    let (status, suggestions) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/match-suggestions?statement_line_id={line_id}"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{suggestions}");
+    let suggestions = suggestions["suggestions"]
+        .as_array()
+        .expect("suggestions array")
+        .clone();
+    assert_eq!(suggestions.len(), 1, "{suggestions:?}");
+    assert_eq!(suggestions[0]["candidate_entry_id"], payment_entry_id);
+    let suggestion_id = suggestions[0]["id"]
+        .as_str()
+        .expect("suggestion id")
+        .to_owned();
+    assert_eq!(match_audit_count(&pool, &tenant).await?, 0);
+
+    // Isolation : l'autre tenant ne confirme pas le rapprochement,
+    // ni via son propre chemin ni via celui du tenant pilote.
+    for uri in [
+        format!("/tenants/{other_tenant}/statement-lines/{line_id}/match"),
+        format!("/tenants/{tenant}/statement-lines/{line_id}/match"),
+    ] {
+        let (status, _) = request(
+            app.clone(),
+            &token_other,
+            "POST",
+            &uri,
+            &format!(r#"{{"suggestion_id":"{suggestion_id}"}}"#),
+        )
+        .await?;
+        assert_ne!(status, StatusCode::OK, "confirmation autre tenant {uri}");
+    }
+    assert_eq!(match_audit_count(&pool, &tenant).await?, 0);
+    let line_status: String =
+        sqlx::query_scalar("SELECT match_status FROM statement_lines WHERE id = $1")
+            .bind(&line_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(line_status, "SUGGESTED", "refus autre tenant sans effet");
+
+    // 4. Confirmation humaine : MATCHED, 1 seul audit MATCH,
+    // montant importé inchangé.
+    let (status, matched) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/statement-lines/{line_id}/match"),
+        &format!(r#"{{"suggestion_id":"{suggestion_id}"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{matched}");
+    assert_eq!(matched["match_status"], "MATCHED");
+    assert_eq!(matched["matched_entry_id"], payment_entry_id);
+    assert_eq!(match_audit_count(&pool, &tenant).await?, 1);
+    assert_eq!(imported_amounts(&pool, &tenant).await?, vec![-118000]);
+
+    // 5. Réimport relevé + re-confirmation : refus doublon exact,
+    // aucun doublon (ligne, suggestion, audit, écritures).
+    let (status, duplicate) = upload_document(
+        app.clone(),
+        &token,
+        &format!("/documents?financial_account_id={account}"),
+        PILOT_TOGO_STATEMENT_BYTES.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    assert_eq!(duplicate["error"], "duplicate document");
+    assert_eq!(duplicate["document_id"], statement_document_id);
+    let (status, _) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/statement-lines/{line_id}/match"),
+        &format!(r#"{{"suggestion_id":"{suggestion_id}"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "re-confirmation refusée");
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM statement_lines WHERE tenant_id = $1), \
+                (SELECT COUNT(*) FROM match_suggestions WHERE tenant_id = $1), \
+                (SELECT COUNT(*) FROM journal_entries \
+                 WHERE tenant_id = $1 AND status = 'POSTED')",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (1, 1, 2), "1 ligne, 1 suggestion, facture+paiement");
+    assert_eq!(match_audit_count(&pool, &tenant).await?, 1);
+    assert_eq!(imported_amounts(&pool, &tenant).await?, vec![-118000]);
+
+    pool.close().await;
+    // Stockage temporaire supprimé par TempStorageGuard (Drop).
+    Ok(())
+}

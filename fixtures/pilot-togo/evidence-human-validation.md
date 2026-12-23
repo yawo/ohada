@@ -130,3 +130,75 @@ le binaire de production ne sert pas ce parcours en local (legacy :
 entry stage différé, aucune tâche HITL ; Vertex : endpoints Google
 codés en dur) — blocage signalé sans modifier le moteur, harnais
 test-only sur le vrai routeur. Hors workflows CI, rejeu manuel.
+
+PostgreSQL 17 jetable (#114, suite) : `pg_smoke_pilot_togo_postgres_end_to_end`
+(`crates/api-server/tests/pg_smoke.rs`) rejoue le même dossier fictif
+sur une base PostgreSQL 17 créée pour le test
+(`ohada_pilot_togo_<suffixe>`) puis supprimée dans tous les cas,
+échec ou panique inclus (scénario en tâche, nettoyage
+inconditionnel après capture du résultat). Vrai routeur, migrations
+réelles, seuls l'OCR et l'IA sont simulés (fixtures, frontières
+providers, module `test_support` compilé uniquement en test).
+Assertions : 0 écriture de facture `POSTED` avant approbation ;
+après approbation humaine, 1 écriture équilibrée (débit = crédit =
+118 000) et audit `SEND_TO_HITL`/`APPROVE` lié à la même tâche ;
+suggestion 1:1 produite par l'application vers le paiement fictif,
+confirmation humaine, 1 seul audit `MATCH`, montant importé
+-118 000 inchangé ; réimports facture et relevé refusés en doublon
+exact (409, `duplicate document`, `document_id` d'origine),
+compteurs inchangés ; isolation d'un second tenant fictif
+(document et tâche invisibles en 404, approbation et confirmation
+de rapprochement refusées sans effet). Le test SQLite reste
+inchangé. Rejeu :
+
+```bash
+export OHADA_PG_PASSWORD="$(openssl rand -hex 16)"
+OHADA_PG_CONTAINER=""
+cleanup() {
+  if [ -n "$OHADA_PG_CONTAINER" ]; then
+    docker rm -f "$OHADA_PG_CONTAINER" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT INT TERM
+OHADA_PG_CONTAINER="$(docker run --rm -d \
+  -e POSTGRES_PASSWORD="$OHADA_PG_PASSWORD" \
+  -p 127.0.0.1::5432 pgvector/pgvector:pg17)" || exit 1
+OHADA_PG_PORT="$(docker port "$OHADA_PG_CONTAINER" 5432/tcp \
+  | sed 's/.*://')" || exit 1
+ready=0
+for _ in $(seq 1 60); do
+  if docker exec "$OHADA_PG_CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -t 2 -U postgres \
+      >/dev/null 2>&1; then ready=1; break; fi
+  sleep 1
+done
+[ "$ready" = 1 ] || { echo "PostgreSQL pas prêt après 60 essais" >&2; exit 1; }
+TEST_DATABASE_URL="postgres://postgres:${OHADA_PG_PASSWORD}@127.0.0.1:${OHADA_PG_PORT}/postgres" \
+  cargo test -p api-server --test pg_smoke \
+  pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
+```
+
+Accès local uniquement (`127.0.0.1`, port éphémère), mot de passe généré. Aucun nom fixe : seul l'identifiant du conteneur créé par ce rejeu est nettoyé par `trap`, même si le test échoue ; si `docker run` échoue, le rejeu abandonne sans rien supprimer, et l'attente de démarrage est bornée à 60 essais (sonde de 2 s max et pause de 1 s par essai, soit environ 3 min au pire). La sonde `pg_isready -h 127.0.0.1 -p 5432 -t 2` passe en TCP avec délai d'expiration : le serveur temporaire d'initialisation, qui n'écoute que sur socket Unix, ne peut pas la satisfaire avant le serveur définitif. Lancé explicitement sans `TEST_DATABASE_URL`, le test échoue avec un message clair au lieu de réussir sans tester PG17. Le stockage temporaire est nettoyé même en erreur ou panique, comme la base jetable.
+
+`TEST_DATABASE_URL` pointe sur une base d'administration (droit
+`CREATEDB`) ; en CI, le job `rust-postgres` existant
+(pgvector/pg17) l'exécute via `--ignored pg_smoke`, workflows
+inchangés. Aucun Cloud SQL, aucune donnée réelle.
+Résultat local 2026-12-22 : PostgreSQL 17.5 jetable local
+(pgvector installé), test 1 passed ; suite `pg_smoke` complète
+7 passed ; base jetable supprimée après succès comme après les
+échecs intermédiaires de mise au point (seules les bases par
+défaut subsistaient).
+Résultat rejeu du bloc complet 2026-12-23 : bloc ci-dessus exécuté
+tel quel dans un shell dédié, instance PostgreSQL 17.12 neuve
+extraite de l'image `pgvector/pgvector:pg17` tirée pour l'occasion.
+Limite honnête : la VM d'exécution bloque les runtimes conteneur
+(podman installé et image tirée, mais overlay/fuse absent,
+netavark incompatible, crun refusé sur keyctl, runc refusé sur
+setns, rootless refusé sur uid_map) ; le bloc a donc tourné contre
+un harnais embarqué émulant la surface CLI docker utilisée
+(`run`/`port`/`exec`/`rm`/`ps`), avec serveur temporaire
+d'initialisation sur socket Unix seul avant le serveur définitif
+TCP, comme l'entrypoint de l'image. Sonde TCP passée, migrations
+0001 à 0018 appliquées, test pilote 1 passed (1,16 s), sortie du
+bloc 0, aucun conteneur/instance restant après le `trap`. Sur un
+hôte Docker standard, le même bloc s'exécute sans harnais.
