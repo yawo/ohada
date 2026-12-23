@@ -1,7 +1,9 @@
 # Mappings TVA SYSCOHADA (#111) — données de pack, jamais en dur dans le code.
 # Validation verbale de l'expert-comptable togolais le 2026-12-22,
 # rapportée par le responsable produit (#111) : mappings marqués
-# `verified: true` avec cette référence. Confirmation écrite en
+# `verified: true` avec cette référence, sauf 4453/4454 : non
+# confirmés explicitement par l'expert, ils restent `verified: false`.
+# Confirmation écrite en
 # attente. Pack activé pour les flux de test fictifs uniquement :
 # le résolveur explicite de production reste sur tg-2026-v1, aucune
 # donnée réelle ni déclaration ne s'appuie sur ce pack.
@@ -53,8 +55,8 @@ mappings:
     role: VAT_RECOVERABLE_OTHER_1
     account_code: "4453"
     label: "TVA récupérable (nature à confirmer)"
-    verified: true
-    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. Compte absent de specs/syscohada_accounts.json : confirmer libellé exact, nature, imputabilité et conditions de déduction avec l'expert-comptable local TG (OTR) avant tout usage."
+    verified: false
+    verification_note: "Non confirmé explicitement par l'expert-comptable togolais lors de la validation verbale du 2026-12-22 rapportée par le responsable produit (#111) : reste verified: false. Compte absent de specs/syscohada_accounts.json : confirmer libellé exact, nature, imputabilité et conditions de déduction avec l'expert-comptable local TG (OTR) avant tout usage."
     source: "Ticket #111 (4451-4454 récupérable par nature) ; absent du catalogue du dépôt ; docs/fiscal-validation.md"
     scope: "TVA récupérable par nature, sous-compte à préciser par l'expert ; ne pas agréger dans 4452 sans validation."
   - id: TG_VAT_RECOVERABLE_OTHER_2
@@ -62,8 +64,8 @@ mappings:
     role: VAT_RECOVERABLE_OTHER_2
     account_code: "4454"
     label: "TVA récupérable (nature à confirmer)"
-    verified: true
-    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. Compte absent de specs/syscohada_accounts.json : confirmer libellé exact, nature, imputabilité et conditions de déduction avec l'expert-comptable local TG (OTR) avant tout usage."
+    verified: false
+    verification_note: "Non confirmé explicitement par l'expert-comptable togolais lors de la validation verbale du 2026-12-22 rapportée par le responsable produit (#111) : reste verified: false. Compte absent de specs/syscohada_accounts.json : confirmer libellé exact, nature, imputabilité et conditions de déduction avec l'expert-comptable local TG (OTR) avant tout usage."
     source: "Ticket #111 (4451-4454 récupérable par nature) ; absent du catalogue du dépôt ; docs/fiscal-validation.md"
     scope: "TVA récupérable par nature, sous-compte à préciser par l'expert ; ne pas agréger dans 4452 sans validation."
   - id: TG_VAT_COLLECTED

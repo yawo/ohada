@@ -287,8 +287,11 @@ règles YAML) et 2 mentions de principe reprises dans l'en-tête.
 Mappings en **données de pack** (`vat_account_mappings.yaml` des packs
 v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
 **Togo :** validation verbale de l'expert-comptable togolais le
-**2026-12-22**, rapportée par le responsable produit ; les 7 mappings
-TG sont `verified: true` avec cette référence (confirmation écrite en
+**2026-12-22**, rapportée par le responsable produit ; 5 mappings
+TG sont `verified: true` avec cette référence ; **4453/4454 restent
+`verified: false`** (non confirmés explicitement par l'expert, absents
+du catalogue) et bloquent donc le traitement automatique en revue
+humaine. Confirmation écrite en
 attente) et le pack `tg-2026-v2` est activé pour les **flux de test
 fictifs uniquement** — le résolveur explicite de production reste sur
 `tg-2026-v1`, aucune donnée réelle ni déclaration ne s'appuie sur v2.
@@ -369,13 +372,15 @@ imputabilité restent à confirmer avant tout usage.
 
 ### 5.2 Togo (OTR, expert local TG) — mappings validés verbalement
 
-- [x] **Mappings TVA TG** (4441/4449/4451-4454/4431) — validés
+- [x] **Mappings TVA TG** (4441/4449/4451/4452/4431) — validés
   verbalement le **2026-12-22** par l'expert-comptable togolais,
   rapporté par le responsable produit ; `verified: true` dans
   `country-packs/tg/tg-2026-v2/vat_account_mappings.yaml`,
   `expert_validation` tracée au manifeste. Confirmation écrite en
-  attente ; 4453/4454 restent absents du catalogue (libellés à
-  préciser par écrit avant tout usage réel).
+  attente.
+- [ ] **4453/4454** — non confirmés explicitement par l'expert :
+  `verified: false`, absents du catalogue, libellés/natures à
+  confirmer avant tout usage.
 - [ ] Règles TG en attente inchangées : **6 règles `verified: false`**
   (§ 3 : seuil TVA, FEC, retenues art. 98/99) — aucune n'est activée
   par cette validation des mappings.

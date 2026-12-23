@@ -11581,6 +11581,159 @@ rules:
         Ok(())
     }
 
+    /// #111, garde-fou humain sur le chemin normal : le pack réel
+    /// `tg-2026-v2` (test fictif uniquement, injecté dans le
+    /// résolveur du test sous l'identifiant explicite TG) porte
+    /// 4453/4454 non vérifiés. Une écriture TVA TG à confiance
+    /// maximale ne comptabilise rien avant décision humaine :
+    /// compteurs POSTED à zéro, tâche HITL ouverte avec les 2
+    /// motifs. Après approbation humaine seulement, l'écriture
+    /// équilibrée passe POSTED.
+    #[tokio::test]
+    async fn tg_v2_unconfirmed_4453_4454_zero_posting_before_human_approval() -> Result<()> {
+        use core_accounting::country_pack::{
+            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
+        };
+
+        const TG_V2_MANIFEST: &str =
+            include_str!("../../../country-packs/tg/tg-2026-v2/manifest.yaml");
+        const TG_V2_TAX_RULES: &str =
+            include_str!("../../../country-packs/tg/tg-2026-v2/tax_rules.yaml");
+        const TG_V2_MAPPINGS: &str =
+            include_str!("../../../country-packs/tg/tg-2026-v2/vat_account_mappings.yaml");
+        let mut manifest = CountryPackManifest::from_yaml_with_file_contents(
+            TG_V2_MANIFEST,
+            [
+                (
+                    "country-packs/tg/tg-2026-v2/tax_rules.yaml",
+                    TG_V2_TAX_RULES.as_bytes(),
+                ),
+                (
+                    "country-packs/tg/tg-2026-v2/hitl_policies.yaml",
+                    include_bytes!("../../../country-packs/tg/tg-2026-v2/hitl_policies.yaml")
+                        as &[u8],
+                ),
+                (
+                    "country-packs/tg/tg-2026-v2/journal_codes.yaml",
+                    include_bytes!("../../../country-packs/tg/tg-2026-v2/journal_codes.yaml"),
+                ),
+                (
+                    "country-packs/tg/tg-2026-v2/vat_account_mappings.yaml",
+                    TG_V2_MAPPINGS.as_bytes(),
+                ),
+            ],
+        )?;
+        assert_eq!(manifest.pack_id, "tg-2026-v2");
+        // Injection test uniquement : le résolveur explicite TG
+        // cherche tg-2026-v1 ; le flux courant embarqué n'est pas
+        // touché et la production reste sur v1.
+        manifest.pack_id = "tg-2026-v1".to_owned();
+        manifest.refresh_content_hash()?;
+        let pack = ResolvedCountryPack::with_vat_mapping_book(
+            manifest,
+            TaxRuleBook::from_yaml(TG_V2_TAX_RULES)?,
+            Some(VatAccountMappingBook::from_yaml(TG_V2_MAPPINGS)?),
+        )?;
+        let resolver = CountryPackResolver::from_packs(vec![pack])?;
+        let (app, pool, tokens) = test_app_with_pack_resolver(resolver).await?;
+
+        let counters = |pool: AnyPool| async move {
+            let posted: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM journal_entries \
+                 WHERE tenant_id = 'tenant-b' AND status = 'POSTED'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM journal_entries \
+                 WHERE tenant_id = 'tenant-b' AND status = 'PENDING_HITL'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            let totals: (i64, i64) = sqlx::query_as(
+                "SELECT CAST(COALESCE(SUM(l.debit), 0) AS BIGINT), \
+                        CAST(COALESCE(SUM(l.credit), 0) AS BIGINT) \
+                 FROM journal_lines l JOIN journal_entries e ON e.id = l.entry_id \
+                 WHERE e.tenant_id = 'tenant-b' AND e.status = 'POSTED'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            Ok::<_, anyhow::Error>((posted, pending, totals.0, totals.1))
+        };
+        let before = counters(pool.clone()).await?;
+
+        // Soumission normale, confiance maximale, montants fixture.
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"Vente TVA TG test fictif",
+                "confidence_bp":10000,
+                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"118000","line_role":"THIRD_PARTY","third_party_id":"tp-supplier-tenant-b"},
+                         {"account_code":"4431","side":"CREDIT","amount_xof":"18000","line_role":"VAT_OUTPUT","tax_rule_id":"TG_VAT_STANDARD"},
+                         {"account_code":"701","side":"CREDIT","amount_xof":"100000","line_role":"OTHER"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        assert_eq!(value["status"], "PENDING_HITL");
+        let task_id = value["hitl_task_id"]
+            .as_str()
+            .expect("hitl_task_id")
+            .to_owned();
+
+        // Zéro comptabilisation avant décision humaine : POSTED et
+        // totaux inchangés, une seule écriture en attente en plus.
+        assert_eq!(
+            counters(pool.clone()).await?,
+            (before.0, before.1 + 1, before.2, before.3)
+        );
+        let (status, detail) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            &format!("/hitl/{task_id}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["task"]["status"], "OPEN");
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        let reasons = detail["reasons"].as_array().expect("reasons array");
+        assert_eq!(reasons.len(), 2, "détail : {detail}");
+        for id in ["TG_VAT_RECOVERABLE_OTHER_1", "TG_VAT_RECOVERABLE_OTHER_2"] {
+            let reason = reasons
+                .iter()
+                .find(|reason| reason["policy_id"] == id)
+                .unwrap_or_else(|| panic!("motif {id} dans le détail de la tâche"));
+            assert_eq!(reason["reason_code"], "UNVERIFIED_TAX_RULE");
+            assert_eq!(reason["severity"], "BLOCKING");
+        }
+
+        // Décision humaine : approbation, puis seulement POSTED.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Validation humaine test fictif"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "réponse : {approved}");
+        assert_eq!(approved["status"], "POSTED");
+        // Écriture équilibrée comptabilisée une seule fois.
+        assert_eq!(
+            counters(pool.clone()).await?,
+            (
+                before.0 + 1,
+                before.1,
+                before.2 + 118_000,
+                before.3 + 118_000
+            )
+        );
+        Ok(())
+    }
+
     /// #111, sans injection : une écriture manuelle TVA valide,
     /// sans référence fiscale ni mapping applicable, datée du
     /// 31/12/2025 — avant la période d'effet du pack courant 2026,

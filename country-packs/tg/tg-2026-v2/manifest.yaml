@@ -1,7 +1,8 @@
 # Country Pack Togo v2 (#111) : mappings TVA SYSCOHADA en données
 # de pack (vat_account_mappings.yaml), validés verbalement le
 # 2026-12-22 par l'expert-comptable togolais (rapporté par le
-# responsable produit, confirmation écrite en attente).
+# responsable produit, confirmation écrite en attente ; 4453/4454
+# non confirmés explicitement, restent verified: false).
 # ACTIVÉ POUR LES FLUX DE TEST FICTIFS UNIQUEMENT : le résolveur
 # explicite de production continue de pointer sur tg-2026-v1 (pack
 # courant et historiques intacts), aucune donnée réelle ni
@@ -18,7 +19,7 @@ finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
 status: draft
-content_hash: "sha256:2b8a811e6fc5020b8a4c7b28372528407859919eec1ccc219c5aaae0aa42c19d"
+content_hash: "sha256:8c625f3fea585598bae98fded01cd0be28747cea7bc04510c2932e3251d30a2a"
 currency: XOF
 supported_regimes:
   - NORMAL
@@ -42,7 +43,7 @@ rule_files:
   vat_account_mappings:
     path: country-packs/tg/tg-2026-v2/vat_account_mappings.yaml
     schema_version: 1
-    sha256: "sha256:d44f8b061fe7e4fda5303b0ee039beb8d348be60c45666f429b04015efaa3481"
+    sha256: "sha256:5f56ee705c097c92eeda00fb743b1c0ff6e7afe1aa7b8469d47e907573e8523f"
 expert_validation:
   reviewer: "Expert-comptable togolais (validation verbale rapportée par le responsable produit)"
   reviewed_on: "2026-12-22"
