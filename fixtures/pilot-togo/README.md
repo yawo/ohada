@@ -136,3 +136,37 @@ en bout (document → extraction → proposition → tâche HITL → écriture
 
 Voir le commentaire de résultats sur #114 (commande, compteurs de
 tests, CI) joint à la PR qui introduit ce scénario.
+
+PostgreSQL 17 jetable (#114, suite) — même dossier fictif sur une
+base créée pour le test puis supprimée même en échec, vrai routeur
+et migrations réelles, OCR/IA simulés uniquement ; isolation d'un
+second tenant fictif incluse. Le test SQLite ci-dessus reste
+inchangé :
+
+```bash
+export OHADA_PG_PASSWORD="$(openssl rand -hex 16)"
+OHADA_PG_CONTAINER=""
+cleanup() {
+  if [ -n "$OHADA_PG_CONTAINER" ]; then
+    docker rm -f "$OHADA_PG_CONTAINER" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT INT TERM
+OHADA_PG_CONTAINER="$(docker run --rm -d \
+  -e POSTGRES_PASSWORD="$OHADA_PG_PASSWORD" \
+  -p 127.0.0.1::5432 pgvector/pgvector:pg17)" || exit 1
+OHADA_PG_PORT="$(docker port "$OHADA_PG_CONTAINER" 5432/tcp \
+  | sed 's/.*://')" || exit 1
+ready=0
+for _ in $(seq 1 60); do
+  if docker exec "$OHADA_PG_CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -t 2 -U postgres \
+      >/dev/null 2>&1; then ready=1; break; fi
+  sleep 1
+done
+[ "$ready" = 1 ] || { echo "PostgreSQL pas prêt après 60 essais" >&2; exit 1; }
+TEST_DATABASE_URL="postgres://postgres:${OHADA_PG_PASSWORD}@127.0.0.1:${OHADA_PG_PORT}/postgres" \
+  cargo test -p api-server --test pg_smoke \
+  pg_smoke_pilot_togo_postgres_end_to_end -- --ignored --nocapture
+```
+
+Accès local uniquement (`127.0.0.1`, port éphémère), mot de passe généré. Aucun nom fixe : seul l'identifiant du conteneur créé par ce rejeu est nettoyé par `trap`, même si le test échoue ; si `docker run` échoue, le rejeu abandonne sans rien supprimer, et l'attente de démarrage est bornée à 60 essais (sonde de 2 s max et pause de 1 s par essai, soit environ 3 min au pire). La sonde `pg_isready -h 127.0.0.1 -p 5432 -t 2` passe en TCP avec délai d'expiration : le serveur temporaire d'initialisation, qui n'écoute que sur socket Unix, ne peut pas la satisfaire avant le serveur définitif. Lancé explicitement sans `TEST_DATABASE_URL`, le test échoue avec un message clair au lieu de réussir sans tester PG17. Le stockage temporaire est nettoyé même en erreur ou panique, comme la base jetable.
