@@ -79,9 +79,11 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use core_accounting::country_pack::{CountryPackError, CountryPackResolver, PackProvenance};
+use core_accounting::country_pack::{
+    CountryPackError, CountryPackResolver, PackProvenance, VatAccountMappingBook,
+};
 use core_accounting::{
-    propose_purchase_entry, tax::TaxRuleBook, CountryCode as CoreCountryCode,
+    propose_purchase_entry_with_vat_mappings, tax::TaxRuleBook, CountryCode as CoreCountryCode,
     ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome, ProposalRefusal,
     ProposalRefusalCode, PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
 };
@@ -1291,8 +1293,13 @@ pub(crate) fn build_entry_proposal_with_resolver(
         Err(_) => return None,
     };
     let provenance = resolved.provenance();
-    let outcome =
-        build_proposal_with_tax_book(payload, suggestion, country, resolved.tax_rule_book())?;
+    let outcome = build_proposal_with_tax_book(
+        payload,
+        suggestion,
+        country,
+        resolved.tax_rule_book(),
+        resolved.vat_mapping_book(),
+    )?;
     Some((outcome, Some(provenance)))
 }
 
@@ -1391,13 +1398,21 @@ fn build_entry_proposal_for_display_with_resolver(
                 }
                 Err(_) => return None,
             }
-            build_proposal_with_tax_book(payload, suggestion, country, resolved.tax_rule_book())
+            build_proposal_with_tax_book(
+                payload,
+                suggestion,
+                country,
+                resolved.tax_rule_book(),
+                resolved.vat_mapping_book(),
+            )
         }
         None => {
             // Règles figées d'avant la #120 uniquement : le résolveur
             // (pack courant) n'est pas consulté pour ces lignes.
             let tax_book = TaxRuleBook::historical_for_country(country).ok()?;
-            build_proposal_with_tax_book(payload, suggestion, country, &tax_book)
+            // Aucun livre de mappings pour l'historique figé : le
+            // résultat d'avant la ventilation par nature est gardé.
+            build_proposal_with_tax_book(payload, suggestion, country, &tax_book, None)
         }
     }
 }
@@ -1425,6 +1440,7 @@ fn build_proposal_with_tax_book(
     suggestion: &Value,
     country: CoreCountryCode,
     tax_book: &TaxRuleBook,
+    vat_mappings: Option<&VatAccountMappingBook>,
 ) -> Option<ProposalOutcome> {
     let catalog = proposal_catalog()?;
     let lines = payload["lines"]
@@ -1484,7 +1500,12 @@ fn build_proposal_with_tax_book(
         total_ttc: payload["totals"]["total_ttc"].as_i64(),
         suggestions,
     };
-    Some(propose_purchase_entry(&input, catalog, tax_book))
+    Some(propose_purchase_entry_with_vat_mappings(
+        &input,
+        catalog,
+        tax_book,
+        vat_mappings,
+    ))
 }
 
 /// Vue JSON de la proposition (#91), montants XOF en chaînes
@@ -3885,6 +3906,133 @@ mod tests {
             .explicit_pack(CoreCountryCode::Tg)
             .expect("tg pack")
             .provenance()
+    }
+
+    /// #111, fixtures d'ingestion : pack réel `tg-2026-v2`
+    /// (draft, injecté dans ce seul test, jamais le pack par
+    /// défaut) résolu par provenance. Pour chaque nature — 61,
+    /// 62, 63, autre achat, immobilisation — le compte TVA, le
+    /// montant exact recalculé par le moteur (18 % de 100 000) et
+    /// l'équilibre sont vérifiés sur la proposition d'ingestion.
+    /// Sans provenance (historique figé), 61 reste en 4452.
+    #[test]
+    fn ingestion_fixtures_ventilate_vat_by_nature_with_tg_v2_pack() {
+        use core_accounting::country_pack::{
+            CountryPackManifest, ResolvedCountryPack, VatAccountMappingBook,
+        };
+
+        const TG_V2_MANIFEST: &str =
+            include_str!("../../../country-packs/tg/tg-2026-v2/manifest.yaml");
+        const TG_V2_TAX_RULES: &str =
+            include_str!("../../../country-packs/tg/tg-2026-v2/tax_rules.yaml");
+        const TG_V2_MAPPINGS: &str =
+            include_str!("../../../country-packs/tg/tg-2026-v2/vat_account_mappings.yaml");
+        let manifest = CountryPackManifest::from_yaml_with_file_contents(
+            TG_V2_MANIFEST,
+            [
+                (
+                    "country-packs/tg/tg-2026-v2/tax_rules.yaml",
+                    TG_V2_TAX_RULES.as_bytes(),
+                ),
+                (
+                    "country-packs/tg/tg-2026-v2/hitl_policies.yaml",
+                    include_bytes!("../../../country-packs/tg/tg-2026-v2/hitl_policies.yaml")
+                        as &[u8],
+                ),
+                (
+                    "country-packs/tg/tg-2026-v2/journal_codes.yaml",
+                    include_bytes!("../../../country-packs/tg/tg-2026-v2/journal_codes.yaml"),
+                ),
+                (
+                    "country-packs/tg/tg-2026-v2/vat_account_mappings.yaml",
+                    TG_V2_MAPPINGS.as_bytes(),
+                ),
+            ],
+        )
+        .expect("tg-2026-v2 manifest");
+        assert_eq!(manifest.pack_id, "tg-2026-v2");
+        let pack = ResolvedCountryPack::with_vat_mapping_book(
+            manifest,
+            TaxRuleBook::from_yaml(TG_V2_TAX_RULES).expect("tg v2 tax rules"),
+            Some(VatAccountMappingBook::from_yaml(TG_V2_MAPPINGS).expect("tg v2 mappings")),
+        )
+        .expect("tg v2 pack");
+        let provenance = pack.provenance();
+        let resolver = CountryPackResolver::from_packs(vec![pack]).expect("resolver");
+
+        for (purchase, vat_account) in [
+            ("611", "4453"),
+            ("622", "4454"),
+            ("6324", "4454"),
+            ("604", "4452"),
+            ("2442", "4451"),
+        ] {
+            let payload = json!({
+                "document_type": "PURCHASE_INVOICE", "currency": "XOF",
+                "supplier": {"name": "Fournisseur fictif TG"},
+                "document": {"number": "F-TG-VENTILATION", "issue_date": "2026-01-05"},
+                "lines": [{"line_ref": "L1", "description": "Charge fictive",
+                           "amount_ht": 100000, "vat_rate_printed_pct": 18,
+                           "vat_amount": 18000, "amount_ttc": 118000}],
+                "totals": {"total_ht": 100000, "total_vat": 18000, "total_ttc": 118000},
+                "quality": {"flags": []}
+            });
+            let suggestion = json!({"output": {"decisions": [
+                {"line_ref": "L1", "selected_account": purchase, "candidate_rank": 1,
+                 "confidence_bp": 9500}
+            ]}});
+            let proposal = entry_proposal_json_for_pack_with_resolver(
+                &payload,
+                &suggestion,
+                CoreCountryCode::Tg,
+                Some(&provenance),
+                &resolver,
+            )
+            .expect("proposal computed");
+            assert_eq!(proposal["status"], "PROPOSED", "purchase {purchase}");
+            assert_eq!(proposal["lines"][0]["account_code"], purchase);
+            assert_eq!(proposal["lines"][0]["amount_xof"], "100000");
+            assert_eq!(
+                proposal["lines"][1]["account_code"], vat_account,
+                "purchase {purchase}"
+            );
+            assert_eq!(proposal["lines"][1]["amount_xof"], "18000");
+            assert_eq!(proposal["lines"][1]["tax_rule_id"], "TG_VAT_STANDARD");
+            assert_eq!(proposal["lines"][2]["account_code"], "401");
+            assert_eq!(proposal["lines"][2]["amount_xof"], "118000");
+            assert_eq!(proposal["total_debit_xof"], "118000");
+            assert_eq!(proposal["total_credit_xof"], "118000");
+        }
+
+        // Historique sans provenance : résultat figé d'avant la
+        // ventilation, le pack v2 injecté ne le réinterprète pas.
+        let payload = json!({
+            "document_type": "PURCHASE_INVOICE", "currency": "XOF",
+            "supplier": {"name": "Fournisseur fictif TG"},
+            "document": {"number": "F-TG-ANCIENNE", "issue_date": "2025-12-31"},
+            "lines": [{"line_ref": "L1", "description": "Transport fictif",
+                       "amount_ht": 100000, "vat_rate_printed_pct": 18,
+                       "vat_amount": 18000, "amount_ttc": 118000}],
+            "totals": {"total_ht": 100000, "total_vat": 18000, "total_ttc": 118000},
+            "quality": {"flags": []}
+        });
+        let suggestion = json!({"output": {"decisions": [
+            {"line_ref": "L1", "selected_account": "611", "candidate_rank": 1,
+             "confidence_bp": 9500}
+        ]}});
+        let proposal = entry_proposal_json_for_pack_with_resolver(
+            &payload,
+            &suggestion,
+            CoreCountryCode::Tg,
+            None,
+            &resolver,
+        )
+        .expect("historical proposal displayed");
+        assert_eq!(proposal["status"], "PROPOSED");
+        assert_eq!(proposal["lines"][1]["account_code"], "4452");
+        assert_eq!(proposal["lines"][1]["amount_xof"], "18000");
+        assert_eq!(proposal["total_debit_xof"], "118000");
+        assert_eq!(proposal["total_credit_xof"], "118000");
     }
 
     #[test]

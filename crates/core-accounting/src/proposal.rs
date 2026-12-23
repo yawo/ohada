@@ -10,16 +10,42 @@
 //! écriture n'est créée : la proposition n'est pas une écriture, elle ne
 //! touche pas le grand livre (l'envoi en validation humaine est #92).
 
+use crate::country_pack::{VatAccountMappingBook, VatMappingRole};
 use crate::model::{AccountCatalog, AccountCode, CountryCode, LineRole, Side, Xof};
 use crate::tax::{TaxRuleBook, TaxRuleKind};
 use serde::Serialize;
 
 /// Compte fournisseur, contrepartie créditrice d'une facture d'achat.
 pub const SUPPLIER_ACCOUNT: &str = "401";
-/// TVA récupérable sur achats (charges et stocks).
+/// TVA récupérable sur achats (charges et stocks), flux sans livre
+/// de mappings TVA (packs v1 courants, historique figé) : le
+/// comportement d'avant la ventilation par nature est conservé tel
+/// quel. Dès que le pack résolu déclare un livre de mappings, le
+/// compte vient des données du pack via son rôle (#111), jamais
+/// d'ici.
 pub const VAT_INPUT_ACCOUNT: &str = "4452";
-/// TVA récupérable sur immobilisations (comptes de classe 2).
+/// TVA récupérable sur immobilisations (comptes de classe 2), même
+/// flux sans livre de mappings que [`VAT_INPUT_ACCOUNT`].
 pub const VAT_INPUT_FIXED_ASSET_ACCOUNT: &str = "4451";
+
+/// Rôle de TVA récupérable selon la nature du compte d'achat
+/// suggéré (#111, distinction stricte validée pour TG) :
+/// immobilisations (classe 2), transport facturé séparément
+/// (charges 61), services extérieurs et autres charges (62/63),
+/// autres achats sinon. Le rôle ne code aucun numéro de compte :
+/// le compte associé est une donnée du pack.
+fn vat_recoverable_role(purchase_account: &str) -> VatMappingRole {
+    let code = purchase_account;
+    if code.starts_with('2') {
+        VatMappingRole::VatRecoverableFixedAssets
+    } else if code.starts_with("61") {
+        VatMappingRole::VatRecoverableOther1
+    } else if code.starts_with("62") || code.starts_with("63") {
+        VatMappingRole::VatRecoverableOther2
+    } else {
+        VatMappingRole::VatRecoverablePurchases
+    }
+}
 
 /// Une ligne de facture telle qu'extraite de la pièce (montants XOF entiers).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +180,26 @@ pub fn propose_purchase_entry(
     catalog: &dyn AccountCatalog,
     tax_book: &TaxRuleBook,
 ) -> ProposalOutcome {
+    propose_purchase_entry_with_vat_mappings(input, catalog, tax_book, None)
+}
+
+/// Comme [`propose_purchase_entry`], avec le livre de mappings TVA
+/// du pack résolu quand il en déclare un (#111) : le compte de TVA
+/// récupérable est alors ventilé par nature via les rôles du pack
+/// (classe 2, charges 61, charges 62/63, autres achats), compte et
+/// libellé lus dans les données du pack. Sans livre (packs v1
+/// courants, affichage historique figé), le comportement antérieur
+/// est inchangé : 4451 en classe 2, 4452 sinon, aucune ventilation
+/// 4453/4454 prétendue. Un rôle absent du livre refuse la ligne
+/// plutôt que de retomber sur un compte deviné. La proposition
+/// reste soumise à validation humaine et aux blocages existants
+/// (mappings non vérifiés notamment) : rien n'est comptabilisé ici.
+pub fn propose_purchase_entry_with_vat_mappings(
+    input: &PurchaseProposalInput,
+    catalog: &dyn AccountCatalog,
+    tax_book: &TaxRuleBook,
+    vat_mappings: Option<&VatAccountMappingBook>,
+) -> ProposalOutcome {
     let mut refusals: Vec<ProposalRefusal> = Vec::new();
 
     if !input.currency_is_xof {
@@ -286,8 +332,8 @@ pub fn propose_purchase_entry(
 
     // --- TVA : recalculée depuis les règles vérifiées, jamais reprise
     // telle quelle sans contrôle. ---
-    // (compte TVA, règle) -> montant, dans l'ordre d'apparition.
-    let mut vat_groups: Vec<(String, String, i64)> = Vec::new();
+    // (compte TVA, règle, libellé) -> montant, ordre d'apparition.
+    let mut vat_groups: Vec<(String, String, String, i64)> = Vec::new();
     let mut line_vat_total: i64 = 0;
     for line in &input.lines {
         let Some(amount_ht) = line.amount_ht.filter(|amount| *amount > 0) else {
@@ -421,32 +467,57 @@ pub fn propose_purchase_entry(
                 continue;
             }
         };
-        // Le compte TVA suit la nature de l'achat suggéré : immobilisation
-        // (classe 2) -> 4451, sinon 4452.
+        // Le compte TVA suit la nature de l'achat suggéré. Avec le
+        // livre de mappings du pack : rôle par nature (classe 2,
+        // 61, 62/63, autres achats), compte et libellé des données
+        // du pack. Sans livre : comportement antérieur inchangé
+        // (4451 classe 2, 4452 sinon).
         let purchase_account = purchase_lines
             .iter()
             .find(|proposed| proposed.line_ref.as_deref() == Some(line.line_ref.as_str()))
             .map(|proposed| proposed.account_code.clone());
-        let vat_account = match purchase_account
-            .as_deref()
-            .and_then(|code| AccountCode::new(code).ok())
-        {
-            Some(account) if account.class() == 2 => VAT_INPUT_FIXED_ASSET_ACCOUNT,
-            _ => VAT_INPUT_ACCOUNT,
+        let (vat_account, vat_label) = match (vat_mappings, purchase_account.as_deref()) {
+            (Some(book), Some(code)) => {
+                let role = vat_recoverable_role(code);
+                match book.find(role) {
+                    Some(mapping) => (mapping.account_code.clone(), mapping.label.clone()),
+                    None => {
+                        refusals.push(ProposalRefusal::for_line(
+                            ProposalRefusalCode::VatNotValidated,
+                            format!(
+                                "Aucun mapping TVA du pack pour le rôle {role:?} : \
+                                 TVA non ventilable sans donnée de pack."
+                            ),
+                            &line.line_ref,
+                        ));
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                let account = match purchase_account
+                    .as_deref()
+                    .and_then(|code| AccountCode::new(code).ok())
+                {
+                    Some(account) if account.class() == 2 => VAT_INPUT_FIXED_ASSET_ACCOUNT,
+                    _ => VAT_INPUT_ACCOUNT,
+                };
+                (account.to_owned(), "TVA récupérable".to_owned())
+            }
         };
         if let Some(group) = vat_groups
             .iter_mut()
-            .find(|(account, rule_id, _)| account == vat_account && rule_id == &rule.id)
+            .find(|(account, rule_id, _, _)| account == &vat_account && rule_id == &rule.id)
         {
-            match group.2.checked_add(expected_vat) {
-                Some(total) => group.2 = total,
+            match group.3.checked_add(expected_vat) {
+                Some(total) => group.3 = total,
                 None => refusals.push(ProposalRefusal::new(
                     ProposalRefusalCode::Overflow,
                     "Dépassement de capacité i64 sur les montants.",
                 )),
             }
         } else {
-            vat_groups.push((vat_account.to_owned(), rule.id.clone(), expected_vat));
+            vat_groups.push((vat_account, rule.id.clone(), vat_label, expected_vat));
         }
     }
 
@@ -494,7 +565,7 @@ pub fn propose_purchase_entry(
     }
 
     // Comptes TVA et fournisseur : présents et imputables dans le catalogue.
-    for (account, _, _) in &vat_groups {
+    for (account, _, _, _) in &vat_groups {
         check_counterpart_account(catalog, account, "TVA récupérable", &mut refusals);
     }
     check_counterpart_account(catalog, SUPPLIER_ACCOUNT, "fournisseur", &mut refusals);
@@ -505,7 +576,7 @@ pub fn propose_purchase_entry(
 
     // --- Assemblage équilibré : achats HT + TVA = fournisseur TTC. ---
     let mut lines = purchase_lines;
-    for (account, rule_id, amount) in vat_groups {
+    for (account, rule_id, label, amount) in vat_groups {
         if amount == 0 {
             continue;
         }
@@ -516,7 +587,7 @@ pub fn propose_purchase_entry(
             side: Side::Debit,
             amount_xof: amount,
             role: LineRole::VatInput,
-            label: Some("TVA récupérable".to_owned()),
+            label: Some(label),
             tax_rule_id: Some(rule_id),
             confidence_bp: None,
             candidate_rank: None,
@@ -739,6 +810,162 @@ mod tests {
             proposal.lines[1].account_code,
             VAT_INPUT_FIXED_ASSET_ACCOUNT
         );
+    }
+
+    /// Livre de mappings réel du pack brouillon `tg-2026-v2`
+    /// (données du dépôt, jamais le flux courant par défaut).
+    fn tg_v2_vat_mappings() -> VatAccountMappingBook {
+        VatAccountMappingBook::from_yaml(include_str!(
+            "../../../country-packs/tg/tg-2026-v2/vat_account_mappings.yaml"
+        ))
+        .expect("tg-2026-v2 vat mappings")
+    }
+
+    fn propose_tg_with_mappings(
+        input: &PurchaseProposalInput,
+        mappings: Option<&VatAccountMappingBook>,
+    ) -> ProposalOutcome {
+        let book = TaxRuleBook::for_country(CountryCode::Tg).expect("tg tax book");
+        propose_purchase_entry_with_vat_mappings(input, &catalog(), &book, mappings)
+    }
+
+    fn tg_input(account: &str) -> PurchaseProposalInput {
+        let mut input = input(
+            vec![line(
+                "L1",
+                Some(100_000),
+                Some(1800),
+                Some(18_000),
+                Some(118_000),
+            )],
+            vec![suggestion("L1", Some(account))],
+            (Some(100_000), Some(18_000), Some(118_000)),
+        );
+        input.country = CountryCode::Tg;
+        input
+    }
+
+    /// #111 : ventilation de la TVA déductible par nature via les
+    /// rôles du pack — classe 2, charges 61, charges 62 et 63,
+    /// autres achats. Compte, libellé et montant exact recalculé
+    /// par le moteur (18 % de 100 000), écriture équilibrée.
+    #[test]
+    fn vat_recoverable_ventilated_by_nature_from_pack_roles() {
+        let mappings = tg_v2_vat_mappings();
+        for (purchase, vat_account, vat_label) in [
+            ("2442", "4451", "TVA récupérable sur immobilisations"),
+            ("611", "4453", "TVA récupérable sur transport"),
+            (
+                "622",
+                "4454",
+                "TVA récupérable sur services extérieurs et autres charges",
+            ),
+            (
+                "6324",
+                "4454",
+                "TVA récupérable sur services extérieurs et autres charges",
+            ),
+            ("604", "4452", "TVA récupérable sur achats"),
+            ("641", "4452", "TVA récupérable sur achats"),
+        ] {
+            let outcome = propose_tg_with_mappings(&tg_input(purchase), Some(&mappings));
+            let ProposalOutcome::Proposed(proposal) = outcome else {
+                panic!("expected proposal for {purchase}, got {outcome:?}");
+            };
+            assert_eq!(proposal.lines.len(), 3, "purchase {purchase}");
+            assert_eq!(proposal.lines[0].account_code, purchase);
+            assert_eq!(proposal.lines[0].amount_xof, 100_000);
+            assert_eq!(
+                proposal.lines[1].account_code, vat_account,
+                "purchase {purchase}"
+            );
+            assert_eq!(proposal.lines[1].amount_xof, 18_000);
+            assert_eq!(proposal.lines[1].label.as_deref(), Some(vat_label));
+            assert_eq!(proposal.lines[1].role, LineRole::VatInput);
+            assert_eq!(
+                proposal.lines[1].tax_rule_id.as_deref(),
+                Some("TG_VAT_STANDARD")
+            );
+            assert_eq!(proposal.lines[2].account_code, SUPPLIER_ACCOUNT);
+            assert_eq!(proposal.lines[2].amount_xof, 118_000);
+            assert_eq!(proposal.total_debit_xof, 118_000);
+            assert_eq!(proposal.total_credit_xof, 118_000);
+        }
+    }
+
+    /// #111 : le compte vient des données du pack, pas du code —
+    /// un livre de fixture qui remappe le rôle transport vers un
+    /// autre compte du catalogue produit ce compte et ce libellé.
+    #[test]
+    fn vat_account_comes_from_pack_data_not_hard_coded() {
+        let mut mappings = tg_v2_vat_mappings();
+        for mapping in &mut mappings.mappings {
+            if mapping.role == VatMappingRole::VatRecoverableOther1 {
+                mapping.account_code = "4449".to_owned();
+                mapping.label = "Libellé fixture transport".to_owned();
+            }
+        }
+        let outcome = propose_tg_with_mappings(&tg_input("611"), Some(&mappings));
+        let ProposalOutcome::Proposed(proposal) = outcome else {
+            panic!("expected proposal, got {outcome:?}");
+        };
+        assert_eq!(proposal.lines[1].account_code, "4449");
+        assert_eq!(
+            proposal.lines[1].label.as_deref(),
+            Some("Libellé fixture transport")
+        );
+        assert_eq!(proposal.total_debit_xof, proposal.total_credit_xof);
+    }
+
+    /// #111 : lignes mixtes — 61 et 62/63 produisent deux lignes
+    /// TVA distinctes, 62 et 63 se regroupent sur le même compte,
+    /// montants exacts et équilibre global.
+    #[test]
+    fn mixed_natures_group_vat_by_account() {
+        let mappings = tg_v2_vat_mappings();
+        let mut input = input(
+            vec![
+                line("L1", Some(100_000), Some(1800), Some(18_000), Some(118_000)),
+                line("L2", Some(50_000), Some(1800), Some(9_000), Some(59_000)),
+                line("L3", Some(50_000), Some(1800), Some(9_000), Some(59_000)),
+            ],
+            vec![
+                suggestion("L1", Some("611")),
+                suggestion("L2", Some("622")),
+                suggestion("L3", Some("6324")),
+            ],
+            (Some(200_000), Some(36_000), Some(236_000)),
+        );
+        input.country = CountryCode::Tg;
+        let outcome = propose_tg_with_mappings(&input, Some(&mappings));
+        let ProposalOutcome::Proposed(proposal) = outcome else {
+            panic!("expected proposal, got {outcome:?}");
+        };
+        let vat_lines: Vec<(&str, i64)> = proposal
+            .lines
+            .iter()
+            .filter(|line| line.role == LineRole::VatInput)
+            .map(|line| (line.account_code.as_str(), line.amount_xof))
+            .collect();
+        assert_eq!(vat_lines, [("4453", 18_000), ("4454", 18_000)]);
+        assert_eq!(proposal.total_debit_xof, 236_000);
+        assert_eq!(proposal.total_credit_xof, 236_000);
+    }
+
+    /// Sans livre de mappings (packs v1 courants, historique
+    /// figé) : comportement antérieur inchangé, 61 et 62 restent
+    /// en 4452 — aucune ventilation prétendue hors pack.
+    #[test]
+    fn without_vat_mappings_keeps_previous_behaviour() {
+        for purchase in ["611", "622", "6324"] {
+            let outcome = propose_tg_with_mappings(&tg_input(purchase), None);
+            let ProposalOutcome::Proposed(proposal) = outcome else {
+                panic!("expected proposal for {purchase}, got {outcome:?}");
+            };
+            assert_eq!(proposal.lines[1].account_code, VAT_INPUT_ACCOUNT);
+            assert_eq!(proposal.lines[1].amount_xof, 18_000);
+            assert_eq!(proposal.total_debit_xof, proposal.total_credit_xof);
+        }
     }
 
     #[test]

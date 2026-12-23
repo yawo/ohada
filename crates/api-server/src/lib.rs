@@ -11638,12 +11638,10 @@ rules:
     /// v2) vérifiée sur extraction, proposition HITL et contexte
     /// fiscal de l'écriture.
     ///
-    /// LIMITE franche : le routeur d'ingestion ne ventile pas
-    /// encore la TVA récupérable par nature 4453/4454 ; il ne
-    /// distingue que 4451 (classe 2) et 4452 (sinon). Cette
-    /// facture transport (611) produit donc 4452, pas 4453 : le
-    /// test reflète le comportement réel, il ne prétend pas une
-    /// suggestion 4453/4454.
+    /// Ventilation par nature (#111) : le routeur d'ingestion
+    /// résout le compte TVA via les rôles du pack — cette facture
+    /// transport (611) produit 4453, pas 4452. Le pack par défaut
+    /// reste tg-2026-v1 (sans mappings, comportement antérieur).
     #[tokio::test]
     async fn tg_v2_supplier_invoice_full_path_zero_posting_before_human_approval() -> Result<()> {
         use core_accounting::country_pack::{
@@ -11789,13 +11787,14 @@ rules:
                 document["imputation_suggestion"]["output"]["decisions"][0]["selected_account"],
                 "611"
             );
-            // Proposition réelle : 611 HT / 4452 TVA (limite routeur,
-            // pas 4453) / 401 TTC, équilibrée exactement.
+            // Proposition réelle : 611 HT / 4453 TVA (ventilation
+            // par nature, rôle transport du pack) / 401 TTC,
+            // équilibrée exactement.
             let proposal = &document["entry_proposal"];
             assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
             assert_eq!(proposal["lines"][0]["account_code"], "611");
             assert_eq!(proposal["lines"][0]["amount_xof"], ht.to_string());
-            assert_eq!(proposal["lines"][1]["account_code"], "4452");
+            assert_eq!(proposal["lines"][1]["account_code"], "4453");
             assert_eq!(proposal["lines"][1]["amount_xof"], vat.to_string());
             assert_eq!(proposal["lines"][1]["tax_rule_id"], "TG_VAT_STANDARD");
             assert_eq!(proposal["lines"][2]["account_code"], "401");
@@ -11848,11 +11847,11 @@ rules:
             assert_eq!(detail["task"]["status"], "OPEN");
             assert_eq!(detail["entry"]["status"], "PENDING_HITL");
             assert_eq!(detail["lines"][0]["account_code"], "611");
-            assert_eq!(detail["lines"][1]["account_code"], "4452");
+            assert_eq!(detail["lines"][1]["account_code"], "4453");
             assert_eq!(detail["lines"][1]["debit"], vat.to_string());
             assert_eq!(detail["lines"][2]["account_code"], "401");
             assert_eq!(detail["lines"][2]["credit"], ttc.to_string());
-            assert_eq!(detail["entry_proposal"]["lines"][1]["account_code"], "4452");
+            assert_eq!(detail["entry_proposal"]["lines"][1]["account_code"], "4453");
 
             // Décision humaine seulement : POSTED équilibré exact.
             let (status, approved) = fetch_json_req(
