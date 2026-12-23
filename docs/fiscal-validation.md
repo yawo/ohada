@@ -282,11 +282,17 @@ règles YAML) et 2 mentions de principe reprises dans l'en-tête.
 
 ---
 
-## 5. Mappings TVA SYSCOHADA (#111) — en attente, non activés
+## 5. Mappings TVA SYSCOHADA (#111) — TG validé verbalement, test fictif uniquement
 
 Mappings en **données de pack** (`vat_account_mappings.yaml` des packs
-brouillons v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
-Chaque mapping est `verified: false`. Au niveau du livre de mappings,
+v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
+**Togo :** validation verbale de l'expert-comptable togolais le
+**2026-12-22**, rapportée par le responsable produit ; les 7 mappings
+TG sont `verified: true` avec cette référence (confirmation écrite en
+attente) et le pack `tg-2026-v2` est activé pour les **flux de test
+fictifs uniquement** — le résolveur explicite de production reste sur
+`tg-2026-v1`, aucune donnée réelle ni déclaration ne s'appuie sur v2.
+**Côte d'Ivoire :** mappings toujours `verified: false`, non activés. Au niveau du livre de mappings,
 un mapping non vérifié refuse l'usage automatique
 (`VatAccountMappingBook::automatic_use`) et le routage part en revue
 humaine avec son motif bloquant (`route_automatic`) ; **aucune
@@ -361,21 +367,20 @@ imputabilité restent à confirmer avant tout usage.
   (§ 2 : TVA réduite 9 %, FNE, AIRSI) — aucune n'est activée par #111.
   - Validé : [ ] — Date : ______ — Validateur : ______
 
-### 5.2 Points à confirmer — Togo (OTR, expert local TG)
+### 5.2 Togo (OTR, expert local TG) — mappings validés verbalement
 
-- [ ] **TG_VAT_DUE / TG_VAT_CREDIT_CARRY_FORWARD** — fait générateur,
-  période de régularisation, imputation du crédit reporté, conditions
-  et délai de remboursement éventuel du crédit.
-- [ ] **TG_VAT_RECOVERABLE_*** — périmètre par nature (4451/4452, et
-  libellés/natures exacts de 4453/4454 absents du catalogue) ;
-  conditions de déduction, notamment FEC/facture normalisée
-  (voir `TG_FEC_REQUIREMENTS`, § 3.2).
-- [ ] **TG_VAT_COLLECTED** — périmètre de 4431 par fait générateur :
-  quelles ventes/opérations y sont agrégées, lesquelles non.
+- [x] **Mappings TVA TG** (4441/4449/4451-4454/4431) — validés
+  verbalement le **2026-12-22** par l'expert-comptable togolais,
+  rapporté par le responsable produit ; `verified: true` dans
+  `country-packs/tg/tg-2026-v2/vat_account_mappings.yaml`,
+  `expert_validation` tracée au manifeste. Confirmation écrite en
+  attente ; 4453/4454 restent absents du catalogue (libellés à
+  préciser par écrit avant tout usage réel).
 - [ ] Règles TG en attente inchangées : **6 règles `verified: false`**
   (§ 3 : seuil TVA, FEC, retenues art. 98/99) — aucune n'est activée
-  par #111.
-  - Validé : [ ] — Date : ______ — Validateur : ______
+  par cette validation des mappings.
+  - Validé verbalement : [x] — Date : 2026-12-22 — Validateur :
+    expert-comptable togolais (rapporté par le responsable produit)
 
 ### 5.3 Arrondis et équilibre
 

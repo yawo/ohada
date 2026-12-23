@@ -1,11 +1,14 @@
-# Country Pack Togo, brouillon v2 (#111) : mappings TVA
-# SYSCOHADA en données de pack (vat_account_mappings.yaml), tous
-# `verified: false`. NON ACTIVÉ : le résolveur explicite continue de
-# pointer sur tg-2026-v1 (pack courant et historiques intacts) et
-# aucune déclaration ne s'appuie sur ces mappings. Activation =
-# validation écrite de l'expert-comptable local (OTR), clôture de
-# la période du pack courant, puis bascule explicite du résolveur.
-# Les règles fiscales restent celles de v1 (6 règles TG
+# Country Pack Togo v2 (#111) : mappings TVA SYSCOHADA en données
+# de pack (vat_account_mappings.yaml), validés verbalement le
+# 2026-12-22 par l'expert-comptable togolais (rapporté par le
+# responsable produit, confirmation écrite en attente).
+# ACTIVÉ POUR LES FLUX DE TEST FICTIFS UNIQUEMENT : le résolveur
+# explicite de production continue de pointer sur tg-2026-v1 (pack
+# courant et historiques intacts), aucune donnée réelle ni
+# déclaration ne s'appuie sur ce pack. Bascule production =
+# confirmation écrite, clôture de la période du pack courant, puis
+# bascule explicite du résolveur.
+# Les autres règles fiscales restent celles de v1 (6 règles TG
 # `verified: false` dans tax_rules.yaml, copie à l'octet).
 manifest_schema_version: 1
 country_code: TG
@@ -15,7 +18,7 @@ finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
 status: draft
-content_hash: "sha256:9dfad6e8a70b31c4814e183719c8c8c88cc1cbe7a71feb2112249867e1c2d9d1"
+content_hash: "sha256:2b8a811e6fc5020b8a4c7b28372528407859919eec1ccc219c5aaae0aa42c19d"
 currency: XOF
 supported_regimes:
   - NORMAL
@@ -39,5 +42,9 @@ rule_files:
   vat_account_mappings:
     path: country-packs/tg/tg-2026-v2/vat_account_mappings.yaml
     schema_version: 1
-    sha256: "sha256:23ad7e25dc82103f025fd6f9b5318800ae7a6a02eebe0907508683810a156780"
-expert_validation: null
+    sha256: "sha256:d44f8b061fe7e4fda5303b0ee039beb8d348be60c45666f429b04015efaa3481"
+expert_validation:
+  reviewer: "Expert-comptable togolais (validation verbale rapportée par le responsable produit)"
+  reviewed_on: "2026-12-22"
+  sources:
+    - "Validation verbale du 2026-12-22 des règles TVA SYSCOHADA du pack Togo, rapportée par le responsable produit (#111) ; confirmation écrite en attente"

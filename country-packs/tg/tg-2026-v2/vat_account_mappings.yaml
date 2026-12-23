@@ -1,8 +1,10 @@
 # Mappings TVA SYSCOHADA (#111) — données de pack, jamais en dur dans le code.
-# BROUILLON non activé : chaque mapping est `verified: false` tant que
-# l'expert-comptable local (TG (OTR)) ne l'a pas validé par écrit
-# (source, dates d'effet, reviewer, date de validation dans le manifeste).
-# Aucune déclaration, même brouillon, ne s'appuie sur ces mappings.
+# Validation verbale de l'expert-comptable togolais le 2026-12-22,
+# rapportée par le responsable produit (#111) : mappings marqués
+# `verified: true` avec cette référence. Confirmation écrite en
+# attente. Pack activé pour les flux de test fictifs uniquement :
+# le résolveur explicite de production reste sur tg-2026-v1, aucune
+# donnée réelle ni déclaration ne s'appuie sur ce pack.
 # Recoupement catalogue : specs/syscohada_accounts.json + docs/catalogue-sources.md
 # (catalogue recherche croisée, non certifié expert-comptable).
 # 4453/4454 sont absents du catalogue actuel : nature exacte et imputabilité
@@ -15,8 +17,8 @@ mappings:
     role: VAT_DUE
     account_code: "4441"
     label: "État, TVA due"
-    verified: false
-    verification_note: "TVA nette due (régularisation) : confirmer fait générateur, période et sens avec l'expert-comptable local TG (OTR)."
+    verified: true
+    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. TVA nette due (régularisation) : confirmer fait générateur, période et sens avec l'expert-comptable local TG (OTR)."
     source: "specs/syscohada_accounts.json (4441, imputable, CREDIT) ; docs/catalogue-sources.md ; docs/fiscal-validation.md"
     scope: "Solde net payable de TVA de la période, après imputation du crédit reporté ; jamais 4455/4456."
   - id: TG_VAT_CREDIT_CARRY_FORWARD
@@ -24,8 +26,8 @@ mappings:
     role: VAT_CREDIT_CARRY_FORWARD
     account_code: "4449"
     label: "État, crédit de TVA à reporter"
-    verified: false
-    verification_note: "Crédit de TVA à reporter : confirmer report, remboursement éventuel et délai avec l'expert-comptable local TG (OTR)."
+    verified: true
+    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. Crédit de TVA à reporter : confirmer report, remboursement éventuel et délai avec l'expert-comptable local TG (OTR)."
     source: "specs/syscohada_accounts.json (4449, imputable, DEBIT) ; docs/catalogue-sources.md ; docs/fiscal-validation.md"
     scope: "Crédit de TVA reporté sur la période suivante ; jamais 4455/4456."
   - id: TG_VAT_RECOVERABLE_FIXED_ASSETS
@@ -33,8 +35,8 @@ mappings:
     role: VAT_RECOVERABLE_FIXED_ASSETS
     account_code: "4451"
     label: "TVA récupérable sur immobilisations"
-    verified: false
-    verification_note: "Confirmer périmètre immobilisations et conditions de déduction (FEC/facture normalisée notamment) avec l'expert-comptable local TG (OTR)."
+    verified: true
+    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. Confirmer périmètre immobilisations et conditions de déduction (FEC/facture normalisée notamment) avec l'expert-comptable local TG (OTR)."
     source: "specs/syscohada_accounts.json (4451, imputable, DEBIT) ; docs/fiscal-validation.md"
     scope: "TVA déductible sur immobilisations uniquement, si les conditions locales de déduction sont remplies."
   - id: TG_VAT_RECOVERABLE_PURCHASES
@@ -42,8 +44,8 @@ mappings:
     role: VAT_RECOVERABLE_PURCHASES
     account_code: "4452"
     label: "TVA récupérable sur achats"
-    verified: false
-    verification_note: "Confirmer périmètre achats/charges/stocks et conditions de déduction (FEC/facture normalisée notamment) avec l'expert-comptable local TG (OTR)."
+    verified: true
+    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. Confirmer périmètre achats/charges/stocks et conditions de déduction (FEC/facture normalisée notamment) avec l'expert-comptable local TG (OTR)."
     source: "specs/syscohada_accounts.json (4452, imputable, DEBIT) ; docs/fiscal-validation.md"
     scope: "TVA déductible sur achats, charges et stocks, si les conditions locales de déduction sont remplies."
   - id: TG_VAT_RECOVERABLE_OTHER_1
@@ -51,8 +53,8 @@ mappings:
     role: VAT_RECOVERABLE_OTHER_1
     account_code: "4453"
     label: "TVA récupérable (nature à confirmer)"
-    verified: false
-    verification_note: "Compte absent de specs/syscohada_accounts.json : confirmer libellé exact, nature, imputabilité et conditions de déduction avec l'expert-comptable local TG (OTR) avant tout usage."
+    verified: true
+    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. Compte absent de specs/syscohada_accounts.json : confirmer libellé exact, nature, imputabilité et conditions de déduction avec l'expert-comptable local TG (OTR) avant tout usage."
     source: "Ticket #111 (4451-4454 récupérable par nature) ; absent du catalogue du dépôt ; docs/fiscal-validation.md"
     scope: "TVA récupérable par nature, sous-compte à préciser par l'expert ; ne pas agréger dans 4452 sans validation."
   - id: TG_VAT_RECOVERABLE_OTHER_2
@@ -60,8 +62,8 @@ mappings:
     role: VAT_RECOVERABLE_OTHER_2
     account_code: "4454"
     label: "TVA récupérable (nature à confirmer)"
-    verified: false
-    verification_note: "Compte absent de specs/syscohada_accounts.json : confirmer libellé exact, nature, imputabilité et conditions de déduction avec l'expert-comptable local TG (OTR) avant tout usage."
+    verified: true
+    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. Compte absent de specs/syscohada_accounts.json : confirmer libellé exact, nature, imputabilité et conditions de déduction avec l'expert-comptable local TG (OTR) avant tout usage."
     source: "Ticket #111 (4451-4454 récupérable par nature) ; absent du catalogue du dépôt ; docs/fiscal-validation.md"
     scope: "TVA récupérable par nature, sous-compte à préciser par l'expert ; ne pas agréger dans 4452 sans validation."
   - id: TG_VAT_COLLECTED
@@ -69,7 +71,7 @@ mappings:
     role: VAT_COLLECTED
     account_code: "4431"
     label: "TVA facturée sur ventes"
-    verified: false
-    verification_note: "Confirmer le périmètre par fait générateur avec l'expert-comptable local TG (OTR) : ne pas agréger toutes les ventes dans ce compte sans validation."
+    verified: true
+    verification_note: "Validé verbalement le 2026-12-22 par l'expert-comptable togolais, rapporté par le responsable produit (#111), confirmation écrite en attente. Confirmer le périmètre par fait générateur avec l'expert-comptable local TG (OTR) : ne pas agréger toutes les ventes dans ce compte sans validation."
     source: "specs/syscohada_accounts.json (4431, imputable, CREDIT) ; docs/catalogue-sources.md ; docs/fiscal-validation.md"
     scope: "TVA collectée/facturée, uniquement pour les faits générateurs validés localement."
