@@ -7,6 +7,16 @@
 > aucun changement de code ni de règle avant cette validation ; les corrections
 > éventuelles passeront par une nouvelle version du pack, sans muter
 > `tg-2026-v1`. Référence : #114 (gate pilote Togo).
+>
+> **Note de mise à jour du 23 décembre 2026 (#134) :** ce dossier reste la
+> photographie datée du 22 décembre 2026 de l'état du pack `tg-2026-v1`.
+> Depuis, la PR #134 a marqué les 7 mappings TVA TG du pack `tg-2026-v2`
+> comme vérifiés, sur confirmation écrite d'un expert-comptable togolais
+> datée du 23 décembre 2026 (référencée ici, lettre non reproduite dans ce
+> dépôt), et ajouté les comptes 4453 et 4454 au catalogue SYSCOHADA.
+> `tg-2026-v2` reste un brouillon non activé et `tg-2026-v1` reste le pack
+> de production. Les sections ci-dessous décrivent l'état au 22 décembre,
+> sauf les précisions explicitement datées du 23 décembre.
 
 **Date d'accès aux sources : 22 décembre 2026.**
 **Objet :** confronter le pack brouillon `tg-2026-v1` (yawo/ohada, `country-packs/tg/tg-2026-v1/`, version 1.0.0, `status: draft`, `effective_from: 2026-01-01`, `expert_validation: null`, hash `sha256:83146f12…5ad4c`) aux textes officiels togolais, pour validation par un expert-comptable local. **Ce dossier ne valide aucune règle** : il liste ce qui est conforme sur la valeur, ce qui diverge, et ce qui reste non vérifiable. Aucun code n'a été modifié.
@@ -15,7 +25,7 @@
 
 - Le pack contient **7 règles** : 1 marquée `verified: true` (taux TVA), **6 `verified: false`**.
 - **Aucune règle n'a de `source_url`, aucune n'a de `effective_from`/`effective_to`.** C'est l'écart de provenance principal : même quand la valeur est juste, le pack ne permet pas de prouver depuis quand elle s'applique, ni de résoudre une facture datée d'avant 2025/2026.
-- Le pack v1 **ne contient pas de mappings de comptes TVA** (`chart_overrides: null`, pas de `vat_account_mappings.yaml`) : les comptes 4441/4449/4451–4454 vivent dans le pack **v2** (`tg-2026-v2`, brouillon non activé, tous `verified: false`). Section 8 ci-dessous les couvre quand même, car la proposition d'écriture les utilise.
+- Le pack v1 **ne contient pas de mappings de comptes TVA** (`chart_overrides: null`, pas de `vat_account_mappings.yaml`) : les comptes 4441/4449/4451–4454 vivent dans le pack **v2** (`tg-2026-v2`, brouillon non activé ; au 22 décembre tous `verified: false`, depuis le 23 décembre les 7 mappings TG sont vérifiés via #134, voir note en tête). Section 8 ci-dessous les couvre quand même, car la proposition d'écriture les utilise.
 - `filing_calendars: null` : aucune échéance dans le pack (section 9).
 
 ## Tableau de synthèse
@@ -29,7 +39,7 @@
 | TG_WITHHOLDING_ART99_5 | 5 % NIF seul | **Conforme (taux)** | Idem ; ancien barème 5/10 % encore en circulation (guide OTR 2020) |
 | TG_WITHHOLDING_ART99_20 | 20 % ni attestation ni NIF | **Conforme (taux)** | Idem |
 | TG_WITHHOLDING_ART98_NON_RESIDENT | 20 % non-résident | **Conforme (taux), champ incomplet** | Conditions (pas d'installation permanente, débiteur au Togo, services fournis/utilisés au Togo ou non), assiette brute, conventions, échéance absents ; une source secondaire dit 15 % (contradiction) |
-| Comptes TVA (v2) 4441/4449/4451/4452/4431 | mappings brouillon | **Conformes (intitulés SYSCOHADA)** | 4453/4454 « nature à confirmer » alors que le plan les définit (transport / services extérieurs) ; 4432/4433 absents ; conditions de déduction non encodées |
+| Comptes TVA (v2) 4431/4441/4449/4451/4452/4453/4454 | mappings brouillon au 22 déc. ; 7 mappings vérifiés depuis le 23 déc. (#134) | **Conformes (intitulés SYSCOHADA)** | 4453/4454 ajoutés au catalogue le 23 déc. (#134) ; 4432/4433 absents ; conditions de déduction non encodées |
 | Échéances | absentes du pack | **Manquant** | TVA et retenues art. 99 : 15 du mois suivant ; art. 98 : dans le mois suivant |
 | Identifiants | NIF (HITL), pas d'IFU | **Conforme pour le Togo** | IFU = Bénin/Burkina, pas Togo ; format NIF non publié officiellement ; validité attestation 3 mois non encodée |
 
@@ -43,8 +53,8 @@
 ## 2. TG_VAT_TURNOVER_THRESHOLD — seuil 100 M FCFA
 
 - **Pack :** `amount_xof: 100000000`, non vérifié, scope « professions libérales sans seuil selon la source secondaire ».
-- **Sources officielles :** LF2025 (loi n° 2024-007 du 30 décembre 2024) modifiant CGI art. 176/177 ; Cahier fiscal OTR 2025 : « Rehaussement du seuil d'assujettissement à la TVA qui passe de 60 millions à 100 millions de francs CFA. Une circulaire a été prise par le Commissaire général de l'OTR… » ; circulaire OTR n° 001/2025/OTR/CG/CI (14/20 janvier 2025 selon les reprises). Art. 177 rapporté : assujetties les personnes « lorsqu'elles réalisent un chiffre d'affaires **supérieur à** cent millions (100 000 000) de francs CFA » ; al. 2 : professions libérales et titulaires de charges et offices assujettis de plein droit quel que soit le CA, ainsi que commissionnaires de transports aériens et maritimes, agents de fret, commissionnaires agréés portuaires, consignataires de navire, professions d'expertise maritime. Effet au 1er jour du mois de franchissement en cours d'année ; maintien 3 exercices consécutifs si le CA repasse sous le seuil. Transition : les assujettis sous l'ancien seuil de 60 M restent redevables jusqu'au 31 décembre 2027. Option volontaire art. 176 : demande avant le 30 novembre, 5 ans.
-- **Verdict : valeur conforme, règle incomplète.** Écarts : « supérieur à 100 M » (strict) non tranché dans le pack ; liste des professions sans seuil réduite aux libérales ; transition et option absentes ; pas de date d'effet 2025-01-01 — une facture 2024 serait jugée au mauvais seuil.
+- **Sources officielles :** LF2025 (loi n° 2024-007 du 30 décembre 2024) modifiant CGI art. 176/177 ; Cahier fiscal OTR 2025 : « Rehaussement du seuil d'assujettissement à la TVA qui passe de 60 millions à 100 millions de francs CFA. Une circulaire a été prise par le Commissaire général de l'OTR… » ; circulaire OTR n° 001 du 14 janvier 2025. Art. 177 rapporté : assujetties les personnes « lorsqu'elles réalisent un chiffre d'affaires **supérieur à** cent millions (100 000 000) de francs CFA » ; al. 2 : professions libérales et titulaires de charges et offices assujettis de plein droit quel que soit le CA, ainsi que commissionnaires de transports aériens et maritimes, agents de fret, commissionnaires agréés portuaires, consignataires de navire, professions d'expertise maritime. Effet au 1er jour du mois de franchissement en cours d'année ; maintien 3 exercices consécutifs si le CA repasse sous le seuil. Transition : les assujettis sous l'ancien seuil de 60 M restent redevables jusqu'au 31 décembre 2027. Option volontaire art. 176 : demande avant le 30 novembre, 5 ans.
+- **Verdict : valeur conforme, règle incomplète.** Le seuil de 100 000 000 FCFA depuis le 1er janvier 2025 est confirmé par la circulaire OTR n° 001 du 14 janvier 2025 et par la confirmation écrite de l'expert-comptable togolais du 23 décembre 2026 (référencée, non reproduite). Le doute sur le comparateur (« supérieur à » strict ou seuil inclusif) vient de l'encodage YAML du pack v1, pas des sources, qui énoncent le seuil sans ambiguïté sur sa valeur ni sa date d'effet. Écarts restants dans le pack : comparateur non tranché dans le YAML v1 ; liste des professions sans seuil réduite aux libérales ; transition et option absentes ; pas de date d'effet 2025-01-01 — une facture 2024 serait jugée au mauvais seuil.
 - **Contradiction en circulation :** des sources secondaires affichent encore 60 M (ancien seuil). Ne pas les utiliser.
 - **À valider :** caractère strict du seuil, périmètre exact des professions de plein droit, règles transitoires applicables au dossier pilote.
 
@@ -74,10 +84,10 @@
 
 ## 8. Comptes TVA SYSCOHADA (pack v2, hors v1)
 
-- **Plan SYSCOHADA révisé** (AUDCIF 2017, en vigueur 1er janvier 2018) : 443 État, TVA facturée (4431 ventes, 4432 prestations de services, 4433 travaux, 4434 production livrée à soi-même, 4435 factures à établir) ; 444 État, TVA due ou crédit (4441 due, 4449 crédit à reporter) ; 445 État, TVA récupérable (4451 immobilisations, **4452 achats, 4453 transport, 4454 services extérieurs et autres charges**, 4455 factures non parvenues, 4456 TVA transférée). Centralisation en fin de période : 443 et 445 soldés par 444.
-- **Verdict :** 4441/4449/4451/4452/4431 conformes en intitulé et sens. **Écarts :** (a) v2 marque 4453/4454 « nature à confirmer / absents du catalogue » alors que le plan les définit — et ce sont les comptes des charges 61/62/63, fréquentes au pilote ; sans eux, tout part en 4452 par défaut, ce que le guide d'application ne prévoit pas ; (b) 4432/4433 absents : une vente de services irait en 4431 ; (c) conditions de déduction non encodées : CGI art. 196–202 (droit à déduction, exclusions art. 197 réécrit par LF2026 — hébergement, restauration, spectacles, voyages, véhicules de tourisme, carburant —, prorata, régularisations, délai jusqu'au 30 avril de l'année suivante) ; (d) remboursement du crédit 4449 vs report : non tranché.
+- **Plan SYSCOHADA révisé** (AUDCIF 2017, en vigueur 1er janvier 2018) : 443 État, TVA facturée (4431 ventes, 4432 prestations de services, 4433 travaux, 4434 production livrée à soi-même, 4435 factures à établir) ; 444 État, TVA due ou crédit (4441 due, 4449 crédit à reporter) ; 445 État, TVA récupérable (4451 immobilisations, **4452 achats, 4453 transport, 4454 services extérieurs et autres charges**, 4455 factures non parvenues, 4456 TVA transférée). Centralisation en fin de période : 443 et 445 soldés par 444. Liquidation : si la TVA collectée (443) dépasse la TVA déductible (445), la différence est une TVA due portée **au crédit du 4441** ; si la TVA déductible dépasse la TVA collectée, la différence est un crédit de TVA à reporter portée **au débit du 4449**.
+- **Verdict :** 4441/4449/4451/4452/4431 conformes en intitulé et sens. **Écarts au 22 décembre :** (a) v2 marquait 4453/4454 « nature à confirmer / absents du catalogue » alors que le plan les définit — corrigé le 23 décembre par #134 : libellés exacts confirmés par écrit par l'expert-comptable togolais (4453 TVA récupérable sur transport, charges 61 ; 4454 TVA récupérable sur services extérieurs et autres charges, charges 62/63), comptes ajoutés au catalogue SYSCOHADA et mappings marqués vérifiés. Limite restante : le routeur d'ingestion ne ventile pas encore 4453/4454 et produit 4452 par défaut ; (b) 4432/4433 absents : une vente de services irait en 4431 ; (c) conditions de déduction non encodées : CGI art. 196–202 (droit à déduction, exclusions art. 197 réécrit par LF2026 — hébergement, restauration, spectacles, voyages, véhicules de tourisme, carburant —, prorata, régularisations, délai jusqu'au 30 avril de l'année suivante) ; (d) remboursement du crédit 4449 vs report : non tranché.
 - **Contradiction secondaire :** certaines sources inversent 4453/4454 (transport vs services extérieurs). Le plan et le guide d'application disent 4453 transport, 4454 services extérieurs.
-- **À valider :** usage 4453/4454 et 4432/4433 au pilote, exclusions art. 197 applicables, report/remboursement du crédit, subdivision par période.
+- **À valider :** ventilation 4453/4454 par le routeur d'ingestion et usage 4432/4433 au pilote, exclusions art. 197 applicables, report/remboursement du crédit, subdivision par période.
 
 ## 9. Échéances (absentes du pack)
 
@@ -99,7 +109,7 @@
 3. FEC art. 62 LPF : arrêtés d'application publiés à ce jour ? Date d'effet, catégories, mentions (QR/empreinte) ? En attendant, la facture normalisée art. 64 + vignette conditionne-t-elle la déduction ?
 4. Retenues art. 99 : assiette HT ou TTC ? Champ exact, dispense DGE, justificatifs, échéance du 15 confirmée ?
 5. Retenue art. 98 : assiette, champ après rescrit R1, conventions, cumul avec auto-liquidation TVA 18 % ? Le 15 % vu en source secondaire a-t-il un fondement ?
-6. Comptes : 4453 transport / 4454 services extérieurs et 4432/4433 à utiliser dès le pilote ? Exclusions art. 197 (LF2026) à encoder ? Crédit 4449 : report seul ou remboursement, délais ?
+6. Comptes : 4453 transport / 4454 services extérieurs confirmés par écrit le 23 décembre 2026 et ajoutés au catalogue (#134) ; reste 4432/4433 à utiliser dès le pilote ? Exclusions art. 197 (LF2026) à encoder ? Crédit 4449 : report seul ou remboursement, délais ?
 7. Échéances : 15 du mois suivant confirmé pour TVA et art. 99 ? Report jour non ouvré ? Régimes SMT/TPU concernés ?
 8. NIF : format et contrôle acceptables ? Attestation : validité 3 mois calendaires confirmée, preuve à la date de paiement ?
 9. Dates d'effet à inscrire pour chaque règle (2025-01-01 seuil et art. 99, LF2026 pour art. 62/64/197) et traitement des factures antérieures ?
