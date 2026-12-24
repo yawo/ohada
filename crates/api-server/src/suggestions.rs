@@ -429,6 +429,26 @@ impl<
         now: &'a str,
     ) -> crate::ingestion::EntryStageFuture<'a> {
         Box::pin(async move {
+            // Collection indispensable v2 illisible/absente
+            // (lignes vides au normalisé) : l'imputation ne peut
+            // rien suggérer et échouerait avant l'évaluation.
+            // Évaluation directe sans suggestion : refus dur
+            // chemin + motif, tri BLOCKED, aucune écriture.
+            if crate::ingestion::v2_indispensable_collection_block(payload) {
+                return crate::ingestion::send_proposal_to_hitl_with_resolver(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    extraction_id,
+                    payload,
+                    &json!({ "output": { "decisions": [] } }),
+                    country,
+                    confidence_bp,
+                    now,
+                    self.pack_resolver.as_deref(),
+                )
+                .await;
+            }
             let request = ImputationRequest {
                 tenant_id: tenant_id.into(),
                 extraction_id: extraction_id.into(),
