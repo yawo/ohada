@@ -4724,9 +4724,6 @@ async fn submit_journal_entry(
         },
         "unverified_tax_rule_ids": context.unverified_tax_rule_ids,
         "decision_amount_xof": decision_amount.to_string(),
-        "pack_id": context.pack_provenance.as_ref().map(|p| p.pack_id.clone()),
-        "pack_version": context.pack_provenance.as_ref().map(|p| p.pack_version.clone()),
-        "content_hash": context.pack_provenance.as_ref().map(|p| p.content_hash.clone()),
     })
     .to_string();
     let mut tx = state.pool.begin().await?;
@@ -5779,7 +5776,7 @@ mod tests {
             assert_eq!(count, 0);
         }
         // Bootstrap flag fermé, pack publié embarqué : refusé aussi.
-        let (_, _, _, boot_state) = test_app_with_ingestion_state(None).await?;
+        let (_, boot_pool, _, boot_state) = test_app_with_ingestion_state(None).await?;
         let boot = boot_state
             .bootstrap_tokens(vec![TenantCredential {
                 tenant_id: "tenant-sn-boot".to_owned(),
@@ -5790,6 +5787,11 @@ mod tests {
             }])
             .await;
         assert!(boot.is_err(), "bootstrap SN flag fermé refusé");
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-sn-boot'")
+                .fetch_one(&boot_pool)
+                .await?;
+        assert_eq!(count, 0, "zéro création bootstrap flag fermé");
         // Pack demandé absent du résolveur refusé aussi pour TG.
         let absent = request(
             app.clone(),
@@ -5834,12 +5836,48 @@ mod tests {
 
     /// #112 : vrai résolveur embarqué sans injection, flag ouvert :
     /// POST /tenants fictif crée SN affecté sn-2026-v1-2, ID en
-    /// base et API, état expert inchangé par la publication,
-    /// premier dossier traité tamponné du triplet 1.2.0, zéro
-    /// auto-POSTED avant décision humaine.
+    /// base et API, état expert inchangé par la publication, puis
+    /// premier dossier = achat SN fictif uploadé via /documents
+    /// (OCR/imputation simulés, extraction v2), triplet exact
+    /// 1.2.0 dans l'extraction et le normalisé, une seule tâche
+    /// HITL, zéro POSTED à confiance maximale, seuil par défaut
+    /// non forcé.
     #[tokio::test]
     async fn sn_tenant_creation_flag_on_published_pack_first_dossier_triplet() -> Result<()> {
-        let (_app, pool, tokens, state) = test_app_with_ingestion_state(None).await?;
+        let mut payload = v2_fixture("invoice");
+        payload["country_code_detected"] = json!("SN");
+        payload["document"]["number"] = json!("FACT-FICTIVE-SN-V2-001");
+        payload["document"]["invoice_reference"] = json!("FACT-FICTIVE-SN-V2-001");
+        payload["document"]["issue_date"] = json!("2026-06-15");
+        payload["document"]["due_date"] = json!("2026-07-15");
+        payload["document"]["confidence_bp"] = json!(10000);
+        payload["lines"][0]["description"] = json!("Marchandises fictives SN");
+        payload["lines"][0]["confidence_bp"] = json!(10000);
+        payload["quality"]["overall_confidence_bp"] = json!(10000);
+        for field in payload["quality"]["field_confidence"]
+            .as_array_mut()
+            .unwrap()
+        {
+            field["confidence_bp"] = json!(10000);
+        }
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: payload.to_string(),
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "SN",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "604",
+            Some("604"),
+            10_000,
+        )?);
+        // Vrai résolveur embarqué : aucun pack injecté, ni dans
+        // l'ingestion, ni dans l'imputation, ni dans l'app.
+        let ingestion = ingestion.with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+        let (_app, pool, tokens, state) = test_app_with_ingestion_state(Some(ingestion)).await?;
         let app = router(state.with_sn_enabled(true));
         let created = request(
             app.clone(),
@@ -5847,7 +5885,7 @@ mod tests {
             "POST",
             "/tenants",
             r#"{"id": "tenant-sn", "name": "Cabinet SN fictif", "country_code": "SN",
-                "accounting_regime": "SMT", "hitl_amount_threshold_xof": "100000"}"#,
+                "accounting_regime": "SMT"}"#,
         )
         .await;
         assert_eq!(created.status(), StatusCode::CREATED);
@@ -5873,42 +5911,66 @@ mod tests {
                 "PENDING".to_owned()
             )
         );
-        // Premier dossier SN traité : vente fictive TVA 18 %,
-        // seuil HITL dépassé, confiance max.
-        let body = r#"{"journal_code":"VE","entry_date":"2026-06-15",
-            "description":"Vente fictive SN 1.2.0","confidence_bp":10000,
-            "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"118000","line_role":"THIRD_PARTY"},
-                     {"account_code":"4431","side":"CREDIT","amount_xof":"18000","line_role":"VAT_OUTPUT","tax_rule_id":"SN_VAT_STANDARD"},
-                     {"account_code":"701","side":"CREDIT","amount_xof":"100000","line_role":"OTHER"}]}"#;
-        let (status, entry) = fetch_json_req(
-            app,
+        // Premier dossier SN : upload achat fictif, confiance max,
+        // seuil HITL par défaut (1 000 000) non forcé, TTC 118 000
+        // en dessous : l'achat IA reste en HITL (ADR 001).
+        let (status, value) = upload(
+            app.clone(),
             &sn_token,
-            "POST",
-            "/tenants/tenant-sn/journal-entries",
-            body,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture achat fictive SN v2".to_vec(),
         )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED, "{entry}");
-        assert_eq!(entry["status"], "PENDING_HITL", "{entry}");
-        let posted: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM journal_entries \
-             WHERE tenant_id = 'tenant-sn' AND status = 'POSTED'",
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
+        assert_eq!(proposal["lines"][0]["account_code"], "604");
+        assert_eq!(proposal["lines"][1]["account_code"], "4452");
+        assert_eq!(proposal["lines"][2]["account_code"], "401");
+        assert_eq!(proposal["total_debit_xof"], "118000");
+        assert_eq!(proposal["total_credit_xof"], "118000");
+        let document_id = document["id"].as_str().expect("doc").to_owned();
+        // Triplet exact 1.2.0 : extraction persistée + normalisé.
+        let row: (String, String, String, String, String) = sqlx::query_as(
+            "SELECT e.schema_version, e.pack_id, e.pack_version, e.content_hash, \
+                    n.normalized_json \
+             FROM extractions e JOIN extraction_normalized_v2 n \
+               ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+             WHERE e.tenant_id = 'tenant-sn' AND e.document_id = $1",
         )
+        .bind(&document_id)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(posted, 0, "zéro auto-POSTED");
-        let context: String = sqlx::query_scalar(
-            "SELECT tax_context_json FROM journal_entries WHERE tenant_id = 'tenant-sn'",
-        )
-        .fetch_one(&pool)
-        .await?;
-        let context: Value = serde_json::from_str(&context)?;
-        assert_eq!(context["pack_id"], "sn-2026-v1-2");
-        assert_eq!(context["pack_version"], "1.2.0");
+        assert_eq!(row.0, "2");
+        assert_eq!(row.1, "sn-2026-v1-2");
+        assert_eq!(row.2, "1.2.0");
         assert_eq!(
-            context["content_hash"],
+            row.3,
             "sha256:a695b62bcb765647f836f1b1120238b25435ad42cc4c7cfcfeb55cf836a35f07"
         );
+        let normalized: Value = serde_json::from_str(&row.4)?;
+        assert_eq!(normalized["pack_provenance"]["pack_id"], "sn-2026-v1-2");
+        assert_eq!(normalized["pack_provenance"]["pack_version"], "1.2.0");
+        assert_eq!(
+            normalized["pack_provenance"]["content_hash"],
+            "sha256:a695b62bcb765647f836f1b1120238b25435ad42cc4c7cfcfeb55cf836a35f07"
+        );
+        // Une seule tâche HITL, zéro POSTED avant décision humaine.
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM hitl_tasks \
+                     WHERE tenant_id = 'tenant-sn' AND document_id = $1), \
+                    (SELECT COUNT(*) FROM journal_entries \
+                     WHERE tenant_id = 'tenant-sn' AND document_id = $1 \
+                       AND status = 'POSTED')",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (1, 0), "une HITL, zéro auto-POSTED");
+        std::fs::remove_dir_all(storage_dir)?;
         Ok(())
     }
 
