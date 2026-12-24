@@ -366,6 +366,41 @@ pub(crate) fn validate_persisted_extraction(
     }
 }
 
+/// Cohérence normalisé/brut (#145, ré-revue) : égalité stricte,
+/// à une seule équivalence près — un dossier v2 préexistant au
+/// champ additif `airsi_rate_printed_bp` porte un brut historique
+/// sans la clé et un normalisé persisté sans la clé, alors que
+/// l'attendu actuel sérialise `null`. Absent vaut alors `null`
+/// pour ce seul champ, ligne par ligne, uniquement quand le brut
+/// historique n'a pas la clé. Une valeur AIRSI lue non nulle, un
+/// brut explicite `null` (format actuel) ou toute divergence sur
+/// un autre champ restent incohérents. Le JSON persisté n'est
+/// jamais réécrit : l'adaptation ne vit que dans la comparaison.
+fn normalized_matches_expected(normalized: &Value, expected: &Value, raw: &Value) -> bool {
+    if normalized == expected {
+        return true;
+    }
+    let mut adapted = normalized.clone();
+    let (Some(lines), Some(raw_lines)) = (adapted["lines"].as_array_mut(), raw["lines"].as_array())
+    else {
+        return false;
+    };
+    if lines.len() != raw_lines.len() {
+        return false;
+    }
+    for (line, raw_line) in lines.iter_mut().zip(raw_lines) {
+        let (Some(object), Some(raw_object)) = (line.as_object_mut(), raw_line.as_object()) else {
+            return false;
+        };
+        if !object.contains_key("airsi_rate_printed_bp")
+            && !raw_object.contains_key("airsi_rate_printed_bp")
+        {
+            object.insert("airsi_rate_printed_bp".to_owned(), Value::Null);
+        }
+    }
+    adapted == *expected
+}
+
 fn validate_persisted_v2(
     parts: &PersistedExtractionParts<'_>,
     resolver: Option<&CountryPackResolver>,
@@ -461,7 +496,7 @@ fn validate_persisted_v2(
                 return v2_invalid("extraction v2 invalide : brut non conforme au schéma v2");
             }
         };
-    if normalized_value["extraction"] != expected_extraction {
+    if !normalized_matches_expected(&normalized_value["extraction"], &expected_extraction, &raw) {
         return v2_invalid("extraction v2 invalide : normalisé incohérent avec le brut");
     }
     let flagged_contradictions: Vec<&str> = normalized
@@ -2068,6 +2103,10 @@ fn build_proposal_with_tax_book(
                         | "PACK_NOT_EFFECTIVE_ON_DOCUMENT_DATE"
                         | "SUBTYPE_DOCUMENT_TYPE_MISMATCH"
                 ) || (matches!(code, "MISSING_VALUE" | "UNREADABLE_VALUE")
+                    // AIRSI absent = pas de retenue, jamais bloquant ;
+                    // présent illisible = refus motivé du moteur
+                    // (AIRSI_NOT_VALIDATED), pas un flag générique.
+                    && !path.ends_with(".airsi_rate_printed_bp")
                     && (path.starts_with("totals.")
                         || path.starts_with("lines")
                         || path == "document.issue_date"
@@ -2090,7 +2129,8 @@ fn build_proposal_with_tax_book(
                 .map(|lines| {
                     lines
                         .iter()
-                        .map(|line| ExtractedPurchaseLine {
+                        .enumerate()
+                        .map(|(index, line)| ExtractedPurchaseLine {
                             line_ref: line["line_ref"].as_str().unwrap_or_default().to_owned(),
                             description: line["description"]
                                 .as_str()
@@ -2101,6 +2141,18 @@ fn build_proposal_with_tax_book(
                                 .as_u64()
                                 .and_then(|value| u32::try_from(value).ok()),
                             vat_amount: line["vat_amount"].as_i64(),
+                            airsi_rate_printed_bp: line["airsi_rate_printed_bp"]
+                                .as_u64()
+                                .and_then(|value| u32::try_from(value).ok()),
+                            airsi_rate_unreadable: extraction["quality"]["field_confidence"]
+                                .as_array()
+                                .is_some_and(|fields| {
+                                    fields.iter().any(|field| {
+                                        field["field_path"]
+                                            == format!("lines[{index}].airsi_rate_printed_bp")
+                                            && field["status"] == "UNREADABLE"
+                                    })
+                                }),
                             amount_ttc: line["amount_ttc"].as_i64(),
                         })
                         .collect()
@@ -2142,6 +2194,9 @@ fn build_proposal_with_tax_book(
                             amount_ht: line["amount_ht"].as_i64(),
                             vat_rate_printed_bp: printed_rate_bp(&line["vat_rate_printed_pct"]),
                             vat_amount: line["vat_amount"].as_i64(),
+                            airsi_rate_printed_bp: printed_rate_bp(&line["airsi_rate_printed_pct"]),
+                            // v1 sans statut par champ : null = absent.
+                            airsi_rate_unreadable: false,
                             amount_ttc: line["amount_ttc"].as_i64(),
                         })
                         .collect()
@@ -2235,6 +2290,8 @@ fn entry_proposal_json(outcome: ProposalOutcome) -> Option<Value> {
             "total_ht_xof": proposal.total_ht_xof.to_string(),
             "total_vat_xof": proposal.total_vat_xof.to_string(),
             "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+            "total_airsi_xof": proposal.total_airsi_xof.to_string(),
+            "hitl_warnings": proposal.hitl_warnings,
             "total_debit_xof": proposal.total_debit_xof.to_string(),
             "total_credit_xof": proposal.total_credit_xof.to_string(),
             "refusals": [],
@@ -3328,6 +3385,7 @@ fn proposal_tax_context_json(
         "total_ht_xof": proposal.total_ht_xof.to_string(),
         "total_vat_xof": proposal.total_vat_xof.to_string(),
         "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+        "total_airsi_xof": proposal.total_airsi_xof.to_string(),
         "pack_id": provenance.map(|p| p.pack_id.clone()),
         "pack_version": provenance.map(|p| p.pack_version.clone()),
         "content_hash": provenance.map(|p| p.content_hash.clone()),
@@ -3452,6 +3510,27 @@ async fn insert_proposal_hitl_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    // Avertissements bloquants du moteur (exception temporaire
+    // AIRSI CI 2.1.0) : motif UNVERIFIED_TAX_RULE lisible dans le
+    // détail de la tâche, décision humaine en connaissance de
+    // cause. La proposition est déjà PENDING_HITL, jamais POSTED.
+    for warning in &proposal.hitl_warnings {
+        let rule_id = warning.rsplit(" : ").next().unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO hitl_reasons \
+             (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
+             VALUES ($1, $2, $3, $4, 'BLOCKING', $5, $6)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(tenant_id)
+        .bind(&task_id)
+        .bind(serde_name(&HitlReasonCode::UnverifiedTaxRule))
+        .bind(rule_id)
+        .bind(serde_json::to_string(warning).unwrap_or_default())
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    }
     // Marqueur d'unicité de la proposition initiale (0014) : seule
     // cette insertion le crée. Extourne et remplacement copient
     // extraction_id sans passer ici, ils restent donc possibles.

@@ -818,7 +818,7 @@ pub async fn connect_database(database_url: &str) -> Result<AnyPool> {
 const ACCOUNTS_CATALOG: &str = include_str!("../../../specs/syscohada_accounts.json");
 
 /// Seede la table `accounts` depuis le catalogue SYSCOHADA embarqué
-/// (`specs/syscohada_accounts.json`, 282 comptes), en upsert idempotent
+/// (`specs/syscohada_accounts.json`, 283 comptes), en upsert idempotent
 /// portable SQLite/PostgreSQL (`ON CONFLICT ... DO UPDATE`, syntaxe
 /// commune aux deux moteurs via sqlx Any).
 ///
@@ -4688,6 +4688,7 @@ async fn submit_journal_entry(
         }),
         tax_attestation_expires_on: request.tax_attestation_expires_on,
         unverified_tax_rule_ids,
+        pack_provenance: tax_rule_book.pack_provenance.clone(),
         additional_hitl_reasons: vat_mapping_reasons,
     };
     let catalog = load_account_catalog(&state.pool).await?;
@@ -5113,6 +5114,7 @@ mod tests {
              ('611', 'Transports sur achats', 6, 'DEBIT', 1),
              ('622', 'Locations et charges locatives', 6, 'DEBIT', 1),
              ('447', 'État, impôts retenus à la source', 4, 'CREDIT', 1),
+             ('4478', 'Retenues AIRSI', 4, 'CREDIT', 1),
              ('55', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
              ('631', 'Frais de services bancaires et assimilés', 6, 'DEBIT', 0),
              ('6317', 'Frais d''instruments de monnaie électronique', 6, 'DEBIT', 1),
@@ -7011,6 +7013,7 @@ mod tests {
                     ci_exemption: None,
                     tax_attestation_expires_on: None,
                     unverified_tax_rule_ids: Vec::new(),
+                    pack_provenance: None,
                     additional_hitl_reasons: Vec::new(),
                 };
                 let mut ids = UuidEntryIds;
@@ -9029,6 +9032,7 @@ mod tests {
             ci_exemption: None,
             tax_attestation_expires_on: None,
             unverified_tax_rule_ids: Vec::new(),
+            pack_provenance: None,
             additional_hitl_reasons: Vec::new(),
         };
         let mut ids = UuidEntryIds;
@@ -13626,7 +13630,7 @@ mod tests {
     /// Régression prod 2026-12-13 : `accounts` vide (jamais seedée),
     /// écriture rejetée `unknown account` alors que la suggestion
     /// d'imputation lisait le catalogue JSON. Le seed de démarrage doit
-    /// peupler les 282 comptes sur base vierge (vraies migrations),
+    /// peupler les 283 comptes sur base vierge (vraies migrations),
     /// être idempotent, restaurer un libellé altéré, et laisser passer
     /// l'écriture HA 2442/4451/401 du parcours réel.
     #[tokio::test]
@@ -13641,11 +13645,11 @@ mod tests {
             .await?;
         assert_eq!(count, 0, "base vierge : aucun compte avant seed");
 
-        assert_eq!(seed_accounts(&pool).await?, 282);
+        assert_eq!(seed_accounts(&pool).await?, 283);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
             .fetch_one(&pool)
             .await?;
-        assert_eq!(count, 282);
+        assert_eq!(count, 283);
         for code in ["2442", "4451", "401"] {
             let postable: i32 =
                 sqlx::query_scalar("SELECT is_postable FROM accounts WHERE code = $1")
@@ -13660,11 +13664,11 @@ mod tests {
         sqlx::query("UPDATE accounts SET label = 'altéré' WHERE code = '2442'")
             .execute(&pool)
             .await?;
-        assert_eq!(seed_accounts(&pool).await?, 282);
+        assert_eq!(seed_accounts(&pool).await?, 283);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
             .fetch_one(&pool)
             .await?;
-        assert_eq!(count, 282);
+        assert_eq!(count, 283);
         let label: String = sqlx::query_scalar("SELECT label FROM accounts WHERE code = '2442'")
             .fetch_one(&pool)
             .await?;
@@ -15135,6 +15139,738 @@ rules:
         .await?;
         assert_eq!(status, StatusCode::OK, "réponse : {approved}");
         assert_eq!(approved["status"], "POSTED");
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #145, ré-revue : dossier v2 préexistant au champ AIRSI —
+    /// brut historique sans la clé et normalisé persisté sans la
+    /// clé (format réellement antérieur, pas un snapshot régénéré
+    /// avec `null`). L'équivalence absent/null ne vaut que pour
+    /// ce seul champ et ce brut sans valeur : GET HITL approuvable
+    /// et approbation humaine POSTED, sans réécrire le JSON
+    /// persisté. Discriminants : divergence sur un autre champ,
+    /// valeur AIRSI lue non nulle face à une clé normalisée
+    /// absente, et brut explicite `null` face à une clé absente
+    /// restent INVALID (égalité stricte partout ailleurs).
+    #[tokio::test]
+    async fn preexisting_v2_dossier_without_airsi_key_stays_approvable() -> Result<()> {
+        let mut payload = v2_fixture("invoice");
+        payload["document"]["issue_date"] = json!("2026-01-05");
+        payload["document"]["due_date"] = json!("2026-02-05");
+        payload["lines"][0]["description"] = json!("Transport fictif");
+        assert!(
+            payload["lines"][0].get("airsi_rate_printed_bp").is_none(),
+            "brut historique sans clé AIRSI : {payload}"
+        );
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: payload.to_string(),
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_catalog(
+            "TG",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"611","label":"Transports sur achats","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "611",
+        )?);
+        let ingestion = ingestion.with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+        let (app, pool, tokens) =
+            test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture fictive v2 preexistante sans AIRSI".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        let document_id = document["id"].as_str().expect("doc").to_owned();
+        let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
+
+        // Format préexistant : le normalisé persisté avant l'ajout
+        // du champ ne portait pas la clé. On retire la clé `null`
+        // que le normaliseur actuel sérialise pour reproduire
+        // exactement ce format ; ensuite plus aucune réécriture.
+        let row: (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = sqlx::query_as(
+            "SELECT e.id, e.payload_json, e.pack_id, e.pack_version, e.content_hash, \
+                    n.normalized_json, n.fragment_pack_id, n.fragment_pack_version, \
+                    n.fragment_content_hash \
+             FROM extractions e \
+             JOIN extraction_normalized_v2 n \
+               ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+             WHERE e.tenant_id = 'tenant-b' AND e.document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        let (extraction_id, raw_json, pack_id, pack_version, content_hash) =
+            (row.0, row.1, row.2, row.3, row.4);
+        let (fragment_pack_id, fragment_pack_version, fragment_content_hash) =
+            (row.6, row.7, row.8);
+        let raw: Value = serde_json::from_str(&raw_json)?;
+        assert!(raw["lines"][0].get("airsi_rate_printed_bp").is_none());
+        let mut old_normalized: Value = serde_json::from_str(&row.5)?;
+        for line in old_normalized["extraction"]["lines"]
+            .as_array_mut()
+            .expect("lines")
+        {
+            line.as_object_mut()
+                .expect("line")
+                .remove("airsi_rate_printed_bp");
+        }
+        assert!(
+            old_normalized["extraction"]["lines"][0]
+                .get("airsi_rate_printed_bp")
+                .is_none(),
+            "normalisé préexistant sans clé : {old_normalized}"
+        );
+        let old_normalized_json = old_normalized.to_string();
+        sqlx::query(
+            "UPDATE extraction_normalized_v2 SET normalized_json = $1 \
+             WHERE tenant_id = 'tenant-b' AND extraction_id = $2",
+        )
+        .bind(&old_normalized_json)
+        .bind(&extraction_id)
+        .execute(&pool)
+        .await?;
+
+        // Discriminants sur le validateur unique, mêmes pièces.
+        let validate = |raw_json: &str, normalized_json: &str| {
+            crate::ingestion::validate_persisted_extraction(
+                &crate::ingestion::PersistedExtractionParts {
+                    extraction_id: Some(&extraction_id),
+                    schema_version: Some("2"),
+                    payload_json: Some(raw_json),
+                    pack_id: Some(&pack_id),
+                    pack_version: Some(&pack_version),
+                    content_hash: Some(&content_hash),
+                    normalized_json: Some(normalized_json),
+                    record_schema_version: Some("2"),
+                    fragment_pack_id: Some(&fragment_pack_id),
+                    fragment_pack_version: Some(&fragment_pack_version),
+                    fragment_content_hash: Some(&fragment_content_hash),
+                    tenant_country_code: Some("TG"),
+                    entry_tax_context_json: None,
+                },
+                None,
+            )
+        };
+        let state = validate(&raw_json, &old_normalized_json);
+        assert_eq!(state.kind, "V2");
+        assert!(
+            state.approvable,
+            "préexistant approuvable : {:?}",
+            state.error
+        );
+        // Autre champ divergent : égalité stricte, toujours INVALID.
+        let mut diverged = old_normalized.clone();
+        diverged["extraction"]["lines"][0]["amount_ht"] = json!(100_001);
+        let state = validate(&raw_json, &diverged.to_string());
+        assert!(!state.approvable, "divergence autre champ refusée");
+        // Valeur AIRSI lue non nulle, clé normalisée absente :
+        // jamais équivalente à absent.
+        let mut raw_with_airsi = raw.clone();
+        raw_with_airsi["lines"][0]["airsi_rate_printed_bp"] = json!(200);
+        let state = validate(&raw_with_airsi.to_string(), &old_normalized_json);
+        assert!(!state.approvable, "valeur AIRSI lue vs clé absente refusée");
+        // Brut explicite `null` (format actuel) face à une clé
+        // normalisée absente : pas le format historique, refusé.
+        let mut raw_null_airsi = raw.clone();
+        raw_null_airsi["lines"][0]["airsi_rate_printed_bp"] = Value::Null;
+        let state = validate(&raw_null_airsi.to_string(), &old_normalized_json);
+        assert!(
+            !state.approvable,
+            "brut null explicite vs clé absente refusé"
+        );
+
+        // Vrai parcours : détail HITL approuvable, zéro POSTED,
+        // approbation humaine, JSON persisté inchangé.
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["extraction_state"]["kind"], "V2", "{detail}");
+        assert_eq!(
+            detail["extraction_state"]["approvable"], true,
+            "détail préexistant : {detail}"
+        );
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Validation humaine dossier préexistant"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "réponse : {approved}");
+        assert_eq!(approved["status"], "POSTED");
+        let persisted: (String, String) = sqlx::query_as(
+            "SELECT e.payload_json, n.normalized_json FROM extractions e \
+             JOIN extraction_normalized_v2 n \
+               ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+             WHERE e.tenant_id = 'tenant-b' AND e.id = $1",
+        )
+        .bind(&extraction_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(persisted.0, raw_json, "brut jamais réécrit");
+        assert_eq!(
+            persisted.1, old_normalized_json,
+            "normalisé préexistant jamais réécrit"
+        );
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #111, revue #145 : dossier CI fictif par le vrai chemin
+    /// upload -> extraction -> suggestion -> proposition ->
+    /// PENDING_HITL, résolveur isolé portant le pack réel
+    /// ci-2026-v2-1 (affectation de test uniquement, embarqué
+    /// inchangé CI v1). Taux AIRSI réduit imprimé 2 % : montant
+    /// recalculé par le moteur sur le HT (2 000), ligne 4478 du
+    /// mapping pack au crédit, fournisseur réduit d'autant,
+    /// proposition équilibrée persistée, avertissement lisible
+    /// dans le détail HITL via l'API, zéro POSTED à confiance
+    /// maximale, POSTED seulement après approbation humaine.
+    /// Même taux 1,5 % sous le pack courant CI v1 : refus motivé
+    /// AIRSI_NOT_VALIDATED, dossier BLOCKED, aucune écriture —
+    /// l'exception ne fuit pas hors du triplet 2.1.0.
+    #[tokio::test]
+    async fn ci_airsi_reduced_real_dossier_path_isolated_pack_2_1_0() -> Result<()> {
+        use core_accounting::country_pack::{
+            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
+        };
+        const MANIFEST: &str = include_str!("../../../country-packs/ci/ci-2026-v2-1/manifest.yaml");
+        const TAX_RULES: &str =
+            include_str!("../../../country-packs/ci/ci-2026-v2-1/tax_rules.yaml");
+        const MAPPINGS: &str =
+            include_str!("../../../country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml");
+        let manifest = CountryPackManifest::from_yaml_with_file_contents(
+            MANIFEST,
+            [
+                (
+                    "country-packs/ci/ci-2026-v2-1/tax_rules.yaml",
+                    TAX_RULES.as_bytes(),
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2-1/hitl_policies.yaml",
+                    include_bytes!("../../../country-packs/ci/ci-2026-v2-1/hitl_policies.yaml")
+                        as &[u8],
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2-1/journal_codes.yaml",
+                    include_bytes!("../../../country-packs/ci/ci-2026-v2-1/journal_codes.yaml"),
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml",
+                    MAPPINGS.as_bytes(),
+                ),
+            ],
+        )?;
+        let pack = ResolvedCountryPack::with_vat_mapping_book(
+            manifest,
+            TaxRuleBook::from_yaml(TAX_RULES)?,
+            Some(VatAccountMappingBook::from_yaml(MAPPINGS)?),
+        )?;
+        assert_eq!(pack.provenance().pack_id, "ci-2026-v2-1");
+        let resolver = Arc::new(
+            CountryPackResolver::from_packs(vec![pack])?
+                .with_explicit_assignment(CountryCode::Ci, "ci-2026-v2-1")?,
+        );
+        // Embarqué inchangé : aucune affectation courante 2.1.0.
+        assert_eq!(
+            CountryPackResolver::embedded()?
+                .explicit_pack(CountryCode::Ci)?
+                .manifest()
+                .pack_id,
+            "ci-2026-v1"
+        );
+
+        let extraction = |rate: &str, number: &str| {
+            format!(
+                r#"{{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+                  "supplier":{{"name":"Fournisseur fictif CI","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":10000}},
+                  "document":{{"number":"{number}","issue_date":"2026-06-15","confidence_bp":10000}},
+                  "lines":[{{"line_ref":"L1","description":"Marchandises fictives","amount_ht":100000,"vat_rate_printed_pct":18,
+                    "vat_amount":18000,"airsi_rate_printed_pct":{rate},"amount_ttc":118000,"confidence_bp":10000}}],
+                  "totals":{{"total_ht":100000,"total_vat":18000,"total_ttc":118000,"arithmetic_consistent":true}},
+                  "e_invoice":{{"kind":"NONE","qr_code_present":false,"evidence":""}},
+                  "tg_tax_attestation":{{"status":"NOT_APPLICABLE"}},
+                  "mobile_money":{{"is_mobile_money":false}},
+                  "quality":{{"overall_confidence_bp":10000,"flags":[]}}}}"#
+            )
+        };
+        let catalog = r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+            {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+            ]}"#;
+
+        // --- Pack 2.1.0 isolé, taux imprimé 2 % ---
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: extraction("2", "F-CI-AIRSI-2"),
+        });
+        ingestion.entry_stage = Arc::new(
+            suggestion_stage_with_choice("CI", catalog, "604", Some("604"), 10_000)?
+                .with_pack_resolver(resolver.clone()),
+        );
+        let ingestion = ingestion.with_pack_resolver(resolver.clone());
+        let (app, pool, tokens) = test_app_with_ingestion_and_cors(
+            Some(ingestion),
+            Vec::new(),
+            Some((*resolver).clone()),
+        )
+        .await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture fictive CI AIRSI".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
+        let lines = proposal["lines"].as_array().expect("lines");
+        assert_eq!(lines.len(), 4, "proposition : {proposal}");
+        assert_eq!(lines[0]["account_code"], "604");
+        assert_eq!(lines[0]["amount_xof"], "100000");
+        assert_eq!(lines[1]["account_code"], "4452");
+        assert_eq!(lines[1]["amount_xof"], "18000");
+        assert_eq!(lines[2]["account_code"], "4478");
+        assert_eq!(lines[2]["side"], "CREDIT");
+        assert_eq!(lines[2]["amount_xof"], "2000");
+        assert_eq!(lines[2]["role"], "WITHHOLDING");
+        assert_eq!(lines[2]["tax_rule_id"], "CI_AIRSI_REDUCED_2");
+        assert_eq!(lines[3]["account_code"], "401");
+        assert_eq!(lines[3]["amount_xof"], "116000");
+        assert_eq!(proposal["total_airsi_xof"], "2000");
+        assert_eq!(proposal["total_debit_xof"], "118000");
+        assert_eq!(proposal["total_credit_xof"], "118000");
+        assert!(
+            proposal["hitl_warnings"]
+                .as_array()
+                .is_some_and(|warnings| warnings.iter().any(|warning| warning
+                    .as_str()
+                    .is_some_and(|warning| warning.contains(
+                        "taux réduit AIRSI non vérifié, liste officielle DGI manquante"
+                    )))),
+            "avertissement proposition : {proposal}"
+        );
+        let document_id = document["id"].as_str().expect("doc").to_owned();
+        let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1 AND status='POSTED'), \
+                    (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1 AND status='PENDING_HITL'), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE tenant_id='tenant-a' AND document_id=$1)",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (0, 1, 1), "zéro POSTED à confiance maximale");
+        // Détail HITL via l'API : tâche, avertissement, lignes persistées.
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.a, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        assert!(
+            detail["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| {
+                    reason["reason_code"] == "UNVERIFIED_TAX_RULE"
+                        && reason["severity"] == "BLOCKING"
+                        && reason["policy_id"] == "CI_AIRSI_REDUCED_2"
+                        && reason["detail"].as_str().is_some_and(|detail| {
+                            detail.contains(
+                                "taux réduit AIRSI non vérifié, liste officielle DGI manquante",
+                            )
+                        })
+                })),
+            "avertissement tâche : {detail}"
+        );
+        let persisted: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT account_code, debit, credit FROM journal_lines \
+             WHERE tenant_id='tenant-a' AND entry_id=$1 ORDER BY line_no",
+        )
+        .bind(detail["task"]["entry_id"].as_str().expect("entry"))
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            persisted,
+            [
+                ("604".to_owned(), 100_000, 0),
+                ("4452".to_owned(), 18_000, 0),
+                ("4478".to_owned(), 0, 2_000),
+                ("401".to_owned(), 0, 116_000),
+            ]
+        );
+        // Approbation humaine seulement : POSTED équilibré.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Validation humaine AIRSI"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "réponse : {approved}");
+        assert_eq!(approved["status"], "POSTED");
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // --- Même dossier 1,5 % sous CI v1 courant : refus motivé ---
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: extraction("1.5", "F-CI-AIRSI-15-V1"),
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "CI",
+            catalog,
+            "604",
+            Some("604"),
+            10_000,
+        )?);
+        let (app, pool, tokens) =
+            test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture fictive CI AIRSI v1".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "BLOCKED", "document : {document}");
+        assert_eq!(document["entry_proposal"]["status"], "REFUSED");
+        assert!(
+            document["entry_proposal"]["refusals"]
+                .as_array()
+                .is_some_and(|refusals| refusals.iter().any(|refusal| {
+                    refusal["code"] == "AIRSI_NOT_VALIDATED"
+                        && refusal["message"]
+                            .as_str()
+                            .is_some_and(|message| message.contains("CI_AIRSI_REDUCED_1_5"))
+                })),
+            "refus motivé : {document}"
+        );
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1",
+        )
+        .bind(document["id"].as_str().expect("doc"))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 0, "aucune écriture sur refus");
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #111, re-revue #145 : vrai flux extraction v2 (défaut) du
+    /// taux AIRSI réduit. Donnée normalisée `airsi_rate_printed_bp`
+    /// portée jusqu'au moteur : pack CI 2.1.0 isolé = proposition
+    /// persistée équilibrée 4478 + avertissement (liste DGI +
+    /// schéma hypothèse non validée), zéro POSTED ; présent
+    /// illisible (null + UNREADABLE) = refus motivé, absent
+    /// (null + ABSENT) = proposition sans retenue ; valeur
+    /// extraite hors CI 2.1.0 (Togo courant, CI v1 courant) =
+    /// refus motivé AIRSI_NOT_VALIDATED, jamais silencieux.
+    #[tokio::test]
+    async fn ci_airsi_reduced_v2_normalized_real_flow() -> Result<()> {
+        use core_accounting::country_pack::{
+            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
+        };
+        const MANIFEST: &str = include_str!("../../../country-packs/ci/ci-2026-v2-1/manifest.yaml");
+        const TAX_RULES: &str =
+            include_str!("../../../country-packs/ci/ci-2026-v2-1/tax_rules.yaml");
+        const MAPPINGS: &str =
+            include_str!("../../../country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml");
+        let manifest = CountryPackManifest::from_yaml_with_file_contents(
+            MANIFEST,
+            [
+                (
+                    "country-packs/ci/ci-2026-v2-1/tax_rules.yaml",
+                    TAX_RULES.as_bytes(),
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2-1/hitl_policies.yaml",
+                    include_bytes!("../../../country-packs/ci/ci-2026-v2-1/hitl_policies.yaml")
+                        as &[u8],
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2-1/journal_codes.yaml",
+                    include_bytes!("../../../country-packs/ci/ci-2026-v2-1/journal_codes.yaml"),
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml",
+                    MAPPINGS.as_bytes(),
+                ),
+            ],
+        )?;
+        let pack = ResolvedCountryPack::with_vat_mapping_book(
+            manifest,
+            TaxRuleBook::from_yaml(TAX_RULES)?,
+            Some(VatAccountMappingBook::from_yaml(MAPPINGS)?),
+        )?;
+        let ci_resolver = Arc::new(
+            CountryPackResolver::from_packs(vec![pack])?
+                .with_explicit_assignment(CountryCode::Ci, "ci-2026-v2-1")?,
+        );
+        let catalog = r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+            {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+            ]}"#;
+
+        // Payload v2 fictif ; `airsi` = (valeur bp ou null, statut).
+        let payload = |country: &str, number: &str, airsi: Value, status: &str| {
+            let mut payload = v2_fixture("invoice");
+            payload["country_code_detected"] = json!(country);
+            payload["document"]["number"] = json!(number);
+            payload["document"]["issue_date"] = json!("2026-06-15");
+            payload["document"]["due_date"] = json!("2026-07-15");
+            payload["lines"][0]["description"] = json!("Marchandises fictives");
+            payload["lines"][0]["airsi_rate_printed_bp"] = airsi;
+            payload["quality"]["overall_confidence_bp"] = json!(10000);
+            payload["quality"]["field_confidence"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "field_path": "lines[0].airsi_rate_printed_bp",
+                    "confidence_bp": 10000,
+                    "status": status,
+                }));
+            payload
+        };
+
+        async fn upload_v2(
+            payload: Value,
+            country: &'static str,
+            catalog: &'static str,
+            resolver: Option<Arc<core_accounting::country_pack::CountryPackResolver>>,
+            tenant_b: bool,
+            marker: &'static str,
+        ) -> Result<(Value, Router, AnyPool, TestTokens, PathBuf)> {
+            let storage_dir = test_storage_dir();
+            let mut ingestion = invoice_ingestion(storage_dir.clone());
+            ingestion.gemini = Arc::new(MockGemini {
+                response: payload.to_string(),
+            });
+            let stage = suggestion_stage_with_choice(country, catalog, "604", Some("604"), 10_000)?;
+            ingestion.entry_stage = Arc::new(match &resolver {
+                Some(resolver) => stage.with_pack_resolver(resolver.clone()),
+                None => stage,
+            });
+            let ingestion = match &resolver {
+                Some(resolver) => ingestion.with_pack_resolver(resolver.clone()),
+                None => ingestion,
+            }
+            .with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+            let app_resolver = resolver.as_ref().map(|resolver| (**resolver).clone());
+            let (app, pool, tokens) =
+                test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), app_resolver).await?;
+            let token = if tenant_b { &tokens.b } else { &tokens.a };
+            let (status, value) = upload(
+                app.clone(),
+                token,
+                "/documents",
+                "application/pdf",
+                format!("%PDF-1.4 {marker}").into_bytes(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+            Ok((value, app, pool, tokens, storage_dir))
+        }
+
+        // --- CI 2.1.0 isolé, taux v2 lu 200 bp ---
+        let (value, app, pool, tokens, storage_dir) = upload_v2(
+            payload("CI", "F-CI-AIRSI-V2-2", json!(200), "READ"),
+            "CI",
+            catalog,
+            Some(ci_resolver.clone()),
+            false,
+            "facture fictive CI AIRSI v2",
+        )
+        .await?;
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
+        assert_eq!(proposal["total_airsi_xof"], "2000");
+        assert!(
+            proposal["lines"].as_array().is_some_and(|lines| lines
+                .iter()
+                .any(|line| line["account_code"] == "4478" && line["amount_xof"] == "2000")),
+            "ligne 4478 : {proposal}"
+        );
+        assert!(
+            proposal["hitl_warnings"]
+                .as_array()
+                .is_some_and(|warnings| {
+                    warnings.iter().any(|warning| {
+                        warning.as_str().is_some_and(|warning| {
+                            warning.contains("liste officielle DGI manquante")
+                                && warning.contains("schéma d'écriture hypothèse non validée")
+                        })
+                    })
+                }),
+            "avertissement complet : {proposal}"
+        );
+        // Normalisé persisté : la donnée v2 est là, triplet 2.1.0.
+        let normalized: String = sqlx::query_scalar(
+            "SELECT normalized_json FROM extraction_normalized_v2 WHERE tenant_id='tenant-a'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let normalized: Value = serde_json::from_str(&normalized)?;
+        assert_eq!(
+            normalized["extraction"]["lines"][0]["airsi_rate_printed_bp"], 200,
+            "normalisé : {normalized}"
+        );
+        assert_eq!(normalized["pack_provenance"]["pack_id"], "ci-2026-v2-1");
+        let posted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1 AND status='POSTED'",
+        )
+        .bind(document["id"].as_str().expect("doc"))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(posted, 0, "zéro POSTED avant décision humaine");
+        let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.a, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert!(
+            detail["reasons"].as_array().is_some_and(|reasons| {
+                reasons.iter().any(|reason| {
+                    reason["reason_code"] == "UNVERIFIED_TAX_RULE"
+                        && reason["detail"].as_str().is_some_and(|detail| {
+                            detail.contains("schéma d'écriture hypothèse non validée")
+                        })
+                })
+            }),
+            "avertissement tâche : {detail}"
+        );
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // --- Présent mais illisible : refus motivé, aucune écriture ---
+        let (value, _app, pool, _tokens, storage_dir) = upload_v2(
+            payload("CI", "F-CI-AIRSI-V2-ILLISIBLE", Value::Null, "UNREADABLE"),
+            "CI",
+            catalog,
+            Some(ci_resolver.clone()),
+            false,
+            "facture fictive CI AIRSI illisible",
+        )
+        .await?;
+        let document = &value["document"];
+        assert_eq!(document["status"], "BLOCKED", "document : {document}");
+        assert!(
+            document["entry_proposal"]["refusals"]
+                .as_array()
+                .is_some_and(|refusals| refusals.iter().any(|refusal| {
+                    refusal["code"] == "AIRSI_NOT_VALIDATED"
+                        && refusal["message"]
+                            .as_str()
+                            .is_some_and(|message| message.contains("illisible"))
+                })),
+            "refus illisible : {document}"
+        );
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1",
+        )
+        .bind(document["id"].as_str().expect("doc"))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 0);
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // --- Absent : proposition sans retenue, pas de refus ---
+        let (value, _app, _pool, _tokens, storage_dir) = upload_v2(
+            payload("CI", "F-CI-AIRSI-V2-ABSENT", Value::Null, "ABSENT"),
+            "CI",
+            catalog,
+            Some(ci_resolver),
+            false,
+            "facture fictive CI sans AIRSI",
+        )
+        .await?;
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        assert_eq!(document["entry_proposal"]["total_airsi_xof"], "0");
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // --- Hors CI : Togo courant, valeur extraite = refus motivé ---
+        let (value, _app, pool, _tokens, storage_dir) = upload_v2(
+            payload("TG", "F-TG-AIRSI-V2", json!(200), "READ"),
+            "TG",
+            catalog,
+            None,
+            true,
+            "facture fictive TG avec AIRSI",
+        )
+        .await?;
+        let document = &value["document"];
+        assert_eq!(document["status"], "BLOCKED", "document : {document}");
+        assert!(
+            document["entry_proposal"]["refusals"]
+                .as_array()
+                .is_some_and(|refusals| refusals
+                    .iter()
+                    .any(|refusal| refusal["code"] == "AIRSI_NOT_VALIDATED")),
+            "refus hors CI : {document}"
+        );
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-b' AND document_id=$1",
+        )
+        .bind(document["id"].as_str().expect("doc"))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 0);
+        std::fs::remove_dir_all(storage_dir)?;
+
+        // --- CI v1 courant, valeur v2 extraite = refus motivé ---
+        let (value, _app, pool, _tokens, storage_dir) = upload_v2(
+            payload("CI", "F-CI-AIRSI-V2-V1", json!(150), "READ"),
+            "CI",
+            catalog,
+            None,
+            false,
+            "facture fictive CI v1 AIRSI v2",
+        )
+        .await?;
+        let document = &value["document"];
+        assert_eq!(document["status"], "BLOCKED", "document : {document}");
+        assert!(
+            document["entry_proposal"]["refusals"]
+                .as_array()
+                .is_some_and(|refusals| refusals
+                    .iter()
+                    .any(|refusal| refusal["code"] == "AIRSI_NOT_VALIDATED")),
+            "refus CI v1 : {document}"
+        );
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1",
+        )
+        .bind(document["id"].as_str().expect("doc"))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 0);
         std::fs::remove_dir_all(storage_dir)?;
         Ok(())
     }

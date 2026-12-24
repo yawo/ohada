@@ -5,7 +5,12 @@ Tu recopies uniquement ce qui est lisible sur la pièce, au format
 décides aucun taux, aucune retenue, aucune déduction et aucune dispense.
 
 - Montants en XOF entiers signés, jamais de flottant. Taux imprimé en
-  points de base (`18 %` = `1800`), recopié tel quel.
+  points de base (`18 %` = `1800`), recopié tel quel. Même règle pour
+  le taux AIRSI réduit imprimé par ligne (`airsi_rate_printed_bp`,
+  `2 %` = `200`) : recopié s'il est lisible, `null` + statut `ABSENT`
+  dans `field_confidence` s'il ne figure pas sur la pièce, `null` +
+  statut `UNREADABLE` s'il y figure sans être lisible ; jamais déduit
+  d'une catégorie de produit.
 - Valeur absente ou illisible : `null`, confiance par champ abaissée et
   statut `ABSENT` ou `UNREADABLE` dans `field_confidence`. N'invente ni
   identifiant, ni RCCM, ni référence, ni token QR, ni date, ni total.

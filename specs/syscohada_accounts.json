@@ -1204,6 +1204,17 @@
       }
     },
     {
+      "code": "4478",
+      "label": "Retenues AIRSI",
+      "class": 4,
+      "normal_balance": "CREDIT",
+      "system": "NORMAL",
+      "is_postable": true,
+      "source": {
+        "page": "Confirmation écrite de Moussa Diago, expert-comptable, du 2026-12-24 (point 6, pack ci-2026-v2-1) : 4471 à 4474 déjà affectés, 4478 autres impôts et contributions retenus à la source"
+      }
+    },
+    {
       "code": "449",
       "label": "État, créances et dettes diverses",
       "class": 4,

@@ -15,8 +15,8 @@ inchangées et restent `verified: false` là où elles l'étaient.
   `$schema`, `schema_version: 1`, `verified: true`, `verification_note`,
   `accounts[]` avec `code`, `label`, `class`, `normal_balance`
   (DEBIT/CREDIT), `system: NORMAL`, `is_postable`, `source.url` par compte.
-- **282 comptes** (194 imputables) : classe 1 = 29, 2 = 33, 3 = 19,
-  4 = 42, 5 = 19, 6 = 65, 7 = 34, 8 = 34, 9 = 7.
+- **283 comptes** (195 imputables) : classe 1 = 29, 2 = 33, 3 = 19,
+  4 = 43, 5 = 19, 6 = 65, 7 = 34, 8 = 34, 9 = 7.
 - Comptes principaux 2-3 chiffres + sous-comptes 4 chiffres bien établis
   (401, 411, 421, 431, 4431, 4441/4449, 4451/4452/4453/4454, 521, 552, 571, 6019,
   6051/6052, 6317/6318, 6324, 7019…).
@@ -79,6 +79,19 @@ croisées entre elles.
   si absents. Source tracée par compte (`source.page`).
 - Le reste du catalogue garde son caveat : recherche croisée,
   non certifié expert-comptable.
+
+## Ajout 4478 (2026-12-24, #111)
+
+- **4478** « Retenues AIRSI » ajouté comme compte imputable
+  (CREDIT), absent du catalogue initial : le mapping AIRSI du
+  pack `ci-2026-v2-1` le référence, et une ligne persistée doit
+  exister au catalogue seedé (FK `journal_lines.account_code`).
+- Source : confirmation écrite de Moussa Diago,
+  expert-comptable, du 2026-12-24 (point 6) : 4471 à 4474 déjà
+  affectés, 4478 autres impôts et contributions retenus à la
+  source. Ajout explicite et tracé par compte (`source.page`),
+  pas une modification silencieuse du plan commun ; aucun autre
+  compte touché. Le pack CI 2.1.0 reste non affecté.
 
 ## Limites et incertitudes connues
 

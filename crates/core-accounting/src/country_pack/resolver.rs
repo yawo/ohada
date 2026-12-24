@@ -68,10 +68,17 @@ impl ResolvedCountryPack {
     /// le manifeste, contrôlé en cohérence (pays, version, statut).
     pub fn with_vat_mapping_book(
         manifest: CountryPackManifest,
-        tax_rule_book: TaxRuleBook,
+        mut tax_rule_book: TaxRuleBook,
         vat_mapping_book: Option<VatAccountMappingBook>,
     ) -> Result<Self, CountryPackError> {
         manifest.validate_tax_rule_book(&tax_rule_book)?;
+        // Provenance du livre = triplet exact du manifeste : elle
+        // borne les exceptions d'avertissement (AIRSI CI 2.1.0).
+        tax_rule_book.pack_provenance = Some(PackProvenance {
+            pack_id: manifest.pack_id.clone(),
+            pack_version: manifest.pack_version.clone(),
+            content_hash: manifest.content_hash.clone(),
+        });
         if let Some(book) = &vat_mapping_book {
             manifest.validate_vat_mapping_book(book)?;
         }
@@ -645,6 +652,7 @@ pub fn embedded_pack_status(country: CountryCode) -> Result<CountryPackStatus, C
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{route, ConfidenceBp, Routing, DEFAULT_CONFIDENCE_THRESHOLD_BP};
     use crate::tax::TaxRuleKind;
 
     const CI_SPECS_TAX: &[u8] = include_bytes!("../../../../specs/tax_rules_ci.yaml");
@@ -1124,6 +1132,401 @@ mod tests {
         assert!(matches!(
             resolver.resolve_explicit(CountryCode::Tg, ""),
             Err(CountryPackError::InvalidDate(_))
+        ));
+    }
+    /// Revue CI partielle du 2026-12-24 (#111) : le pack réel
+    /// `ci-2026-v2-1` (2.1.0, reviewed, non affecté) se charge en
+    /// isolé par le chargeur existant, triplet exact, triplets
+    /// croisés refusés, quatre règles, sept mappings TVA et le
+    /// mapping AIRSI 4478 confirmés, trois taux réduits AIRSI non
+    /// vérifiés calculés/proposés sous avertissement HITL
+    /// (exception temporaire), `published` refusé. L'embarqué affecte
+    /// toujours CI v1 aux nouveaux dossiers, son triplet d'origine
+    /// se relit sans changement, CI v2 reste non affecté, et le
+    /// routage d'une référence AIRSI non vérifiée part en HITL à
+    /// confiance maximale : zéro POSTED avant décision humaine.
+    #[test]
+    fn ci_v2_1_reviewed_partial_pack_loads_isolated_and_stays_unassigned() {
+        let ci_v2_1_files: &[(&str, &[u8])] = &[
+            (
+                "country-packs/ci/ci-2026-v2-1/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2-1/tax_rules.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v2-1/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2-1/hitl_policies.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v2-1/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2-1/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml",
+                include_bytes!(
+                    "../../../../country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml"
+                ),
+            ),
+        ];
+        let ci_v2_1_manifest_yaml =
+            include_str!("../../../../country-packs/ci/ci-2026-v2-1/manifest.yaml");
+        let ci_v2_1 = load_embedded_pack(&EmbeddedPack {
+            manifest_yaml: ci_v2_1_manifest_yaml,
+            files: ci_v2_1_files,
+        })
+        .expect("ci-2026-v2-1 real files load through existing loader");
+        assert_eq!(ci_v2_1.manifest.pack_id, "ci-2026-v2-1");
+        assert_eq!(ci_v2_1.manifest.pack_version, "2.1.0");
+        assert_eq!(ci_v2_1.manifest.status, CountryPackStatus::Reviewed);
+        let triplet = ci_v2_1.provenance();
+        assert_eq!(
+            triplet.content_hash,
+            "sha256:b3d355818968daa0380d74849795c69b33cf8b17a7e3579e93a9ccbb3fb358ed"
+        );
+        let validation = ci_v2_1
+            .manifest
+            .expert_validation
+            .as_ref()
+            .expect("expert validation tracée");
+        assert_eq!(
+            validation.reviewer.as_deref(),
+            Some("Moussa Diago, expert-comptable (réponse signée)")
+        );
+        assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-24"));
+        assert_eq!(validation.sources.len(), 7);
+
+        // Trois règles confirmées, périmètres et sources exacts.
+        let book = ci_v2_1.tax_rule_book();
+        for (id, rate_bp, point) in [
+            ("CI_VAT_REDUCED_9", Some(900), "Point 1"),
+            ("CI_FNE_VAT_DEDUCTION", None, "Point 2"),
+            ("CI_AIRSI_SERVICE_WITHHOLDING_2", Some(200), "Point 4"),
+            (
+                "CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5",
+                Some(500),
+                "Point 5",
+            ),
+        ] {
+            let rule = book.find(id).unwrap_or_else(|| panic!("{id} loaded"));
+            assert!(rule.verified, "{id} verified");
+            assert_eq!(rule.rate_bp, rate_bp, "{id} rate");
+            assert!(
+                rule.verification_note
+                    .as_deref()
+                    .is_some_and(|note| note.contains(point) && note.contains("2026-12-24")),
+                "{id} note sourcée par point"
+            );
+        }
+        assert_eq!(
+            book.find("CI_VAT_REDUCED_9")
+                .expect("vat 9")
+                .effective_from
+                .as_deref(),
+            Some("2026-01-17")
+        );
+        assert!(book
+            .find("CI_VAT_REDUCED_9")
+            .expect("vat 9")
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope.contains("jute") && scope.contains("engrais")));
+        assert!(book
+            .find("CI_FNE_VAT_DEDUCTION")
+            .expect("fne")
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope.contains("145 LPF") && scope.contains("perte")));
+        assert!(book
+            .find("CI_AIRSI_SERVICE_WITHHOLDING_2")
+            .expect("airsi service")
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope.contains("RNI/RSI") && scope.contains("libératoire")));
+
+        // Trois taux réduits AIRSI non vérifiés : exception
+        // temporaire, calcul autorisé, référence bloquante avec
+        // avertissement explicite, jamais POSTED automatique.
+        let unverified_airsi = [
+            ("CI_AIRSI_REDUCED_2", 200, 2_000),
+            ("CI_AIRSI_REDUCED_1_5", 150, 1_500),
+            ("CI_AIRSI_REDUCED_0_2", 20, 200),
+        ];
+        assert!(book.find("CI_AIRSI_REDUCED_2_5").is_none());
+        for (id, rate_bp, expected) in unverified_airsi {
+            let rule = book.find(id).unwrap_or_else(|| panic!("{id} loaded"));
+            assert!(!rule.verified, "{id} unverified");
+            assert_eq!(rule.rate_bp, Some(rate_bp), "{id} rate");
+            assert!(book.is_unverified_airsi_reduced_exception(rule));
+            assert_eq!(
+                book.calculate_tax(rule, crate::model::Xof(100_000))
+                    .expect("exception: moteur calcule"),
+                crate::model::Xof(expected),
+                "{id} montant calculé"
+            );
+            assert_eq!(
+                book.validate_references(&[id.to_owned()], "2026-06-15")
+                    .expect("reference known"),
+                [id.to_owned()],
+                "{id} référencée = revue humaine"
+            );
+        }
+        let airsi = book
+            .resolve(CountryCode::Ci, TaxRuleKind::Airsi, "2026-06-15")
+            .expect("airsi resolve");
+        assert_eq!(airsi.hitl_reasons.len(), 3);
+        for (id, _, _) in unverified_airsi {
+            assert!(airsi.hitl_reasons.iter().any(|reason| {
+                reason.policy_id.as_deref() == Some(id)
+                    && reason.severity == crate::model::Severity::Blocking
+                    && reason.detail.as_deref().is_some_and(|detail| {
+                        detail.contains(
+                            "taux réduit AIRSI non vérifié, liste officielle DGI manquante",
+                        )
+                    })
+            }));
+        }
+        // Confiance maximale + avertissement = HITL, jamais POSTED.
+        assert!(matches!(
+            route(
+                ConfidenceBp::new(10_000).expect("confidence"),
+                DEFAULT_CONFIDENCE_THRESHOLD_BP,
+                airsi.hitl_reasons.clone(),
+            ),
+            Routing::Hitl(_)
+        ));
+        // Toute autre règle non vérifiée reste refusée au calcul,
+        // avec motif : règle historique CI TVA réduite 9 %.
+        let historical =
+            TaxRuleBook::historical_for_country(CountryCode::Ci).expect("historical book");
+        let other = historical
+            .find("CI_VAT_REDUCED_9")
+            .expect("historical vat 9");
+        assert!(!historical.is_unverified_airsi_reduced_exception(other));
+        assert!(matches!(
+            other.calculate_tax(crate::model::Xof(100_000)),
+            Err(crate::tax::TaxError::UnverifiedTaxRule(_))
+        ));
+        // Non-régression v1/v2/historique : mêmes identifiants
+        // 1,5 % / 0,2 % hors triplet 2.1.0 = calcul refusé et
+        // motif ordinaire, jamais l'avertissement de l'exception.
+        // Le livre 2.1.0 privé de sa provenance refuse aussi.
+        for (label, old_book) in [
+            (
+                "v1",
+                TaxRuleBook::from_yaml(include_str!(
+                    "../../../../country-packs/ci/ci-2026-v1/tax_rules.yaml"
+                ))
+                .expect("ci v1 tax rules"),
+            ),
+            (
+                "v2",
+                TaxRuleBook::from_yaml(include_str!(
+                    "../../../../country-packs/ci/ci-2026-v2/tax_rules.yaml"
+                ))
+                .expect("ci v2 tax rules"),
+            ),
+            ("historique", historical.clone()),
+        ] {
+            for id in ["CI_AIRSI_REDUCED_1_5", "CI_AIRSI_REDUCED_0_2"] {
+                let rule = old_book.find(id).unwrap_or_else(|| panic!("{label} {id}"));
+                assert!(
+                    !old_book.is_unverified_airsi_reduced_exception(rule),
+                    "{label} {id}"
+                );
+                assert!(
+                    matches!(
+                        old_book.calculate_tax(rule, crate::model::Xof(100_000)),
+                        Err(crate::tax::TaxError::UnverifiedTaxRule(_))
+                    ),
+                    "{label} {id} calcul refusé"
+                );
+            }
+            let resolved = old_book
+                .resolve(CountryCode::Ci, TaxRuleKind::Airsi, "2026-06-15")
+                .expect("old airsi resolve");
+            assert!(
+                resolved.hitl_reasons.iter().all(|reason| reason
+                    .detail
+                    .as_deref()
+                    .is_none_or(|detail| !detail.contains(
+                        "taux réduit AIRSI non vérifié, liste officielle DGI manquante"
+                    ))),
+                "{label} motif ordinaire inchangé"
+            );
+        }
+        let mut stripped = book.clone();
+        stripped.pack_provenance = None;
+        let rule = stripped.find("CI_AIRSI_REDUCED_2").expect("reduced 2");
+        assert!(matches!(
+            stripped.calculate_tax(rule, crate::model::Xof(100_000)),
+            Err(crate::tax::TaxError::UnverifiedTaxRule(_))
+        ));
+
+        // Sept mappings TVA confirmés (point 7) + mapping AIRSI
+        // 4478 confirmé (point 6), codes/rôles/libellés/périmètres.
+        let mappings = ci_v2_1.vat_mapping_book().expect("mappings loaded");
+        assert_eq!(mappings.mappings.len(), 8);
+        assert!(mappings.mappings.iter().all(|mapping| mapping.verified));
+        assert!(mappings.mappings[..7].iter().all(|mapping| mapping
+            .verification_note
+            .as_deref()
+            .is_some_and(|note| note.contains("Point 7"))
+            && mapping.source.contains("Point 7")));
+        assert!(ci_v2_1.unverified_vat_mapping_reasons().is_empty());
+        let by_account: Vec<(&str, &str)> = mappings
+            .mappings
+            .iter()
+            .map(|mapping| (mapping.account_code.as_str(), mapping.label.as_str()))
+            .collect();
+        assert_eq!(
+            by_account,
+            [
+                ("4441", "État, TVA due"),
+                ("4449", "État, crédit de TVA à reporter"),
+                ("4451", "TVA récupérable sur immobilisations"),
+                ("4452", "TVA récupérable sur achats"),
+                ("4453", "TVA récupérable sur transport"),
+                (
+                    "4454",
+                    "TVA récupérable sur services extérieurs et autres charges"
+                ),
+                ("4431", "TVA facturée sur ventes de biens"),
+                ("4478", "Retenues AIRSI"),
+            ]
+        );
+        let airsi_mapping = mappings
+            .find(crate::country_pack::VatMappingRole::AirsiWithholding)
+            .expect("mapping AIRSI 4478");
+        assert_eq!(airsi_mapping.account_code, "4478");
+        assert!(airsi_mapping.verified);
+
+        // `published` refusé par le vrai chargeur (trois taux
+        // réduits AIRSI non vérifiés), le hash excluant le statut.
+        let published_yaml = ci_v2_1_manifest_yaml.replace("status: reviewed", "status: published");
+        assert!(matches!(
+            CountryPackManifest::from_yaml_with_file_contents(
+                &published_yaml,
+                ci_v2_1_files.iter().copied(),
+            ),
+            Err(CountryPackError::UnverifiedRulePublishable(_))
+        ));
+
+        // Registre isolé : courant CI v1, relecture CI v2 et v2-1.
+        let embedded = CountryPackResolver::embedded().expect("embedded packs load");
+        let ci_v1 = embedded
+            .explicit_pack(CountryCode::Ci)
+            .expect("CI current")
+            .clone();
+        let ci_v2 = load_embedded_pack(&EmbeddedPack {
+            manifest_yaml: include_str!("../../../../country-packs/ci/ci-2026-v2/manifest.yaml"),
+            files: &[
+                (
+                    "country-packs/ci/ci-2026-v2/tax_rules.yaml",
+                    include_bytes!("../../../../country-packs/ci/ci-2026-v2/tax_rules.yaml")
+                        as &[u8],
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2/hitl_policies.yaml",
+                    include_bytes!("../../../../country-packs/ci/ci-2026-v2/hitl_policies.yaml"),
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2/journal_codes.yaml",
+                    include_bytes!("../../../../country-packs/ci/ci-2026-v2/journal_codes.yaml"),
+                ),
+                (
+                    "country-packs/ci/ci-2026-v2/vat_account_mappings.yaml",
+                    include_bytes!(
+                        "../../../../country-packs/ci/ci-2026-v2/vat_account_mappings.yaml"
+                    ),
+                ),
+            ],
+        })
+        .expect("ci-2026-v2 real files load");
+        assert_eq!(ci_v2.manifest.status, CountryPackStatus::Draft);
+        let ci_v2_triplet = ci_v2.provenance();
+        let isolated = CountryPackResolver::from_current_and_reread_packs(
+            vec![ci_v1.clone()],
+            vec![ci_v2, ci_v2_1],
+        )
+        .expect("isolated registry");
+        assert_eq!(
+            isolated
+                .resolve_provenance(CountryCode::Ci, &triplet)
+                .expect("exact v2-1 triplet")
+                .provenance(),
+            triplet
+        );
+        assert_eq!(
+            isolated
+                .resolve_provenance(CountryCode::Ci, &ci_v2_triplet)
+                .expect("exact v2 triplet")
+                .provenance(),
+            ci_v2_triplet
+        );
+        // Triplets croisés refusés, jamais complétés.
+        for crossed in [
+            PackProvenance {
+                pack_id: "ci-2026-v2-1".to_owned(),
+                pack_version: "2.0.0".to_owned(),
+                content_hash: triplet.content_hash.clone(),
+            },
+            PackProvenance {
+                pack_id: "ci-2026-v2".to_owned(),
+                pack_version: "2.1.0".to_owned(),
+                content_hash: ci_v2_triplet.content_hash.clone(),
+            },
+            PackProvenance {
+                pack_id: "ci-2026-v2-1".to_owned(),
+                pack_version: "2.1.0".to_owned(),
+                content_hash: ci_v2_triplet.content_hash.clone(),
+            },
+            PackProvenance {
+                pack_id: "ci-2026-v2".to_owned(),
+                pack_version: "2.0.0".to_owned(),
+                content_hash: triplet.content_hash.clone(),
+            },
+        ] {
+            assert!(matches!(
+                isolated.resolve_provenance(CountryCode::Ci, &crossed),
+                Err(CountryPackError::ProvenanceMismatch { .. })
+            ));
+        }
+        // Non affectés : ni résolution datée, ni injection.
+        for pack_id in ["ci-2026-v2", "ci-2026-v2-1"] {
+            assert!(!isolated.is_current_pack(pack_id));
+            assert!(matches!(
+                isolated.resolve(CountryCode::Ci, pack_id, "2026-06-15"),
+                Err(CountryPackError::UnknownPackId(_))
+            ));
+            assert!(matches!(
+                isolated
+                    .clone()
+                    .with_explicit_assignment(CountryCode::Ci, pack_id),
+                Err(CountryPackError::UnknownPackId(_))
+            ));
+        }
+
+        // Embarqué inchangé : nouveaux dossiers CI sur v1, triplet
+        // d'origine relu sans changement, v2/v2-1 hors registre.
+        assert_eq!(
+            CountryPackResolver::explicit_pack_id(CountryCode::Ci),
+            "ci-2026-v1"
+        );
+        let current = embedded
+            .resolve_explicit(CountryCode::Ci, "2026-06-15")
+            .expect("CI current resolves");
+        assert_eq!(current.provenance(), ci_v1.provenance());
+        assert_eq!(
+            embedded
+                .resolve_provenance(CountryCode::Ci, &ci_v1.provenance())
+                .expect("origin triplet reread")
+                .provenance(),
+            ci_v1.provenance()
+        );
+        assert!(!embedded.is_current_pack("ci-2026-v2"));
+        assert!(!embedded.is_current_pack("ci-2026-v2-1"));
+        assert!(matches!(
+            embedded.resolve_named(CountryCode::Ci, "ci-2026-v2-1"),
+            Err(CountryPackError::UnknownPackId(_))
         ));
     }
 }

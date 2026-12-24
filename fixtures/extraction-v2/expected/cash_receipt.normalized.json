@@ -46,7 +46,8 @@
         "quantity_text": "1",
         "unit_price_xof": 10000,
         "vat_amount": 1800,
-        "vat_rate_printed_bp": 1800
+        "vat_rate_printed_bp": 1800,
+        "airsi_rate_printed_bp": null
       }
     ],
     "mobile_money": {

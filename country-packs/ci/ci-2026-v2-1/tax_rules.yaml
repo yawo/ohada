@@ -1,0 +1,102 @@
+version: 1
+country: CI
+rules:
+  - id: CI_VAT_STANDARD
+    country: CI
+    kind: VAT
+    rate_bp: 1800
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "CLAUDE.md section 4 donne le taux normal et indique qu'il est confirme dans le guide d'application."
+    scope: "TVA au taux normal"
+  - id: CI_VAT_REDUCED_9
+    country: CI
+    kind: VAT
+    rate_bp: 900
+    amount_xof: null
+    effective_from: "2026-01-17"
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Point 1 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : 9 % depuis le 2026-01-17, ordonnance n° 2026-03 du 2026-01-07 et communiqué DGI du 2026-01-16 ; aucun seuil propre à l'ordonnance, assujettissement selon le CGI."
+    scope: "Fibres de jute et de sisal, aliments du bétail et de basse-cour et leurs intrants de fabrication et emballages, intrants de fabrication des engrais et leurs conditionnements."
+  - id: CI_FNE_VAT_DEDUCTION
+    country: CI
+    kind: E_INVOICE
+    rate_bp: null
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Point 2 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : hors dispenses de l'art. 145 LPF, l'absence de FNE/RNE entraîne la perte du droit à déduction et la procédure d'exception ne le rétablit pas automatiquement pour la période ; fin du papier le 2025-12-01 pour RNI/RSI, le 2025-12-11 pour RME et le 2026-02-13 pour TEE en B2B/B2G ; arrêté n° 0337 du 2025-05-09 et communiqués DGI des 2025-12-18 et 2026-01-27."
+    scope: "Facture soumise à TVA sans FNE/RNE et fournisseur hors dispenses de l'art. 145 LPF : perte du droit à déduction, sans rétablissement automatique pour la période par la procédure d'exception."
+  - id: CI_AIRSI_SALES_5
+    country: CI
+    kind: AIRSI
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Taux general cite comme provenant de la DGI dans CLAUDE.md section 4."
+    scope: "Prix de vente ou valeur CAF."
+  - id: CI_AIRSI_REDUCED_2
+    country: CI
+    kind: AIRSI
+    rate_bp: 200
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : l'expert distingue 2 %, 1,5 % et 0,2 % pour les ventes/importations (note DGI n° 042 et CGI), contre 2,5 %, 1,5 % et 0,2 % dans le pack historique ; écart corrigé dans ce brouillon non affecté, taux réduit toujours non vérifié jusqu'à la liste officielle DGI ; exception temporaire approuvée le 2026-12-24 : calcul/proposition autorisés avec tâche HITL « taux réduit AIRSI non vérifié, liste officielle DGI manquante », aucun POSTED automatique, exception à retirer dès la liste officielle DGI obtenue."
+    scope: "Ventes/importations, certains produits de grande consommation ; liste officielle DGI à confirmer. Distinct de la retenue AIRSI de services de 2 %."
+  - id: CI_AIRSI_REDUCED_1_5
+    country: CI
+    kind: AIRSI
+    rate_bp: 150
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : taux réduit de 1,5 % distingué pour les ventes/importations (note DGI n° 042 et CGI), toujours non vérifié jusqu'à la liste officielle DGI ; exception temporaire approuvée le 2026-12-24 : calcul/proposition autorisés avec tâche HITL « taux réduit AIRSI non vérifié, liste officielle DGI manquante », aucun POSTED automatique, exception à retirer dès la liste officielle DGI obtenue."
+    scope: "Ventes/importations, certains produits de grande consommation ; liste officielle DGI à confirmer."
+  - id: CI_AIRSI_REDUCED_0_2
+    country: CI
+    kind: AIRSI
+    rate_bp: 20
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: false
+    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : taux réduit de 0,2 % distingué pour les ventes/importations (note DGI n° 042 et CGI), toujours non vérifié jusqu'à la liste officielle DGI ; exception temporaire approuvée le 2026-12-24 : calcul/proposition autorisés avec tâche HITL « taux réduit AIRSI non vérifié, liste officielle DGI manquante », aucun POSTED automatique, exception à retirer dès la liste officielle DGI obtenue."
+    scope: "Ventes/importations, certains produits de grande consommation ; liste officielle DGI à confirmer."
+  - id: CI_AIRSI_SERVICE_WITHHOLDING_2
+    country: CI
+    kind: AIRSI
+    rate_bp: 200
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Point 4 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : CGI art. 84 bis et 99 bis ; attestation individuelle, état annuel avant le 30/04, reversement en général le 15 du mois suivant avec variantes 10/15/20 selon le service ; ni HT/TTC ni échéance universelle déduits de la lettre."
+    scope: "Entreprise RNI/RSI qui paie un prestataire TEE, TCE ou microentreprise : 2 % du montant brut mis en paiement, libératoire."
+  - id: CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5
+    country: CI
+    kind: AIRSI
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Point 5 confirmé, second écrit de Moussa Diago, expert-comptable, du 2026-12-24 (cité sans être reproduit) : payeurs État/collectivités/établissements publics/personnes morales de droit public ; bénéficiaires hors régime réel TEE/TCE/RME/informel, exonération sur attestation de régime DGI ; assiette brut mis en paiement hors taxes si TVA facturée ; pas de seuil ; exonérations AIRSI classiques coopératives agricoles/planteurs individuels/certaines eau/électricité/gaz/produits pétroliers hors huiles/graisses ; références loi 90-434 du 1990-05-29, CGI AIRSI, note DGI n° 042 ; reversement général le 15 du mois suivant, 10/15/20 selon le service."
+    scope: "Sommes payées par l'État, les collectivités, établissements publics et personnes morales de droit public à des bénéficiaires hors régime réel (TEE/TCE/RME/informel) : 5 % du brut mis en paiement hors taxes si TVA facturée, sans seuil, hors exonérations AIRSI classiques et attestation de régime DGI."

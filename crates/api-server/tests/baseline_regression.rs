@@ -461,8 +461,8 @@ async fn seed_country(
 async fn run_baseline(database_url: &str, suffix: &str) -> Result<()> {
     run_migrations(database_url).await?;
     let pool = connect_database(database_url).await?;
-    // Seed des comptes du catalogue (282), comme au démarrage prod.
-    assert_eq!(seed_accounts(&pool).await?, 282);
+    // Seed des comptes du catalogue (283), comme au démarrage prod.
+    assert_eq!(seed_accounts(&pool).await?, 283);
 
     let admin_token = Uuid::new_v4().simple().to_string();
     let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
