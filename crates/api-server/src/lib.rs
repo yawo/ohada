@@ -14316,7 +14316,7 @@ rules:
         // Relecture historique par version persistée (retour v1 du
         // sélecteur sans effet sur le stock) : proposition v2 relue.
         assert_eq!(
-            crate::ingestion::ExtractionVersion::resolve(Some("production"), None).unwrap(),
+            crate::ingestion::ExtractionVersion::resolve(Some("production"), Some("v1")).unwrap(),
             crate::ingestion::ExtractionVersion::V1
         );
         let (status, view) =
@@ -14331,7 +14331,12 @@ rules:
         let raw_before = row.8.clone();
         let normalized_before = row.3.clone();
         let v1_state = AppState::new(pool.clone(), tokens.hash_key.clone())?
-            .with_ingestion(invoice_ingestion(storage_dir.clone()))
+            .with_ingestion(
+                invoice_ingestion(storage_dir.clone()).with_extraction_version(
+                    crate::ingestion::ExtractionVersion::resolve(Some("production"), Some("v1"))
+                        .unwrap(),
+                ),
+            )
             .with_country_pack_resolver((*resolver).clone());
         let v1_app = router(v1_state);
         let (status, v1_value) = upload(
@@ -14557,18 +14562,23 @@ rules:
         Ok(())
     }
 
-    /// #113 : sélecteur explicite validé, défauts par profil.
+    /// #113 : sélecteur explicite validé, v2 défaut sans sélecteur
+    /// pour les 3 cas de profil, v1 uniquement explicite.
     #[test]
     fn extraction_version_selector_defaults_and_validation() {
         use crate::ingestion::ExtractionVersion as V;
-        assert_eq!(V::resolve(None, None).unwrap(), V::V1);
-        assert_eq!(V::resolve(Some("production"), None).unwrap(), V::V1);
-        assert_eq!(V::resolve(Some("fictitious-test"), None).unwrap(), V::V2);
-        assert_eq!(
-            V::resolve(Some("fictitious-test"), Some("v1")).unwrap(),
-            V::V1
-        );
-        assert_eq!(V::resolve(Some("production"), Some("v2")).unwrap(), V::V2);
+        for profile in [None, Some("production"), Some("fictitious-test")] {
+            assert_eq!(V::resolve(profile, None).unwrap(), V::V2, "{profile:?}");
+            assert_eq!(V::resolve(profile, Some("v1")).unwrap(), V::V1);
+            assert_eq!(V::resolve(profile, Some("v2")).unwrap(), V::V2);
+            for provider in [None, Some("legacy"), Some("vertex")] {
+                assert_eq!(
+                    V::validate_startup_config(profile, None, provider).unwrap(),
+                    V::V2,
+                    "{profile:?} {provider:?}"
+                );
+            }
+        }
         assert!(V::resolve(None, Some("v3")).is_err());
         assert!(V::resolve(Some("inconnu"), None).is_err());
         // #138 : profil invalide jamais ignoré, provider validé au
@@ -14580,6 +14590,39 @@ rules:
         );
         assert!(V::validate_startup_config(None, Some("v3"), None).is_err());
         assert!(V::validate_startup_config(None, None, Some("inconnu")).is_err());
+    }
+
+    /// Sans sélecteur, les 3 cas de profil ingèrent en v2 par
+    /// l'entrée réelle : schéma persisté '2', un seul appel OCR.
+    #[tokio::test]
+    async fn extraction_v2_default_all_profiles_ingestion() -> Result<()> {
+        for profile in [None, Some("production"), Some("fictitious-test")] {
+            let storage_dir = test_storage_dir();
+            let mut ingestion = invoice_ingestion(storage_dir.clone());
+            ingestion.gemini = Arc::new(MockGemini {
+                response: v2_fixture("invoice").to_string(),
+            });
+            let ingestion = ingestion.with_extraction_version(
+                crate::ingestion::ExtractionVersion::resolve(profile, None).unwrap(),
+            );
+            let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+            let (status, value) = upload(
+                app,
+                &tokens.a,
+                "/documents",
+                "application/pdf",
+                format!("%PDF-1.4 défaut v2 {profile:?}").into_bytes(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{profile:?} : {value}");
+            let schema: String =
+                sqlx::query_scalar("SELECT schema_version FROM extractions LIMIT 1")
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(schema, "2", "{profile:?}");
+            let _ = std::fs::remove_dir_all(storage_dir);
+        }
+        Ok(())
     }
 
     /// #113/#136 : date invalide en v2 = refus explicite, aucune

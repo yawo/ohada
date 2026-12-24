@@ -177,10 +177,11 @@ impl EntryStage for DeferredEntryStage {
 }
 
 /// Sélecteur explicite de version d'extraction (#113), indépendant
-/// de `OHADA_AI_PROVIDER` : `OHADA_EXTRACTION_VERSION=v1|v2` fait
-/// foi ; à défaut, le profil test fictif
-/// (`OHADA_PROFILE=fictitious-test`) active v2, tout autre profil
-/// reste v1. Valeur invalide = erreur de démarrage, jamais un repli.
+/// de `OHADA_AI_PROVIDER` : sans `OHADA_EXTRACTION_VERSION`, v2 est
+/// le défaut des nouvelles extractions pour tout profil valide
+/// (absent, `production`, `fictitious-test`). v1 ne s'obtient
+/// qu'avec `OHADA_EXTRACTION_VERSION=v1`. Valeur invalide = erreur
+/// de démarrage, jamais un repli.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractionVersion {
     V1,
@@ -188,26 +189,36 @@ pub enum ExtractionVersion {
 }
 
 impl ExtractionVersion {
+    /// Lecture commune (#140 revue) : `NotPresent` seul autorise le
+    /// défaut ; une valeur présente mais non UTF-8 est une erreur
+    /// identifiant la variable, jamais traitée comme absente.
+    fn read_env(name: &'static str) -> Result<Option<String>, PipelineError> {
+        match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(PipelineError::VertexConfig(name)),
+        }
+    }
+
     pub fn from_env() -> Result<Self, PipelineError> {
         Self::resolve(
-            std::env::var("OHADA_PROFILE").ok().as_deref(),
-            std::env::var("OHADA_EXTRACTION_VERSION").ok().as_deref(),
+            Self::read_env("OHADA_PROFILE")?.as_deref(),
+            Self::read_env("OHADA_EXTRACTION_VERSION")?.as_deref(),
         )
     }
 
     pub fn resolve(profile: Option<&str>, selector: Option<&str>) -> Result<Self, PipelineError> {
         // Profil toujours validé, même avec sélecteur explicite
         // (revue #138) : une config invalide ne passe jamais.
-        let profile_default = match profile {
-            None | Some("production") => Self::V1,
-            Some("fictitious-test") => Self::V2,
+        match profile {
+            None | Some("production") | Some("fictitious-test") => {}
             Some(_) => return Err(PipelineError::VertexConfig("OHADA_PROFILE")),
-        };
+        }
         match selector {
             Some("v1") => Ok(Self::V1),
             Some("v2") => Ok(Self::V2),
             Some(_) => Err(PipelineError::VertexConfig("OHADA_EXTRACTION_VERSION")),
-            None => Ok(profile_default),
+            None => Ok(Self::V2),
         }
     }
 
@@ -228,9 +239,9 @@ impl ExtractionVersion {
 
     pub fn validate_startup_env() -> Result<Self, PipelineError> {
         Self::validate_startup_config(
-            std::env::var("OHADA_PROFILE").ok().as_deref(),
-            std::env::var("OHADA_EXTRACTION_VERSION").ok().as_deref(),
-            std::env::var("OHADA_AI_PROVIDER").ok().as_deref(),
+            Self::read_env("OHADA_PROFILE")?.as_deref(),
+            Self::read_env("OHADA_EXTRACTION_VERSION")?.as_deref(),
+            Self::read_env("OHADA_AI_PROVIDER")?.as_deref(),
         )
     }
 }

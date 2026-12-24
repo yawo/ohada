@@ -43,6 +43,48 @@ fn invalid_profile_refused_even_with_explicit_selector() {
     assert!(stderr.contains("OHADA_PROFILE"), "{stderr}");
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_values_refused_before_database() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    // #140 revue : présent mais non UTF-8 ≠ absent. Le défaut v2 ne
+    // doit jamais s'activer sur un sélecteur illisible, et profil /
+    // provider illisibles sont refusés avant la DB.
+    let invalid = OsString::from_vec(vec![0xff, 0xfe]);
+    for (key, extra) in [
+        ("OHADA_PROFILE", None),
+        ("OHADA_EXTRACTION_VERSION", None),
+        // Provider illisible même avec sélecteur v2 valide.
+        (
+            "OHADA_AI_PROVIDER",
+            Some(("OHADA_EXTRACTION_VERSION", "v2")),
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_api-server"));
+        command
+            .env_clear()
+            .env(
+                "DATABASE_URL",
+                "sqlite:///nonexistent-dir-140/ohada.db?mode=rwc",
+            )
+            .env("API_TOKEN_HASH_KEY", "x".repeat(32))
+            .env(key, &invalid);
+        if let Some((extra_key, extra_value)) = extra {
+            command.env(extra_key, extra_value);
+        }
+        let output = command.output().expect("binary runs");
+        assert!(!output.status.success(), "{key} non UTF-8 accepté");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid startup configuration"),
+            "{key} : {stderr}"
+        );
+        assert!(stderr.contains(key), "{key} : {stderr}");
+    }
+}
+
 #[test]
 fn fictitious_profile_passes_config_control() {
     // Config valide : l'échec vient ensuite de la DB injoignable,
