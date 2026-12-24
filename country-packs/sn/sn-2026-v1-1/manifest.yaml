@@ -1,0 +1,54 @@
+# Country Pack Sénégal 1.1.0 (#112) — reviewed, NON affecté,
+# NON embarqué, jamais published (point 7 facture électronique
+# ouvert). Pilote Togo, pack CI courant ci-2026-v1, sn-2026-v1
+# intact à l'octet. Revue écrite de Moussa Diago, expert-
+# comptable, reçue le 2026-12-24, citée par point sans être
+# reproduite ; date de revue, pas date d'effet. OHADA_SN_ENABLED
+# fermé, aucun tenant SN réel même flag ouvert, aucun repli CI/TG.
+manifest_schema_version: 1
+country_code: SN
+pack_id: sn-2026-v1-1
+pack_version: 1.1.0
+finance_law_year: 2026
+effective_from: "2026-01-01"
+effective_to: null
+status: reviewed
+content_hash: "sha256:c31c3ac504b15cb0c197ca66955665bc5b4ea964f6ada8ec77d148d052565262"
+currency: XOF
+supported_regimes:
+  - NORMAL
+  - SMT
+rule_files:
+  tax_rules:
+    path: country-packs/sn/sn-2026-v1-1/tax_rules.yaml
+    schema_version: 1
+    sha256: "sha256:85f00bf947423256d79d1150eb68f961263552ec3524b6f377c0b1f5482cc41e"
+  hitl_policies:
+    path: country-packs/sn/sn-2026-v1-1/hitl_policies.yaml
+    schema_version: 1
+    sha256: "sha256:b568a29ddb58768fa8b3a28b27e33a0a4d81a6563481c678803b58649a564226"
+  journal_mappings:
+    path: country-packs/sn/sn-2026-v1-1/journal_codes.yaml
+    schema_version: 1
+    sha256: "sha256:44de2fe1db154edd96d30bf3c7cd962a041479a0f3a413d2fa1c8ba0d76f1439"
+  chart_overrides: null
+  filing_calendars: null
+  prompt_rules: null
+  vat_account_mappings:
+    path: country-packs/sn/sn-2026-v1-1/vat_account_mappings.yaml
+    schema_version: 1
+    sha256: "sha256:0b9d5f1052d7228eb6568c7b90dba1ac9b8c8289cfddd196c04d6abf2f4f7178"
+expert_validation:
+  reviewer: "Moussa Diago, expert-comptable (réponse écrite)"
+  reviewed_on: "2026-12-24"
+  sources:
+    - "Point 1 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_VAT_STANDARD 18 % réel simplifié/normal CGI art. 369, déclaration/paiement en principe le 15 du mois suivant art. 363, mensuel en général trimestriel possible selon le centre, SENTAX obligatoire DGE depuis le 01/09/2026 extension progressive CME/CPR sans même date, fin du papier centres concernés."
+    - "Point 2 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_VAT_TOURIST_REDUCED_10 10 % hébergement touristique agréé seulement CGI art. 369 al. 2, hors périmètre taux normal."
+    - "Point 3 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_VAT_LIABILITY_CGU_CEILING pas de franchise générale personnes morales art. 354, CGU physiques éligibles jusqu'à 50 M FCFA TTC inclus art. 134-135, réel simplifié au-delà de 50 M jusqu'à 100 M inclus art. 130, réel normal au-delà de 100 M art. 126, libérales BNC au réel tout CA art. 136 et 156 et s., exception réel normal sans seuil marchands de biens/lotisseurs/gestion d'immeubles, plafond 50 M aucun comparateur."
+    - "Point 4 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite), notes seulement : régime fiscal distinct du système comptable, CGU habituellement SMT, réel simplifié allégé ou normal selon l'organisation (allégé = terme de l'avis, pas un troisième régime supporté), réel normal système normal, SMT/NORMAL conservés sans affectation automatique ni seuil comptable déduit."
+    - "Point 5 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_WITHHOLDING_THIRD_PARTIES_5 art. 200, 5 % brut HT dès 25 000 FCFA par facture inclus, prestataires physiques résidents hors réel dont CGU, débiteur établi au Sénégal, reversement en principe le 15 du mois suivant, mensuel si retenues au moins 20 000 FCFA trimestriel sinon sans échéance précise inventée."
+    - "Point 6 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_WITHHOLDING_RENT_5 art. 201, 5 % loyer brut HT bailleur personne physique, dispense strictement sous 150 000 FCFA mensuels par local, retiennent entreprises/professions/État/collectivités/agences/gérants de biens/SCI pour bailleurs physiques, particulier payant une agence : l'agence retient, reversement même principe art. 200."
+    - "Point 7 ouvert, réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_E_INVOICE_ART447 verified false, art. 447-II LF 2025 n° 2025-02 obligation assujettis TVA sans arrêté publié au 24/12/2026 non opérationnel, portail/calendrier/dispenses/transition ouverts, mentions art. 447-I valables, amende 25 % TVA plafonnée 5 M FCFA par facture art. 667-IV en note, aucun contrôle/blocage/calendrier/sanction moteur, jamais published."
+    - "Point 8 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : mappings 4431 TVA facturée sur ventes, 4441 État TVA due, 4449 État crédit de TVA à reporter imputation prioritaire remboursement procédure DGID."
+    - "Point 9 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : mappings 4451 immobilisations classe 2, 4452 achats classe 60, 4453 transport facturé séparément, 4454 services extérieurs et autres charges classes 61-63, déduction facture conforme NINEA fournisseur opération ouvrant droit."
+    - "Points 5/6 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : mapping optionnel retenues 4478 Retenues art. 200/201 sous le 447, alternative subdivision 447x en note sans x en code, avis bénéficiaire documenté sans écriture."

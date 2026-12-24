@@ -699,3 +699,74 @@ pack draft non publié refuse la création de tenant SN par le vrai
 parcours, sans repli CI/TG. Tenant SN de test uniquement via
 fixture/résolveur isolé. Activation seulement après revue écrite
 experte, pack publié et affectation explicite.
+
+### 7.1 Revue 1.1.0 — `sn-2026-v1-1` reviewed, non activé
+
+Le draft historique ci-dessus (`sn-2026-v1`, 1.0.0) reste intact
+à l'octet et sert de base de non-régression (#144). Nouveau pack
+`country-packs/sn/sn-2026-v1-1/` (`pack_version: 1.1.0`,
+`status: reviewed`), non affecté et non embarqué, jamais
+`published` : le point 7 reste ouvert. Source : réponse écrite
+de Moussa Diago, expert-comptable, reçue le 2026-12-24, citée
+par point sans être reproduite ; date de revue, pas date
+d'effet. Pilote = Togo, pack CI courant = `ci-2026-v1`,
+`OHADA_SN_ENABLED` fermé, aucun tenant SN réel même flag ouvert,
+aucun repli CI/TG.
+
+Vérifiés (`verified: true`, aucun nouveau calcul) :
+
+- 5 règles : TVA 18 % réel simplifié/normal (point 1, CGI
+  art. 369 ; déclaration/paiement en principe le 15 du mois
+  suivant art. 363, mensuel en général, trimestriel possible
+  selon le centre ; SENTAX obligatoire DGE depuis le
+  01/09/2026, extension progressive CME/CPR sans même date, fin
+  du papier pour les centres concernés) ; 10 % hébergement
+  touristique agréé seulement (point 2, art. 369 al. 2) ;
+  plafond CGU 50 M FCFA TTC inclus personnes physiques
+  éligibles, pas de franchise générale personnes morales,
+  réel simplifié > 50 M à 100 M inclus, réel normal > 100 M,
+  libérales BNC au réel tout CA, exception réel normal sans
+  seuil marchands de biens/lotisseurs/gestion d'immeubles
+  (point 3, art. 354, 134-135, 130, 126, 136 et 156 et s. ;
+  plafond 50 M conservé, aucun comparateur) ; retenue tiers
+  5 % brut HT dès 25 000 FCFA/facture inclus, physiques
+  résidentes hors réel dont CGU, débiteur au Sénégal,
+  reversement en principe le 15 du mois suivant, mensuel si
+  retenues ≥ 20 000 FCFA, trimestriel sinon sans échéance
+  précise inventée (point 5, art. 200) ; retenue loyers 5 %
+  brut HT bailleur personne physique, dispense strictement
+  sous 150 000 FCFA mensuels par local, retiennent entreprises,
+  professions, État, collectivités, agences, gérants de biens
+  et SCI pour bailleurs physiques, particulier payant une
+  agence : l'agence retient, reversement même principe
+  (point 6, art. 201).
+- 7 mappings TVA, rôles et codes inchangés : 4431/4441/4449
+  (point 8 ; 4449 imputation prioritaire, remboursement selon
+  procédure DGID), 4451 classe 2, 4452 classe 60, 4453
+  transport facturé séparément, 4454 loyers/honoraires/
+  entretien classes 61-63 (point 9 ; déduction : facture
+  conforme avec NINEA fournisseur, opération ouvrant droit).
+- 1 mapping retenues optionnel vérifié : 4478 « Retenues
+  art. 200/201 » sous le 447 (points 5/6), alternative de
+  subdivision `447x` en note, aucun `x` en code de compte,
+  rôle optionnel hors des 7 requis, aucun branchement moteur
+  ni changement du catalogue commun ; mention côté
+  bénéficiaire = avis documenté, sans générer d'écriture.
+
+Point 4, notes seulement : distinguer régime fiscal et système
+comptable. Grille indicative de l'expert : CGU habituellement
+SMT, réel simplifié « allégé ou normal » selon l'organisation,
+réel normal système normal. « Allégé » est le terme de l'avis,
+pas un troisième régime supporté ; `SMT`/`NORMAL` conservés,
+sans affectation automatique ni seuil comptable déduit des
+seuils fiscaux.
+
+Point 7 ouvert : `SN_E_INVOICE_ART447` reste `verified: false`.
+L'art. 447-II (LF 2025 n° 2025-02) pose l'obligation pour les
+assujettis TVA, mais sans arrêté d'application publié au
+24/12/2026, pas de dispositif opérationnel ; portail,
+calendrier, dispenses et transition ouverts. Mentions de
+l'art. 447-I toujours valables. Amende de 25 % de la TVA
+plafonnée à 5 M FCFA par facture (art. 667-IV), en note
+uniquement. Aucun contrôle, blocage, calendrier ni sanction
+ajouté au moteur.

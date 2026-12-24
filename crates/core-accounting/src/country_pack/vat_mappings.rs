@@ -51,6 +51,12 @@ pub enum VatMappingRole {
     /// 4478 dans le pack CI 2.1.0). Rôle optionnel, hors des sept
     /// rôles TVA requis ; aucun autre pack n'est tenu de le porter.
     AirsiWithholding,
+    /// Retenues SN art. 200/201 (points 5/6 confirmés le
+    /// 2026-12-24 : compte 4478 dans le pack SN 1.1.0). Rôle
+    /// optionnel, hors des sept rôles TVA requis ; aucun autre
+    /// pack n'est tenu de le porter, aucun branchement moteur.
+    #[serde(rename = "SN_WITHHOLDING_ART200_201")]
+    SnWithholdingArt200201,
 }
 
 impl VatMappingRole {
