@@ -21,7 +21,7 @@ finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
 status: reviewed
-content_hash: "sha256:ad51ce9356e2fde7c507821792f94466c9375ef8e0e43a0ea28d9e7df59b35ba"
+content_hash: "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
 currency: XOF
 supported_regimes:
   - NORMAL
@@ -30,7 +30,7 @@ rule_files:
   tax_rules:
     path: country-packs/tg/tg-2026-v2-1/tax_rules.yaml
     schema_version: 1
-    sha256: "sha256:df7f07c9f6f9bb5b9ecc1fca6aa0e1c9de05c9e6e53abd5a01b6cbd4abc4383e"
+    sha256: "sha256:6cc4b4b7d7025eba3f7065a1247254ceec3b73810ba584a1dce2a671c35ff4ed"
   hitl_policies:
     path: country-packs/tg/tg-2026-v2-1/hitl_policies.yaml
     schema_version: 1

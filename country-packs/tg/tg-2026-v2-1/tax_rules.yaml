@@ -21,7 +21,7 @@ rules:
     effective_to: null
     source_url: null
     verified: true
-    verification_note: "Revue du 2026-12-24. Sources : lettre de l'expert-comptable togolais du 2026-12-23 (citee, non reproduite) et circulaire OTR n.001 du 2025-01-14. Seuil : chiffre d'affaires annuel strictement superieur a 100000000 FCFA depuis le 2025-01-01 ; aucun nouveau comparateur n'est encode dans le moteur. Professions liberales assujetties de plein droit. Transition 2025-2027 pour les assujettis sous l'ancien seuil. Sortie anticipee distincte de l'option volontaire de 5 ans (art. 176). Details non modelises par le schema documentes dans docs/fiscal-validation.md."
+    verification_note: "Revue du 2026-12-24. Sources : lettre de l'expert-comptable togolais du 2026-12-23 (citee, non reproduite) et circulaire OTR n.001 du 2025-01-14. Seuil : chiffre d'affaires annuel strictement superieur a 100000000 FCFA depuis le 2025-01-01 ; aucun nouveau comparateur n'est encode dans le moteur. Professions liberales assujetties de plein droit. Transition 2025-2027 : les entreprises deja assujetties au 2024-12-31 selon l'ancien regime (ancien seuil 60M FCFA) restent assujetties meme si leur CA est desormais sous le nouveau seuil de 100M FCFA. Sortie anticipee distincte de l'option volontaire de 5 ans (art. 176). Details non modelises par le schema documentes dans docs/fiscal-validation.md."
     scope: "Assujettissement TVA : CA annuel strictement superieur a 100M FCFA depuis le 01/01/2025; professions liberales de plein droit; transition 2025-2027; sortie anticipee distincte de l'option 5 ans art. 176."
   - id: TG_FEC_REQUIREMENTS
     country: TG

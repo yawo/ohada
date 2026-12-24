@@ -26,9 +26,22 @@ par une.
 
 ## Comptage — exhaustivité
 
+Confirmé pour le pack courant TG `tg-2026-v2-1` (2.1.0, `reviewed`) :
+
+- Sept mappings TVA confirmés par écrit le 2026-12-23 (§ 5) et six
+  règles fiscales revues le 2026-12-24 (§ 3 et § 5.2) :
+  `TG_VAT_TURNOVER_THRESHOLD`, `TG_FEC_REQUIREMENTS` (documentaire
+  seulement, calendrier FEC encore en attente — voir § 3.2),
+  `TG_WITHHOLDING_ART99_3/5/20`, `TG_WITHHOLDING_ART98_NON_RESIDENT`
+  (convention fiscale à vérifier au cas par cas).
+
+Historique ou encore en attente (ne pas confondre avec le pack courant) :
+
 - Règles `verified: false` dans `specs/tax_rules_ci.yaml` : **7**
-- Règles `verified: false` dans `specs/tax_rules_tg.yaml` : **6**
-- Total YAML : **13 règles à valider**
+- Règles `verified: false` dans `specs/tax_rules_tg.yaml` historique : **6**
+  (les six règles TG correspondantes sont confirmées dans le pack
+  courant ci-dessus ; le fichier historique reste inchangé)
+- Total YAML historique : **13 règles**
 - Mentions `[À VÉRIFIER]` dans `CLAUDE.md` : **10 occurrences**
   - 2 sont des mentions de principe (définition du statut au § 1 et rappel de
     la règle au § 6) : elles sont reprises dans l'en-tête ci-dessus, pas en
@@ -194,10 +207,17 @@ Légende des champs :
   la TVA par seuil de chiffre d'affaires — source secondaire : 100 000 000
   FCFA, sans seuil pour les professions libérales
   (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
-  - Manque : confirmation du seuil de 100 000 000 FCFA (la source est
-    secondaire) ; confirmation de l'absence de seuil pour les professions
-    libérales ; référence du texte (LPF ou autre).
-  - Source attendue : OTR Togo ; expert-comptable.
+  - Confirmé (pack courant, § 5.2) : CA annuel strictement supérieur à
+    100 000 000 FCFA depuis le 2025-01-01, professions libérales de
+    plein droit, transition 2025-2027 pour les entreprises déjà
+    assujetties au 2024-12-31 selon l'ancien régime (ancien seuil
+    60 M FCFA), maintenues même si leur CA est désormais sous le
+    nouveau seuil de 100 M FCFA ; sortie anticipée distincte de
+    l'option volontaire de 5 ans (art. 176).
+  - Reste en attente : rien sur le seuil ; transition, sortie
+    anticipée et option sont documentées sans être modélisées par
+    le schéma, aucun nouveau comparateur dans le moteur.
+  - Sources : lettre du 2026-12-23, circulaire OTR n°001 du 14/01/2025.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (TVA TG,
     seuil de chiffre d'affaires).
   - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
@@ -209,9 +229,15 @@ Légende des champs :
   QR code, un numéro unique et une empreinte. En attendant, vérifier la
   présence d'une facture normalisée (art. 64 LPF)
   (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
-  - Manque : les mentions obligatoires exactes de la FEC ; le calendrier de
-    mise en œuvre progressive par catégorie.
-  - Source attendue : OTR Togo (loi de finances 2026) ; expert-comptable.
+  - Confirmé documentairement (pack courant, § 5.2) : numéro unique,
+    QR et empreinte quand le dispositif sera opérationnel ; aucun
+    blocage pour absence de FEC, facture papier valide pendant la
+    transition (LPF art. 64).
+  - Reste en attente : calendrier officiel de mise en œuvre (aucun au
+    2026-12-24, dispositif non opérationnel) et mentions exactes par
+    catégorie.
+  - Sources : lettre du 2026-12-24, LPF art. 62 (LF 2026
+    n°2025-002), arrêté n°029/MFB/CAB/UPF du 19/02/2026.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (FEC,
     « mentions obligatoires et calendrier par catégorie »).
   - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
@@ -223,10 +249,12 @@ Légende des champs :
   validité (art. 99 LPF). Versement au plus tard le 15 du mois suivant,
   avec attestation de retenue remise au prestataire
   (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
-  - Manque : la base de calcul (les honoraires hors taxe ne sont cités que
-    comme exemple d'une source secondaire) ; confirmation du taux et de sa
-    condition.
-  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  - Confirmé (pack courant, § 5.2) : taux et condition, assiette brute
+    HT, attestation valable 3 mois calendaires (LPF art. 10),
+    reversement au plus tard le 15 du mois suivant, attestation
+    individuelle de retenue.
+  - Reste en attente : rien sur la règle ; échéance et validité
+    d'attestation documentées sans être modélisées par le schéma.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
     « base de calcul : honoraires hors taxe ») — partagée avec les deux
     règles art. 99 suivantes.
@@ -237,9 +265,11 @@ Légende des champs :
   (art. 99 LPF) (`specs/tax_rules_tg.yaml` historique inchangé ;
   règle `verified: true` dans le pack courant `tg-2026-v2-1`,
   revue du 2026-12-24, voir § 5.2).
-  - Manque : la base de calcul (honoraires hors taxe, source secondaire) ;
-    confirmation du taux et de sa condition.
-  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  - Confirmé (pack courant, § 5.2) : taux et condition, assiette brute
+    HT, reversement au plus tard le 15 du mois suivant, attestation
+    individuelle de retenue.
+  - Reste en attente : rien sur la règle ; échéance documentée sans
+    être modélisée par le schéma.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
     base de calcul) — partagée avec les deux autres règles art. 99.
   - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
@@ -248,9 +278,11 @@ Légende des champs :
   prestataire résident sans attestation valable ni NIF (art. 99 LPF),
   avec annexe nominative obligatoire au versement
   (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
-  - Manque : la base de calcul (honoraires hors taxe, source secondaire) ;
-    confirmation du taux et de sa condition ; contenu de l'annexe nominative.
-  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  - Confirmé (pack courant, § 5.2) : taux et condition, assiette brute
+    HT, annexe nominative Dimana, reversement au plus tard le 15 du
+    mois suivant, attestation individuelle de retenue.
+  - Reste en attente : rien sur la règle ; annexe et échéance
+    documentées sans être modélisées par le schéma.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
     base de calcul) — partagée avec les deux autres règles art. 99.
   - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
@@ -261,9 +293,10 @@ Légende des champs :
   20 % pour un prestataire non résident, sous réserve des conventions
   fiscales, versée dans le mois qui suit le paiement (art. 98 LPF)
   (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
-  - Manque : la base de calcul ; les conventions fiscales applicables et
-    leur effet sur le taux ; confirmation du délai de versement.
-  - Source attendue : OTR Togo (art. 98 LPF) ; expert-comptable.
+  - Confirmé (pack courant, § 5.2) : 20 % brut HT, champ de l'art. 98
+    LPF, versement dans le mois suivant.
+  - Reste en attente : convention fiscale applicable à vérifier au
+    cas par cas, jamais présumée.
   - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
 
 ---

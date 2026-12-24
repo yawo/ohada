@@ -738,7 +738,7 @@ mod tests {
         assert!(tg.unverified_vat_mapping_reasons().is_empty());
         assert_eq!(
             tg.manifest.content_hash,
-            "sha256:ad51ce9356e2fde7c507821792f94466c9375ef8e0e43a0ea28d9e7df59b35ba"
+            "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
         );
         assert_eq!(tg.provenance().pack_version, "2.1.0");
 
@@ -951,7 +951,7 @@ mod tests {
                 pack_id: "tg-2026-v2".to_owned(),
                 pack_version: "2.1.0".to_owned(),
                 content_hash:
-                    "sha256:ad51ce9356e2fde7c507821792f94466c9375ef8e0e43a0ea28d9e7df59b35ba"
+                    "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
                         .to_owned(),
             },
             PackProvenance {

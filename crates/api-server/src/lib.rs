@@ -9402,7 +9402,7 @@ mod tests {
     const PILOT_TOGO_PAYMENT_ENTRY: &str =
         include_str!("../../../fixtures/pilot-togo/payment-entry.json");
     const PILOT_TOGO_PACK_HASH: &str =
-        "sha256:ad51ce9356e2fde7c507821792f94466c9375ef8e0e43a0ea28d9e7df59b35ba";
+        "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1";
 
     fn pilot_pages_contain(pages: &[Vec<u8>], marker: &str) -> bool {
         pages
@@ -13950,6 +13950,308 @@ rules:
         Ok(())
     }
 
+    /// Transition 2.0.0 -> 2.1.0 (#142, revue) : dossiers
+    /// extraction v2 tamponnés du triplet exact `tg-2026-v2`
+    /// 2.0.0 avant bascule, repris puis rejoués BLOCKED avec le
+    /// registre embarqué courant 2.1.0, sans injection. Triplet
+    /// complet 2.0.0 conservé extraction/proposition/contexte
+    /// fiscal (4453 seul ne distingue pas 2.0.0 de 2.1.0), zéro
+    /// POSTED avant décision, aucun doublon à la reprise.
+    #[tokio::test]
+    async fn tg_200_inflight_resume_and_blocked_replay_keep_origin_triplet() -> Result<()> {
+        use core_accounting::country_pack::{CountryPackResolver, PackProvenance};
+        let (app, pool, tokens) = test_app().await?;
+        let embedded = CountryPackResolver::embedded()?;
+        let current = embedded.explicit_pack(core_accounting::CountryCode::Tg)?;
+        assert_eq!(current.manifest().pack_id, "tg-2026-v2-1");
+        assert_eq!(current.manifest().pack_version, "2.1.0");
+        let origin = PackProvenance {
+            pack_id: "tg-2026-v2".to_owned(),
+            pack_version: "2.0.0".to_owned(),
+            content_hash: "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
+                .to_owned(),
+        };
+        let origin_pack = embedded.resolve_provenance(core_accounting::CountryCode::Tg, &origin)?;
+        assert_eq!(origin_pack.provenance(), origin);
+
+        let mut raw = v2_fixture("invoice");
+        raw["document"]["issue_date"] = json!("2026-01-05");
+        raw["document"]["due_date"] = json!("2026-02-05");
+        raw["lines"][0]["description"] = json!("Transport fictif");
+        let normalized = ai_pipeline::extraction_v2::normalize_extraction_v2(
+            &raw,
+            &ai_pipeline::extraction_v2::ExtractionV2Context {
+                tenant_country: core_accounting::CountryCode::Tg,
+                reference_date: "2026-12-24".to_owned(),
+            },
+            origin_pack,
+        )
+        .map_err(|e| anyhow::anyhow!("normalize 2.0.0: {e}"))?;
+        assert_eq!(normalized.pack_provenance, origin);
+        let normalized_json = serde_json::to_string(&normalized)?;
+        let consumer = json!({
+            "extraction_schema_version": "2",
+            "document_type": raw["document_type"],
+            "document_subtype": raw["document_subtype"],
+            "normalized": serde_json::from_str::<Value>(&normalized_json)?,
+        });
+        let suggestion = |account: &str| {
+            json!({"output": {
+                "overall_confidence_bp": 9999,
+                "decisions": [{"line_ref": "L1", "selected_account": account,
+                               "confidence_bp": 9999, "candidate_rank": 1,
+                               "rationale": "fixture transition 2.0.0"}]
+            }})
+        };
+        for (doc, ext) in [
+            ("doc-200-resume", "ext-200-resume"),
+            ("doc-200-blocked", "ext-200-blocked"),
+        ] {
+            sqlx::query(
+                "INSERT INTO source_documents \
+                 (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, doc_type) \
+                 VALUES ($1, 'tenant-b', 'UPLOAD', '', $2, 'application/pdf', 'now', 'PURCHASE_INVOICE')",
+            )
+            .bind(doc)
+            .bind(format!("sha-{doc}"))
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO extractions \
+                 (id, tenant_id, document_id, model, schema_version, payload_json, \
+                  confidence_bp, created_at, pack_id, pack_version, content_hash) \
+                 VALUES ($1, 'tenant-b', $2, 'test', '2', $3, 9500, 'now', $4, $5, $6)",
+            )
+            .bind(ext)
+            .bind(doc)
+            .bind(raw.to_string())
+            .bind(&origin.pack_id)
+            .bind(&origin.pack_version)
+            .bind(&origin.content_hash)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO extraction_normalized_v2 \
+                 (extraction_id, tenant_id, record_schema_version, normalized_json, \
+                  fragment_pack_id, fragment_pack_version, fragment_content_hash, created_at) \
+                 VALUES ($1, 'tenant-b', $2, $3, $4, $5, $6, 'now')",
+            )
+            .bind(ext)
+            .bind(&normalized.record_schema_version)
+            .bind(&normalized_json)
+            .bind(&normalized.extraction_v2_pack_provenance.pack_id)
+            .bind(&normalized.extraction_v2_pack_provenance.pack_version)
+            .bind(&normalized.extraction_v2_pack_provenance.content_hash)
+            .execute(&pool)
+            .await?;
+        }
+        let seed_suggestion = |ext: &'static str, account: &'static str| {
+            let pool = pool.clone();
+            let output = suggestion(account)["output"].to_string();
+            async move {
+                sqlx::query(
+                    "INSERT INTO document_imputation_suggestions \
+                     (extraction_id, tenant_id, decision_model, embedding_model, \
+                      embedding_version, prompt_version, output_json, candidates_json, created_at) \
+                     VALUES ($1, 'tenant-b', 'test', 'test', 'test', 'test', $2, '[]', 'now')",
+                )
+                .bind(ext)
+                .bind(output)
+                .execute(&pool)
+                .await
+            }
+        };
+        let triplet_of = |entry_id: String| {
+            let pool = pool.clone();
+            async move {
+                let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+                    "SELECT pack_id, pack_version, content_hash FROM proposal_hitl_entries \
+                     WHERE tenant_id = 'tenant-b' AND entry_id = $1",
+                )
+                .bind(&entry_id)
+                .fetch_one(&pool)
+                .await?;
+                let context: String = sqlx::query_scalar(
+                    "SELECT tax_context_json FROM journal_entries WHERE id = $1",
+                )
+                .bind(&entry_id)
+                .fetch_one(&pool)
+                .await?;
+                let context: Value = serde_json::from_str(&context)?;
+                Ok::<_, anyhow::Error>((marker, context))
+            }
+        };
+        let assert_origin = |marker: &(Option<String>, Option<String>, Option<String>),
+                             context: &Value| {
+            assert_eq!(
+                marker,
+                &(
+                    Some(origin.pack_id.clone()),
+                    Some(origin.pack_version.clone()),
+                    Some(origin.content_hash.clone())
+                ),
+                "triplet proposition = 2.0.0 d'origine"
+            );
+            assert_eq!(context["pack_id"], origin.pack_id);
+            assert_eq!(context["pack_version"], origin.pack_version);
+            assert_eq!(context["content_hash"], origin.content_hash);
+        };
+
+        // Reprise 2.0.0 sous courant 2.1.0 : PENDING_HITL, 4453,
+        // zéro POSTED, reprise répétée sans doublon.
+        seed_suggestion("ext-200-resume", "611").await?;
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-b",
+            "doc-200-resume",
+            "ext-200-resume",
+            &consumer,
+            &suggestion("611"),
+            core_accounting::CountryCode::Tg,
+            9500,
+            "2026-01-06T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .expect("reprise 2.0.0 proposée");
+        assert_eq!(outcome.entry_status, "PENDING_HITL");
+
+        let entry_id = outcome.entry_id.clone().expect("entry");
+        let task_id = outcome.hitl_task_id.clone().expect("task");
+        let (marker, context) = triplet_of(entry_id.clone()).await?;
+        assert_origin(&marker, &context);
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-b' AND document_id='doc-200-resume' AND status='POSTED'), \
+                    (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-b' AND document_id='doc-200-resume'), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE tenant_id='tenant-b' AND document_id='doc-200-resume')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (0, 1, 1), "zéro POSTED avant décision");
+        let again = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-b",
+            "doc-200-resume",
+            "ext-200-resume",
+            &consumer,
+            &suggestion("611"),
+            core_accounting::CountryCode::Tg,
+            9500,
+            "2026-01-06T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .expect("reprise répétée");
+        assert_eq!(again.entry_id.as_deref(), Some(entry_id.as_str()));
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-b' AND document_id='doc-200-resume'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 1, "reprise sans doublon");
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["extraction_state"]["kind"], "V2");
+        assert_eq!(detail["extraction_state"]["approvable"], true);
+        assert_eq!(detail["entry_proposal"]["lines"][1]["account_code"], "4453");
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"dossier 2.0.0 validé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+
+        // BLOCKED 2.0.0 : refus dur, correction produit, rejeu
+        // sous courant 2.1.0 = proposition liée triplet 2.0.0.
+        seed_suggestion("ext-200-blocked", "699999").await?;
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-b",
+            "doc-200-blocked",
+            "ext-200-blocked",
+            &consumer,
+            &suggestion("699999"),
+            core_accounting::CountryCode::Tg,
+            9500,
+            "2026-01-06T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .expect("dossier BLOCKED 2.0.0");
+        assert_eq!(outcome.entry_status, "BLOCKED");
+        let case_id = outcome.blocked_case_id.clone().expect("case");
+        let (status, corrected) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{case_id}/correct-source"),
+            r#"{"line_ref":"L1","account_code":"611"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "PENDING_HITL");
+        let linked_entry = replay["entry_id"].as_str().expect("linked").to_owned();
+        let linked_task = replay["linked_task_id"]
+            .as_str()
+            .expect("linked task")
+            .to_owned();
+        let (marker, context) = triplet_of(linked_entry.clone()).await?;
+        assert_origin(&marker, &context);
+        let posted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-b' AND document_id='doc-200-blocked' AND status='POSTED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(posted, 0, "zéro POSTED avant décision (rejeu)");
+        let origin_row: (String, String, String) = sqlx::query_as(
+            "SELECT pack_id, pack_version, content_hash FROM extractions WHERE id = 'ext-200-blocked'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            origin_row,
+            (
+                origin.pack_id.clone(),
+                origin.pack_version.clone(),
+                origin.content_hash.clone()
+            ),
+            "extraction d'origine jamais réécrite"
+        );
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{linked_task}/approve"),
+            r#"{"note":"rejeu 2.0.0 validé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        let totals: (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(debit),0), COALESCE(SUM(credit),0) \
+             FROM journal_lines WHERE entry_id = $1",
+        )
+        .bind(&linked_entry)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(totals, (118000, 118000), "POSTED équilibré exact");
+        Ok(())
+    }
+
     /// Triplet partiel (#141, revue) : identifiant absent mais
     /// version ou empreinte présente = refus explicite en reprise
     /// (dossier BLOCKED, aucune écriture) et en rejeu, jamais un
@@ -14231,7 +14533,7 @@ rules:
         assert_eq!(row.2, "2.1.0");
         assert_eq!(
             row.3,
-            "sha256:ad51ce9356e2fde7c507821792f94466c9375ef8e0e43a0ea28d9e7df59b35ba"
+            "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
         );
         assert_eq!((row.4, row.5), (0, 1), "zéro POSTED avant décision humaine");
         let (status, detail) =
