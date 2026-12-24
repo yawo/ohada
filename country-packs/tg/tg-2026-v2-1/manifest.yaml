@@ -5,9 +5,9 @@
 # circulaire OTR n°001 du 14/01/2025 ; LPF art. 10, 62, 64, 98,
 # 99 ; LF 2026 n°2025-002 ; arrêté n°029/MFB/CAB/UPF du
 # 19/02/2026). Les sept mappings TVA et TG_VAT_STANDARD sont
-# inchangés à l'octet. Statut reviewed, pas published : la FEC
-# n'est validée que documentairement (non opérationnelle au
-# 2026-12-24, aucun blocage pour absence de FEC) et les détails
+# inchangés à l'octet. Statut published : la FEC
+# n'est validée que documentairement (sans calendrier officiel
+# ni blocage en son absence) et les détails
 # non modélisés par le schéma restent documentés dans
 # docs/fiscal-validation.md. Pack explicitement affecté aux
 # nouveaux traitements TG par le résolveur ; tg-2026-v2 (2.0.0)
@@ -20,7 +20,7 @@ pack_version: 2.1.0
 finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
-status: reviewed
+status: published
 content_hash: "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
 currency: XOF
 supported_regimes:

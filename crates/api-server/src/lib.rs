@@ -67,7 +67,7 @@ pub struct AppState {
     /// meme origine que l'API, aucun CORS. `None` = API seule.
     frontend_dist: Option<PathBuf>,
     /// Registre de packs pays injecté (tests) ; `None` = packs
-    /// embarqués courants (`ci-2026-v1` / `tg-2026-v2-1` reviewed,
+    /// embarqués courants (`ci-2026-v1` / `tg-2026-v2-1` published,
     /// mappings TVA réels) plus `tg-2026-v2` et `tg-2026-v1`
     /// en relecture seule.
     /// Le binaire de production ne l'injecte jamais.
@@ -9381,7 +9381,7 @@ mod tests {
     // HITL, données de l'écran de validation) -> comptabilisation
     // après validation humaine -> import relevé -> rapprochement.
     // Aucune donnée réelle : nouveau traitement sous le pack
-    // courant tg-2026-v2-1 2.1.0 (reviewed, sept mappings TVA et
+    // courant tg-2026-v2-1 2.1.0 (published, sept mappings TVA et
     // six règles revues le 2026-12-24), sans
     // certification fiscale complète. Fixtures fichiers inchangées.
     //
@@ -13524,7 +13524,7 @@ rules:
     }
 
     /// #111, vrai parcours NORMAL facture FOURNISSEUR fictive,
-    /// pack courant réel `tg-2026-v2-1` (reviewed) chargé par le
+    /// pack courant réel `tg-2026-v2-1` (published) chargé par le
     /// résolveur embarqué, sans aucune injection réservée aux
     /// tests : upload -> triage/extraction (providers factices
     /// locaux, aucun appel externe) -> suggestion compte ->
@@ -13544,7 +13544,7 @@ rules:
         let embedded = CountryPackResolver::embedded()?;
         let current = embedded.explicit_pack(CountryCode::Tg)?;
         assert_eq!(current.manifest().pack_id, "tg-2026-v2-1");
-        assert_eq!(current.manifest().status, CountryPackStatus::Reviewed);
+        assert_eq!(current.manifest().status, CountryPackStatus::Published);
         assert!(current.vat_mapping_book().is_some());
         let provenance = current.provenance();
         let expected_provenance = (
@@ -14469,7 +14469,7 @@ rules:
     /// #111/#141, parcours d'achat schéma 2 sans injection :
     /// version d'extraction par défaut de production (v2 sans
     /// sélecteur, #140), vrai résolveur embarqué (tg-2026-v2-1
-    /// reviewed courant, aucun `with_pack_resolver`), upload ->
+    /// published courant, aucun `with_pack_resolver`), upload ->
     /// extraction v2 persistée -> proposition 611/4453/401
     /// équilibrée, triplet v2-1 réel, aucun blocage FEC (facture
     /// sans FEC), PENDING_HITL zéro POSTED ->

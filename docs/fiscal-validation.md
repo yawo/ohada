@@ -13,7 +13,7 @@ par une.
   (version 1), `CLAUDE.md` (sections 3 à 5) et, depuis #111, les mappings TVA
   des packs v2 `country-packs/ci/ci-2026-v2/` (brouillon non activé) et
   `country-packs/tg/tg-2026-v2-1/` (pack courant TG des nouveaux
-  traitements, version 2.1.0, statut `reviewed` : sept mappings
+  traitements, version 2.1.0, statut `published` : sept mappings
   TVA confirmés le 2026-12-23 et six règles fiscales revues le
   2026-12-24, FEC documentaire seulement — pas une certification
   fiscale complète ; CI reste sur `ci-2026-v1`, `tg-2026-v2`
@@ -26,7 +26,7 @@ par une.
 
 ## Comptage — exhaustivité
 
-Confirmé pour le pack courant TG `tg-2026-v2-1` (2.1.0, `reviewed`) :
+Confirmé pour le pack courant TG `tg-2026-v2-1` (2.1.0, `published`) :
 
 - Sept mappings TVA confirmés par écrit le 2026-12-23 (§ 5) et six
   règles fiscales revues le 2026-12-24 (§ 3 et § 5.2) :
@@ -321,7 +321,7 @@ règles YAML) et 2 mentions de principe reprises dans l'en-tête.
 
 ---
 
-## 5. Mappings TVA SYSCOHADA (#111) — TG confirmé par écrit, pack courant reviewed
+## 5. Mappings TVA SYSCOHADA (#111) — TG confirmé par écrit, pack courant published
 
 Mappings en **données de pack** (`vat_account_mappings.yaml` des packs
 v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
@@ -335,8 +335,12 @@ revue du **2026-12-24**, § 5.2) marque aussi les six règles
 fiscales restantes `verified: true` ; le résolveur affecte
 explicitement `tg-2026-v2-1` aux **nouveaux traitements TG**,
 sans tri « latest » ni repli silencieux. Ce n'est **pas** une
-certification fiscale complète (FEC documentaire seulement,
-détails non modélisés § 5.2), donc pas de statut `published`.
+certification fiscale complète : `published` décrit le statut
+du pack (sept mappings validés le 2026-12-23 et six règles
+revues le 2026-12-24, validations citées sans reproduire les
+lettres), la FEC n'est validée que sur le plan documentaire,
+sans calendrier officiel ni blocage en son absence, et rien de
+nouveau n'est encodé (détails non modélisés § 5.2).
 `tg-2026-v2` et `tg-2026-v1` restent intacts à l'octet et
 résolubles par triplet exact pour la relecture, la reprise et le
 rejeu des dossiers existants, hors des affectations courantes ;
