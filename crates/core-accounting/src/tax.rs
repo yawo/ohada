@@ -54,7 +54,7 @@ pub const AIRSI_REDUCED_PURCHASE_NOTE: &str =
 
 /// Triplet exact du seul pack où un taux réduit imprimé est
 /// reconnu pour information dans le flux achats :
-/// `ci-2026-v2-1` 2.1.0 reviewed, non affecté. Les packs CI
+/// `ci-2026-v2-1` 2.1.0 reviewed, pack CI courant. Les packs CI
 /// v1/v2 portent les mêmes identifiants 1,5 % / 0,2 % (et
 /// 2,5 % historique) : sans cette borne par provenance, la
 /// reconnaissance les couvrirait aussi.
@@ -509,18 +509,28 @@ mod tests {
             ci.validate_references(&["CI_VAT_STANDARD".to_owned()], "2026-01-05")?,
             Vec::<String>::new()
         );
-        // Règle connue mais non vérifiée : retournée, jamais rejetée.
+        // Pack courant CI 2.1.0 : TVA réduite 9 % vérifiée
+        // (point 1), rien à signaler à sa date d'effet.
         assert_eq!(
             ci.validate_references(&["CI_VAT_REDUCED_9".to_owned()], "2026-01-17")?,
-            vec!["CI_VAT_REDUCED_9".to_owned()]
+            Vec::<String>::new()
+        );
+        // Règle connue mais non vérifiée (taux réduit AIRSI,
+        // point 3 ouvert) : retournée, jamais rejetée.
+        assert_eq!(
+            ci.validate_references(&["CI_AIRSI_REDUCED_2".to_owned()], "2026-01-17")?,
+            vec!["CI_AIRSI_REDUCED_2".to_owned()]
         );
         // Dédupliquée.
         assert_eq!(
             ci.validate_references(
-                &["CI_VAT_REDUCED_9".to_owned(), "CI_VAT_REDUCED_9".to_owned()],
+                &[
+                    "CI_AIRSI_REDUCED_2".to_owned(),
+                    "CI_AIRSI_REDUCED_2".to_owned()
+                ],
                 "2026-01-17"
             )?,
-            vec!["CI_VAT_REDUCED_9".to_owned()]
+            vec!["CI_AIRSI_REDUCED_2".to_owned()]
         );
         // Identifiant inconnu : rejet.
         assert!(matches!(

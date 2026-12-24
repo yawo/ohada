@@ -270,7 +270,7 @@ fn sn_published_v1_2_loader_and_reviewed_v1_1_publish_refused() {
             .expect("CI")
             .manifest()
             .pack_id,
-        "ci-2026-v1"
+        "ci-2026-v2-1"
     );
     assert_eq!(
         resolver

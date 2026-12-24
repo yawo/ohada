@@ -522,7 +522,7 @@
       "accounting_regime": "NORMAL",
       "country_code": "CI",
       "country_pack_effective_from": "2026-01-01",
-      "country_pack_id": "ci-2026-v1",
+      "country_pack_id": "ci-2026-v2-1",
       "expert_confirmation_status": "PENDING",
       "hitl_amount_threshold_xof": "1000000",
       "hitl_confidence_threshold_bp": 8500,
@@ -594,7 +594,7 @@
       "accounting_regime": "NORMAL",
       "country_code": "CI",
       "country_pack_effective_from": "2026-01-01",
-      "country_pack_id": "ci-2026-v1",
+      "country_pack_id": "ci-2026-v2-1",
       "expert_confirmation_status": "PENDING",
       "financial_accounts": [
         {

@@ -855,11 +855,13 @@ pub(crate) mod tests {
             reviewed_on: Some("2026-01-02".to_owned()),
             sources: vec!["source officielle".to_owned()],
         });
+        // Livre du pack courant CI 2.1.0 : premier taux réduit
+        // AIRSI non vérifié, published refusé.
         let book = TaxRuleBook::for_country(CountryCode::Ci).expect("CI tax rules");
         assert_eq!(
             manifest.validate_tax_rule_book(&book),
             Err(CountryPackError::UnverifiedRulePublishable(
-                "CI_VAT_REDUCED_9".to_owned()
+                "CI_AIRSI_REDUCED_2".to_owned()
             ))
         );
     }

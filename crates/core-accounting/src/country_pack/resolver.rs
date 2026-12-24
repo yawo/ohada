@@ -5,7 +5,7 @@
 //! sélection silencieuse du « dernier » pack, et un document hors de
 //! la période d'effet du pack choisi est refusé plutôt que
 //! réinterprété avec un autre pack. L'affectation explicite actuelle
-//! CI/TG/SN (`ci-2026-v1` brouillon / `tg-2026-v2-1` published /
+//! CI/TG/SN (`ci-2026-v2-1` reviewed / `tg-2026-v2-1` published /
 //! `sn-2026-v1-2` published sur le périmètre retenu, e-facture
 //! hors périmètre, pas une certification fiscale générale) est une
 //! constante nommée, pas un tri par date ni un
@@ -15,8 +15,8 @@
 //! Deux jeux distincts : les packs *courants* (affectables aux
 //! nouveaux traitements, périodes sans chevauchement par pays) et
 //! le *registre de relecture* immuable (packs courants plus les
-//! packs retirés des affectations, ex. `tg-2026-v2` et
-//! `tg-2026-v1`, résolubles
+//! packs retirés des affectations, ex. `ci-2026-v1`,
+//! `ci-2026-v2`, `tg-2026-v2` et `tg-2026-v1`, résolubles
 //! uniquement par triplet d'origine enregistré). Les périodes des
 //! deux manifestes TG se chevauchent depuis le 01/01/2026 : le
 //! contrôle de non-chevauchement s'applique au jeu courant, jamais
@@ -49,7 +49,7 @@ pub struct ResolvedCountryPack {
     manifest: CountryPackManifest,
     tax_rule_book: TaxRuleBook,
     /// Livre de mappings TVA du pack, si le manifeste en déclare un
-    /// (#111). `None` pour `ci-2026-v1` et pour `tg-2026-v1` en
+    /// (#111). `None` pour `ci-2026-v1` et `tg-2026-v1`, en
     /// relecture : aucun mapping n'est alors consulté.
     vat_mapping_book: Option<VatAccountMappingBook>,
 }
@@ -104,8 +104,8 @@ impl ResolvedCountryPack {
     /// Motifs bloquants des mappings TVA non vérifiés du pack résolu
     /// (#111) : tout traitement fiscal automatique s'appuyant sur ce
     /// pack part en revue humaine avec ces motifs. Vide si le pack
-    /// ne déclare pas de mappings (flux courant v1) ou s'ils sont
-    /// tous vérifiés (cas du pack courant TG v2).
+    /// ne déclare pas de mappings (packs v1 en relecture) ou s'ils
+    /// sont tous vérifiés (packs courants CI 2.1.0 et TG 2.1.0).
     pub fn unverified_vat_mapping_reasons(&self) -> Vec<HitlReason> {
         self.vat_mapping_book
             .as_ref()
@@ -128,25 +128,33 @@ struct EmbeddedPack {
 }
 
 /// Packs courants embarqués : affectables aux nouveaux traitements.
-/// CI reste `ci-2026-v1` ; TG est explicitement `tg-2026-v2-1`,
-/// SN explicitement `sn-2026-v1-2` published (création tenant SN
-/// gardée par `OHADA_SN_ENABLED`, fermé par défaut).
-/// Manifeste, livre fiscal et mappings réels, aucune injection.
+/// CI est explicitement `ci-2026-v2-1` reviewed (trois taux réduits
+/// AIRSI non vérifiés, `published` refusé) ; TG est explicitement
+/// `tg-2026-v2-1`, SN explicitement `sn-2026-v1-2` published
+/// (création tenant SN gardée par `OHADA_SN_ENABLED`, fermé par
+/// défaut). Manifeste, livre fiscal et mappings réels, aucune
+/// injection.
 const EMBEDDED_CURRENT_PACKS: [EmbeddedPack; 3] = [
     EmbeddedPack {
-        manifest_yaml: include_str!("../../../../country-packs/ci/ci-2026-v1/manifest.yaml"),
+        manifest_yaml: include_str!("../../../../country-packs/ci/ci-2026-v2-1/manifest.yaml"),
         files: &[
             (
-                "country-packs/ci/ci-2026-v1/tax_rules.yaml",
-                include_bytes!("../../../../country-packs/ci/ci-2026-v1/tax_rules.yaml"),
+                "country-packs/ci/ci-2026-v2-1/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2-1/tax_rules.yaml"),
             ),
             (
-                "country-packs/ci/ci-2026-v1/hitl_policies.yaml",
-                include_bytes!("../../../../country-packs/ci/ci-2026-v1/hitl_policies.yaml"),
+                "country-packs/ci/ci-2026-v2-1/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2-1/hitl_policies.yaml"),
             ),
             (
-                "country-packs/ci/ci-2026-v1/journal_codes.yaml",
-                include_bytes!("../../../../country-packs/ci/ci-2026-v1/journal_codes.yaml"),
+                "country-packs/ci/ci-2026-v2-1/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2-1/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml",
+                include_bytes!(
+                    "../../../../country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml"
+                ),
             ),
         ],
     },
@@ -200,12 +208,13 @@ const EMBEDDED_CURRENT_PACKS: [EmbeddedPack; 3] = [
 
 /// Packs retirés des affectations courantes mais conservés au
 /// registre de relecture immuable : un dossier existant tamponné
-/// `tg-2026-v2`, `tg-2026-v1`, `sn-2026-v1` ou `sn-2026-v1-1` se
+/// `ci-2026-v1`, `ci-2026-v2`, `tg-2026-v2`, `tg-2026-v1`,
+/// `sn-2026-v1` ou `sn-2026-v1-1` se
 /// relit avec son pack d'origine par triplet exact, jamais
 /// reporté sur le pack courant ni sur le dernier pack. Aucun
 /// nouveau traitement ne peut les recevoir par l'affectation
 /// explicite.
-const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 4] = [
+const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 6] = [
     EmbeddedPack {
         manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v2/manifest.yaml"),
         files: &[
@@ -288,6 +297,44 @@ const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 4] = [
             ),
         ],
     },
+    EmbeddedPack {
+        manifest_yaml: include_str!("../../../../country-packs/ci/ci-2026-v1/manifest.yaml"),
+        files: &[
+            (
+                "country-packs/ci/ci-2026-v1/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v1/tax_rules.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v1/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v1/hitl_policies.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v1/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v1/journal_codes.yaml"),
+            ),
+        ],
+    },
+    EmbeddedPack {
+        manifest_yaml: include_str!("../../../../country-packs/ci/ci-2026-v2/manifest.yaml"),
+        files: &[
+            (
+                "country-packs/ci/ci-2026-v2/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2/tax_rules.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v2/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2/hitl_policies.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v2/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/ci/ci-2026-v2/vat_account_mappings.yaml",
+                include_bytes!("../../../../country-packs/ci/ci-2026-v2/vat_account_mappings.yaml"),
+            ),
+        ],
+    },
 ];
 
 fn load_embedded_pack(embedded: &EmbeddedPack) -> Result<ResolvedCountryPack, CountryPackError> {
@@ -353,9 +400,10 @@ impl CountryPackResolver {
     /// validés une fois : manifestes stricts, hash des fichiers,
     /// livres fiscaux et mappings cohérents, périodes courantes sans
     /// chevauchement par pays, registre de relecture à identités
-    /// uniques. Courants : `ci-2026-v1`, `tg-2026-v2-1`,
-    /// `sn-2026-v1-2`. Relecture seule en plus : `tg-2026-v2`,
-    /// `tg-2026-v1`, `sn-2026-v1`, `sn-2026-v1-1`.
+    /// uniques. Courants : `ci-2026-v2-1`, `tg-2026-v2-1`,
+    /// `sn-2026-v1-2`. Relecture seule en plus : `ci-2026-v1`,
+    /// `ci-2026-v2`, `tg-2026-v2`, `tg-2026-v1`, `sn-2026-v1`,
+    /// `sn-2026-v1-1`.
     pub fn embedded() -> Result<&'static Self, CountryPackError> {
         static EMBEDDED: OnceLock<Result<CountryPackResolver, CountryPackError>> = OnceLock::new();
         EMBEDDED
@@ -448,7 +496,7 @@ impl CountryPackResolver {
     /// documents historiques gardent la provenance enregistrée.
     pub fn explicit_pack_id(country: CountryCode) -> &'static str {
         match country {
-            CountryCode::Ci => "ci-2026-v1",
+            CountryCode::Ci => "ci-2026-v2-1",
             CountryCode::Tg => "tg-2026-v2-1",
             // #112 : affectation explicite SN 1.2.0 published,
             // e-facture hors périmètre ; création tenant gardée par
@@ -710,7 +758,7 @@ impl CountryPackResolver {
     }
 }
 
-/// Statut du pack courant embarqué du pays (CI brouillon, TG et
+/// Statut du pack courant embarqué du pays (CI reviewed, TG et
 /// SN published sur leur périmètre retenu). Exposé pour les tests et
 /// l'audit ; ne vaut pas certification fiscale complète.
 pub fn embedded_pack_status(country: CountryCode) -> Result<CountryPackStatus, CountryPackError> {
@@ -732,16 +780,22 @@ mod tests {
     const SPECS_JOURNALS: &[u8] = include_bytes!("../../../../specs/journal_codes.yaml");
 
     #[test]
-    fn embedded_current_packs_are_ci_v1_tg_v2_1_and_sn_v1_2_published() {
+    fn embedded_current_packs_are_ci_v2_1_reviewed_tg_v2_1_and_sn_v1_2_published() {
         let resolver = CountryPackResolver::embedded().expect("embedded packs load");
         // Registre de relecture complet vs jeu courant affectable.
-        assert_eq!(resolver.packs().len(), 7);
+        assert_eq!(resolver.packs().len(), 9);
         let current_ids: Vec<&str> = resolver
             .current_packs()
             .iter()
             .map(|pack| pack.manifest.pack_id.as_str())
             .collect();
-        assert_eq!(current_ids, ["ci-2026-v1", "tg-2026-v2-1", "sn-2026-v1-2"]);
+        assert_eq!(
+            current_ids,
+            ["ci-2026-v2-1", "tg-2026-v2-1", "sn-2026-v1-2"]
+        );
+        assert!(resolver.is_current_pack("ci-2026-v2-1"));
+        assert!(!resolver.is_current_pack("ci-2026-v1"));
+        assert!(!resolver.is_current_pack("ci-2026-v2"));
         assert!(resolver.is_current_pack("tg-2026-v2-1"));
         assert!(!resolver.is_current_pack("tg-2026-v2"));
         assert!(!resolver.is_current_pack("tg-2026-v1"));
@@ -750,7 +804,7 @@ mod tests {
         assert!(!resolver.is_current_pack("sn-2026-v1-1"));
         assert_eq!(
             CountryPackResolver::explicit_pack_id(CountryCode::Ci),
-            "ci-2026-v1"
+            "ci-2026-v2-1"
         );
         assert_eq!(
             CountryPackResolver::explicit_pack_id(CountryCode::Tg),
@@ -761,12 +815,78 @@ mod tests {
             "sn-2026-v1-2"
         );
 
+        // CI 2.1.0 reviewed courant : triplet exact figé, mappings
+        // réels vérifiés, trois taux réduits AIRSI non vérifiés
+        // (published refusé, prouvé plus bas par le vrai chargeur).
         let ci = resolver
             .resolve_explicit(CountryCode::Ci, "2026-06-15")
             .expect("CI current resolves");
-        assert_eq!(ci.manifest.status, CountryPackStatus::Draft);
-        assert_eq!(ci.manifest.pack_version, "1.0.0");
-        assert!(ci.vat_mapping_book().is_none());
+        assert_eq!(ci.manifest.pack_id, "ci-2026-v2-1");
+        assert_eq!(ci.manifest.status, CountryPackStatus::Reviewed);
+        assert_eq!(ci.manifest.pack_version, "2.1.0");
+        assert_eq!(
+            ci.provenance(),
+            PackProvenance {
+                pack_id: "ci-2026-v2-1".to_owned(),
+                pack_version: "2.1.0".to_owned(),
+                content_hash:
+                    "sha256:c6d45c77fa20df03ef88f9ae8aa7a37484bc2d5dd71e3c3143dd98d761d2ef71"
+                        .to_owned(),
+            }
+        );
+        let ci_mappings = ci.vat_mapping_book().expect("real CI VAT mappings loaded");
+        assert_eq!(ci_mappings.mappings.len(), 8);
+        assert!(ci_mappings.mappings.iter().all(|mapping| mapping.verified));
+        assert!(ci.unverified_vat_mapping_reasons().is_empty());
+        for (id, rate_bp) in [
+            ("CI_AIRSI_REDUCED_2", 200),
+            ("CI_AIRSI_REDUCED_1_5", 150),
+            ("CI_AIRSI_REDUCED_0_2", 20),
+        ] {
+            let rule = ci
+                .tax_rule_book
+                .find(id)
+                .unwrap_or_else(|| panic!("{id} loaded"));
+            assert!(!rule.verified, "{id} reste non vérifié");
+            assert_eq!(rule.rate_bp, Some(rate_bp), "{id} taux");
+        }
+        // Anciens CI relecture seule par triplet exact, jamais
+        // affectables aux nouveaux traitements.
+        for (pack_id, version, hash) in [
+            (
+                "ci-2026-v1",
+                "1.0.0",
+                "sha256:1d071fe9fe717b3fbae9b87f44595453cce33653c8cebf3870f98e999cbedc9b",
+            ),
+            (
+                "ci-2026-v2",
+                "2.0.0",
+                "sha256:a5b57d5b8c341aeff500d8c7f0b877fec6a887befa1a8e699df9d2a1f621ed04",
+            ),
+        ] {
+            let old = resolver
+                .resolve_named(CountryCode::Ci, pack_id)
+                .expect("CI reread resolves by name");
+            assert_eq!(old.manifest.pack_version, version);
+            assert_eq!(old.manifest.content_hash, hash);
+            assert_eq!(
+                resolver
+                    .resolve_provenance(CountryCode::Ci, &old.provenance())
+                    .expect("triplet exact CI")
+                    .provenance(),
+                old.provenance()
+            );
+            assert!(matches!(
+                resolver.resolve(CountryCode::Ci, pack_id, "2026-06-15"),
+                Err(CountryPackError::UnknownPackId(_))
+            ));
+            assert!(matches!(
+                resolver
+                    .clone()
+                    .with_explicit_assignment(CountryCode::Ci, pack_id),
+                Err(CountryPackError::UnknownPackId(_))
+            ));
+        }
 
         let tg = resolver
             .resolve_explicit(CountryCode::Tg, "2026-06-15")
@@ -898,9 +1018,17 @@ mod tests {
         assert!(tg_v1.vat_mapping_book().is_none());
 
         // Copies exactes des YAML : aucun taux/seuil ne bouge.
-        assert_eq!(
+        assert_ne!(
             EMBEDDED_CURRENT_PACKS[0].files[0].1, CI_SPECS_TAX,
-            "tax_rules CI copié à l'octet"
+            "tax_rules CI 2.1.0 : revue partielle, pas la copie v1"
+        );
+        assert_eq!(
+            EMBEDDED_REREAD_PACKS[4].files[0].1, CI_SPECS_TAX,
+            "tax_rules CI v1 intact à l'octet en relecture"
+        );
+        assert_eq!(
+            EMBEDDED_REREAD_PACKS[5].files[0].1, CI_SPECS_TAX,
+            "tax_rules CI v2 intact à l'octet en relecture"
         );
         assert_ne!(
             EMBEDDED_CURRENT_PACKS[1].files[0].1, TG_SPECS_TAX,
@@ -924,6 +1052,7 @@ mod tests {
         for embedded in EMBEDDED_CURRENT_PACKS[..2]
             .iter()
             .chain(&EMBEDDED_REREAD_PACKS[..2])
+            .chain(&EMBEDDED_REREAD_PACKS[4..])
         {
             assert_eq!(embedded.files[1].1, SPECS_HITL);
             assert_eq!(embedded.files[2].1, SPECS_JOURNALS);
@@ -943,10 +1072,24 @@ mod tests {
         let resolver = CountryPackResolver::embedded()
             .expect("embedded packs load")
             .clone();
-        // tg-2026-v2 et tg-2026-v1 sont au registre mais hors jeu
-        // courant : l'injection d'affectation les refuse, pas de
-        // réactivation silencieuse pour les nouveaux traitements,
-        // et la résolution datée nommée les refuse aussi.
+        // ci-2026-v1, ci-2026-v2, tg-2026-v2 et tg-2026-v1 sont au
+        // registre mais hors jeu courant : l'injection
+        // d'affectation les refuse, pas de réactivation
+        // silencieuse pour les nouveaux traitements, et la
+        // résolution datée nommée les refuse aussi.
+        for (country, pack_id) in [
+            (CountryCode::Ci, "ci-2026-v1"),
+            (CountryCode::Ci, "ci-2026-v2"),
+        ] {
+            assert!(matches!(
+                resolver.clone().with_explicit_assignment(country, pack_id),
+                Err(CountryPackError::UnknownPackId(_))
+            ));
+            assert!(matches!(
+                resolver.resolve(country, pack_id, "2026-06-15"),
+                Err(CountryPackError::UnknownPackId(_))
+            ));
+        }
         for pack_id in ["tg-2026-v2", "tg-2026-v1"] {
             assert!(matches!(
                 resolver
@@ -999,7 +1142,7 @@ mod tests {
         }
     }
 
-    /// Valeurs épinglées des packs v1 (#113) : ci-2026-v1 courant,
+    /// Valeurs épinglées des packs v1 (#113) : ci-2026-v1 et
     /// tg-2026-v1 en relecture seule. Ni version ni hash enregistrés
     /// en provenance ne doivent changer.
     const PINNED_V1_PACKS: [(CountryCode, &str, &str, &str); 2] = [
@@ -1202,7 +1345,7 @@ mod tests {
             .expect("CI current")
             .clone();
         // tg-2026-v2-1 (affecté par défaut à TG) seulement en
-        // relecture ; seul ci-2026-v1 est courant.
+        // relecture ; seul ci-2026-v2-1 est courant.
         let resolver =
             CountryPackResolver::from_current_and_reread_packs(vec![ci], vec![tg_v2.clone()])
                 .expect("registry with TG pack in reread only");
@@ -1243,14 +1386,21 @@ mod tests {
             Err(CountryPackError::UnknownPackId("ci-2099-v9".to_owned()))
         );
         assert!(matches!(
-            resolver.resolve(CountryCode::Tg, "ci-2026-v1", "2026-06-15"),
+            resolver.resolve(CountryCode::Tg, "ci-2026-v2-1", "2026-06-15"),
             Err(CountryPackError::PackCountryMismatch { .. })
+        ));
+        // Pack CI retiré nommé pour TG : relecture seule, refusé
+        // sans repli sur le pack courant d'un autre pays.
+        assert!(matches!(
+            resolver.resolve(CountryCode::Tg, "ci-2026-v1", "2026-06-15"),
+            Err(CountryPackError::UnknownPackId(_))
         ));
         // Pas de réinterprétation historique : un document 2025 ne
         // prend pas silencieusement le pack 2026.
         assert!(matches!(
             resolver.resolve_explicit(CountryCode::Ci, "2025-12-31"),
-            Err(CountryPackError::PackNotEffectiveOnDate { .. })
+            Err(CountryPackError::PackNotEffectiveOnDate { ref pack_id, .. })
+                if pack_id == "ci-2026-v2-1"
         ));
         assert!(matches!(
             resolver.resolve_explicit(CountryCode::Ci, "15/06/2026"),
@@ -1269,19 +1419,19 @@ mod tests {
         ));
     }
     /// Revue CI partielle du 2026-12-24 (#111) : le pack réel
-    /// `ci-2026-v2-1` (2.1.0, reviewed, non affecté) se charge en
-    /// isolé par le chargeur existant, triplet exact, triplets
-    /// croisés refusés, quatre règles, sept mappings TVA et le
-    /// mapping AIRSI 4478 confirmés, trois taux réduits AIRSI non
-    /// vérifiés reconnus pour information dans le flux achats
-    /// (pas de retenue côté acheteur, aucun calcul), `published`
-    /// refusé. L'embarqué affecte
-    /// toujours CI v1 aux nouveaux dossiers, son triplet d'origine
-    /// se relit sans changement, CI v2 reste non affecté, et le
-    /// routage d'une référence AIRSI non vérifiée part en HITL à
+    /// `ci-2026-v2-1` (2.1.0, reviewed) se charge par le chargeur
+    /// existant, triplet exact, triplets croisés refusés, quatre
+    /// règles, sept mappings TVA et le mapping AIRSI 4478
+    /// confirmés, trois taux réduits AIRSI non vérifiés reconnus
+    /// pour information dans le flux achats (pas de retenue côté
+    /// acheteur, aucun calcul), `published` refusé. L'embarqué
+    /// l'affecte explicitement aux nouveaux dossiers CI ;
+    /// `ci-2026-v1` et `ci-2026-v2` restent en relecture seule
+    /// par triplet exact, jamais affectables, et le routage
+    /// d'une référence AIRSI non vérifiée part en HITL à
     /// confiance maximale : zéro POSTED avant décision humaine.
     #[test]
-    fn ci_v2_1_reviewed_partial_pack_loads_isolated_and_stays_unassigned() {
+    fn ci_v2_1_reviewed_partial_pack_loads_and_is_current() {
         let ci_v2_1_files: &[(&str, &[u8])] = &[
             (
                 "country-packs/ci/ci-2026-v2-1/tax_rules.yaml",
@@ -1547,59 +1697,74 @@ mod tests {
             Err(CountryPackError::UnverifiedRulePublishable(_))
         ));
 
-        // Registre isolé : courant CI v1, relecture CI v2 et v2-1.
+        // Embarqué : courant CI 2.1.0 au triplet exact, v1/v2 en
+        // relecture seule par triplet exact, jamais affectables.
         let embedded = CountryPackResolver::embedded().expect("embedded packs load");
+        assert_eq!(
+            CountryPackResolver::explicit_pack_id(CountryCode::Ci),
+            "ci-2026-v2-1"
+        );
+        let current = embedded
+            .resolve_explicit(CountryCode::Ci, "2026-06-15")
+            .expect("CI current resolves");
+        assert_eq!(current.provenance(), triplet);
+        assert!(embedded.is_current_pack("ci-2026-v2-1"));
+        assert!(!embedded.is_current_pack("ci-2026-v1"));
+        assert!(!embedded.is_current_pack("ci-2026-v2"));
+        // Date hors période : refus sur le pack courant exact,
+        // aucun repli sur v1/v2 en relecture.
+        assert!(matches!(
+            embedded.resolve_explicit(CountryCode::Ci, "2025-12-31"),
+            Err(CountryPackError::PackNotEffectiveOnDate { ref pack_id, .. })
+                if pack_id == "ci-2026-v2-1"
+        ));
         let ci_v1 = embedded
-            .explicit_pack(CountryCode::Ci)
-            .expect("CI current")
+            .resolve_named(CountryCode::Ci, "ci-2026-v1")
+            .expect("CI v1 reread")
             .clone();
-        let ci_v2 = load_embedded_pack(&EmbeddedPack {
-            manifest_yaml: include_str!("../../../../country-packs/ci/ci-2026-v2/manifest.yaml"),
-            files: &[
-                (
-                    "country-packs/ci/ci-2026-v2/tax_rules.yaml",
-                    include_bytes!("../../../../country-packs/ci/ci-2026-v2/tax_rules.yaml")
-                        as &[u8],
-                ),
-                (
-                    "country-packs/ci/ci-2026-v2/hitl_policies.yaml",
-                    include_bytes!("../../../../country-packs/ci/ci-2026-v2/hitl_policies.yaml"),
-                ),
-                (
-                    "country-packs/ci/ci-2026-v2/journal_codes.yaml",
-                    include_bytes!("../../../../country-packs/ci/ci-2026-v2/journal_codes.yaml"),
-                ),
-                (
-                    "country-packs/ci/ci-2026-v2/vat_account_mappings.yaml",
-                    include_bytes!(
-                        "../../../../country-packs/ci/ci-2026-v2/vat_account_mappings.yaml"
-                    ),
-                ),
-            ],
-        })
-        .expect("ci-2026-v2 real files load");
+        let ci_v1_triplet = ci_v1.provenance();
+        assert_eq!(ci_v1_triplet.pack_version, "1.0.0");
+        assert_eq!(
+            ci_v1_triplet.content_hash,
+            "sha256:1d071fe9fe717b3fbae9b87f44595453cce33653c8cebf3870f98e999cbedc9b"
+        );
+        assert!(ci_v1.vat_mapping_book().is_none());
+        let ci_v2 = embedded
+            .resolve_named(CountryCode::Ci, "ci-2026-v2")
+            .expect("CI v2 reread")
+            .clone();
         assert_eq!(ci_v2.manifest.status, CountryPackStatus::Draft);
         let ci_v2_triplet = ci_v2.provenance();
+        assert_eq!(ci_v2_triplet.pack_version, "2.0.0");
+        assert_eq!(
+            ci_v2_triplet.content_hash,
+            "sha256:a5b57d5b8c341aeff500d8c7f0b877fec6a887befa1a8e699df9d2a1f621ed04"
+        );
+
+        // Registre isolé de même forme : courant 2.1.0, relecture
+        // v1/v2. Triplets exacts relus, croisés refusés, mauvais
+        // pays refusé, aucune réaffectation des anciens packs.
         let isolated = CountryPackResolver::from_current_and_reread_packs(
-            vec![ci_v1.clone()],
-            vec![ci_v2, ci_v2_1],
+            vec![ci_v2_1.clone()],
+            vec![ci_v1, ci_v2],
         )
         .expect("isolated registry");
-        assert_eq!(
-            isolated
-                .resolve_provenance(CountryCode::Ci, &triplet)
-                .expect("exact v2-1 triplet")
-                .provenance(),
-            triplet
-        );
-        assert_eq!(
-            isolated
-                .resolve_provenance(CountryCode::Ci, &ci_v2_triplet)
-                .expect("exact v2 triplet")
-                .provenance(),
-            ci_v2_triplet
-        );
-        // Triplets croisés refusés, jamais complétés.
+        for exact in [&triplet, &ci_v1_triplet, &ci_v2_triplet] {
+            assert_eq!(
+                isolated
+                    .resolve_provenance(CountryCode::Ci, exact)
+                    .expect("triplet exact")
+                    .provenance(),
+                *exact
+            );
+            assert_eq!(
+                embedded
+                    .resolve_provenance(CountryCode::Ci, exact)
+                    .expect("triplet exact embarqué")
+                    .provenance(),
+                *exact
+            );
+        }
         for crossed in [
             PackProvenance {
                 pack_id: "ci-2026-v2-1".to_owned(),
@@ -1621,49 +1786,55 @@ mod tests {
                 pack_version: "2.0.0".to_owned(),
                 content_hash: triplet.content_hash.clone(),
             },
+            PackProvenance {
+                pack_id: "ci-2026-v1".to_owned(),
+                pack_version: "2.1.0".to_owned(),
+                content_hash: triplet.content_hash.clone(),
+            },
+            PackProvenance {
+                pack_id: "ci-2026-v2-1".to_owned(),
+                pack_version: "1.0.0".to_owned(),
+                content_hash: ci_v1_triplet.content_hash.clone(),
+            },
+            PackProvenance {
+                pack_id: "ci-2026-v2-1".to_owned(),
+                pack_version: String::new(),
+                content_hash: String::new(),
+            },
         ] {
             assert!(matches!(
                 isolated.resolve_provenance(CountryCode::Ci, &crossed),
                 Err(CountryPackError::ProvenanceMismatch { .. })
             ));
-        }
-        // Non affectés : ni résolution datée, ni injection.
-        for pack_id in ["ci-2026-v2", "ci-2026-v2-1"] {
-            assert!(!isolated.is_current_pack(pack_id));
             assert!(matches!(
-                isolated.resolve(CountryCode::Ci, pack_id, "2026-06-15"),
-                Err(CountryPackError::UnknownPackId(_))
-            ));
-            assert!(matches!(
-                isolated
-                    .clone()
-                    .with_explicit_assignment(CountryCode::Ci, pack_id),
-                Err(CountryPackError::UnknownPackId(_))
+                embedded.resolve_provenance(CountryCode::Ci, &crossed),
+                Err(CountryPackError::ProvenanceMismatch { .. })
             ));
         }
-
-        // Embarqué inchangé : nouveaux dossiers CI sur v1, triplet
-        // d'origine relu sans changement, v2/v2-1 hors registre.
-        assert_eq!(
-            CountryPackResolver::explicit_pack_id(CountryCode::Ci),
-            "ci-2026-v1"
-        );
-        let current = embedded
-            .resolve_explicit(CountryCode::Ci, "2026-06-15")
-            .expect("CI current resolves");
-        assert_eq!(current.provenance(), ci_v1.provenance());
-        assert_eq!(
-            embedded
-                .resolve_provenance(CountryCode::Ci, &ci_v1.provenance())
-                .expect("origin triplet reread")
-                .provenance(),
-            ci_v1.provenance()
-        );
-        assert!(!embedded.is_current_pack("ci-2026-v2"));
-        assert!(!embedded.is_current_pack("ci-2026-v2-1"));
+        // Mauvais pays : triplet CI exact demandé pour TG refusé.
         assert!(matches!(
-            embedded.resolve_named(CountryCode::Ci, "ci-2026-v2-1"),
-            Err(CountryPackError::UnknownPackId(_))
+            embedded.resolve_provenance(CountryCode::Tg, &triplet),
+            Err(CountryPackError::PackCountryMismatch { .. })
         ));
+        assert!(matches!(
+            embedded.resolve_provenance(CountryCode::Tg, &ci_v1_triplet),
+            Err(CountryPackError::PackCountryMismatch { .. })
+        ));
+        // Anciens packs non affectables, isolé comme embarqué.
+        for pack_id in ["ci-2026-v1", "ci-2026-v2"] {
+            for resolver in [&isolated, embedded] {
+                assert!(!resolver.is_current_pack(pack_id));
+                assert!(matches!(
+                    resolver.resolve(CountryCode::Ci, pack_id, "2026-06-15"),
+                    Err(CountryPackError::UnknownPackId(_))
+                ));
+                assert!(matches!(
+                    resolver
+                        .clone()
+                        .with_explicit_assignment(CountryCode::Ci, pack_id),
+                    Err(CountryPackError::UnknownPackId(_))
+                ));
+            }
+        }
     }
 }
