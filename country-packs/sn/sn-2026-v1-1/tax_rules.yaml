@@ -1,0 +1,78 @@
+# Country Pack Sénégal 1.1.0 (#112) — reviewed, NON affecté,
+# NON embarqué, jamais published (point 7 ouvert). Pilote = Togo,
+# pack CI courant = ci-2026-v1. Cinq règles verified: true selon
+# la réponse écrite de Moussa Diago, expert-comptable, reçue le
+# 2026-12-24, citée par point sans être reproduite ; cette date
+# est la date de revue, pas une date d'effet. Point 4 (régime
+# fiscal vs système comptable) en notes seulement, point 7
+# (facture électronique art. 447) verified: false. Aucun nouveau
+# calcul, comparateur, contrôle ni blocage moteur.
+version: 1
+country: SN
+rules:
+  - id: SN_VAT_STANDARD
+    country: SN
+    kind: VAT
+    rate_bp: 1800
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/loi-reglement"
+    verified: true
+    verification_note: "Point 1 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : TVA 18 % pour les assujettis au réel simplifié ou normal (CGI art. 369). Déclaration et paiement en principe le 15 du mois suivant (art. 363), mensuel en général, trimestriel possible selon le centre. SENTAX obligatoire pour la DGE depuis le 01/09/2026, extension progressive aux CME/CPR sans leur attribuer cette même date, fin du papier pour les centres concernés."
+    scope: "Assujettis TVA au réel simplifié ou normal. Échéance de principe le 15 du mois suivant, périodicité selon le centre ; canal SENTAX selon centre et calendrier d'extension. Aucun calendrier encodé."
+  - id: SN_VAT_TOURIST_REDUCED_10
+    country: SN
+    kind: VAT
+    rate_bp: 1000
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: true
+    verification_note: "Point 2 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : taux réduit 10 % réservé aux prestations d'hébergement touristique agréé (CGI art. 369 al. 2)."
+    scope: "Prestations d'hébergement touristique agréé seulement ; hors de ce périmètre, taux normal 18 %."
+  - id: SN_VAT_LIABILITY_CGU_CEILING
+    country: SN
+    kind: VAT
+    rate_bp: null
+    amount_xof: 50000000
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: true
+    verification_note: "Point 3 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : pas de franchise générale de TVA pour les personnes morales (CGI art. 354). Personnes physiques éligibles : CGU tenant lieu de TVA jusqu'à 50 M FCFA de CA TTC inclus (art. 134-135), réel simplifié au-delà de 50 M et jusqu'à 100 M inclus (art. 130), réel normal au-delà de 100 M (art. 126). Professions libérales BNC au réel quel que soit le CA (art. 136 et 156 et s.). Exception de réel normal sans seuil : marchands de biens, lotisseurs, gestion d'immeubles. Plafond existant 50 M conservé, aucun nouveau comparateur."
+    scope: "Plafond CGU personnes physiques éligibles, pas une franchise TVA générale. Régime fiscal distinct du système comptable (point 4, notes docs/fiscal-validation.md) : aucun seuil comptable déduit, aucune affectation SMT/NORMAL automatique."
+  - id: SN_WITHHOLDING_THIRD_PARTIES_5
+    country: SN
+    kind: WITHHOLDING
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: true
+    verification_note: "Point 5 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : retenue 5 % du brut HT dès 25 000 FCFA par facture, seuil inclus (CGI art. 200), prestataires personnes physiques résidentes hors réel, dont CGU, retenue par le débiteur établi au Sénégal. Reversement en principe le 15 du mois suivant ; mensuel si le montant des retenues atteint 20 000 FCFA, trimestriel sinon, sans échéance trimestrielle précise inventée."
+    scope: "Prestations de personnes physiques résidentes hors réel payées par un débiteur établi au Sénégal, facture d'au moins 25 000 FCFA. Aucun calcul ni calendrier encodé."
+  - id: SN_WITHHOLDING_RENT_5
+    country: SN
+    kind: WITHHOLDING
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: true
+    verification_note: "Point 6 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : retenue 5 % du loyer brut HT versé à un bailleur personne physique (CGI art. 201), dispense strictement sous 150 000 FCFA mensuels par local. Retiennent entreprises, professions, État, collectivités, agences, gérants de biens et SCI encaissant pour le compte de bailleurs personnes physiques ; un particulier qui paie une agence, c'est l'agence qui retient. Même principe de reversement que l'art. 200."
+    scope: "Loyers versés à des bailleurs personnes physiques, dispense strictement sous 150 000 FCFA mensuels par local. Aucun calcul ni calendrier encodé."
+  - id: SN_E_INVOICE_ART447
+    country: SN
+    kind: E_INVOICE
+    rate_bp: null
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: false
+    verification_note: "Point 7 ouvert, réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : l'art. 447-II CGI (LF 2025 n° 2025-02) pose l'obligation de facture électronique pour les assujettis TVA, mais sans arrêté d'application publié au 24/12/2026, pas de dispositif opérationnel. Portail, calendrier, dispenses et transition ouverts. Mentions de l'art. 447-I toujours valables. Amende de 25 % de la TVA plafonnée à 5 M FCFA par facture (art. 667-IV), en note uniquement. Aucun contrôle, blocage, calendrier ni sanction ajouté au moteur."
+    scope: "Mentions facture art. 447-I valables ; dématérialisation art. 447-II non opérationnelle au 24/12/2026, modalités à confirmer. Pack jamais published tant que ce point reste ouvert."
