@@ -5,7 +5,7 @@
 //! sélection silencieuse du « dernier » pack, et un document hors de
 //! la période d'effet du pack choisi est refusé plutôt que
 //! réinterprété avec un autre pack. L'affectation explicite actuelle
-//! CI/TG (`ci-2026-v1` brouillon / `tg-2026-v2-1` reviewed : sept
+//! CI/TG (`ci-2026-v1` brouillon / `tg-2026-v2-1` published : sept
 //! mappings TVA confirmés et six règles fiscales revues le
 //! 2026-12-24, FEC documentaire seulement, pas une certification
 //! fiscale complète) est une constante nommée, pas un tri par date ni un
@@ -629,7 +629,7 @@ impl CountryPackResolver {
 }
 
 /// Statut du pack courant embarqué du pays (CI brouillon, TG
-/// reviewed pour les sept mappings TVA). Exposé pour les tests et
+/// published, sept mappings TVA et six règles revues). Exposé pour les tests et
 /// l'audit ; ne vaut pas certification fiscale complète.
 pub fn embedded_pack_status(country: CountryCode) -> Result<CountryPackStatus, CountryPackError> {
     Ok(CountryPackResolver::embedded()?
@@ -649,7 +649,7 @@ mod tests {
     const SPECS_JOURNALS: &[u8] = include_bytes!("../../../../specs/journal_codes.yaml");
 
     #[test]
-    fn embedded_current_packs_are_ci_v1_and_tg_v2_1_reviewed() {
+    fn embedded_current_packs_are_ci_v1_and_tg_v2_1_published() {
         let resolver = CountryPackResolver::embedded().expect("embedded packs load");
         // Registre de relecture complet vs jeu courant affectable.
         assert_eq!(resolver.packs().len(), 4);
@@ -683,10 +683,11 @@ mod tests {
             .expect("TG current resolves");
         assert_eq!(tg.manifest.pack_id, "tg-2026-v2-1");
         assert_eq!(tg.manifest.pack_version, "2.1.0");
-        // reviewed, ni published : les sept mappings TVA (revue
-        // 2026-12-23) et les six règles fiscales restantes (revue
-        // 2026-12-24) sont vérifiés ; FEC documentaire seulement.
-        assert_eq!(tg.manifest.status, CountryPackStatus::Reviewed);
+        // published : les sept mappings TVA (revue 2026-12-23)
+        // et les six règles fiscales restantes (revue 2026-12-24)
+        // sont vérifiés ; FEC documentaire seulement, sans
+        // calendrier officiel ni blocage en son absence.
+        assert_eq!(tg.manifest.status, CountryPackStatus::Published);
         assert_eq!(tg.tax_rule_book.rules.len(), 7);
         assert!(tg.tax_rule_book.rules.iter().all(|rule| rule.verified));
         for rule_id in [
