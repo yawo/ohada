@@ -447,6 +447,7 @@ impl<
             let country_code = match country {
                 core_accounting::CountryCode::Ci => "CI",
                 core_accounting::CountryCode::Tg => "TG",
+                core_accounting::CountryCode::Sn => "SN",
             };
             let suggestion = tokio::task::spawn_blocking(move || {
                 stage.suggest(

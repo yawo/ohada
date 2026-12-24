@@ -306,7 +306,7 @@
       "post": {
         "operationId": "createTenant",
         "summary": "Creation de tenant avec seed des journaux et parametres HITL",
-        "description": "Exige le scope admin. Cree le tenant (country_code CI ou TG), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).",
+        "description": "Exige le scope admin. Cree le tenant (country_code CI, TG ou SN (#112 : SN refuse flag ferme ou pack sn-2026-v1 draft non publie, aucun repli)), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).",
         "security": [
           {
             "bearerAuth": []
@@ -2028,8 +2028,16 @@
             "type": "string",
             "enum": [
               "CI",
-              "TG"
+              "TG",
+              "SN"
             ]
+          },
+          "country_pack_id": {
+            "type": ["string", "null"]
+          },
+          "accounting_regime": {
+            "type": "string",
+            "enum": ["SMT", "NORMAL"]
           },
           "hitl_amount_threshold_xof": {
             "$ref": "#/components/schemas/XofAmount",
@@ -2053,7 +2061,11 @@
           "journals",
           "financial_accounts",
           "token",
-          "token_scopes"
+          "token_scopes",
+          "country_pack_id",
+          "accounting_regime",
+          "country_pack_effective_from",
+          "expert_confirmation_status"
         ],
         "properties": {
           "id": {
@@ -2066,8 +2078,24 @@
             "type": "string",
             "enum": [
               "CI",
-              "TG"
+              "TG",
+              "SN"
             ]
+          },
+          "country_pack_id": {
+            "type": ["string", "null"]
+          },
+          "accounting_regime": {
+            "type": "string",
+            "enum": ["SMT", "NORMAL"]
+          },
+          "country_pack_effective_from": {
+            "type": ["string", "null"],
+            "format": "date"
+          },
+          "expert_confirmation_status": {
+            "type": "string",
+            "enum": ["PENDING", "CONFIRMED"]
           },
           "hitl_amount_threshold_xof": {
             "$ref": "#/components/schemas/XofAmount"
@@ -3560,7 +3588,11 @@
           "country_code",
           "hitl_amount_threshold_xof",
           "hitl_confidence_threshold_bp",
-          "reconciliation_date_window_days"
+          "reconciliation_date_window_days",
+          "country_pack_id",
+          "accounting_regime",
+          "country_pack_effective_from",
+          "expert_confirmation_status"
         ],
         "properties": {
           "tenant_id": {
@@ -3570,8 +3602,24 @@
             "type": "string",
             "enum": [
               "CI",
-              "TG"
+              "TG",
+              "SN"
             ]
+          },
+          "country_pack_id": {
+            "type": ["string", "null"]
+          },
+          "accounting_regime": {
+            "type": "string",
+            "enum": ["SMT", "NORMAL"]
+          },
+          "country_pack_effective_from": {
+            "type": ["string", "null"],
+            "format": "date"
+          },
+          "expert_confirmation_status": {
+            "type": "string",
+            "enum": ["PENDING", "CONFIRMED"]
           },
           "hitl_amount_threshold_xof": {
             "$ref": "#/components/schemas/XofAmount"
@@ -4147,8 +4195,24 @@
             "type": "string",
             "enum": [
               "CI",
-              "TG"
+              "TG",
+              "SN"
             ]
+          },
+          "country_pack_id": {
+            "type": ["string", "null"]
+          },
+          "accounting_regime": {
+            "type": "string",
+            "enum": ["SMT", "NORMAL"]
+          },
+          "country_pack_effective_from": {
+            "type": ["string", "null"],
+            "format": "date"
+          },
+          "expert_confirmation_status": {
+            "type": "string",
+            "enum": ["PENDING", "CONFIRMED"]
           },
           "kind": {
             "type": "string",
@@ -4207,8 +4271,24 @@
             "type": "string",
             "enum": [
               "CI",
-              "TG"
+              "TG",
+              "SN"
             ]
+          },
+          "country_pack_id": {
+            "type": ["string", "null"]
+          },
+          "accounting_regime": {
+            "type": "string",
+            "enum": ["SMT", "NORMAL"]
+          },
+          "country_pack_effective_from": {
+            "type": ["string", "null"],
+            "format": "date"
+          },
+          "expert_confirmation_status": {
+            "type": "string",
+            "enum": ["PENDING", "CONFIRMED"]
           },
           "tax_rules": {
             "type": "array",

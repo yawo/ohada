@@ -1,0 +1,72 @@
+# Mappings TVA SYSCOHADA Sénégal (#112) — brouillon, données de
+# pack, jamais en dur. Comptes du plan SYSCOHADA révisé à titre
+# d'hypothèse de structure uniquement : libellés, ventilation et
+# conditions de déduction SN restent à confirmer par écrit par un
+# expert-comptable sénégalais. Tous `verified: false`, aucun usage
+# automatique, pack non affecté aux flux courants.
+version: 1
+country: SN
+mappings:
+  - id: SN_VAT_DUE
+    country: SN
+    role: VAT_DUE
+    account_code: "4441"
+    label: "État, TVA due"
+    verified: false
+    verification_note: "Hypothèse SYSCOHADA à confirmer par expert SN : solde TVA payable, liquidation et échéance DGID à valider."
+    source: "specs/syscohada_accounts.json (4441) ; CGI SN art. 363 hypothèse échéance"
+    scope: "Solde net TVA de la période. À confirmer."
+  - id: SN_VAT_CREDIT_CARRY_FORWARD
+    country: SN
+    role: VAT_CREDIT_CARRY_FORWARD
+    account_code: "4449"
+    label: "État, crédit de TVA à reporter"
+    verified: false
+    verification_note: "Hypothèse à confirmer : report/remboursement du crédit de TVA au Sénégal à valider par expert SN."
+    source: "specs/syscohada_accounts.json (4449)"
+    scope: "Crédit de TVA reporté. À confirmer."
+  - id: SN_VAT_RECOVERABLE_FIXED_ASSETS
+    country: SN
+    role: VAT_RECOVERABLE_FIXED_ASSETS
+    account_code: "4451"
+    label: "TVA récupérable sur immobilisations"
+    verified: false
+    verification_note: "Hypothèse à confirmer : conditions de déduction SN (facture art. 447, NINEA) à valider par expert SN."
+    source: "specs/syscohada_accounts.json (4451)"
+    scope: "TVA déductible immobilisations. À confirmer."
+  - id: SN_VAT_RECOVERABLE_PURCHASES
+    country: SN
+    role: VAT_RECOVERABLE_PURCHASES
+    account_code: "4452"
+    label: "TVA récupérable sur achats"
+    verified: false
+    verification_note: "Hypothèse à confirmer : périmètre achats/charges et déduction SN à valider par expert SN."
+    source: "specs/syscohada_accounts.json (4452)"
+    scope: "TVA déductible achats/charges/stocks. À confirmer."
+  - id: SN_VAT_RECOVERABLE_OTHER_1
+    country: SN
+    role: VAT_RECOVERABLE_OTHER_1
+    account_code: "4453"
+    label: "TVA récupérable sur transport"
+    verified: false
+    verification_note: "Hypothèse à confirmer : ventilation 4453 applicable/utilisée au Sénégal à valider par expert SN, aucune transposition de la confirmation togolaise."
+    source: "specs/syscohada_accounts.json (4453)"
+    scope: "Transport facturé séparément. À confirmer."
+  - id: SN_VAT_RECOVERABLE_OTHER_2
+    country: SN
+    role: VAT_RECOVERABLE_OTHER_2
+    account_code: "4454"
+    label: "TVA récupérable sur services extérieurs et autres charges"
+    verified: false
+    verification_note: "Hypothèse à confirmer : ventilation 4454 au Sénégal à valider par expert SN."
+    source: "specs/syscohada_accounts.json (4454)"
+    scope: "Services extérieurs/autres charges. À confirmer."
+  - id: SN_VAT_COLLECTED
+    country: SN
+    role: VAT_COLLECTED
+    account_code: "4431"
+    label: "TVA facturée sur ventes"
+    verified: false
+    verification_note: "Hypothèse à confirmer : fait générateur et périmètre TVA collectée SN à valider par expert SN."
+    source: "specs/syscohada_accounts.json (4431) ; CGI SN art. 352/354 hypothèses"
+    scope: "TVA collectée ventes. À confirmer."

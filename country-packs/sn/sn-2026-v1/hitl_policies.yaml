@@ -1,0 +1,31 @@
+# Politiques HITL Sénégal (#112) — brouillon, aucune activation.
+# Toute règle SN non vérifiée part en revue humaine avec motif
+# (UNVERIFIED_TAX_RULE), jamais d'automatisation ni de POSTED
+# direct sur la base de ce pack. ADR 001 inchangé : achats IA
+# 100 % validation humaine.
+version: 1
+default_confidence_threshold: 0.85
+policies:
+  - id: SN_UNVERIFIED_RULES_HITL
+    country: SN
+    condition: "toute règle ou mapping SN du pack sn-2026-v1 (verified: false, expert_validation vide)"
+    action: PENDING_HITL
+    reason_code: UNVERIFIED_TAX_RULE
+    severity: BLOCKING
+    note: "Pack draft hors production ; revue écrite expert-comptable sénégalais requise avant activation."
+    verified: false
+  - id: SN_E_INVOICE_UNCONFIRMED
+    country: SN
+    condition: "facture sans élément de facturation électronique art. 447 constaté"
+    action: PENDING_HITL
+    reason_code: MISSING_E_INVOICE
+    severity: BLOCKING
+    note: "Modalités/calendrier art. 447 à confirmer (arrêté en attente) ; pas de blocage automatique encodé, revue humaine seulement."
+    verified: false
+  - id: UNVERIFIED_TAX_RULE
+    country: ANY
+    condition: "la regle fiscale applicable est marquee [À VÉRIFIER]"
+    action: PENDING_HITL
+    reason_code: UNVERIFIED_TAX_RULE
+    severity: BLOCKING
+    verified: true

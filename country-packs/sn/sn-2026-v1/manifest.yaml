@@ -1,0 +1,40 @@
+# Country Pack Sénégal v1 (#112) — BROUILLON hors production.
+# Pilote Togo, aucune valeur togolaise transposée. Hypothèses CGI
+# SN (loi 2012-31, DGID édition 2025, LF 2025 n°2025-02) toutes
+# verified: false, expert_validation vide, revue écrite expert SN
+# requise. Pack absent des affectations courantes, création tenant
+# SN refusée vrai parcours, aucun repli autre pays.
+manifest_schema_version: 1
+country_code: SN
+pack_id: sn-2026-v1
+pack_version: 1.0.0
+finance_law_year: 2026
+effective_from: "2026-01-01"
+effective_to: null
+status: draft
+content_hash: "sha256:c01e6d964643e20192c500a5e72a23a9a782f462737aaad8f8b0664cde874ddd"
+currency: XOF
+supported_regimes:
+  - NORMAL
+  - SMT
+rule_files:
+  tax_rules:
+    path: country-packs/sn/sn-2026-v1/tax_rules.yaml
+    schema_version: 1
+    sha256: "sha256:1bbd7a4a8d25d083aff57a9fc8331c61c17fa168af1d14ed9bfb70f5bd158381"
+  hitl_policies:
+    path: country-packs/sn/sn-2026-v1/hitl_policies.yaml
+    schema_version: 1
+    sha256: "sha256:61b2f0d90ee4f6d88ea96a73c02b560d52cc9c65de7a1593082a90e0c3649ece"
+  journal_mappings:
+    path: country-packs/sn/sn-2026-v1/journal_codes.yaml
+    schema_version: 1
+    sha256: "sha256:44de2fe1db154edd96d30bf3c7cd962a041479a0f3a413d2fa1c8ba0d76f1439"
+  chart_overrides: null
+  filing_calendars: null
+  prompt_rules: null
+  vat_account_mappings:
+    path: country-packs/sn/sn-2026-v1/vat_account_mappings.yaml
+    schema_version: 1
+    sha256: "sha256:8344b70abe6ccd476a34a9a537ed96a691b1498567dc44cdcf3dad1a4568602b"
+expert_validation: null

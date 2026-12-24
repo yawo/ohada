@@ -27,6 +27,7 @@ fn country_code_str(country: CountryCode) -> &'static str {
     match country {
         CountryCode::Ci => "CI",
         CountryCode::Tg => "TG",
+        CountryCode::Sn => "SN",
     }
 }
 
@@ -34,6 +35,8 @@ const CI_PROMPT_RULES_YAML: &str =
     include_str!("../../../prompts/extraction-v2/ci_prompt_rules.yaml");
 const TG_PROMPT_RULES_YAML: &str =
     include_str!("../../../prompts/extraction-v2/tg_prompt_rules.yaml");
+const SN_PROMPT_RULES_YAML: &str =
+    include_str!("../../../prompts/extraction-v2/sn_prompt_rules.yaml");
 
 /// Fragments v2 embarqués pour un pays, chargés depuis
 /// `prompts/extraction-v2/` — jamais depuis le Country Pack, dont la
@@ -44,6 +47,7 @@ pub fn embedded_extraction_v2_prompt_rules(
     let yaml = match country {
         CountryCode::Ci => CI_PROMPT_RULES_YAML,
         CountryCode::Tg => TG_PROMPT_RULES_YAML,
+        CountryCode::Sn => SN_PROMPT_RULES_YAML,
     };
     let rules = ExtractionV2PromptRules::from_yaml(yaml)?;
     rules.validate_country(country)?;

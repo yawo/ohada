@@ -519,7 +519,11 @@
   },
   "settings_ci": {
     "body": {
+      "accounting_regime": "NORMAL",
       "country_code": "CI",
+      "country_pack_effective_from": "2026-01-01",
+      "country_pack_id": "ci-2026-v1",
+      "expert_confirmation_status": "PENDING",
       "hitl_amount_threshold_xof": "1000000",
       "hitl_confidence_threshold_bp": 8500,
       "reconciliation_date_window_days": 3,
@@ -529,7 +533,11 @@
   },
   "settings_tg": {
     "body": {
+      "accounting_regime": "NORMAL",
       "country_code": "TG",
+      "country_pack_effective_from": "2026-01-01",
+      "country_pack_id": "tg-2026-v2-1",
+      "expert_confirmation_status": "CONFIRMED",
       "hitl_amount_threshold_xof": "1000000",
       "hitl_confidence_threshold_bp": 8500,
       "reconciliation_date_window_days": 3,
@@ -583,7 +591,11 @@
   },
   "tenant_create_ci": {
     "body": {
+      "accounting_regime": "NORMAL",
       "country_code": "CI",
+      "country_pack_effective_from": "2026-01-01",
+      "country_pack_id": "ci-2026-v1",
+      "expert_confirmation_status": "PENDING",
       "financial_accounts": [
         {
           "id": "fa-bank-ci-<suffix>",
@@ -619,7 +631,11 @@
   },
   "tenant_create_tg": {
     "body": {
+      "accounting_regime": "NORMAL",
       "country_code": "TG",
+      "country_pack_effective_from": "2026-01-01",
+      "country_pack_id": "tg-2026-v2-1",
+      "expert_confirmation_status": "CONFIRMED",
       "financial_accounts": [
         {
           "id": "fa-bank-tg-<suffix>",

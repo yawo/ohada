@@ -556,6 +556,7 @@ pub(crate) fn country_code_str(country: CountryCode) -> &'static str {
     match country {
         CountryCode::Ci => "CI",
         CountryCode::Tg => "TG",
+        CountryCode::Sn => "SN",
     }
 }
 
@@ -567,6 +568,7 @@ fn validate_pack_id(country: CountryCode, pack_id: &str) -> Result<(), CountryPa
     let prefix = match country {
         CountryCode::Ci => "ci-",
         CountryCode::Tg => "tg-",
+        CountryCode::Sn => "sn-",
     };
     let valid = pack_id.starts_with(prefix)
         && pack_id.len() > prefix.len()
@@ -673,6 +675,8 @@ pub(crate) mod tests {
 
     const CI_TAX_RULES: &[u8] = include_bytes!("../../../../specs/tax_rules_ci.yaml");
     const TG_TAX_RULES: &[u8] = include_bytes!("../../../../specs/tax_rules_tg.yaml");
+    const SN_TAX_RULES: &[u8] =
+        include_bytes!("../../../../country-packs/sn/sn-2026-v1/tax_rules.yaml");
     const HITL_POLICIES: &[u8] = include_bytes!("../../../../specs/hitl_policies.yaml");
     const JOURNAL_CODES: &[u8] = include_bytes!("../../../../specs/journal_codes.yaml");
 
@@ -688,6 +692,11 @@ pub(crate) mod tests {
         let (pack_id, tax_path, tax_bytes) = match country {
             CountryCode::Ci => ("ci-2026-v1", "specs/tax_rules_ci.yaml", CI_TAX_RULES),
             CountryCode::Tg => ("tg-2026-v1", "specs/tax_rules_tg.yaml", TG_TAX_RULES),
+            CountryCode::Sn => (
+                "sn-2026-v1",
+                "country-packs/sn/sn-2026-v1/tax_rules.yaml",
+                SN_TAX_RULES,
+            ),
         };
         let mut manifest = CountryPackManifest {
             manifest_schema_version: 1,
@@ -720,6 +729,7 @@ pub(crate) mod tests {
         let tax = match country {
             CountryCode::Ci => ("specs/tax_rules_ci.yaml", CI_TAX_RULES),
             CountryCode::Tg => ("specs/tax_rules_tg.yaml", TG_TAX_RULES),
+            CountryCode::Sn => ("country-packs/sn/sn-2026-v1/tax_rules.yaml", SN_TAX_RULES),
         };
         vec![
             tax,
@@ -788,7 +798,7 @@ pub(crate) mod tests {
             Err(CountryPackError::InvalidManifest(message)) if message.contains("unexpected_field")
         ));
 
-        let invalid_country = yaml.replace("country_code: CI", "country_code: SN");
+        let invalid_country = yaml.replace("country_code: CI", "country_code: ML");
         assert!(matches!(
             CountryPackManifest::from_yaml(&invalid_country),
             Err(CountryPackError::InvalidManifest(message)) if message.contains("SN")

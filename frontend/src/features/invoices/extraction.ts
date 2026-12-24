@@ -115,7 +115,7 @@ export const ExtractionSchema = z.object({
     "OTHER",
   ]),
   currency: z.enum(["XOF", "OTHER", "UNREADABLE"]),
-  country_code_detected: z.enum(["CI", "TG", "OTHER", "UNKNOWN"]).optional(),
+  country_code_detected: z.enum(["CI", "TG", "SN", "OTHER", "UNKNOWN"]).optional(),
   supplier: ExtractionSupplierSchema,
   document: ExtractionDocumentSchema,
   lines: z.array(ExtractionLineSchema),

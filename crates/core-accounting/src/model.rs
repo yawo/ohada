@@ -107,6 +107,7 @@ pub trait AccountCatalog {
 pub enum CountryCode {
     Ci,
     Tg,
+    Sn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

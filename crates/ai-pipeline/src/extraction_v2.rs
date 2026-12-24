@@ -744,6 +744,7 @@ fn country_code_str(country: CountryCode) -> &'static str {
     match country {
         CountryCode::Ci => "CI",
         CountryCode::Tg => "TG",
+        CountryCode::Sn => "SN",
     }
 }
 
@@ -966,7 +967,8 @@ fn validate_currency_country(
     let detected = match extraction.country_code_detected {
         CountryDetectedV2::Ci => Some(CountryCode::Ci),
         CountryDetectedV2::Tg => Some(CountryCode::Tg),
-        CountryDetectedV2::Sn | CountryDetectedV2::Other => None,
+        CountryDetectedV2::Sn => Some(CountryCode::Sn),
+        CountryDetectedV2::Other => None,
         CountryDetectedV2::Unknown => {
             flags.push(
                 ValidationFlagCodeV2::CountryUnknown,

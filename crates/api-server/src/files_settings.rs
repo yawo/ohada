@@ -116,16 +116,25 @@ pub(crate) async fn get_document_file(
     Ok(([(header::CONTENT_TYPE, mime_type)], bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settings_json(
     tenant_id: &str,
     country_code: &str,
     hitl_amount_threshold_xof: i64,
     hitl_confidence_threshold_bp: i32,
     reconciliation_date_window_days: i32,
+    country_pack_id: Option<&str>,
+    accounting_regime: &str,
+    country_pack_effective_from: Option<&str>,
+    expert_confirmation_status: &str,
 ) -> Value {
     json!({
         "tenant_id": tenant_id,
         "country_code": country_code,
+        "country_pack_id": country_pack_id,
+        "accounting_regime": accounting_regime,
+        "country_pack_effective_from": country_pack_effective_from,
+        "expert_confirmation_status": expert_confirmation_status,
         "hitl_amount_threshold_xof": hitl_amount_threshold_xof.to_string(),
         "hitl_confidence_threshold_bp": hitl_confidence_threshold_bp,
         "reconciliation_date_window_days": reconciliation_date_window_days,
@@ -135,10 +144,24 @@ fn settings_json(
 async fn load_settings(
     state: &AppState,
     tenant_id: &str,
-) -> Result<Option<(String, i64, i32, i32)>, ApiError> {
+) -> Result<
+    Option<(
+        String,
+        i64,
+        i32,
+        i32,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    )>,
+    ApiError,
+> {
     let row = sqlx::query(
         "SELECT country_code, hitl_amount_threshold_xof, hitl_confidence_threshold_bp, \
-         reconciliation_date_window_days FROM tenants WHERE id = $1",
+         reconciliation_date_window_days, country_pack_id, accounting_regime, \
+         country_pack_effective_from, expert_confirmation_status \
+         FROM tenants WHERE id = $1",
     )
     .bind(tenant_id)
     .fetch_optional(&state.pool)
@@ -151,6 +174,10 @@ async fn load_settings(
         row.try_get("hitl_amount_threshold_xof")?,
         row.try_get("hitl_confidence_threshold_bp")?,
         row.try_get("reconciliation_date_window_days")?,
+        row.try_get("country_pack_id")?,
+        row.try_get("accounting_regime")?,
+        row.try_get("country_pack_effective_from")?,
+        row.try_get("expert_confirmation_status")?,
     )))
 }
 
@@ -163,8 +190,16 @@ pub(crate) async fn get_tenant_settings(
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     require_tenant_path(&principal, &tenant_id)?;
-    let Some((country_code, amount, confidence, window)) =
-        load_settings(&state, &tenant_id).await?
+    let Some((
+        country_code,
+        amount,
+        confidence,
+        window,
+        pack_id,
+        regime,
+        effective_from,
+        expert_status,
+    )) = load_settings(&state, &tenant_id).await?
     else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "tenant not found"));
     };
@@ -174,6 +209,10 @@ pub(crate) async fn get_tenant_settings(
         amount,
         confidence,
         window,
+        pack_id.as_deref(),
+        &regime,
+        effective_from.as_deref(),
+        &expert_status,
     )))
 }
 
@@ -223,8 +262,16 @@ pub(crate) async fn patch_tenant_settings(
             ));
         }
     }
-    let Some((country_code, current_amount, current_confidence, current_window)) =
-        load_settings(&state, &tenant_id).await?
+    let Some((
+        country_code,
+        current_amount,
+        current_confidence,
+        current_window,
+        pack_id,
+        regime,
+        effective_from,
+        expert_status,
+    )) = load_settings(&state, &tenant_id).await?
     else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "tenant not found"));
     };
@@ -285,5 +332,9 @@ pub(crate) async fn patch_tenant_settings(
         amount,
         confidence,
         window,
+        pack_id.as_deref(),
+        &regime,
+        effective_from.as_deref(),
+        &expert_status,
     )))
 }

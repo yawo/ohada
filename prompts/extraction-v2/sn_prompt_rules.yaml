@@ -1,0 +1,27 @@
+# Fragments extraction v2 Sénégal (#112), brouillon hors production.
+# Extraction uniquement : recopier le lisible, null si absent,
+# ne décider ni compte, ni taux, ni retenue, ni déduction.
+version: 1
+pack_id: extraction-v2-sn
+pack_version: "1.0.0"
+content_hash: "sha256:b9e3a2ea1dee361db7d3cd681f0c3f370ef9fedd96253633cb45f3340f0a0e97"
+country: SN
+fragments:
+  invoice: >-
+    Facture Sénégal (brouillon #112) : identités légales fournisseur et client, NINEA tel qu'imprimé, RCCM, adresse, téléphone, numéro séquentiel, références, dates, lignes détaillées, HT, taux imprimé en points de base, TVA, TTC. Ne déduis aucun champ absent, ne décide ni taux ni déduction.
+  simplified_receipt: >-
+    Reçu simplifié : fournisseur, NINEA si imprimé, date, lignes lisibles et TTC imprimé. Si HT, taux ou TVA ne sont pas imprimés, laisse-les à null sans recalculer.
+  cash_receipt: >-
+    Reçu espèces : fournisseur, date, montant TTC et mode de paiement seulement s'ils sont imprimés. N'invente ni HT ni TVA.
+  credit_note: >-
+    Avoir : référence de l'avoir, référence de la facture d'origine si imprimée, lignes et totaux avec le signe tel qu'imprimé. Ne fabrique aucune référence.
+  FNE: >-
+    Élément de certification seulement s'il est explicitement imprimé : référence, QR et montants certifiés séparés des montants OCR. Au Sénégal, ne requalifie rien en FNE/FEC et ne fabrique ni token ni référence.
+  RNE: >-
+    Élément de certification seulement s'il est explicitement imprimé : référence, QR et montants certifiés séparés. Ne fabrique ni token ni référence.
+  non_FNE_invoice: >-
+    Facture sans élément de certification constaté : décris les éléments réellement vus sans conclure à une conséquence fiscale. Recopie NINEA, lignes et totaux lisibles.
+  bank_statement: >-
+    Relevé bancaire : compte, période, soldes d'ouverture et de clôture, lignes signées, références et soldes après ligne tels qu'imprimés. Montant illisible = null signalé.
+  mobile_money_proof: >-
+    Preuve Mobile Money : opérateur, référence, sens, principal et frais séparés. N'additionne jamais les frais au principal.

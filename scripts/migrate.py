@@ -32,6 +32,7 @@ MIGRATIONS = {
         ROOT / "migrations/0018_match_entry_claims.sql",
         ROOT / "migrations/0019_extraction_v2.sql",
         ROOT / "migrations/0020_proposal_blocked_cases.sql",
+        ROOT / "migrations/sqlite/0021_senegal_draft_tenant_config.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -55,6 +56,7 @@ MIGRATIONS = {
         ROOT / "migrations/0018_match_entry_claims.sql",
         ROOT / "migrations/0019_extraction_v2.sql",
         ROOT / "migrations/0020_proposal_blocked_cases.sql",
+        ROOT / "migrations/pg/0021_senegal_draft_tenant_config.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
@@ -113,6 +115,7 @@ def apply_sqlite(database_url):
             rebuilds_tables = version in (
                 "0004_tenant_isolation.sql",
                 "0009_authentication.sql",
+                "0021_senegal_draft_tenant_config.sql",
             )
             try:
                 if rebuilds_tables:
@@ -255,6 +258,7 @@ def check_schema(database_url):
             rebuilds_tables = migration.name in (
                 "0004_tenant_isolation.sql",
                 "0009_authentication.sql",
+                "0021_senegal_draft_tenant_config.sql",
             )
             if rebuilds_tables:
                 sqlite_connection.execute("PRAGMA foreign_keys = OFF")

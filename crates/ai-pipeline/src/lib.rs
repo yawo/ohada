@@ -171,6 +171,7 @@ impl DocumentChannel {
 pub enum CountryCode {
     Ci,
     Tg,
+    Sn,
 }
 
 impl CountryCode {
@@ -178,6 +179,7 @@ impl CountryCode {
         match self {
             Self::Ci => "CI",
             Self::Tg => "TG",
+            Self::Sn => "SN",
         }
     }
 }
@@ -420,6 +422,7 @@ impl<G: GeminiClient> OcrExtractor<G> {
             tenant_country: match document.country_code {
                 CountryCode::Ci => core_accounting::CountryCode::Ci,
                 CountryCode::Tg => core_accounting::CountryCode::Tg,
+                CountryCode::Sn => core_accounting::CountryCode::Sn,
             },
             reference_date: document.today.clone(),
         };

@@ -372,6 +372,10 @@ impl CountryPackResolver {
         match country {
             CountryCode::Ci => "ci-2026-v1",
             CountryCode::Tg => "tg-2026-v2-1",
+            // #112 : identifiant du draft SN, absent du jeu courant
+            // embarqué : resolve/explicit_pack refusent (pack non
+            // publié), aucun repli CI/TG.
+            CountryCode::Sn => "sn-2026-v1",
         }
     }
 

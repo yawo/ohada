@@ -520,3 +520,35 @@ services extérieurs 62-63).
    `CLAUDE.md` avant de le marquer vérifié.
 3. Aucune règle de ce dossier n'est à coder en dur tant qu'elle n'a pas été
    validée par écrit.
+
+## 7. Sénégal (#112) — brouillon hors production
+
+Pack `country-packs/sn/sn-2026-v1/` en `draft`, `expert_validation`
+vide, toutes règles/mappings `verified: false`. Pilote = Togo,
+aucune valeur togolaise transposée. Hypothèses sourcées CGI SN
+(loi n°2012-31, édition DGID 2025, LF 2025 n°2025-02 ;
+https://www.dgid.sn/ressources, https://www.dgid.sn/loi-reglement),
+à confirmer par écrit par un expert-comptable sénégalais, même
+processus qu'au Togo :
+
+- TVA 18 % normal, 10 % hébergement touristique agréé (art. 369).
+- Pas de seuil TVA général (art. 354) ; CGU personnes physiques
+  CA TTC ≤ 50M FCFA remplaçant la TVA (art. 134-135), réel
+  simplifié/normal au-delà (art. 126/130), libérales au réel
+  (art. 136). Aucun comparateur encodé.
+- Échéance TVA hypothèse 15 du mois suivant (art. 363), SENTAX
+  selon centre — calendrier exact à confirmer.
+- Retenues hypothèses : 5 % prestations tiers ≥ 25 000 FCFA
+  (art. 200), 5 % loyers sauf < 150 000 FCFA/mois/local (art. 201),
+  reversement 15 du mois suivant.
+- Facturation électronique art. 447 (LF 2025) : principe posé,
+  modalités/calendrier par arrêté non publié au 2026-12-24 selon
+  sources consultées ; aucun blocage encodé pour absence.
+- Comptes TVA SYSCOHADA 4431/4441/4449/4451-4454 en hypothèse de
+  structure seulement, ventilation/déduction SN à confirmer.
+
+Gate : flag `OHADA_SN_ENABLED` fermé par défaut ; même ouvert, le
+pack draft non publié refuse la création de tenant SN par le vrai
+parcours, sans repli CI/TG. Tenant SN de test uniquement via
+fixture/résolveur isolé. Activation seulement après revue écrite
+experte, pack publié et affectation explicite.
