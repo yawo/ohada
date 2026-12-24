@@ -47,6 +47,10 @@ pub enum VatMappingRole {
     /// TVA collectée/facturée, périmètre par fait générateur à
     /// valider : ne jamais agréger toutes les ventes sans validation.
     VatCollected,
+    /// Retenues AIRSI (point 6 confirmé le 2026-12-24 : compte
+    /// 4478 dans le pack CI 2.1.0). Rôle optionnel, hors des sept
+    /// rôles TVA requis ; aucun autre pack n'est tenu de le porter.
+    AirsiWithholding,
 }
 
 impl VatMappingRole {

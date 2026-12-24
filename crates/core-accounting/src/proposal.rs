@@ -58,6 +58,15 @@ pub struct ExtractedPurchaseLine {
     /// il doit correspondre à une règle fiscale vérifiée pour être retenu.
     pub vat_rate_printed_bp: Option<u32>,
     pub vat_amount: Option<i64>,
+    /// Taux AIRSI réduit imprimé sur la pièce (bp), lu tel quel :
+    /// le moteur cherche la règle réduite correspondante dans le
+    /// pack résolu et recalcule le montant sur le HT. Aucun taux
+    /// n'est déduit d'une catégorie de produit (liste DGI absente).
+    pub airsi_rate_printed_bp: Option<u32>,
+    /// Taux AIRSI présent sur la pièce mais illisible (v2 :
+    /// `null` + statut UNREADABLE) : refus motivé, jamais un
+    /// saut silencieux comme l'absence du champ.
+    pub airsi_rate_unreadable: bool,
     pub amount_ttc: Option<i64>,
 }
 
@@ -104,6 +113,7 @@ pub enum ProposalRefusalCode {
     TotalsMissing,
     TotalsInconsistent,
     VatNotValidated,
+    AirsiNotValidated,
     AccountSuggestionMissing,
     AccountNotSelected,
     AccountUnknown,
@@ -140,6 +150,7 @@ impl ProposalRefusalCode {
             | Self::TotalsMissing
             | Self::TotalsInconsistent
             | Self::VatNotValidated
+            | Self::AirsiNotValidated
             | Self::AccountUnknown
             | Self::AccountNotPostable
             | Self::AccountClassNotAllowed
@@ -211,6 +222,14 @@ pub struct PurchaseEntryProposal {
     pub total_ht_xof: i64,
     pub total_vat_xof: i64,
     pub total_ttc_xof: i64,
+    /// Retenue AIRSI réduite calculée par le moteur (0 sans taux
+    /// imprimé) : contrepartie fournisseur réduite d'autant, ligne
+    /// 4478 du pack au crédit.
+    pub total_airsi_xof: i64,
+    /// Avertissements bloquants à porter sur la tâche HITL
+    /// (exception temporaire AIRSI CI 2.1.0) : décision humaine
+    /// en connaissance de cause, jamais de POSTED automatique.
+    pub hitl_warnings: Vec<String>,
     pub total_debit_xof: i64,
     pub total_credit_xof: i64,
 }
@@ -579,6 +598,115 @@ pub fn propose_purchase_entry_with_vat_mappings(
         }
     }
 
+    // --- AIRSI réduit : taux imprimé par ligne, règle lue dans le
+    // pack résolu, montant recalculé sur le HT par le moteur.
+    // L'exception temporaire (calcul d'une règle non vérifiée)
+    // est bornée par la provenance du livre au triplet exact du
+    // pack CI 2.1.0 : même taux sous v1/v2/historique = refus
+    // motivé, comme toute autre règle non vérifiée. Le compte
+    // vient du mapping AIRSI du pack (4478), jamais du code.
+    let mut airsi_groups: Vec<(String, String, String, i64)> = Vec::new();
+    let mut total_airsi: i64 = 0;
+    let mut hitl_warnings: Vec<String> = Vec::new();
+    for line in &input.lines {
+        if line.airsi_rate_unreadable {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AirsiNotValidated,
+                "Taux AIRSI présent sur la pièce mais illisible : retenue non calculable, aucune proposition sans le taux lu.",
+                &line.line_ref,
+            ));
+            continue;
+        }
+        let Some(rate_bp) = line.airsi_rate_printed_bp.filter(|rate| *rate > 0) else {
+            continue;
+        };
+        let Some(amount_ht) = line.amount_ht.filter(|amount| *amount > 0) else {
+            continue; // déjà refusé ci-dessus
+        };
+        let rule = tax_book.rules.iter().find(|rule| {
+            rule.kind == TaxRuleKind::Airsi
+                && rule.rate_bp == Some(rate_bp)
+                && rule.is_airsi_reduced_rate()
+        });
+        let Some(rule) = rule else {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AirsiNotValidated,
+                format!(
+                    "Taux AIRSI imprimé ({rate_bp} bp) sans règle réduite applicable dans le pack résolu."
+                ),
+                &line.line_ref,
+            ));
+            continue;
+        };
+        let amount = match tax_book.calculate_tax(rule, Xof(amount_ht)) {
+            Ok(amount) => amount.0,
+            Err(_) => {
+                refusals.push(ProposalRefusal::for_line(
+                    ProposalRefusalCode::AirsiNotValidated,
+                    format!(
+                        "Règle AIRSI {} non vérifiée hors exception du pack CI 2.1.0 : retenue non calculable.",
+                        rule.id
+                    ),
+                    &line.line_ref,
+                ));
+                continue;
+            }
+        };
+        let Some(mapping) =
+            vat_mappings.and_then(|book| book.find(VatMappingRole::AirsiWithholding))
+        else {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AirsiNotValidated,
+                "Aucun mapping AIRSI dans le pack résolu : retenue non imputable sans donnée de pack.",
+                &line.line_ref,
+            ));
+            continue;
+        };
+        if !mapping.verified {
+            refusals.push(ProposalRefusal::for_line(
+                ProposalRefusalCode::AirsiNotValidated,
+                format!(
+                    "Mapping AIRSI {} non vérifié : retenue non imputable.",
+                    mapping.account_code
+                ),
+                &line.line_ref,
+            ));
+            continue;
+        }
+        total_airsi = match total_airsi.checked_add(amount) {
+            Some(total) => total,
+            None => {
+                refusals.push(ProposalRefusal::new(
+                    ProposalRefusalCode::Overflow,
+                    "Dépassement de capacité i64 sur les montants.",
+                ));
+                continue;
+            }
+        };
+        if let Some(group) = airsi_groups.iter_mut().find(|(account, rule_id, _, _)| {
+            account == &mapping.account_code && rule_id == &rule.id
+        }) {
+            group.3 += amount;
+        } else {
+            airsi_groups.push((
+                mapping.account_code.clone(),
+                rule.id.clone(),
+                mapping.label.clone(),
+                amount,
+            ));
+        }
+        if !rule.verified {
+            let warning = format!(
+                "{} : {}",
+                crate::tax::UNVERIFIED_AIRSI_REDUCED_WARNING,
+                rule.id
+            );
+            if !hitl_warnings.contains(&warning) {
+                hitl_warnings.push(warning);
+            }
+        }
+    }
+
     // --- Totaux : recalculés par le code, qui fait foi (le drapeau
     // arithmetic_consistent du modèle n'est pas repris). ---
     let (total_ht, total_vat, total_ttc) = match (input.total_ht, input.total_vat, input.total_ttc)
@@ -632,6 +760,15 @@ pub fn propose_purchase_entry_with_vat_mappings(
     for (account, _, _, _) in &vat_groups {
         check_counterpart_account(catalog, account, "TVA récupérable", &mut refusals);
     }
+    for (account, _, _, _) in &airsi_groups {
+        check_counterpart_account(catalog, account, "retenue AIRSI", &mut refusals);
+    }
+    if total_airsi >= total_ttc && total_airsi > 0 {
+        refusals.push(ProposalRefusal::new(
+            ProposalRefusalCode::AirsiNotValidated,
+            "Retenue AIRSI supérieure ou égale au TTC : contrepartie fournisseur non positive.",
+        ));
+    }
     check_counterpart_account(catalog, SUPPLIER_ACCOUNT, "fournisseur", &mut refusals);
 
     if !refusals.is_empty() {
@@ -657,12 +794,29 @@ pub fn propose_purchase_entry_with_vat_mappings(
             candidate_rank: None,
         });
     }
+    for (account, rule_id, label, amount) in airsi_groups {
+        if amount == 0 {
+            continue;
+        }
+        lines.push(ProposedEntryLine {
+            line_no: 0,
+            line_ref: None,
+            account_code: account,
+            side: Side::Credit,
+            amount_xof: amount,
+            role: LineRole::Withholding,
+            label: Some(label),
+            tax_rule_id: Some(rule_id),
+            confidence_bp: None,
+            candidate_rank: None,
+        });
+    }
     lines.push(ProposedEntryLine {
         line_no: 0,
         line_ref: None,
         account_code: SUPPLIER_ACCOUNT.to_owned(),
         side: Side::Credit,
-        amount_xof: total_ttc,
+        amount_xof: total_ttc - total_airsi,
         role: LineRole::ThirdParty,
         label: input.supplier_name.clone(),
         tax_rule_id: None,
@@ -683,6 +837,8 @@ pub fn propose_purchase_entry_with_vat_mappings(
         total_ht_xof: total_ht,
         total_vat_xof: total_vat,
         total_ttc_xof: total_ttc,
+        total_airsi_xof: total_airsi,
+        hitl_warnings,
         total_debit_xof: total_debit,
         total_credit_xof: total_ttc,
     })
@@ -728,6 +884,8 @@ mod tests {
             amount_ht,
             vat_rate_printed_bp: rate_bp,
             vat_amount: vat,
+            airsi_rate_printed_bp: None,
+            airsi_rate_unreadable: false,
             amount_ttc: ttc,
         }
     }

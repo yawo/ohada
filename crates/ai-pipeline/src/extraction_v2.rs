@@ -228,6 +228,12 @@ pub struct ExtractionLineV2 {
     pub unit_price_xof: Option<i64>,
     pub amount_ht: Option<i64>,
     pub vat_rate_printed_bp: Option<u32>,
+    /// Taux AIRSI réduit imprimé (bp), additif : clé absente des
+    /// enregistrements antérieurs = absent, jamais illisible.
+    /// Présent mais illisible = `null` + statut UNREADABLE dans
+    /// `field_confidence`, distinction portée jusqu'au moteur.
+    #[serde(default)]
+    pub airsi_rate_printed_bp: Option<u32>,
     pub vat_amount: Option<i64>,
     pub amount_ttc: Option<i64>,
     pub confidence_bp: u16,
@@ -735,6 +741,18 @@ pub fn expected_normalized_extraction(
             && null_value_at_path(&mut sanitized, &field.field_path)
         {
             contradicted_paths.push(field.field_path.clone());
+        }
+    }
+    // Champ additif AIRSI : le normaliseur sérialise toujours la
+    // clé (`null` si absente) ; un brut antérieur sans la clé
+    // attend donc `null`, pas une clé disparue ni une valeur.
+    if let Some(lines) = sanitized["lines"].as_array_mut() {
+        for line in lines {
+            if let Some(object) = line.as_object_mut() {
+                object
+                    .entry("airsi_rate_printed_bp".to_owned())
+                    .or_insert(Value::Null);
+            }
         }
     }
     Ok((sanitized, contradicted_paths))
@@ -1959,6 +1977,47 @@ mod tests {
                 assert_eq!(actual, expected, "golden v2 {subtype}");
             }
         }
+    }
+
+    #[test]
+    fn airsi_printed_rate_v2_read_absent_unreadable_and_legacy_key() {
+        // Lu : conservé tel quel dans le normalisé.
+        let mut raw = fixture_value("invoice");
+        raw["lines"][0]["airsi_rate_printed_bp"] = json!(200);
+        raw["quality"]["field_confidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"field_path":"lines[0].airsi_rate_printed_bp","confidence_bp":9800,"status":"READ"}));
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+        assert_eq!(
+            normalized.extraction.lines[0].airsi_rate_printed_bp,
+            Some(200)
+        );
+
+        // Présent illisible avec valeur contradictoire : null +
+        // flag, valeur absente de toute la sortie, brut inchangé.
+        let mut raw = fixture_value("invoice");
+        raw["lines"][0]["airsi_rate_printed_bp"] = json!(200);
+        raw["quality"]["field_confidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"field_path":"lines[0].airsi_rate_printed_bp","confidence_bp":0,"status":"UNREADABLE"}));
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+        assert_eq!(normalized.extraction.lines[0].airsi_rate_printed_bp, None);
+        assert!(has_flag(
+            &normalized,
+            ValidationFlagCodeV2::FieldValueContradictsStatus
+        ));
+        assert_eq!(raw["lines"][0]["airsi_rate_printed_bp"], 200);
+
+        // Clé absente (enregistrement antérieur) : valide, null,
+        // et l'attendu brut -> normalisé porte la clé à null.
+        let raw = fixture_value("invoice");
+        assert!(raw["lines"][0].get("airsi_rate_printed_bp").is_none());
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+        assert_eq!(normalized.extraction.lines[0].airsi_rate_printed_bp, None);
+        let (expected, _) = expected_normalized_extraction(&raw).expect("expected");
+        assert!(expected["lines"][0]["airsi_rate_printed_bp"].is_null());
     }
 
     #[test]

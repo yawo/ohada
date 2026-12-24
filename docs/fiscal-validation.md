@@ -11,7 +11,10 @@ par une.
 - **Date du dossier :** 2026-12-10
 - **Périmètre :** `specs/tax_rules_ci.yaml` (version 1), `specs/tax_rules_tg.yaml`
   (version 1), `CLAUDE.md` (sections 3 à 5) et, depuis #111, les mappings TVA
-  des packs v2 `country-packs/ci/ci-2026-v2/` (brouillon non activé) et
+  des packs v2 `country-packs/ci/ci-2026-v2/` (brouillon non activé),
+  `country-packs/ci/ci-2026-v2-1/` (2.1.0, `reviewed`, revue CI
+  partielle du 2026-12-24, **non affecté** : le pack CI courant
+  reste `ci-2026-v1`, le pilote reste au Togo) et
   `country-packs/tg/tg-2026-v2-1/` (pack courant TG des nouveaux
   traitements, version 2.1.0, statut `published` : sept mappings
   TVA confirmés le 2026-12-23 et six règles fiscales revues le
@@ -25,6 +28,52 @@ par une.
   écrite d'un expert-comptable ou de l'administration (DGI CI, OTR Togo).
 
 ## Comptage — exhaustivité
+
+Revue CI partielle pour le pack **non affecté** `ci-2026-v2-1`
+(2.1.0, `reviewed`, jamais `published`) — réponse signée de
+Moussa Diago, expert-comptable, reçue le 2026-12-24, citée par
+point sans être reproduite (§ 2 et § 5.1) :
+
+- Quatre règles `verified: true` : `CI_VAT_REDUCED_9` (point 1),
+  `CI_FNE_VAT_DEDUCTION` (point 2),
+  `CI_AIRSI_SERVICE_WITHHOLDING_2` (point 4),
+  `CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5` (point 5 confirmé,
+  amendement du 2026-12-24) ; sept mappings TVA confirmés
+  (point 7) et mapping AIRSI `4478` « Retenues AIRSI » ajouté
+  vérifié (point 6 confirmé).
+- Point 3 seul ouvert : trois taux réduits AIRSI restent
+  `verified: false` ; exception temporaire approuvée le
+  2026-12-24, strictement limitée à ces trois taux et bornée
+  par provenance au triplet exact du pack 2.1.0 : le moteur
+  calcule/propose au lieu de refuser, tâche HITL avec
+  avertissement explicite « taux réduit AIRSI non vérifié, liste
+  officielle DGI manquante ; schéma d'écriture hypothèse non
+  validée par l'expert », humain approuve/rejette, aucun
+  POSTED automatique ; toute autre règle non vérifiée reste
+  bloquante, et les mêmes identifiants sous v1/v2/historique
+  restent refusés avec leur motif ordinaire. Exception à
+  retirer dès la liste officielle DGI obtenue.
+  Branchement (revue #145) : taux AIRSI réduit imprimé par ligne
+  (`airsi_rate_printed_pct` en v1, `airsi_rate_printed_bp` en v2
+  normalisé, lu tel quel, jamais déduit d'une catégorie de
+  produit ; absent = aucune retenue, présent illisible en v2 =
+  refus motivé `AIRSI_NOT_VALIDATED`, jamais un saut silencieux ;
+  valeur extraite hors pack 2.1.0 — CI v1, Togo — refus motivé),
+  règle lue dans le pack résolu, montant recalculé par le moteur
+  sur le HT, ligne `4478` du mapping pack au crédit et
+  contrepartie fournisseur réduite d'autant. **Schéma
+  d'écriture = hypothèse non validée** : l'expert n'a confirmé ni
+  qui opère la retenue sur une facture de biens, ni l'assiette
+  HT, ni la réduction du 401 au crédit du 4478 ; question posée
+  à l'expert (exemple chiffré 100 000 FCFA demandé), en attente
+  de réponse — l'avertissement HITL le signale explicitement.
+  proposition équilibrée persistée `PENDING_HITL` avec
+  avertissement lisible dans le détail de la tâche. Compte
+  `4478` ajouté explicitement au catalogue commun
+  (`docs/catalogue-sources.md`), sans quoi la ligne persistée
+  échouerait sur la FK des comptes seedés.
+- Aucune affectation : CI courant = `ci-2026-v1` ;
+  `ci-2026-v1` et `ci-2026-v2` intacts à l'octet.
 
 Confirmé pour le pack courant TG `tg-2026-v2-1` (2.1.0, `published`) :
 
@@ -105,7 +154,7 @@ Légende des champs :
 
 ### 2.1 TVA
 
-- [ ] **CI_VAT_REDUCED_9** — Énoncé actuel : TVA au taux réduit de 9 %,
+- [x] **CI_VAT_REDUCED_9** (confirmé dans `ci-2026-v2-1` non affecté, point 1) — Énoncé actuel : TVA au taux réduit de 9 %,
   applicable uniquement à une liste de produits (ordonnance 2026-03 du
   7 janvier 2026, effectif le 17 janvier 2026). Exemples cités : lait,
   produits pétroliers, riz et viande de luxe, aliments pour bétail. Le taux
@@ -121,7 +170,7 @@ Légende des champs :
 
 ### 2.2 Facture Normalisée Électronique (FNE)
 
-- [ ] **CI_FNE_VAT_DEDUCTION** — Énoncé actuel : une facture d'achat soumise
+- [x] **CI_FNE_VAT_DEDUCTION** (confirmé dans `ci-2026-v2-1` non affecté, point 2) — Énoncé actuel : une facture d'achat soumise
   à TVA sans FNE ni RNE, dont le fournisseur n'est pas dans une catégorie
   dispensée, est mise en attente de validation humaine (`PENDING_HITL`) avec
   alerte fiscale ; pour un fournisseur dispensé, ne pas bloquer mais tracer
@@ -161,7 +210,7 @@ Légende des champs :
   - Source attendue : DGI CI.
   - Validé : [ ] — Date : ______ — Validateur : ______
 
-- [ ] **CI_AIRSI_SERVICE_WITHHOLDING_2** — Énoncé actuel : retenue de 2 %
+- [x] **CI_AIRSI_SERVICE_WITHHOLDING_2** (confirmé dans `ci-2026-v2-1` non affecté, point 4) — Énoncé actuel : retenue de 2 %
   sur les paiements faits par une entreprise au régime réel à un prestataire
   de services relevant de la taxe de l'entreprenant
   (`specs/tax_rules_ci.yaml`, `verified: false` ; `CLAUDE.md` § 4).
@@ -173,7 +222,7 @@ Légende des champs :
     `[À VÉRIFIER]` de `CLAUDE.md` § 4 (AIRSI).
   - Validé : [ ] — Date : ______ — Validateur : ______
 
-- [ ] **CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5** — Énoncé actuel : retenue
+- [x] **CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5** (confirmé, point 5, amendement du 2026-12-24) — Énoncé actuel : retenue
   de 5 % sur les sommes payées par l'État et les organismes publics à ces
   entreprises (`specs/tax_rules_ci.yaml`, `verified: false` ;
   `CLAUDE.md` § 4).
@@ -196,6 +245,80 @@ Légende des champs :
   - Couvre aussi : partie « compte comptable de l'AIRSI » de la mention
     `[À VÉRIFIER]` de `CLAUDE.md` § 4 (AIRSI).
   - Validé : [ ] — Date : ______ — Validateur : ______
+
+### 2.4 Revue CI partielle du 2026-12-24 — pack `ci-2026-v2-1` non affecté
+
+Réponse signée de Moussa Diago, expert-comptable, reçue le
+2026-12-24, citée par point sans être reproduite. Le pack
+`ci-2026-v2-1` (2.1.0) est `reviewed` pour cette revue partielle,
+jamais `published` ; **aucune affectation** (CI courant =
+`ci-2026-v1`, pilote au Togo), `ci-2026-v1` et `ci-2026-v2`
+intacts à l'octet, YAML historiques inchangés.
+
+- Point 1 — `CI_VAT_REDUCED_9` `verified: true` : 9 % depuis le
+  17/01/2026, ordonnance n° 2026-03 du 07/01 et communiqué DGI du
+  16/01/2026 ; périmètre restreint aux fibres de jute et de sisal,
+  aliments du bétail et de basse-cour et leurs intrants de
+  fabrication et emballages, intrants de fabrication des engrais
+  et leurs conditionnements. Aucun seuil propre à l'ordonnance ;
+  assujettissement CGI. Aucun sélecteur produits encodé.
+- Point 2 — `CI_FNE_VAT_DEDUCTION` `verified: true` : hors
+  dispenses de l'art. 145 LPF, absence de FNE/RNE = perte du droit
+  à déduction ; la procédure d'exception ne le rétablit pas
+  automatiquement pour la période. Fin du papier : 01/12/2025
+  RNI/RSI, 11/12/2025 RME, 13/02/2026 TEE en B2B/B2G. Arrêté
+  n° 0337 du 09/05/2025 et communiqués DGI des 18/12/2025 et
+  27/01/2026. Aucun nouveau blocage FNE ni calendrier encodés :
+  ces détails restent documentaires, le schéma ne sait pas les
+  appliquer.
+- Point 3 — **ouvert, exception temporaire** : AIRSI
+  ventes/importations, l'expert distingue 2 %, 1,5 % et 0,2 %
+  (note DGI n° 042 et CGI) ; le pack historique dit 2,5 %, 1,5 %
+  et 0,2 %. Écart corrigé dans le nouveau pack non affecté :
+  `CI_AIRSI_REDUCED_2` à 200 points de base, distinct de la
+  retenue de services de 2 %. Les trois taux réduits restent
+  `verified: false` jusqu'à la liste officielle DGI ; aucun
+  changement historique. Exception temporaire approuvée le
+  2026-12-24, strictement limitée à ces trois taux : le moteur
+  calcule/propose au lieu de refuser la règle non vérifiée, la
+  proposition part en tâche HITL avec avertissement explicite
+  « taux réduit AIRSI non vérifié, liste officielle DGI
+  manquante ; schéma d'écriture hypothèse non validée par
+  l'expert », l'humain approuve/rejette, aucun POSTED
+  automatique ; toute autre règle non vérifiée reste bloquante.
+  Exception à retirer dès la liste officielle DGI obtenue.
+- Point 4 — `CI_AIRSI_SERVICE_WITHHOLDING_2` `verified: true` :
+  entreprise RNI/RSI qui paie un prestataire TEE, TCE ou
+  microentreprise ; 2 % du montant brut mis en paiement,
+  libératoire. Attestation individuelle, état annuel avant le
+  30/04 ; reversement en général le 15 du mois suivant, avec
+  variantes 10/15/20 selon le service. CGI art. 84 bis et 99 bis.
+  Ni HT/TTC ni échéance universelle déduits de la lettre ; aucun
+  calcul ni calendrier encodés.
+- Point 5 — **confirmé** (second écrit de Moussa Diago du
+  2026-12-24) : `CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5`
+  `verified: true` au 2026-12-24. Payeurs État/collectivités/
+  établissements publics/personnes morales de droit public ;
+  bénéficiaires hors régime réel TEE/TCE/RME/informel, exonération
+  attestation régime DGI ; assiette brut mis en paiement hors
+  taxes si TVA facturée ; pas de seuil ; exonérations AIRSI
+  classiques coopératives agricoles/planteurs individuels/
+  certaines eau/électricité/gaz/produits pétroliers hors
+  huiles/graisses ; références loi 90-434 du 29/05/1990, CGI
+  AIRSI, note DGI n° 042 ; reversement général le 15 du mois
+  suivant, 10/15/20 selon le service.
+- Point 6 — **confirmé** (troisième écrit de Moussa Diago du
+  2026-12-24) : mapping `4478` « Retenues AIRSI » ajouté,
+  `verified: true` au 2026-12-24 ; 4471-4474 affectés, 4478
+  autres impôts/contributions retenus à la source, sous-compte
+  fin futur rattaché.
+- Point 7 — sept mappings TVA CI `verified: true`, chacun sourcé
+  (§ 5.1) ; codes et rôles inchangés, libellés et périmètres du
+  nouveau pack mis à jour, aucun changement du catalogue commun.
+
+Hors les trois taux réduits de l'exception temporaire, toute
+règle non vérifiée reste bloquante ; aucun POSTED avant décision
+humaine.
 
 ---
 
@@ -347,8 +470,11 @@ rejeu des dossiers existants, hors des affectations courantes ;
 sans triplet, règles historiques figées ; triplet partiel ou
 divergent jamais complété ni reporté sur le pack courant. Validation humaine inchangée :
 aucun POSTED avant décision humaine.
-**Côte d'Ivoire :** mappings toujours `verified: false`, non
-activés (CI reste sur `ci-2026-v1`) ; au niveau du livre de mappings, un mapping non vérifié
+**Côte d'Ivoire :** les sept mappings sont `verified: true` dans
+le pack **non affecté** `ci-2026-v2-1` (2.1.0, `reviewed`, point 7
+de la revue partielle du 2026-12-24, § 2.4/§ 5.1), toujours
+`verified: false` dans `ci-2026-v2` ; aucune activation (CI reste
+sur `ci-2026-v1`) ; au niveau du livre de mappings, un mapping non vérifié
 refuse l'usage automatique (`VatAccountMappingBook::automatic_use`)
 et le routage part en revue humaine avec son motif bloquant
 (`route_automatic`) ; **aucune déclaration, même brouillon, ne
@@ -421,20 +547,41 @@ stricte 4451/4452/4453/4454 selon la nature de la dépense
 (immobilisations / achats classe 60 / transport charge 61 /
 services extérieurs 62-63).
 
-### 5.1 Points à confirmer — Côte d'Ivoire (DGI, expert local CI)
+### 5.1 Côte d'Ivoire — revue partielle du 2026-12-24, pack non affecté
 
-- [ ] **CI_VAT_DUE / CI_VAT_CREDIT_CARRY_FORWARD** — fait générateur,
-  période de régularisation, imputation du crédit reporté, conditions
-  et délai de remboursement éventuel du crédit.
-- [ ] **CI_VAT_RECOVERABLE_*** — périmètre par nature (4451/4452, et
-  4453/4454 désormais au catalogue SYSCOHADA mais non confirmés
-  pour la CI) ; conditions de déduction, notamment conséquence
-  exacte de l'absence de FNE/RNE (voir `CI_FNE_VAT_DEDUCTION`, § 2.2).
-- [ ] **CI_VAT_COLLECTED** — périmètre de 4431 par fait générateur :
-  quelles ventes/opérations y sont agrégées, lesquelles non.
-- [ ] Règles CI en attente inchangées : **7 règles `verified: false`**
-  (§ 2 : TVA réduite 9 %, FNE, AIRSI) — aucune n'est activée par #111.
-  - Validé : [ ] — Date : ______ — Validateur : ______
+- [x] **Mappings TVA CI** (point 7) — confirmés par la réponse
+  signée de Moussa Diago, expert-comptable, reçue le 2026-12-24
+  (citée sans être reproduite) ; `verified: true` dans
+  `country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml`,
+  chacun sourcé, codes et rôles inchangés, aucun changement du
+  catalogue commun : `4431` ventes de biens, `4441` solde TVA à
+  payer, `4449` crédit à imputer en priorité sur les déclarations
+  suivantes (remboursement au cas par cas selon la DGI), `4451`
+  immobilisations, `4452` marchandises/matières/fournitures,
+  `4453` transport facturé séparément, `4454` services extérieurs
+  et autres charges.
+- Version **non affectée** : `ci-2026-v2-1` (2.1.0) est
+  `reviewed`, jamais `published` (trois taux réduits AIRSI encore
+  `verified: false`) ; le pack CI courant reste `ci-2026-v1`, le
+  pilote reste au Togo, `ci-2026-v2` reste non affecté.
+- Point 3 seul ouvert (§ 2.4) : liste officielle DGI des taux
+  réduits AIRSI ventes/importations (taux confirmés, liste
+  produits non publiée), exception temporaire de proposition
+  sous avertissement HITL à retirer dès son obtention. Points 5
+  et 6 confirmés le 2026-12-24 : retenue
+  publique 5 % `verified: true` (second écrit du 2026-12-24,
+  § 2.4), mapping `4478` « Retenues AIRSI » ajouté vérifié
+  (troisième écrit du 2026-12-24). Récapitulatif : 4 règles et
+  8 mappings vérifiés, seul ouvert la liste officielle DGI des
+  produits aux taux réduits AIRSI (champ catégorie produit plus
+  tard, pas dans cette PR).
+- Détails documentaires que le schéma ne sait pas appliquer,
+  documentés sans encodage : aucun nouveau blocage FNE, aucun
+  sélecteur produits pour le taux réduit de 9 %, aucun calendrier
+  (fin du papier FNE, état annuel AIRSI, reversements 10/15/20)
+  ni calcul nouveau.
+  - Validé partiellement : [x] — Date : 2026-12-24 — Validateur :
+    Moussa Diago, expert-comptable (réponse signée citée par point)
 
 ### 5.2 Togo (OTR, expert local TG) — confirmation écrite reçue
 

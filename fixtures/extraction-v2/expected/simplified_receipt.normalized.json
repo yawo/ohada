@@ -46,7 +46,8 @@
         "quantity_text": null,
         "unit_price_xof": null,
         "vat_amount": null,
-        "vat_rate_printed_bp": null
+        "vat_rate_printed_bp": null,
+        "airsi_rate_printed_bp": null
       }
     ],
     "mobile_money": {

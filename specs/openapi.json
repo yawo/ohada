@@ -3503,6 +3503,8 @@
           "total_ht_xof": { "type": "string", "nullable": true },
           "total_vat_xof": { "type": "string", "nullable": true },
           "total_ttc_xof": { "type": "string", "nullable": true },
+          "total_airsi_xof": { "type": "string", "nullable": true, "description": "Retenue AIRSI reduite calculee par le moteur sur le HT (pack CI 2.1.0), contrepartie fournisseur reduite d'autant." },
+          "hitl_warnings": { "type": "array", "items": { "type": "string" }, "description": "Avertissements bloquants portes sur la tache HITL (exception temporaire AIRSI)." },
           "total_debit_xof": { "type": "string", "nullable": true },
           "total_credit_xof": { "type": "string", "nullable": true },
           "refusals": { "type": "array", "items": { "$ref": "#/components/schemas/EntryProposalRefusal" } }
@@ -3528,7 +3530,7 @@
         "type": "object",
         "required": ["code", "message"],
         "properties": {
-          "code": { "type": "string", "enum": ["CURRENCY_NOT_XOF", "QUALITY_FLAGS_PRESENT", "ISSUE_DATE_MISSING", "ISSUE_DATE_INVALID", "PACK_NOT_EFFECTIVE_ON_DATE", "PACK_PROVENANCE_MISMATCH", "NO_LINES", "DUPLICATE_LINE_REF", "LINE_AMOUNT_MISSING", "LINE_AMOUNT_NOT_POSITIVE", "TOTALS_MISSING", "TOTALS_INCONSISTENT", "VAT_NOT_VALIDATED", "ACCOUNT_SUGGESTION_MISSING", "ACCOUNT_NOT_SELECTED", "ACCOUNT_UNKNOWN", "ACCOUNT_NOT_POSTABLE", "ACCOUNT_CLASS_NOT_ALLOWED", "OVERFLOW"] },
+          "code": { "type": "string", "enum": ["CURRENCY_NOT_XOF", "QUALITY_FLAGS_PRESENT", "ISSUE_DATE_MISSING", "ISSUE_DATE_INVALID", "PACK_NOT_EFFECTIVE_ON_DATE", "PACK_PROVENANCE_MISMATCH", "NO_LINES", "DUPLICATE_LINE_REF", "LINE_AMOUNT_MISSING", "LINE_AMOUNT_NOT_POSITIVE", "TOTALS_MISSING", "TOTALS_INCONSISTENT", "VAT_NOT_VALIDATED", "AIRSI_NOT_VALIDATED", "ACCOUNT_SUGGESTION_MISSING", "ACCOUNT_NOT_SELECTED", "ACCOUNT_UNKNOWN", "ACCOUNT_NOT_POSTABLE", "ACCOUNT_CLASS_NOT_ALLOWED", "OVERFLOW"] },
           "message": { "type": "string" },
           "line_ref": { "type": "string", "nullable": true }
         }

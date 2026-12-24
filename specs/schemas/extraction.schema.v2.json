@@ -355,6 +355,15 @@
           "vat_amount": {
             "$ref": "#/$defs/nullable_xof"
           },
+          "airsi_rate_printed_bp": {
+            "description": "Taux AIRSI réduit imprimé en points de base (2 % = 200), recopié tel quel s'il est lisible sur la pièce ; null + statut ABSENT s'il n'y figure pas, null + statut UNREADABLE s'il y figure sans être lisible. Jamais déduit d'une catégorie de produit. Information seulement : la règle applicable et le montant viennent du pack résolu et du moteur. Champ additif optionnel : les enregistrements antérieurs sans cette clé restent valides (absent).",
+            "maximum": 10000,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "vat_rate_printed_bp": {
             "description": "Taux de TVA imprimé en points de base (18 % = 1800), recopié tel quel. Information seulement : le taux applicable vient du pack, jamais de ce champ.",
             "maximum": 10000,

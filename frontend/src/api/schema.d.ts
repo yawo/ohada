@@ -1176,6 +1176,10 @@ export interface components {
             total_ht_xof?: string | null;
             total_vat_xof?: string | null;
             total_ttc_xof?: string | null;
+            /** @description Retenue AIRSI reduite calculee par le moteur sur le HT (pack CI 2.1.0), contrepartie fournisseur reduite d'autant. */
+            total_airsi_xof?: string | null;
+            /** @description Avertissements bloquants portes sur la tache HITL (exception temporaire AIRSI). */
+            hitl_warnings?: string[];
             total_debit_xof?: string | null;
             total_credit_xof?: string | null;
             refusals: components["schemas"]["EntryProposalRefusal"][];
@@ -1198,7 +1202,7 @@ export interface components {
         };
         EntryProposalRefusal: {
             /** @enum {string} */
-            code: "CURRENCY_NOT_XOF" | "QUALITY_FLAGS_PRESENT" | "ISSUE_DATE_MISSING" | "ISSUE_DATE_INVALID" | "PACK_NOT_EFFECTIVE_ON_DATE" | "PACK_PROVENANCE_MISMATCH" | "NO_LINES" | "DUPLICATE_LINE_REF" | "LINE_AMOUNT_MISSING" | "LINE_AMOUNT_NOT_POSITIVE" | "TOTALS_MISSING" | "TOTALS_INCONSISTENT" | "VAT_NOT_VALIDATED" | "ACCOUNT_SUGGESTION_MISSING" | "ACCOUNT_NOT_SELECTED" | "ACCOUNT_UNKNOWN" | "ACCOUNT_NOT_POSTABLE" | "ACCOUNT_CLASS_NOT_ALLOWED" | "OVERFLOW";
+            code: "CURRENCY_NOT_XOF" | "QUALITY_FLAGS_PRESENT" | "ISSUE_DATE_MISSING" | "ISSUE_DATE_INVALID" | "PACK_NOT_EFFECTIVE_ON_DATE" | "PACK_PROVENANCE_MISMATCH" | "NO_LINES" | "DUPLICATE_LINE_REF" | "LINE_AMOUNT_MISSING" | "LINE_AMOUNT_NOT_POSITIVE" | "TOTALS_MISSING" | "TOTALS_INCONSISTENT" | "VAT_NOT_VALIDATED" | "AIRSI_NOT_VALIDATED" | "ACCOUNT_SUGGESTION_MISSING" | "ACCOUNT_NOT_SELECTED" | "ACCOUNT_UNKNOWN" | "ACCOUNT_NOT_POSTABLE" | "ACCOUNT_CLASS_NOT_ALLOWED" | "OVERFLOW";
             message: string;
             line_ref?: string | null;
         };
