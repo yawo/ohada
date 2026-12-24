@@ -1,0 +1,80 @@
+version: 1
+country: TG
+rules:
+  - id: TG_VAT_STANDARD
+    country: TG
+    kind: VAT
+    rate_bp: 1800
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Le taux unique de 18 % est cite dans CLAUDE.md section 4."
+    scope: "TVA au taux unique"
+  - id: TG_VAT_TURNOVER_THRESHOLD
+    country: TG
+    kind: VAT
+    rate_bp: null
+    amount_xof: 100000000
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Revue du 2026-12-24. Sources : lettre de l'expert-comptable togolais du 2026-12-23 (citee, non reproduite) et circulaire OTR n.001 du 2025-01-14. Seuil : chiffre d'affaires annuel strictement superieur a 100000000 FCFA depuis le 2025-01-01 ; aucun nouveau comparateur n'est encode dans le moteur. Professions liberales assujetties de plein droit. Transition 2025-2027 pour les assujettis sous l'ancien seuil. Sortie anticipee distincte de l'option volontaire de 5 ans (art. 176). Details non modelises par le schema documentes dans docs/fiscal-validation.md."
+    scope: "Assujettissement TVA : CA annuel strictement superieur a 100M FCFA depuis le 01/01/2025; professions liberales de plein droit; transition 2025-2027; sortie anticipee distincte de l'option 5 ans art. 176."
+  - id: TG_FEC_REQUIREMENTS
+    country: TG
+    kind: E_INVOICE
+    rate_bp: null
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Revue du 2026-12-24, validation documentaire seulement. Sources : lettre de l'expert-comptable togolais du 2026-12-24 (citee, non reproduite), LPF art. 62 (LF 2026 n.2025-002), arrete n.029/MFB/CAB/UPF du 2026-02-19, LPF art. 64. Dispositif non operationnel au 2026-12-24, aucun calendrier officiel ; facture papier valide pendant la transition. Aucun blocage ni motif HITL pour absence de FEC."
+    scope: "FEC quand le dispositif sera operationnel : numero unique, QR code, empreinte. Non operationnel au 24/12/2026, pas de calendrier officiel, papier valide pendant la transition (LPF art. 64); aucun blocage pour absence de FEC."
+  - id: TG_WITHHOLDING_ART99_3
+    country: TG
+    kind: WITHHOLDING
+    rate_bp: 300
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Revue du 2026-12-24. Source : lettre de l'expert-comptable togolais du 2026-12-24 (citee, non reproduite). Assiette brute hors taxe, reversement au plus tard le 15 du mois suivant, attestation individuelle de retenue. Attestation de regularite valable 3 mois calendaires (LPF art. 10). Details non modelises par le schema documentes dans docs/fiscal-validation.md."
+    scope: "Art. 99 LPF, prestataire resident avec attestation de regularite fiscale valable (3 mois calendaires, LPF art. 10); assiette brute HT, reversement au plus tard le 15 du mois suivant, attestation individuelle de retenue."
+  - id: TG_WITHHOLDING_ART99_5
+    country: TG
+    kind: WITHHOLDING
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Revue du 2026-12-24. Source : lettre de l'expert-comptable togolais du 2026-12-24 (citee, non reproduite). Assiette brute hors taxe, reversement au plus tard le 15 du mois suivant, attestation individuelle de retenue. Details non modelises par le schema documentes dans docs/fiscal-validation.md."
+    scope: "Art. 99 LPF, prestataire resident avec NIF et sans attestation de regularite valable; assiette brute HT, reversement au plus tard le 15 du mois suivant, attestation individuelle de retenue."
+  - id: TG_WITHHOLDING_ART99_20
+    country: TG
+    kind: WITHHOLDING
+    rate_bp: 2000
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Revue du 2026-12-24. Source : lettre de l'expert-comptable togolais du 2026-12-24 (citee, non reproduite). Assiette brute hors taxe, reversement au plus tard le 15 du mois suivant, attestation individuelle de retenue, annexe nominative Dimana. Details non modelises par le schema documentes dans docs/fiscal-validation.md."
+    scope: "Art. 99 LPF, prestataire resident sans NIF ni attestation valable, annexe nominative Dimana; assiette brute HT, reversement au plus tard le 15 du mois suivant, attestation individuelle de retenue."
+  - id: TG_WITHHOLDING_ART98_NON_RESIDENT
+    country: TG
+    kind: WITHHOLDING
+    rate_bp: 2000
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: null
+    verified: true
+    verification_note: "Revue du 2026-12-24. Source : lettre de l'expert-comptable togolais du 2026-12-24 (citee, non reproduite). Champ de l'art. 98 LPF, assiette brute hors taxe, versement dans le mois suivant. Convention fiscale applicable a verifier au cas par cas, jamais presumee. Details non modelises par le schema documentes dans docs/fiscal-validation.md."
+    scope: "Art. 98 LPF, prestataire non-resident; 20 % brut HT, versement dans le mois suivant, convention fiscale a verifier au cas par cas."

@@ -1,0 +1,54 @@
+# Country Pack Togo v2.1 : copie de tg-2026-v2 (2.0.0) dont les
+# six règles fiscales restantes passent verified: true après revue
+# datée du 2026-12-24 (lettres de l'expert-comptable togolais des
+# 2026-12-23 et 2026-12-24, citées sans être reproduites ;
+# circulaire OTR n°001 du 14/01/2025 ; LPF art. 10, 62, 64, 98,
+# 99 ; LF 2026 n°2025-002 ; arrêté n°029/MFB/CAB/UPF du
+# 19/02/2026). Les sept mappings TVA et TG_VAT_STANDARD sont
+# inchangés à l'octet. Statut reviewed, pas published : la FEC
+# n'est validée que documentairement (non opérationnelle au
+# 2026-12-24, aucun blocage pour absence de FEC) et les détails
+# non modélisés par le schéma restent documentés dans
+# docs/fiscal-validation.md. Pack explicitement affecté aux
+# nouveaux traitements TG par le résolveur ; tg-2026-v2 (2.0.0)
+# et tg-2026-v1 (1.0.0) restent intacts et résolubles par triplet
+# exact en relecture seule, jamais affectables.
+manifest_schema_version: 1
+country_code: TG
+pack_id: tg-2026-v2-1
+pack_version: 2.1.0
+finance_law_year: 2026
+effective_from: "2026-01-01"
+effective_to: null
+status: reviewed
+content_hash: "sha256:ad51ce9356e2fde7c507821792f94466c9375ef8e0e43a0ea28d9e7df59b35ba"
+currency: XOF
+supported_regimes:
+  - NORMAL
+  - SMT
+rule_files:
+  tax_rules:
+    path: country-packs/tg/tg-2026-v2-1/tax_rules.yaml
+    schema_version: 1
+    sha256: "sha256:df7f07c9f6f9bb5b9ecc1fca6aa0e1c9de05c9e6e53abd5a01b6cbd4abc4383e"
+  hitl_policies:
+    path: country-packs/tg/tg-2026-v2-1/hitl_policies.yaml
+    schema_version: 1
+    sha256: "sha256:b42f62de13e5b3e6ad238caa56d9fbd0eda6b55a217fc67838909febdc38adfe"
+  journal_mappings:
+    path: country-packs/tg/tg-2026-v2-1/journal_codes.yaml
+    schema_version: 1
+    sha256: "sha256:44de2fe1db154edd96d30bf3c7cd962a041479a0f3a413d2fa1c8ba0d76f1439"
+  chart_overrides: null
+  filing_calendars: null
+  prompt_rules: null
+  vat_account_mappings:
+    path: country-packs/tg/tg-2026-v2-1/vat_account_mappings.yaml
+    schema_version: 1
+    sha256: "sha256:dc504f6b15e72122a8cbcc443e3f0b2d042115658169c2241881849b7b674e6d"
+expert_validation:
+  reviewer: "Expert-comptable togolais (confirmations écrites)"
+  reviewed_on: "2026-12-24"
+  sources:
+    - "Confirmation écrite reçue le 2026-12-23 de l'expert-comptable togolais, suite à l'échange du 2026-12-22 (#111) : comptes 4431/4441/4449/4451/4452/4453/4454 confirmés, réserves taux/seuil/liquidation tracées dans docs/fiscal-validation.md"
+    - "Revue du 2026-12-24 : lettre de l'expert-comptable togolais du 2026-12-23 et circulaire OTR n°001 du 14/01/2025 pour TG_VAT_TURNOVER_THRESHOLD ; lettre du 2026-12-24, LPF art. 62 (LF 2026 n°2025-002), arrêté n°029/MFB/CAB/UPF du 19/02/2026 et LPF art. 64 pour TG_FEC_REQUIREMENTS (documentaire seulement, non opérationnel au 2026-12-24, aucun blocage) ; lettre du 2026-12-24 pour les retenues art. 99 (3/5/20 %) et art. 98 non-résident (20 %), détails dans docs/fiscal-validation.md. Lettres citées, non reproduites."

@@ -67,8 +67,9 @@ pub struct AppState {
     /// meme origine que l'API, aucun CORS. `None` = API seule.
     frontend_dist: Option<PathBuf>,
     /// Registre de packs pays injecté (tests) ; `None` = packs
-    /// embarqués courants (`ci-2026-v1` / `tg-2026-v2` reviewed,
-    /// mappings TVA réels) plus `tg-2026-v1` en relecture seule.
+    /// embarqués courants (`ci-2026-v1` / `tg-2026-v2-1` reviewed,
+    /// mappings TVA réels) plus `tg-2026-v2` et `tg-2026-v1`
+    /// en relecture seule.
     /// Le binaire de production ne l'injecte jamais.
     country_pack_resolver: Option<Arc<core_accounting::country_pack::CountryPackResolver>>,
 }
@@ -9380,7 +9381,8 @@ mod tests {
     // HITL, données de l'écran de validation) -> comptabilisation
     // après validation humaine -> import relevé -> rapprochement.
     // Aucune donnée réelle : nouveau traitement sous le pack
-    // courant tg-2026-v2 2.0.0 (reviewed, sept mappings TVA), sans
+    // courant tg-2026-v2-1 2.1.0 (reviewed, sept mappings TVA et
+    // six règles revues le 2026-12-24), sans
     // certification fiscale complète. Fixtures fichiers inchangées.
     //
     // Rapprochement 1:1 (#114, suite) : une écriture de paiement
@@ -9400,7 +9402,7 @@ mod tests {
     const PILOT_TOGO_PAYMENT_ENTRY: &str =
         include_str!("../../../fixtures/pilot-togo/payment-entry.json");
     const PILOT_TOGO_PACK_HASH: &str =
-        "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249";
+        "sha256:ad51ce9356e2fde7c507821792f94466c9375ef8e0e43a0ea28d9e7df59b35ba";
 
     fn pilot_pages_contain(pages: &[Vec<u8>], marker: &str) -> bool {
         pages
@@ -9526,8 +9528,8 @@ mod tests {
         assert_eq!(
             extraction_pack,
             (
-                Some("tg-2026-v2".to_owned()),
-                Some("2.0.0".to_owned()),
+                Some("tg-2026-v2-1".to_owned()),
+                Some("2.1.0".to_owned()),
                 Some(PILOT_TOGO_PACK_HASH.to_owned()),
             )
         );
@@ -13458,7 +13460,7 @@ rules:
             .vat_mapping_book()
             .is_none());
         let tg = embedded.explicit_pack(CountryCode::Tg)?;
-        assert_eq!(tg.manifest().pack_id, "tg-2026-v2");
+        assert_eq!(tg.manifest().pack_id, "tg-2026-v2-1");
         assert!(tg.vat_mapping_book().is_some());
         assert!(tg.unverified_vat_mapping_reasons().is_empty());
 
@@ -13522,7 +13524,7 @@ rules:
     }
 
     /// #111, vrai parcours NORMAL facture FOURNISSEUR fictive,
-    /// pack courant réel `tg-2026-v2` (reviewed) chargé par le
+    /// pack courant réel `tg-2026-v2-1` (reviewed) chargé par le
     /// résolveur embarqué, sans aucune injection réservée aux
     /// tests : upload -> triage/extraction (providers factices
     /// locaux, aucun appel externe) -> suggestion compte ->
@@ -13530,7 +13532,7 @@ rules:
     /// décision humaine, au-dessous ET au-dessus du seuil montant
     /// du tenant (1 000 000) -> approbation -> POSTED équilibré,
     /// montants calculés par le moteur seul.
-    /// Provenance réelle v2 (triplet du manifeste) vérifiée sur
+    /// Provenance réelle v2-1 (triplet du manifeste) vérifiée sur
     /// extraction, proposition HITL et contexte fiscal.
     ///
     /// Ventilation par nature : transport 611 -> 4453, services
@@ -13541,7 +13543,7 @@ rules:
 
         let embedded = CountryPackResolver::embedded()?;
         let current = embedded.explicit_pack(CountryCode::Tg)?;
-        assert_eq!(current.manifest().pack_id, "tg-2026-v2");
+        assert_eq!(current.manifest().pack_id, "tg-2026-v2-1");
         assert_eq!(current.manifest().status, CountryPackStatus::Reviewed);
         assert!(current.vat_mapping_book().is_some());
         let provenance = current.provenance();
@@ -13550,7 +13552,7 @@ rules:
             provenance.pack_version.clone(),
             provenance.content_hash.clone(),
         );
-        assert_eq!(expected_provenance.1, "2.0.0");
+        assert_eq!(expected_provenance.1, "2.1.0");
 
         // (compte charge, compte TVA attendu, HT, TVA 18 %, TTC) :
         // transport sous le seuil, services sous le seuil, transport
@@ -14142,10 +14144,11 @@ rules:
 
     /// #111/#141, parcours d'achat schéma 2 sans injection :
     /// version d'extraction par défaut de production (v2 sans
-    /// sélecteur, #140), vrai résolveur embarqué (tg-2026-v2
+    /// sélecteur, #140), vrai résolveur embarqué (tg-2026-v2-1
     /// reviewed courant, aucun `with_pack_resolver`), upload ->
     /// extraction v2 persistée -> proposition 611/4453/401
-    /// équilibrée, triplet v2 réel, PENDING_HITL zéro POSTED ->
+    /// équilibrée, triplet v2-1 réel, aucun blocage FEC (facture
+    /// sans FEC), PENDING_HITL zéro POSTED ->
     /// approbation humaine -> POSTED. Le test schéma 1 ci-dessus
     /// est conservé.
     #[tokio::test]
@@ -14224,11 +14227,11 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(row.0, "2");
-        assert_eq!(row.1, "tg-2026-v2");
-        assert_eq!(row.2, "2.0.0");
+        assert_eq!(row.1, "tg-2026-v2-1");
+        assert_eq!(row.2, "2.1.0");
         assert_eq!(
             row.3,
-            "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
+            "sha256:ad51ce9356e2fde7c507821792f94466c9375ef8e0e43a0ea28d9e7df59b35ba"
         );
         assert_eq!((row.4, row.5), (0, 1), "zéro POSTED avant décision humaine");
         let (status, detail) =
@@ -14237,6 +14240,18 @@ rules:
         assert_eq!(detail["extraction_state"]["kind"], "V2");
         assert_eq!(detail["extraction_state"]["approvable"], true);
         assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        // Aucun blocage FEC : la facture fictive sans FEC ne porte
+        // aucun motif FEC ni règle non vérifiée (revue 2026-12-24,
+        // FEC documentaire seulement).
+        assert!(
+            detail["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().all(|reason| {
+                    let code = reason["reason_code"].as_str().unwrap_or_default();
+                    !code.contains("FEC") && code != "UNVERIFIED_TAX_RULE"
+                })),
+            "motifs HITL sans blocage FEC : {detail}"
+        );
         let (status, approved) = fetch_json_req(
             app.clone(),
             &tokens.b,
@@ -14347,10 +14362,10 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(row.0, "2");
-        assert_eq!(row.1, "tg-2026-v2");
+        assert_eq!(row.1, "tg-2026-v2-1");
         assert_eq!(row.2, "extraction-v2-tg");
         let normalized: Value = serde_json::from_str(&row.3)?;
-        assert_eq!(normalized["pack_provenance"]["pack_id"], "tg-2026-v2");
+        assert_eq!(normalized["pack_provenance"]["pack_id"], "tg-2026-v2-1");
         assert_eq!(
             normalized["extraction_v2_pack_provenance"]["pack_id"],
             "extraction-v2-tg"
