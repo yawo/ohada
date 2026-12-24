@@ -11,9 +11,12 @@ par une.
 - **Date du dossier :** 2026-12-10
 - **Périmètre :** `specs/tax_rules_ci.yaml` (version 1), `specs/tax_rules_tg.yaml`
   (version 1), `CLAUDE.md` (sections 3 à 5) et, depuis #111, les mappings TVA
-  des packs brouillons `country-packs/ci/ci-2026-v2/` et
-  `country-packs/tg/tg-2026-v2/` (`vat_account_mappings.yaml`, non activés :
-  le résolveur explicite reste sur `ci-2026-v1` / `tg-2026-v1`).
+  des packs v2 `country-packs/ci/ci-2026-v2/` (brouillon non activé) et
+  `country-packs/tg/tg-2026-v2/` (`vat_account_mappings.yaml` ; pack
+  courant TG des nouveaux traitements, statut `reviewed` pour les
+  sept mappings confirmés — pas une certification fiscale complète,
+  six règles TG restent non vérifiées ; CI reste sur `ci-2026-v1`,
+  `tg-2026-v1` en relecture seule par triplet d'origine).
 - **Règle du projet :** **rien n'est codé en dur sans validation écrite.**
   Toute règle marquée `[À VÉRIFIER]` dans `CLAUDE.md` ou `verified: false`
   dans les fichiers YAML ne doit pas être implémentée en dur sans validation
@@ -282,7 +285,7 @@ règles YAML) et 2 mentions de principe reprises dans l'en-tête.
 
 ---
 
-## 5. Mappings TVA SYSCOHADA (#111) — TG confirmé par écrit, test fictif uniquement
+## 5. Mappings TVA SYSCOHADA (#111) — TG confirmé par écrit, pack courant reviewed
 
 Mappings en **données de pack** (`vat_account_mappings.yaml` des packs
 v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
@@ -290,40 +293,47 @@ v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
 le **2026-12-23**, suite à l'échange du 2026-12-22 ; les **7
 mappings TG** (4431/4441/4449/4451/4452/4453/4454) sont
 `verified: true` avec cette référence, `expert_validation` tracée
-au manifeste du pack. Le pack `tg-2026-v2` reste **draft**, activé
-pour les **flux de test fictifs uniquement** — le résolveur
-explicite de production reste sur `tg-2026-v1`, aucune donnée
-réelle ni déclaration ne s'appuie sur v2, et cette confirmation
-n'active **aucun flux réel** par cette PR. Bascule production =
-clôture de la période du pack courant, puis bascule explicite du
-résolveur, sur go explicite du responsable produit.
+au manifeste du pack. Le pack `tg-2026-v2` est passé **reviewed**
+(périmètre exact : ces sept mappings) et le résolveur l'affecte
+explicitement aux **nouveaux traitements TG**, sans tri « latest »
+ni repli silencieux. Ce n'est **pas** une certification fiscale
+complète : les six autres règles TG restent `verified: false`,
+donc pas de statut `published`. `tg-2026-v1` reste résoluble par
+triplet d'origine pour la relecture, la reprise et le rejeu des
+dossiers existants, hors des affectations courantes ; sans
+triplet, règles historiques figées ; triplet divergent jamais
+reporté sur le pack courant. Validation humaine inchangée :
+aucun POSTED avant décision humaine.
 **Côte d'Ivoire :** mappings toujours `verified: false`, non
-activés ; au niveau du livre de mappings, un mapping non vérifié
+activés (CI reste sur `ci-2026-v1`) ; au niveau du livre de mappings, un mapping non vérifié
 refuse l'usage automatique (`VatAccountMappingBook::automatic_use`)
 et le routage part en revue humaine avec son motif bloquant
 (`route_automatic`) ; **aucune déclaration, même brouillon, ne
-s'appuie sur un mapping non validé**. Les packs brouillons v2 ne
-sont **pas branchés sur le flux courant** : le résolveur explicite
-reste sur les packs v1, qui ne déclarent aucun mapping TVA, et le
-binaire de production n'injecte aucun autre registre de packs.
+s'appuie sur un mapping non validé**. Le pack brouillon CI v2
+n'est **pas branché sur le flux courant** ; le binaire de
+production charge les packs embarqués (courants ci-2026-v1 /
+tg-2026-v2, relecture tg-2026-v1) sans injection.
 Preuves, et seulement ce qui suit. Le test d'intégration
 `crates/core-accounting/tests/draft_pack_unverified_vat_mapping.rs`
 injecte un pack brouillon construit dans le test et démontre le
 blocage des mappings non vérifiés (cas CI) jusqu'au détail réel de
 la tâche de revue. Le test
 `tg_v2_supplier_invoice_full_path_zero_posting_before_human_approval`
-(`crates/api-server/src/lib.rs`) injecte le pack réel
-`tg-2026-v2`, avec sa vraie identité (affectation explicite
-TG -> tg-2026-v2 dans le seul test, aucun renommage), et fait
-passer une facture **fournisseur** fictive de transport par le
-parcours normal complet : upload, triage/extraction par
-providers factices locaux (aucun appel externe), suggestion du
-compte transport 611, proposition, `PENDING_HITL` avec
+(`crates/api-server/src/lib.rs`) fait passer des factures
+**fournisseur** fictives (transport 611 -> 4453, services 622 ->
+4454) par le parcours normal complet **sans injection** — pack
+courant réel chargé par le résolveur embarqué : upload,
+triage/extraction par providers factices locaux (aucun appel
+externe), suggestion du compte, proposition, `PENDING_HITL` avec
 compteurs POSTED et totaux inchangés avant décision humaine
 (zéro comptabilisation), au-dessous (TTC 118 000) comme
 au-dessus (TTC 1 180 000) du seuil montant du tenant
 (1 000 000), puis `POSTED` équilibré exactement après
-approbation humaine. La provenance réelle du pack
+approbation humaine. Le test
+`tg_v1_inflight_resume_and_blocked_replay_keep_origin_pack`
+prouve reprise et rejeu BLOCKED d'un dossier tamponné
+tg-2026-v1 en ventilation/provenance v1 (4452), jamais recalculés
+par le pack courant. La provenance réelle du pack
 (`pack_id`/`pack_version`/`content_hash` du manifeste v2) est
 vérifiée sur l'extraction, la proposition HITL et le contexte
 fiscal de l'écriture. Aucun écran HITL n'est démontré.
@@ -333,11 +343,11 @@ immobilisations (classe 2), transport facturé séparément
 (charges 61), services extérieurs et autres charges (62/63),
 autres achats sinon ; compte et libellé viennent des données du
 pack, aucun taux ni montant en dur. La facture transport du test
-produit donc 4453. Sans livre de mappings (packs v1 courants,
-affichage historique figé), le comportement antérieur est
-inchangé (4451 classe 2, 4452 sinon) : `tg-2026-v2` reste
-`draft`, le pack par défaut ne bascule pas, et la validation
-humaine comme les blocages existants sont conservés.
+produit donc 4453. Sans livre de mappings (ci-2026-v1 courant,
+tg-2026-v1 en relecture, affichage historique figé), le
+comportement antérieur est inchangé (4451 classe 2, 4452 sinon) ;
+la validation humaine comme les blocages existants sont
+conservés.
 Le contrôle de date du pack ne s'applique qu'aux écritures qui
 s'appuient sur lui (référence fiscale explicite, ou ligne TVA avec
 mapping applicable à la date d'écriture) : le test sans injection

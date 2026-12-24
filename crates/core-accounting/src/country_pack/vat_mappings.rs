@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_v2_packs_carry_unverified_vat_mappings_from_data() {
+    fn v2_packs_carry_vat_mappings_from_data_ci_draft_tg_reviewed() {
         for (country, manifest_yaml, mappings_yaml, pack_id) in [
             (
                 CountryCode::Ci,
@@ -307,14 +307,19 @@ mod tests {
                     .expect("draft v2 pack loads with exact referenced contents");
             assert_eq!(manifest.pack_id, pack_id);
             assert_eq!(manifest.pack_version, "2.0.0");
-            assert_eq!(manifest.status, CountryPackStatus::Draft);
             match country {
-                // CI : aucune validation, mappings toujours non vérifiés.
-                CountryCode::Ci => assert!(manifest.expert_validation.is_none()),
-                // TG : validation verbale du 2026-12-22 rapportée par
-                // le responsable produit (#111), confirmation écrite
-                // en attente ; statut draft = test fictif uniquement.
+                // CI : draft, aucune validation, mappings non vérifiés,
+                // pack non affecté (courant CI = ci-2026-v1).
+                CountryCode::Ci => {
+                    assert_eq!(manifest.status, CountryPackStatus::Draft);
+                    assert!(manifest.expert_validation.is_none());
+                }
+                // TG : reviewed pour les sept mappings confirmés par
+                // écrit le 2026-12-23 (#111), pack courant des
+                // nouveaux traitements ; pas published (six règles
+                // fiscales encore non vérifiées).
                 CountryCode::Tg => {
+                    assert_eq!(manifest.status, CountryPackStatus::Reviewed);
                     let validation = manifest
                         .expert_validation
                         .as_ref()
@@ -393,8 +398,8 @@ mod tests {
     #[test]
     fn tg_verified_mappings_fixture_vat_all_seven_confirmed(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // Flux de test fictif uniquement : le pack tg-2026-v2 chargé
-        // depuis ses fichiers réels, 7 mappings vérifiés
+        // Pack courant TG chargé depuis ses fichiers réels, 7
+        // mappings vérifiés
         // (confirmation écrite expert 2026-12-23, 4453/4454 inclus),
         // usage automatique autorisé par rôle.
         let manifest = CountryPackManifest::from_yaml_with_file_contents(
@@ -402,7 +407,7 @@ mod tests {
             v2_files(CountryCode::Tg),
         )
         .expect("tg v2 pack loads");
-        assert_eq!(manifest.status, CountryPackStatus::Draft);
+        assert_eq!(manifest.status, CountryPackStatus::Reviewed);
         let book = VatAccountMappingBook::from_yaml(TG_V2_MAPPINGS)?;
         for role in VatMappingRole::REQUIRED {
             let mapping = book

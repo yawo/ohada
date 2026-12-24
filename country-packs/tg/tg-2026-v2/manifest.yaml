@@ -2,17 +2,17 @@
 # de pack (vat_account_mappings.yaml), confirmés par écrit le
 # 2026-12-23 par l'expert-comptable togolais (suite à l'échange
 # du 2026-12-22 ; 7 mappings verified: true, 4453/4454 inclus).
-# ACTIVÉ POUR LES FLUX DE TEST FICTIFS UNIQUEMENT : le résolveur
-# explicite de production continue de pointer sur tg-2026-v1 (pack
-# courant et historiques intacts), aucune donnée réelle ni
-# déclaration ne s'appuie sur ce pack, aucune activation en flux
-# réels par cette PR. Bascule production = clôture de la période
-# du pack courant, puis bascule explicite du résolveur, sur go
-# explicite du responsable produit.
+# Statut reviewed : la revue couvre exactement ces sept mappings
+# TVA (expert_validation ci-dessous), pas une certification
+# fiscale complète. Pack explicitement affecté aux nouveaux
+# traitements TG par le résolveur ; tg-2026-v1 reste résoluble
+# par triplet d'origine pour la relecture des dossiers existants.
 # Les autres règles fiscales restent celles de v1 (6 règles TG
 # `verified: false` dans tax_rules.yaml, copie à l'octet) : la
 # confirmation écrite couvre les comptes TVA et rappelle taux,
 # seuil et liquidation, sans marquer ces règles verified ici.
+# Pas de statut published tant que ces règles restent non
+# vérifiées.
 manifest_schema_version: 1
 country_code: TG
 pack_id: tg-2026-v2
@@ -20,7 +20,7 @@ pack_version: 2.0.0
 finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
-status: draft
+status: reviewed
 content_hash: "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
 currency: XOF
 supported_regimes:

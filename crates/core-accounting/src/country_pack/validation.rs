@@ -2,7 +2,39 @@ use super::manifest::country_code_str;
 use super::{CountryPackError, CountryPackManifest};
 use std::collections::BTreeSet;
 
-/// Valide un ensemble de manifestes comme un registre de packs.
+/// Valide le registre de relecture immuable : chaque manifeste est
+/// valide et aucune identité (pays, pack_id, version) n'est
+/// dupliquée, mais les périodes peuvent se chevaucher — un pack
+/// retiré des affectations (ex. tg-2026-v1, période ouverte depuis
+/// le 01/01/2026 comme tg-2026-v2) reste résoluble par triplet
+/// d'origine sans être affectable aux nouveaux traitements. Le
+/// non-chevauchement est contrôlé sur le jeu courant par
+/// [`validate_country_pack_manifests`].
+pub fn validate_reread_registry_manifests(
+    manifests: &[CountryPackManifest],
+) -> Result<(), CountryPackError> {
+    for manifest in manifests {
+        manifest.validate()?;
+    }
+    let mut identities = BTreeSet::new();
+    for manifest in manifests {
+        let identity = (
+            country_code_str(manifest.country_code),
+            manifest.pack_id.as_str(),
+            manifest.pack_version.as_str(),
+        );
+        if !identities.insert(identity) {
+            return Err(CountryPackError::DuplicatePackIdentity {
+                country: identity.0.to_owned(),
+                pack_id: identity.1.to_owned(),
+                pack_version: identity.2.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Valide un ensemble de manifestes comme le jeu de packs courants.
 ///
 /// En plus de la validation individuelle, deux packs du même pays ne peuvent
 /// pas avoir des périodes d'effet qui se chevauchent : à une date donnée, le
@@ -92,6 +124,27 @@ mod tests {
         let tg = valid_manifest(CountryCode::Tg);
         validate_country_pack_manifests(&[ci_2026, ci_2027, tg])
             .expect("adjacent CI packs and overlapping TG pack are unambiguous");
+    }
+
+    #[test]
+    fn reread_registry_allows_overlap_but_not_duplicate_identity() {
+        let first = valid_manifest(CountryCode::Tg);
+        let mut second = first.clone();
+        second.pack_id = "tg-2026-v2".to_owned();
+        second.pack_version = "2.0.0".to_owned();
+        second.refresh_content_hash().expect("hash second pack");
+        // Même période ouverte : refusé en jeu courant, accepté en
+        // registre de relecture (résolution par triplet seulement).
+        assert!(matches!(
+            validate_country_pack_manifests(&[first.clone(), second.clone()]),
+            Err(CountryPackError::OverlappingEffectivePeriods { .. })
+        ));
+        validate_reread_registry_manifests(&[first.clone(), second])
+            .expect("reread registry tolerates overlapping retired pack");
+        assert!(matches!(
+            validate_reread_registry_manifests(&[first.clone(), first]),
+            Err(CountryPackError::DuplicatePackIdentity { .. })
+        ));
     }
 
     #[test]
