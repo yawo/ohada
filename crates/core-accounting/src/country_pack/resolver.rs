@@ -1139,8 +1139,9 @@ mod tests {
     /// isolé par le chargeur existant, triplet exact, triplets
     /// croisés refusés, quatre règles, sept mappings TVA et le
     /// mapping AIRSI 4478 confirmés, trois taux réduits AIRSI non
-    /// vérifiés calculés/proposés sous avertissement HITL
-    /// (exception temporaire), `published` refusé. L'embarqué affecte
+    /// vérifiés reconnus pour information dans le flux achats
+    /// (pas de retenue côté acheteur, aucun calcul), `published`
+    /// refusé. L'embarqué affecte
     /// toujours CI v1 aux nouveaux dossiers, son triplet d'origine
     /// se relit sans changement, CI v2 reste non affecté, et le
     /// routage d'une référence AIRSI non vérifiée part en HITL à
@@ -1180,7 +1181,7 @@ mod tests {
         let triplet = ci_v2_1.provenance();
         assert_eq!(
             triplet.content_hash,
-            "sha256:b3d355818968daa0380d74849795c69b33cf8b17a7e3579e93a9ccbb3fb358ed"
+            "sha256:c6d45c77fa20df03ef88f9ae8aa7a37484bc2d5dd71e3c3143dd98d761d2ef71"
         );
         let validation = ci_v2_1
             .manifest
@@ -1192,7 +1193,7 @@ mod tests {
             Some("Moussa Diago, expert-comptable (réponse signée)")
         );
         assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-24"));
-        assert_eq!(validation.sources.len(), 7);
+        assert_eq!(validation.sources.len(), 8);
 
         // Trois règles confirmées, périmètres et sources exacts.
         let book = ci_v2_1.tax_rule_book();
@@ -1242,25 +1243,27 @@ mod tests {
             .as_deref()
             .is_some_and(|scope| scope.contains("RNI/RSI") && scope.contains("libératoire")));
 
-        // Trois taux réduits AIRSI non vérifiés : exception
-        // temporaire, calcul autorisé, référence bloquante avec
-        // avertissement explicite, jamais POSTED automatique.
+        // Trois taux réduits AIRSI non vérifiés : reconnaissance
+        // achats pour information (quatrième écrit Diago), aucun
+        // calcul, référence sur une ligne toujours bloquante,
+        // jamais POSTED automatique.
         let unverified_airsi = [
-            ("CI_AIRSI_REDUCED_2", 200, 2_000),
-            ("CI_AIRSI_REDUCED_1_5", 150, 1_500),
-            ("CI_AIRSI_REDUCED_0_2", 20, 200),
+            ("CI_AIRSI_REDUCED_2", 200),
+            ("CI_AIRSI_REDUCED_1_5", 150),
+            ("CI_AIRSI_REDUCED_0_2", 20),
         ];
         assert!(book.find("CI_AIRSI_REDUCED_2_5").is_none());
-        for (id, rate_bp, expected) in unverified_airsi {
+        for (id, rate_bp) in unverified_airsi {
             let rule = book.find(id).unwrap_or_else(|| panic!("{id} loaded"));
             assert!(!rule.verified, "{id} unverified");
             assert_eq!(rule.rate_bp, Some(rate_bp), "{id} rate");
-            assert!(book.is_unverified_airsi_reduced_exception(rule));
-            assert_eq!(
-                book.calculate_tax(rule, crate::model::Xof(100_000))
-                    .expect("exception: moteur calcule"),
-                crate::model::Xof(expected),
-                "{id} montant calculé"
+            assert!(book.is_airsi_reduced_purchase_recognition(rule));
+            assert!(
+                matches!(
+                    book.calculate_tax(rule, crate::model::Xof(100_000)),
+                    Err(crate::tax::TaxError::UnverifiedTaxRule(_))
+                ),
+                "{id} aucun calcul"
             );
             assert_eq!(
                 book.validate_references(&[id.to_owned()], "2026-06-15")
@@ -1273,14 +1276,13 @@ mod tests {
             .resolve(CountryCode::Ci, TaxRuleKind::Airsi, "2026-06-15")
             .expect("airsi resolve");
         assert_eq!(airsi.hitl_reasons.len(), 3);
-        for (id, _, _) in unverified_airsi {
+        for (id, _) in unverified_airsi {
             assert!(airsi.hitl_reasons.iter().any(|reason| {
                 reason.policy_id.as_deref() == Some(id)
                     && reason.severity == crate::model::Severity::Blocking
                     && reason.detail.as_deref().is_some_and(|detail| {
-                        detail.contains(
-                            "taux réduit AIRSI non vérifié, liste officielle DGI manquante",
-                        )
+                        detail.contains("liste officielle des produits DGI")
+                            && detail.contains("ne se retient pas côté acheteur")
                     })
             }));
         }
@@ -1300,15 +1302,15 @@ mod tests {
         let other = historical
             .find("CI_VAT_REDUCED_9")
             .expect("historical vat 9");
-        assert!(!historical.is_unverified_airsi_reduced_exception(other));
+        assert!(!historical.is_airsi_reduced_purchase_recognition(other));
         assert!(matches!(
             other.calculate_tax(crate::model::Xof(100_000)),
             Err(crate::tax::TaxError::UnverifiedTaxRule(_))
         ));
         // Non-régression v1/v2/historique : mêmes identifiants
-        // 1,5 % / 0,2 % hors triplet 2.1.0 = calcul refusé et
-        // motif ordinaire, jamais l'avertissement de l'exception.
-        // Le livre 2.1.0 privé de sa provenance refuse aussi.
+        // 1,5 % / 0,2 % hors triplet 2.1.0 = reconnaissance
+        // refusée, calcul refusé et motif ordinaire. Le livre
+        // 2.1.0 privé de sa provenance refuse aussi.
         for (label, old_book) in [
             (
                 "v1",
@@ -1329,7 +1331,7 @@ mod tests {
             for id in ["CI_AIRSI_REDUCED_1_5", "CI_AIRSI_REDUCED_0_2"] {
                 let rule = old_book.find(id).unwrap_or_else(|| panic!("{label} {id}"));
                 assert!(
-                    !old_book.is_unverified_airsi_reduced_exception(rule),
+                    !old_book.is_airsi_reduced_purchase_recognition(rule),
                     "{label} {id}"
                 );
                 assert!(
@@ -1356,6 +1358,7 @@ mod tests {
         let mut stripped = book.clone();
         stripped.pack_provenance = None;
         let rule = stripped.find("CI_AIRSI_REDUCED_2").expect("reduced 2");
+        assert!(!stripped.is_airsi_reduced_purchase_recognition(rule));
         assert!(matches!(
             stripped.calculate_tax(rule, crate::model::Xof(100_000)),
             Err(crate::tax::TaxError::UnverifiedTaxRule(_))

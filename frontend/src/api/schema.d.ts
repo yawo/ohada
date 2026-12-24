@@ -1176,9 +1176,9 @@ export interface components {
             total_ht_xof?: string | null;
             total_vat_xof?: string | null;
             total_ttc_xof?: string | null;
-            /** @description Retenue AIRSI reduite calculee par le moteur sur le HT (pack CI 2.1.0), contrepartie fournisseur reduite d'autant. */
+            /** @description Compatibilite API : toujours 0 sur les propositions d'achat, pas de retenue AIRSI cote acheteur (validation expert 24/12), fournisseur au TTC integral. */
             total_airsi_xof?: string | null;
-            /** @description Avertissements bloquants portes sur la tache HITL (exception temporaire AIRSI). */
+            /** @description Notes non bloquantes portees dans le detail de la tache HITL (taux reduit AIRSI visible, pas de retenue cote acheteur). */
             hitl_warnings?: string[];
             total_debit_xof?: string | null;
             total_credit_xof?: string | null;
