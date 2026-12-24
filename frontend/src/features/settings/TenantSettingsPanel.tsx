@@ -68,7 +68,7 @@ export default function TenantSettingsPanel() {
       : settings.isPending ? <p role="status">Chargement des réglages…</p>
       : settings.isError ? <p role="alert" className="text-destructive">{settings.error.message}</p>
       : <>
-        <p className="text-sm">Pays : <strong>{{ CI: "Côte d’Ivoire", TG: "Togo", SN: "Sénégal (brouillon, hors production)" }[settings.data.country_code]}</strong>
+        <p className="text-sm">Pays : <strong>{{ CI: "Côte d’Ivoire", TG: "Togo", SN: "Sénégal" }[settings.data.country_code]}</strong>
           {" · Pack : "}<strong>{settings.data.country_pack_id ?? "—"}</strong>
           {" · Régime : "}<strong>{settings.data.accounting_regime}</strong>
           {" · Effet : "}<strong>{settings.data.country_pack_effective_from ?? "—"}</strong>

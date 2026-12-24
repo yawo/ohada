@@ -67,14 +67,15 @@ pub struct AppState {
     /// meme origine que l'API, aucun CORS. `None` = API seule.
     frontend_dist: Option<PathBuf>,
     /// Registre de packs pays injecté (tests) ; `None` = packs
-    /// embarqués courants (`ci-2026-v1` / `tg-2026-v2-1` published,
-    /// mappings TVA réels) plus `tg-2026-v2` et `tg-2026-v1`
-    /// en relecture seule.
+    /// embarqués courants (`ci-2026-v1` / `tg-2026-v2-1` /
+    /// `sn-2026-v1-2` published, mappings TVA réels) plus
+    /// `tg-2026-v2`, `tg-2026-v1`, `sn-2026-v1` et
+    /// `sn-2026-v1-1` en relecture seule.
     /// Le binaire de production ne l'injecte jamais.
     country_pack_resolver: Option<Arc<core_accounting::country_pack::CountryPackResolver>>,
-    /// #112 : flag Sénégal, désactivé par défaut. Même activé, le
-    /// pack draft non publié refuse la création SN par le vrai
-    /// parcours ; le flag seul n'ouvre jamais un tenant SN.
+    /// #112 : flag Sénégal, désactivé par défaut. SN accepté
+    /// seulement flag ouvert ET pack affecté effectivement
+    /// published (`sn-2026-v1-2`) ; aucun repli CI/TG.
     sn_enabled: bool,
 }
 
@@ -255,7 +256,7 @@ impl AppState {
         })?;
         if country == CountryCode::Sn && pack.manifest().status != CountryPackStatus::Published {
             return Err(format!(
-                "SN tenant creation refused: {} is draft/not published (status {:?}), expert confirmation pending",
+                "SN tenant creation refused: {} is not published (status {:?})",
                 pack.manifest().pack_id,
                 pack.manifest().status
             ));
@@ -5626,66 +5627,121 @@ mod tests {
         Ok(())
     }
 
-    /// Résolveur fixture isolé portant le vrai pack SN draft
-    /// (fichiers du repo, empreintes vérifiées) : jamais embarqué,
-    /// jamais le vrai parcours de création.
-    fn sn_draft_resolver() -> Result<core_accounting::country_pack::CountryPackResolver> {
+    /// Résolveur fixture isolé portant un vrai pack SN non publié
+    /// (draft 1.0.0 ou reviewed 1.1.0, empreintes vérifiées).
+    fn sn_pack_resolver(dir: &str) -> Result<core_accounting::country_pack::CountryPackResolver> {
         use core_accounting::country_pack::{
-            CountryPackManifest, CountryPackResolver, CountryPackStatus, ResolvedCountryPack,
-            VatAccountMappingBook,
+            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
         };
-        const MANIFEST: &str = include_str!("../../../country-packs/sn/sn-2026-v1/manifest.yaml");
-        const TAX: &str = include_str!("../../../country-packs/sn/sn-2026-v1/tax_rules.yaml");
-        const HITL: &str = include_str!("../../../country-packs/sn/sn-2026-v1/hitl_policies.yaml");
-        const JOURNAL: &str =
-            include_str!("../../../country-packs/sn/sn-2026-v1/journal_codes.yaml");
-        const MAPPINGS: &str =
-            include_str!("../../../country-packs/sn/sn-2026-v1/vat_account_mappings.yaml");
+        macro_rules! files {
+            ($d:literal) => {
+                (
+                    include_str!(concat!("../../../country-packs/sn/", $d, "/manifest.yaml")),
+                    include_str!(concat!("../../../country-packs/sn/", $d, "/tax_rules.yaml")),
+                    include_str!(concat!(
+                        "../../../country-packs/sn/",
+                        $d,
+                        "/hitl_policies.yaml"
+                    )),
+                    include_str!(concat!(
+                        "../../../country-packs/sn/",
+                        $d,
+                        "/journal_codes.yaml"
+                    )),
+                    include_str!(concat!(
+                        "../../../country-packs/sn/",
+                        $d,
+                        "/vat_account_mappings.yaml"
+                    )),
+                )
+            };
+        }
+        let (manifest, tax, hitl, journal, mappings) = match dir {
+            "sn-2026-v1" => files!("sn-2026-v1"),
+            "sn-2026-v1-1" => files!("sn-2026-v1-1"),
+            _ => unreachable!(),
+        };
         let manifest = CountryPackManifest::from_yaml_with_file_contents(
-            MANIFEST,
+            manifest,
             [
-                ("country-packs/sn/sn-2026-v1/tax_rules.yaml", TAX.as_bytes()),
                 (
-                    "country-packs/sn/sn-2026-v1/hitl_policies.yaml",
-                    HITL.as_bytes(),
+                    format!("country-packs/sn/{dir}/tax_rules.yaml").as_str(),
+                    tax.as_bytes(),
                 ),
                 (
-                    "country-packs/sn/sn-2026-v1/journal_codes.yaml",
-                    JOURNAL.as_bytes(),
+                    format!("country-packs/sn/{dir}/hitl_policies.yaml").as_str(),
+                    hitl.as_bytes(),
                 ),
                 (
-                    "country-packs/sn/sn-2026-v1/vat_account_mappings.yaml",
-                    MAPPINGS.as_bytes(),
+                    format!("country-packs/sn/{dir}/journal_codes.yaml").as_str(),
+                    journal.as_bytes(),
+                ),
+                (
+                    format!("country-packs/sn/{dir}/vat_account_mappings.yaml").as_str(),
+                    mappings.as_bytes(),
                 ),
             ],
         )?;
-        assert_eq!(manifest.status, CountryPackStatus::Draft);
-        assert!(manifest.expert_validation.is_none());
         let pack = ResolvedCountryPack::with_vat_mapping_book(
             manifest,
-            TaxRuleBook::from_yaml(TAX)?,
-            Some(VatAccountMappingBook::from_yaml(MAPPINGS)?),
+            TaxRuleBook::from_yaml(tax)?,
+            Some(VatAccountMappingBook::from_yaml(mappings)?),
         )?;
         Ok(CountryPackResolver::from_packs(vec![pack])?
-            .with_explicit_assignment(CountryCode::Sn, "sn-2026-v1")?)
+            .with_explicit_assignment(CountryCode::Sn, dir)?)
+    }
+
+    fn sn_draft_resolver() -> Result<core_accounting::country_pack::CountryPackResolver> {
+        sn_pack_resolver("sn-2026-v1")
     }
 
     /// #112 : SN refusé vrai parcours, cas séparés sur le résultat
-    /// réel du résolveur : flag fermé, flag ouvert pack absent du
-    /// résolveur embarqué, flag ouvert pack draft présent au
-    /// résolveur. Aucune ligne pour l'ID SN demandé (pas de repli
-    /// CI/TG). CI/TG créables avec config pays/pack/régime.
+    /// réel du résolveur : flag fermé pack publié embarqué, flag
+    /// ouvert pack absent, draft ou reviewed (fixtures isolées).
+    /// Aucune ligne pour l'ID SN demandé (pas de repli CI/TG),
+    /// bootstrap refusé dans chaque cas. CI/TG créables.
     #[tokio::test]
-    async fn sn_tenant_creation_refused_flag_off_absent_and_draft_pack() -> Result<()> {
+    async fn sn_tenant_creation_refused_flag_off_absent_draft_and_reviewed() -> Result<()> {
         let (app, pool, tokens, state) = test_app_with_ingestion_state(None).await?;
-        // 1) Flag fermé (défaut), résolveur embarqué.
-        // 2) Flag ouvert, résolveur embarqué : pack SN absent.
-        for (router_app, needle) in [
-            (app.clone(), "OHADA_SN_ENABLED"),
-            (router(state.with_sn_enabled(true)), "absent/not published"),
+        // 1) Flag fermé (défaut), pack 1.2.0 published embarqué.
+        let refused = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-sn", "name": "Cabinet SN fictif", "country_code": "SN",
+                "accounting_regime": "SMT"}"#,
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = String::from_utf8(to_bytes(refused.into_body(), usize::MAX).await?.to_vec())?;
+        assert!(body.contains("OHADA_SN_ENABLED"), "{body}");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-sn'")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 0, "aucune ligne ID SN, aucun repli autre pays");
+        drop(state);
+        // 2) Flag ouvert, pack absent / draft / reviewed : fixtures
+        // isolées, refus sur le résolveur réel et son statut.
+        for (resolver, needle) in [
+            (
+                core_accounting::country_pack::CountryPackResolver::from_packs(Vec::new())?,
+                "absent/not published",
+            ),
+            (
+                sn_pack_resolver("sn-2026-v1")?,
+                "not published (status Draft)",
+            ),
+            (
+                sn_pack_resolver("sn-2026-v1-1")?,
+                "not published (status Reviewed)",
+            ),
         ] {
+            let (_app, pool, tokens, state) =
+                test_app_with_ingestion_and_cors_state(None, Vec::new(), Some(resolver)).await?;
+            let state = state.with_sn_enabled(true);
             let refused = request(
-                router_app,
+                router(state.clone()),
                 &tokens.a,
                 "POST",
                 "/tenants",
@@ -5701,50 +5757,26 @@ mod tests {
                 sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-sn'")
                     .fetch_one(&pool)
                     .await?;
-            assert_eq!(count, 0, "aucune ligne ID SN, aucun repli autre pays");
+            assert_eq!(count, 0, "zéro création, aucun repli CI/TG");
+            // Bootstrap SN refusé par la même garde.
+            let boot = state
+                .bootstrap_tokens(vec![TenantCredential {
+                    tenant_id: "tenant-sn-boot".to_owned(),
+                    actor_id: "admin".to_owned(),
+                    token: "token-sn-boot-fictif".to_owned(),
+                    scopes: vec![ApiScope::Admin],
+                    country_code: Some(CountryCode::Sn),
+                }])
+                .await;
+            assert!(boot.is_err(), "bootstrap SN refusé : {needle}");
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-sn-boot'")
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(count, 0);
         }
-        // 3) Flag ouvert, pack draft présent au résolveur fixture :
-        // refus sur le statut réel Draft, toujours aucune ligne.
-        let (draft_app, draft_pool, draft_tokens, draft_state) =
-            test_app_with_ingestion_and_cors_state(None, Vec::new(), Some(sn_draft_resolver()?))
-                .await?;
-        let refused = request(
-            router(draft_state.with_sn_enabled(true)),
-            &draft_tokens.a,
-            "POST",
-            "/tenants",
-            r#"{"id": "tenant-sn", "name": "Cabinet SN fictif", "country_code": "SN",
-                "accounting_regime": "SMT"}"#,
-        )
-        .await;
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        let body = String::from_utf8(to_bytes(refused.into_body(), usize::MAX).await?.to_vec())?;
-        assert!(body.contains("draft/not published"), "{body}");
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-sn'")
-            .fetch_one(&draft_pool)
-            .await?;
-        assert_eq!(count, 0, "flag seul n'ouvre pas un tenant SN draft");
-        drop(draft_app);
-        // Pack demandé absent du résolveur refusé aussi pour TG,
-        // sans ligne pour l'ID demandé.
-        let absent = request(
-            app.clone(),
-            &tokens.a,
-            "POST",
-            "/tenants",
-            r#"{"id": "tenant-x", "name": "X", "country_code": "TG",
-                "country_pack_id": "tg-inexistant"}"#,
-        )
-        .await;
-        assert_eq!(absent.status(), StatusCode::BAD_REQUEST);
-        let body = String::from_utf8(to_bytes(absent.into_body(), usize::MAX).await?.to_vec())?;
-        assert!(body.contains("absent/not published"), "{body}");
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-x'")
-            .fetch_one(&pool)
-            .await?;
-        assert_eq!(count, 0);
-        // Bootstrap SN refusé par la même garde résolveur/statut.
-        let (_, _, _, boot_state) = test_app_with_ingestion_state(None).await?;
+        // Bootstrap flag fermé, pack publié embarqué : refusé aussi.
+        let (_, boot_pool, _, boot_state) = test_app_with_ingestion_state(None).await?;
         let boot = boot_state
             .bootstrap_tokens(vec![TenantCredential {
                 tenant_id: "tenant-sn-boot".to_owned(),
@@ -5755,7 +5787,27 @@ mod tests {
             }])
             .await;
         assert!(boot.is_err(), "bootstrap SN flag fermé refusé");
-        // TG créable, config affichée création + settings.
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-sn-boot'")
+                .fetch_one(&boot_pool)
+                .await?;
+        assert_eq!(count, 0, "zéro création bootstrap flag fermé");
+        // Pack demandé absent du résolveur refusé aussi pour TG.
+        let absent = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-x", "name": "X", "country_code": "TG",
+                "country_pack_id": "tg-inexistant"}"#,
+        )
+        .await;
+        assert_eq!(absent.status(), StatusCode::BAD_REQUEST);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-x'")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 0);
+        // TG créable, config affichée création + settings CI.
         let created = request(
             app.clone(),
             &tokens.a,
@@ -5779,6 +5831,146 @@ mod tests {
         assert_eq!(settings["country_pack_id"], "ci-2026-v1");
         assert_eq!(settings["accounting_regime"], "NORMAL");
         assert_eq!(settings["expert_confirmation_status"], "PENDING");
+        Ok(())
+    }
+
+    /// #112 : vrai résolveur embarqué sans injection, flag ouvert :
+    /// POST /tenants fictif crée SN affecté sn-2026-v1-2, ID en
+    /// base et API, état expert inchangé par la publication, puis
+    /// premier dossier = achat SN fictif uploadé via /documents
+    /// (OCR/imputation simulés, extraction v2), triplet exact
+    /// 1.2.0 dans l'extraction et le normalisé, une seule tâche
+    /// HITL, zéro POSTED à confiance maximale, seuil par défaut
+    /// non forcé.
+    #[tokio::test]
+    async fn sn_tenant_creation_flag_on_published_pack_first_dossier_triplet() -> Result<()> {
+        let mut payload = v2_fixture("invoice");
+        payload["country_code_detected"] = json!("SN");
+        payload["document"]["number"] = json!("FACT-FICTIVE-SN-V2-001");
+        payload["document"]["invoice_reference"] = json!("FACT-FICTIVE-SN-V2-001");
+        payload["document"]["issue_date"] = json!("2026-06-15");
+        payload["document"]["due_date"] = json!("2026-07-15");
+        payload["document"]["confidence_bp"] = json!(10000);
+        payload["lines"][0]["description"] = json!("Marchandises fictives SN");
+        payload["lines"][0]["confidence_bp"] = json!(10000);
+        payload["quality"]["overall_confidence_bp"] = json!(10000);
+        for field in payload["quality"]["field_confidence"]
+            .as_array_mut()
+            .unwrap()
+        {
+            field["confidence_bp"] = json!(10000);
+        }
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: payload.to_string(),
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "SN",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "604",
+            Some("604"),
+            10_000,
+        )?);
+        // Vrai résolveur embarqué : aucun pack injecté, ni dans
+        // l'ingestion, ni dans l'imputation, ni dans l'app.
+        let ingestion = ingestion.with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+        let (_app, pool, tokens, state) = test_app_with_ingestion_state(Some(ingestion)).await?;
+        let app = router(state.with_sn_enabled(true));
+        let created = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-sn", "name": "Cabinet SN fictif", "country_code": "SN",
+                "accounting_regime": "SMT"}"#,
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["id"], "tenant-sn");
+        assert_eq!(value["country_code"], "SN");
+        assert_eq!(value["country_pack_id"], "sn-2026-v1-2");
+        assert_eq!(value["accounting_regime"], "SMT");
+        assert_eq!(value["expert_confirmation_status"], "PENDING");
+        let sn_token = value["token"].as_str().expect("token SN").to_owned();
+        let row: (String, String, String) = sqlx::query_as(
+            "SELECT country_code, country_pack_id, expert_confirmation_status \
+             FROM tenants WHERE id = 'tenant-sn'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            row,
+            (
+                "SN".to_owned(),
+                "sn-2026-v1-2".to_owned(),
+                "PENDING".to_owned()
+            )
+        );
+        // Premier dossier SN : upload achat fictif, confiance max,
+        // seuil HITL par défaut (1 000 000) non forcé, TTC 118 000
+        // en dessous : l'achat IA reste en HITL (ADR 001).
+        let (status, value) = upload(
+            app.clone(),
+            &sn_token,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture achat fictive SN v2".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
+        assert_eq!(proposal["lines"][0]["account_code"], "604");
+        assert_eq!(proposal["lines"][1]["account_code"], "4452");
+        assert_eq!(proposal["lines"][2]["account_code"], "401");
+        assert_eq!(proposal["total_debit_xof"], "118000");
+        assert_eq!(proposal["total_credit_xof"], "118000");
+        let document_id = document["id"].as_str().expect("doc").to_owned();
+        // Triplet exact 1.2.0 : extraction persistée + normalisé.
+        let row: (String, String, String, String, String) = sqlx::query_as(
+            "SELECT e.schema_version, e.pack_id, e.pack_version, e.content_hash, \
+                    n.normalized_json \
+             FROM extractions e JOIN extraction_normalized_v2 n \
+               ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+             WHERE e.tenant_id = 'tenant-sn' AND e.document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row.0, "2");
+        assert_eq!(row.1, "sn-2026-v1-2");
+        assert_eq!(row.2, "1.2.0");
+        assert_eq!(
+            row.3,
+            "sha256:a695b62bcb765647f836f1b1120238b25435ad42cc4c7cfcfeb55cf836a35f07"
+        );
+        let normalized: Value = serde_json::from_str(&row.4)?;
+        assert_eq!(normalized["pack_provenance"]["pack_id"], "sn-2026-v1-2");
+        assert_eq!(normalized["pack_provenance"]["pack_version"], "1.2.0");
+        assert_eq!(
+            normalized["pack_provenance"]["content_hash"],
+            "sha256:a695b62bcb765647f836f1b1120238b25435ad42cc4c7cfcfeb55cf836a35f07"
+        );
+        // Une seule tâche HITL, zéro POSTED avant décision humaine.
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM hitl_tasks \
+                     WHERE tenant_id = 'tenant-sn' AND document_id = $1), \
+                    (SELECT COUNT(*) FROM journal_entries \
+                     WHERE tenant_id = 'tenant-sn' AND document_id = $1 \
+                       AND status = 'POSTED')",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (1, 0), "une HITL, zéro auto-POSTED");
+        std::fs::remove_dir_all(storage_dir)?;
         Ok(())
     }
 

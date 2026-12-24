@@ -1,0 +1,16 @@
+# Politiques HITL Sénégal 1.1.0 (#112) — reviewed, aucune
+# activation, pack non affecté/non embarqué. Seul le point 7
+# (facture électronique art. 447) reste non vérifié : aucun
+# contrôle ni blocage pour absence de FEC, revue humaine via la
+# règle générique UNVERIFIED_TAX_RULE si elle est référencée.
+# ADR 001 inchangé : achats IA 100 % validation humaine.
+version: 1
+default_confidence_threshold: 0.85
+policies:
+  - id: UNVERIFIED_TAX_RULE
+    country: ANY
+    condition: "la regle fiscale applicable est marquee [À VÉRIFIER]"
+    action: PENDING_HITL
+    reason_code: UNVERIFIED_TAX_RULE
+    severity: BLOCKING
+    verified: true

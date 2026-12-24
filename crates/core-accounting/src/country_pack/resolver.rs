@@ -5,10 +5,10 @@
 //! sélection silencieuse du « dernier » pack, et un document hors de
 //! la période d'effet du pack choisi est refusé plutôt que
 //! réinterprété avec un autre pack. L'affectation explicite actuelle
-//! CI/TG (`ci-2026-v1` brouillon / `tg-2026-v2-1` published : sept
-//! mappings TVA confirmés et six règles fiscales revues le
-//! 2026-12-24, FEC documentaire seulement, pas une certification
-//! fiscale complète) est une constante nommée, pas un tri par date ni un
+//! CI/TG/SN (`ci-2026-v1` brouillon / `tg-2026-v2-1` published /
+//! `sn-2026-v1-2` published sur le périmètre retenu, e-facture
+//! hors périmètre, pas une certification fiscale générale) est une
+//! constante nommée, pas un tri par date ni un
 //! repli silencieux : l'affectation par tenant viendra avec le
 //! modèle tenant/régime, sans changer ce contrat.
 //!
@@ -128,9 +128,11 @@ struct EmbeddedPack {
 }
 
 /// Packs courants embarqués : affectables aux nouveaux traitements.
-/// CI reste `ci-2026-v1` ; TG est explicitement `tg-2026-v2-1`
-/// (manifeste, livre fiscal et mappings réels, aucune injection).
-const EMBEDDED_CURRENT_PACKS: [EmbeddedPack; 2] = [
+/// CI reste `ci-2026-v1` ; TG est explicitement `tg-2026-v2-1`,
+/// SN explicitement `sn-2026-v1-2` published (création tenant SN
+/// gardée par `OHADA_SN_ENABLED`, fermé par défaut).
+/// Manifeste, livre fiscal et mappings réels, aucune injection.
+const EMBEDDED_CURRENT_PACKS: [EmbeddedPack; 3] = [
     EmbeddedPack {
         manifest_yaml: include_str!("../../../../country-packs/ci/ci-2026-v1/manifest.yaml"),
         files: &[
@@ -171,15 +173,39 @@ const EMBEDDED_CURRENT_PACKS: [EmbeddedPack; 2] = [
             ),
         ],
     },
+    EmbeddedPack {
+        manifest_yaml: include_str!("../../../../country-packs/sn/sn-2026-v1-2/manifest.yaml"),
+        files: &[
+            (
+                "country-packs/sn/sn-2026-v1-2/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1-2/tax_rules.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1-2/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1-2/hitl_policies.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1-2/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1-2/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1-2/vat_account_mappings.yaml",
+                include_bytes!(
+                    "../../../../country-packs/sn/sn-2026-v1-2/vat_account_mappings.yaml"
+                ),
+            ),
+        ],
+    },
 ];
 
 /// Packs retirés des affectations courantes mais conservés au
 /// registre de relecture immuable : un dossier existant tamponné
-/// `tg-2026-v2` ou `tg-2026-v1` se relit avec son pack d'origine
-/// par triplet exact, jamais reporté sur le pack courant ni sur
-/// le dernier pack. Aucun nouveau traitement ne peut les
-/// recevoir par l'affectation explicite.
-const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 2] = [
+/// `tg-2026-v2`, `tg-2026-v1`, `sn-2026-v1` ou `sn-2026-v1-1` se
+/// relit avec son pack d'origine par triplet exact, jamais
+/// reporté sur le pack courant ni sur le dernier pack. Aucun
+/// nouveau traitement ne peut les recevoir par l'affectation
+/// explicite.
+const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 4] = [
     EmbeddedPack {
         manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v2/manifest.yaml"),
         files: &[
@@ -215,6 +241,50 @@ const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 2] = [
             (
                 "country-packs/tg/tg-2026-v1/journal_codes.yaml",
                 include_bytes!("../../../../country-packs/tg/tg-2026-v1/journal_codes.yaml"),
+            ),
+        ],
+    },
+    EmbeddedPack {
+        manifest_yaml: include_str!("../../../../country-packs/sn/sn-2026-v1/manifest.yaml"),
+        files: &[
+            (
+                "country-packs/sn/sn-2026-v1/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1/tax_rules.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1/hitl_policies.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1/vat_account_mappings.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1/vat_account_mappings.yaml"),
+            ),
+        ],
+    },
+    EmbeddedPack {
+        manifest_yaml: include_str!("../../../../country-packs/sn/sn-2026-v1-1/manifest.yaml"),
+        files: &[
+            (
+                "country-packs/sn/sn-2026-v1-1/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1-1/tax_rules.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1-1/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1-1/hitl_policies.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1-1/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/sn/sn-2026-v1-1/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/sn/sn-2026-v1-1/vat_account_mappings.yaml",
+                include_bytes!(
+                    "../../../../country-packs/sn/sn-2026-v1-1/vat_account_mappings.yaml"
+                ),
             ),
         ],
     },
@@ -283,8 +353,9 @@ impl CountryPackResolver {
     /// validés une fois : manifestes stricts, hash des fichiers,
     /// livres fiscaux et mappings cohérents, périodes courantes sans
     /// chevauchement par pays, registre de relecture à identités
-    /// uniques. Courants : `ci-2026-v1`, `tg-2026-v2-1`. Relecture
-    /// seule en plus : `tg-2026-v2`, `tg-2026-v1`.
+    /// uniques. Courants : `ci-2026-v1`, `tg-2026-v2-1`,
+    /// `sn-2026-v1-2`. Relecture seule en plus : `tg-2026-v2`,
+    /// `tg-2026-v1`, `sn-2026-v1`, `sn-2026-v1-1`.
     pub fn embedded() -> Result<&'static Self, CountryPackError> {
         static EMBEDDED: OnceLock<Result<CountryPackResolver, CountryPackError>> = OnceLock::new();
         EMBEDDED
@@ -379,10 +450,10 @@ impl CountryPackResolver {
         match country {
             CountryCode::Ci => "ci-2026-v1",
             CountryCode::Tg => "tg-2026-v2-1",
-            // #112 : identifiant du draft SN, absent du jeu courant
-            // embarqué : resolve/explicit_pack refusent (pack non
-            // publié), aucun repli CI/TG.
-            CountryCode::Sn => "sn-2026-v1",
+            // #112 : affectation explicite SN 1.2.0 published,
+            // e-facture hors périmètre ; création tenant gardée par
+            // OHADA_SN_ENABLED, aucun repli CI/TG.
+            CountryCode::Sn => "sn-2026-v1-2",
         }
     }
 
@@ -639,8 +710,8 @@ impl CountryPackResolver {
     }
 }
 
-/// Statut du pack courant embarqué du pays (CI brouillon, TG
-/// published, sept mappings TVA et six règles revues). Exposé pour les tests et
+/// Statut du pack courant embarqué du pays (CI brouillon, TG et
+/// SN published sur leur périmètre retenu). Exposé pour les tests et
 /// l'audit ; ne vaut pas certification fiscale complète.
 pub fn embedded_pack_status(country: CountryCode) -> Result<CountryPackStatus, CountryPackError> {
     Ok(CountryPackResolver::embedded()?
@@ -661,19 +732,22 @@ mod tests {
     const SPECS_JOURNALS: &[u8] = include_bytes!("../../../../specs/journal_codes.yaml");
 
     #[test]
-    fn embedded_current_packs_are_ci_v1_and_tg_v2_1_published() {
+    fn embedded_current_packs_are_ci_v1_tg_v2_1_and_sn_v1_2_published() {
         let resolver = CountryPackResolver::embedded().expect("embedded packs load");
         // Registre de relecture complet vs jeu courant affectable.
-        assert_eq!(resolver.packs().len(), 4);
+        assert_eq!(resolver.packs().len(), 7);
         let current_ids: Vec<&str> = resolver
             .current_packs()
             .iter()
             .map(|pack| pack.manifest.pack_id.as_str())
             .collect();
-        assert_eq!(current_ids, ["ci-2026-v1", "tg-2026-v2-1"]);
+        assert_eq!(current_ids, ["ci-2026-v1", "tg-2026-v2-1", "sn-2026-v1-2"]);
         assert!(resolver.is_current_pack("tg-2026-v2-1"));
         assert!(!resolver.is_current_pack("tg-2026-v2"));
         assert!(!resolver.is_current_pack("tg-2026-v1"));
+        assert!(resolver.is_current_pack("sn-2026-v1-2"));
+        assert!(!resolver.is_current_pack("sn-2026-v1"));
+        assert!(!resolver.is_current_pack("sn-2026-v1-1"));
         assert_eq!(
             CountryPackResolver::explicit_pack_id(CountryCode::Ci),
             "ci-2026-v1"
@@ -681,6 +755,10 @@ mod tests {
         assert_eq!(
             CountryPackResolver::explicit_pack_id(CountryCode::Tg),
             "tg-2026-v2-1"
+        );
+        assert_eq!(
+            CountryPackResolver::explicit_pack_id(CountryCode::Sn),
+            "sn-2026-v1-2"
         );
 
         let ci = resolver
@@ -755,6 +833,49 @@ mod tests {
         );
         assert_eq!(tg.provenance().pack_version, "2.1.0");
 
+        // SN 1.2.0 published, e-facture hors périmètre : 5 règles
+        // vérifiées, aucune règle e-facture, 8 mappings vérifiés.
+        let sn = resolver
+            .resolve_explicit(CountryCode::Sn, "2026-06-15")
+            .expect("SN current resolves");
+        assert_eq!(sn.manifest.pack_id, "sn-2026-v1-2");
+        assert_eq!(sn.manifest.pack_version, "1.2.0");
+        assert_eq!(sn.manifest.status, CountryPackStatus::Published);
+        assert_eq!(
+            sn.manifest.content_hash,
+            "sha256:a695b62bcb765647f836f1b1120238b25435ad42cc4c7cfcfeb55cf836a35f07"
+        );
+        assert_eq!(sn.tax_rule_book.rules.len(), 5);
+        assert!(sn.tax_rule_book.rules.iter().all(|rule| rule.verified));
+        assert!(sn.tax_rule_book.find("SN_E_INVOICE_ART447").is_none());
+        let sn_mappings = sn.vat_mapping_book().expect("SN mappings");
+        assert_eq!(sn_mappings.mappings.len(), 8);
+        assert!(sn_mappings.mappings.iter().all(|m| m.verified));
+        // Anciens SN relecture seule par triplet exact, jamais
+        // affectables aux nouveaux traitements.
+        for (pack_id, version) in [("sn-2026-v1", "1.0.0"), ("sn-2026-v1-1", "1.1.0")] {
+            let old = resolver
+                .resolve_named(CountryCode::Sn, pack_id)
+                .expect("SN reread resolves by name");
+            assert_eq!(old.manifest.pack_version, version);
+            let triplet = old.provenance();
+            assert_eq!(
+                resolver
+                    .resolve_provenance(CountryCode::Sn, &triplet)
+                    .expect("triplet exact SN")
+                    .manifest
+                    .pack_version,
+                version
+            );
+            assert!(resolver
+                .resolve(CountryCode::Sn, pack_id, "2026-06-15")
+                .is_err());
+            assert!(resolver
+                .clone()
+                .with_explicit_assignment(CountryCode::Sn, pack_id)
+                .is_err());
+        }
+
         // Dates des deux manifestes TG inchangées (partie du hash),
         // périodes ouvertes qui se chevauchent : seul le jeu courant
         // est soumis au non-chevauchement.
@@ -798,10 +919,23 @@ mod tests {
             EMBEDDED_CURRENT_PACKS[1].files[3].1, EMBEDDED_REREAD_PACKS[0].files[3].1,
             "vat_account_mappings inchangé"
         );
-        for embedded in EMBEDDED_CURRENT_PACKS.iter().chain(&EMBEDDED_REREAD_PACKS) {
+        // CI/TG : HITL/journaux copies specs. SN : politiques
+        // propres, 1.2.0 identiques à 1.1.0.
+        for embedded in EMBEDDED_CURRENT_PACKS[..2]
+            .iter()
+            .chain(&EMBEDDED_REREAD_PACKS[..2])
+        {
             assert_eq!(embedded.files[1].1, SPECS_HITL);
             assert_eq!(embedded.files[2].1, SPECS_JOURNALS);
         }
+        assert_eq!(
+            EMBEDDED_REREAD_PACKS[3].files[1].1,
+            EMBEDDED_CURRENT_PACKS[2].files[1].1
+        );
+        assert_eq!(
+            EMBEDDED_REREAD_PACKS[3].files[2].1,
+            EMBEDDED_CURRENT_PACKS[2].files[2].1
+        );
     }
 
     #[test]

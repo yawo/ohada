@@ -1,0 +1,63 @@
+# Country Pack Sénégal 1.2.0 (#112) — published, affectation
+# explicite SN embarquée, création tenant seulement avec
+# OHADA_SN_ENABLED=true (fermé par défaut ; aucun déploiement ni
+# tenant réel par cette PR, aucun repli CI/TG). Pilote Togo, pack
+# CI courant ci-2026-v1, sn-2026-v1 et sn-2026-v1-1 intacts à
+# l'octet, relecture par triplet exact seulement. Revue écrite de
+# Moussa Diago, expert-comptable, reçue le 2026-12-24, citée par
+# point sans être reproduite ; date de revue, pas date d'effet.
+# Décision produit du 2026-12-24 (point 7 de l'avis) : e-facture
+# hors périmètre, SN_E_INVOICE_ART447 retirée du livre 1.2.0 sans
+# remplacement ni branchement moteur. Obligation art. 447-II CGI
+# (LF 2025 n° 2025-02) existante, aucun arrêté d'application publié
+# au 2026-12-24, dispositif non opérationnel ; mentions art. 447-I
+# valables, amende art. 667-IV en note uniquement. Réintégrer dans
+# une nouvelle version après publication et revue de l'arrêté.
+# published = périmètre retenu, pas certification fiscale générale.
+manifest_schema_version: 1
+country_code: SN
+pack_id: sn-2026-v1-2
+pack_version: 1.2.0
+finance_law_year: 2026
+effective_from: "2026-01-01"
+effective_to: null
+status: published
+content_hash: "sha256:a695b62bcb765647f836f1b1120238b25435ad42cc4c7cfcfeb55cf836a35f07"
+currency: XOF
+supported_regimes:
+  - NORMAL
+  - SMT
+rule_files:
+  tax_rules:
+    path: country-packs/sn/sn-2026-v1-2/tax_rules.yaml
+    schema_version: 1
+    sha256: "sha256:96706a21e4558fe2cd5d21d4dea2b9a9c4dce3f2368535af64b27007170ec1c8"
+  hitl_policies:
+    path: country-packs/sn/sn-2026-v1-2/hitl_policies.yaml
+    schema_version: 1
+    sha256: "sha256:b568a29ddb58768fa8b3a28b27e33a0a4d81a6563481c678803b58649a564226"
+  journal_mappings:
+    path: country-packs/sn/sn-2026-v1-2/journal_codes.yaml
+    schema_version: 1
+    sha256: "sha256:44de2fe1db154edd96d30bf3c7cd962a041479a0f3a413d2fa1c8ba0d76f1439"
+  chart_overrides: null
+  filing_calendars: null
+  prompt_rules: null
+  vat_account_mappings:
+    path: country-packs/sn/sn-2026-v1-2/vat_account_mappings.yaml
+    schema_version: 1
+    sha256: "sha256:1699488bb51086a52a0adb5bca8edc5656dee4ad7cad58fecf8b3def0fbaf2cb"
+expert_validation:
+  reviewer: "Moussa Diago, expert-comptable (réponse écrite)"
+  reviewed_on: "2026-12-24"
+  sources:
+    - "Point 1 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_VAT_STANDARD 18 % réel simplifié/normal CGI art. 369, déclaration/paiement en principe le 15 du mois suivant art. 363, mensuel en général trimestriel possible selon le centre, SENTAX obligatoire DGE depuis le 01/09/2026 extension progressive CME/CPR sans même date, fin du papier centres concernés."
+    - "Point 2 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_VAT_TOURIST_REDUCED_10 10 % hébergement touristique agréé seulement CGI art. 369 al. 2, hors périmètre taux normal."
+    - "Point 3 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_VAT_LIABILITY_CGU_CEILING pas de franchise générale personnes morales art. 354, CGU physiques éligibles jusqu'à 50 M FCFA TTC inclus art. 134-135, réel simplifié au-delà de 50 M jusqu'à 100 M inclus art. 130, réel normal au-delà de 100 M art. 126, libérales BNC au réel tout CA art. 136 et 156 et s., exception réel normal sans seuil marchands de biens/lotisseurs/gestion d'immeubles, plafond 50 M aucun comparateur."
+    - "Point 4 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite), notes seulement : régime fiscal distinct du système comptable, CGU habituellement SMT, réel simplifié allégé ou normal selon l'organisation (allégé = terme de l'avis, pas un troisième régime supporté), réel normal système normal, SMT/NORMAL conservés sans affectation automatique ni seuil comptable déduit."
+    - "Point 5 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_WITHHOLDING_THIRD_PARTIES_5 art. 200, 5 % brut HT dès 25 000 FCFA par facture inclus, prestataires physiques résidents hors réel dont CGU, débiteur établi au Sénégal, reversement en principe le 15 du mois suivant, mensuel si retenues au moins 20 000 FCFA trimestriel sinon sans échéance précise inventée."
+    - "Point 6 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_WITHHOLDING_RENT_5 art. 201, 5 % loyer brut HT bailleur personne physique, dispense strictement sous 150 000 FCFA mensuels par local, retiennent entreprises/professions/État/collectivités/agences/gérants de biens/SCI pour bailleurs physiques, particulier payant une agence : l'agence retient, reversement même principe art. 200."
+    - "Point 7, décision produit du 2026-12-24 appuyée sur la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : SN_E_INVOICE_ART447 retirée du livre fiscal 1.2.0, e-facture hors périmètre, ni verified true ni remplacement ni branchement moteur. Obligation art. 447-II CGI (LF 2025 n° 2025-02) existante, aucun arrêté d'application publié au 2026-12-24, dispositif non opérationnel ; mentions art. 447-I toujours valables ; amende 25 % TVA plafonnée 5 M FCFA par facture art. 667-IV en note uniquement. Réintégrer dans une nouvelle version après publication et revue de l'arrêté. published porte sur le périmètre retenu, pas une certification fiscale générale."
+    - "Point 8 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : mappings 4431 TVA facturée sur ventes, 4441 État TVA due, 4449 État crédit de TVA à reporter imputation prioritaire remboursement procédure DGID."
+    - "Point 9 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : mappings 4451 immobilisations classe 2, 4452 achats classe 60, 4453 transport facturé séparément, 4454 services extérieurs et autres charges classes 61-63, déduction facture conforme NINEA fournisseur opération ouvrant droit."
+    - "Points 5/6 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : mapping optionnel retenues 4478 Retenues art. 200/201 sous le 447, alternative subdivision 447x en note sans x en code, avis bénéficiaire documenté sans écriture."

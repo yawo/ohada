@@ -1,0 +1,83 @@
+# Mappings SYSCOHADA Sénégal 1.2.0 (#112) — published, données de
+# pack, jamais en dur, affectation explicite SN (flag requis).
+# Sept rôles
+# TVA et codes inchangés, tous verified: true (points 8/9 de la
+# réponse écrite de Moussa Diago reçue le 2026-12-24, citée sans
+# être reproduite), plus un mapping optionnel retenues art.
+# 200/201 (points 5/6), hors des sept rôles requis, sans
+# branchement moteur ni changement du catalogue commun.
+version: 1
+country: SN
+mappings:
+  - id: SN_VAT_DUE
+    country: SN
+    role: VAT_DUE
+    account_code: "4441"
+    label: "État, TVA due"
+    verified: true
+    verification_note: "Point 8 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : 4441 État, TVA due, solde TVA à payer."
+    source: "Point 8, réponse écrite Moussa Diago 2026-12-24 ; specs/syscohada_accounts.json (4441) ; CGI SN art. 363"
+    scope: "Solde net TVA de la période à payer."
+  - id: SN_VAT_CREDIT_CARRY_FORWARD
+    country: SN
+    role: VAT_CREDIT_CARRY_FORWARD
+    account_code: "4449"
+    label: "État, crédit de TVA à reporter"
+    verified: true
+    verification_note: "Point 8 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : 4449 État, crédit de TVA à reporter, imputation prioritaire, remboursement selon procédure DGID."
+    source: "Point 8, réponse écrite Moussa Diago 2026-12-24 ; specs/syscohada_accounts.json (4449)"
+    scope: "Crédit de TVA reporté, imputation prioritaire ; remboursement selon procédure DGID."
+  - id: SN_VAT_RECOVERABLE_FIXED_ASSETS
+    country: SN
+    role: VAT_RECOVERABLE_FIXED_ASSETS
+    account_code: "4451"
+    label: "TVA récupérable sur immobilisations"
+    verified: true
+    verification_note: "Point 9 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : 4451 TVA récupérable sur immobilisations (classe 2). Déduction : facture conforme avec NINEA fournisseur, opération ouvrant droit à déduction."
+    source: "Point 9, réponse écrite Moussa Diago 2026-12-24 ; specs/syscohada_accounts.json (4451)"
+    scope: "TVA déductible sur immobilisations classe 2, facture conforme avec NINEA fournisseur."
+  - id: SN_VAT_RECOVERABLE_PURCHASES
+    country: SN
+    role: VAT_RECOVERABLE_PURCHASES
+    account_code: "4452"
+    label: "TVA récupérable sur achats"
+    verified: true
+    verification_note: "Point 9 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : 4452 TVA récupérable sur achats (marchandises, matières, fournitures, classe 60). Déduction : facture conforme avec NINEA fournisseur, opération ouvrant droit à déduction."
+    source: "Point 9, réponse écrite Moussa Diago 2026-12-24 ; specs/syscohada_accounts.json (4452)"
+    scope: "TVA déductible achats classe 60, facture conforme avec NINEA fournisseur."
+  - id: SN_VAT_RECOVERABLE_OTHER_1
+    country: SN
+    role: VAT_RECOVERABLE_OTHER_1
+    account_code: "4453"
+    label: "TVA récupérable sur transport"
+    verified: true
+    verification_note: "Point 9 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : 4453 TVA récupérable sur transport facturé séparément. Déduction : facture conforme avec NINEA fournisseur, opération ouvrant droit à déduction."
+    source: "Point 9, réponse écrite Moussa Diago 2026-12-24 ; specs/syscohada_accounts.json (4453)"
+    scope: "Transport facturé séparément, facture conforme avec NINEA fournisseur."
+  - id: SN_VAT_RECOVERABLE_OTHER_2
+    country: SN
+    role: VAT_RECOVERABLE_OTHER_2
+    account_code: "4454"
+    label: "TVA récupérable sur services extérieurs et autres charges"
+    verified: true
+    verification_note: "Point 9 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : 4454 TVA récupérable sur services extérieurs et autres charges (loyers, honoraires, entretien, classes 61-63). Déduction : facture conforme avec NINEA fournisseur, opération ouvrant droit à déduction."
+    source: "Point 9, réponse écrite Moussa Diago 2026-12-24 ; specs/syscohada_accounts.json (4454)"
+    scope: "Services extérieurs/autres charges classes 61-63, facture conforme avec NINEA fournisseur."
+  - id: SN_VAT_COLLECTED
+    country: SN
+    role: VAT_COLLECTED
+    account_code: "4431"
+    label: "TVA facturée sur ventes"
+    verified: true
+    verification_note: "Point 8 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : 4431 TVA facturée sur ventes."
+    source: "Point 8, réponse écrite Moussa Diago 2026-12-24 ; specs/syscohada_accounts.json (4431)"
+    scope: "TVA facturée sur ventes."
+  - id: SN_WITHHOLDING_ART200_201
+    country: SN
+    role: SN_WITHHOLDING_ART200_201
+    account_code: "4478"
+    label: "Retenues art. 200/201"
+    verified: true
+    verification_note: "Points 5/6 de la réponse écrite de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : mapping optionnel vérifié pour les deux retenues, compte 4478 sous le 447, libellé de pack « Retenues art. 200/201 ». Alternative de subdivision 447x recommandée en note, aucun x en code de compte. Mention côté bénéficiaire : avis documenté, sans générer d'écriture. Rôle optionnel hors des sept rôles requis, aucun branchement moteur, catalogue commun inchangé."
+    source: "Points 5/6, réponse écrite Moussa Diago 2026-12-24 ; CGI SN art. 200/201"
+    scope: "Retenues art. 200 (tiers) et art. 201 (loyers) sous le 447 ; subdivision 447x possible, avis bénéficiaire documenté sans écriture."

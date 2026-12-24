@@ -739,7 +739,7 @@ pub struct Ingestion {
     pub gemini: Arc<dyn GeminiClient + Send + Sync>,
     pub(crate) entry_stage: Arc<dyn EntryStage + Send + Sync>,
     /// Registre de packs injecté (tests) ; `None` = packs embarqués
-    /// courants (ci-2026-v1 / tg-2026-v2-1) + relecture tg-2026-v2/tg-2026-v1.
+    /// courants (ci-2026-v1 / tg-2026-v2-1 / sn-2026-v1-2) + relecture tg-2026-v2/tg-2026-v1/sn-2026-v1/sn-2026-v1-1.
     /// La production ne l'injecte jamais.
     pub(crate) pack_resolver: Option<Arc<CountryPackResolver>>,
     pub(crate) extraction_version: ExtractionVersion,

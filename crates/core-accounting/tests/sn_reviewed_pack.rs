@@ -1,8 +1,8 @@
-//! #112 : pack Sénégal 1.1.0 reviewed, non affecté/non embarqué.
-//! Registre de test isolé uniquement : les deux triplets exacts
-//! (1.0.0 draft, 1.1.0 reviewed) se relisent, triplets croisés ou
+//! #112 : packs Sénégal 1.1.0 reviewed et 1.2.0 published.
+//! Registre de test isolé : triplets exacts relus, croisés ou
 //! incomplets et pays incorrect refusés, point 7 non vérifié donc
-//! `published` refusé. Le résolveur embarqué reste sans SN.
+//! publier 1.1.0 refusé. Embarqué : SN affecté 1.2.0 published,
+//! e-facture hors périmètre, anciens en relecture seule.
 
 use core_accounting::country_pack::{
     CountryPackManifest, CountryPackResolver, CountryPackStatus, PackProvenance,
@@ -47,6 +47,7 @@ fn load(dir: &str) -> ResolvedCountryPack {
     let (manifest, tax, hitl, journal, mappings) = match dir {
         "sn-2026-v1" => pack_files!("sn-2026-v1"),
         "sn-2026-v1-1" => pack_files!("sn-2026-v1-1"),
+        "sn-2026-v1-2" => pack_files!("sn-2026-v1-2"),
         _ => unreachable!(),
     };
     let manifest = CountryPackManifest::from_yaml_with_file_contents(
@@ -196,7 +197,26 @@ fn sn_both_triplets_exact_reread_crossed_incomplete_wrong_country_refused() {
 }
 
 #[test]
-fn sn_reviewed_pack_published_refused_and_not_embedded() {
+fn sn_published_v1_2_loader_and_reviewed_v1_1_publish_refused() {
+    // Chargeur réel : 1.2.0 published, 5 règles + 8 mappings
+    // vérifiés, aucune règle e-facture.
+    let published = load("sn-2026-v1-2");
+    assert_eq!(published.manifest().status, CountryPackStatus::Published);
+    assert_eq!(published.manifest().pack_version, "1.2.0");
+    assert_eq!(
+        published.provenance().content_hash,
+        "sha256:a695b62bcb765647f836f1b1120238b25435ad42cc4c7cfcfeb55cf836a35f07"
+    );
+    assert_eq!(published.tax_rule_book().rules.len(), 5);
+    assert!(published.tax_rule_book().rules.iter().all(|r| r.verified));
+    assert!(published
+        .tax_rule_book()
+        .rules
+        .iter()
+        .all(|r| r.id != "SN_E_INVOICE_ART447"));
+    let mappings = published.vat_mapping_book().expect("mappings 1.2.0");
+    assert_eq!(mappings.mappings.len(), 8);
+    assert!(mappings.mappings.iter().all(|m| m.verified));
     // Point 7 non vérifié : passer published est refusé au chargement.
     let pack = load("sn-2026-v1-1");
     let mut manifest = pack.manifest().clone();
@@ -207,14 +227,42 @@ fn sn_reviewed_pack_published_refused_and_not_embedded() {
         pack.vat_mapping_book().cloned(),
     )
     .is_err());
-    // Non embarqué/non affecté : aucun SN au résolveur courant,
-    // CI/TG inchangés, aucun repli.
+    // Embarqué : SN courant 1.2.0, anciens relecture seule par
+    // triplet exact, jamais affectables, CI/TG inchangés.
     let resolver = CountryPackResolver::embedded().expect("embarqué");
-    assert!(resolver
-        .resolve_explicit(CountryCode::Sn, "2026-06-15")
-        .is_err());
+    assert_eq!(
+        resolver
+            .resolve_explicit(CountryCode::Sn, "2026-06-15")
+            .expect("SN embarqué")
+            .provenance(),
+        published.provenance()
+    );
     assert!(resolver
         .resolve(CountryCode::Sn, "sn-2026-v1-1", "2026-06-15")
+        .is_err());
+    assert!(resolver
+        .resolve(CountryCode::Sn, "sn-2026-v1", "2026-06-15")
+        .is_err());
+    for old in [load("sn-2026-v1"), load("sn-2026-v1-1")] {
+        assert_eq!(
+            resolver
+                .resolve_provenance(CountryCode::Sn, &old.provenance())
+                .expect("ancien triplet exact")
+                .provenance(),
+            old.provenance()
+        );
+    }
+    // Croisé 1.2.0/1.1.0 et mauvais pays refusés.
+    let crossed = PackProvenance {
+        pack_id: published.provenance().pack_id,
+        pack_version: "1.1.0".to_owned(),
+        content_hash: published.provenance().content_hash,
+    };
+    assert!(resolver
+        .resolve_provenance(CountryCode::Sn, &crossed)
+        .is_err());
+    assert!(resolver
+        .resolve_provenance(CountryCode::Tg, &published.provenance())
         .is_err());
     assert_eq!(
         resolver

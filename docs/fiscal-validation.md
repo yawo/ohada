@@ -777,3 +777,49 @@ l'art. 447-I toujours valables. Amende de 25 % de la TVA
 plafonnée à 5 M FCFA par facture (art. 667-IV), en note
 uniquement. Aucun contrôle, blocage, calendrier ni sanction
 ajouté au moteur.
+
+### 7.2 Publication 1.2.0 — `sn-2026-v1-2` published, e-facture hors périmètre
+
+Nouveau pack `country-packs/sn/sn-2026-v1-2/`
+(`pack_version: 1.2.0`, `status: published`), affectation
+explicite SN embarquée dans le résolveur. Triplet exact :
+`sn-2026-v1-2` / `1.2.0` /
+`sha256:a695b62bcb765647f836f1b1120238b25435ad42cc4c7cfcfeb55cf836a35f07`
+(`status` hors hash, mécanisme d'empreinte inchangé).
+`sn-2026-v1` (1.0.0 draft) et `sn-2026-v1-1` (1.1.0 reviewed)
+restent intacts à l'octet, résolubles par triplet exact en
+relecture seule, jamais affectables à de nouveaux traitements.
+Aucun dossier existant réécrit : reprise/relecture par triplet
+d'origine, triplets croisés/incomplets ou du mauvais pays
+refusés. CI/TG et leurs affectations inchangés, pilote = Togo.
+
+Contenu : les cinq règles vérifiées du 1.1.0 (points 1/2/3/5/6
+de la réponse écrite de Moussa Diago reçue le 2026-12-24,
+citée sans être reproduite), les sept mappings TVA et le
+mapping optionnel 4478 vérifiés, politiques HITL et codes
+journaux inchangés. Aucun nouveau calcul, seuil, contrôle ou
+calendrier.
+
+Retrait e-facture : décision produit du 24/12/2026, appuyée
+sur le point 7 de l'avis écrit de Moussa Diago du 24/12 (cité
+sans reproduire la lettre). `SN_E_INVOICE_ART447` est retirée
+du livre fiscal 1.2.0 : ni passée à `verified: true`, ni
+remplacée, rien branché dans le moteur. L'obligation de
+l'art. 447-II (LF 2025 n° 2025-02) existe dans le CGI, mais
+aucun arrêté d'application n'était publié à cette date et le
+dispositif n'était pas opérationnel. Mentions de
+l'art. 447-I toujours valables. Amende art. 667-IV (25 % de
+la TVA, plafonnée à 5 M FCFA par facture) en note uniquement.
+Réintégrer la règle dans une nouvelle version après
+publication et revue de l'arrêté. `published` porte sur le
+périmètre retenu, pas une certification fiscale générale.
+
+Gate inchangé : `OHADA_SN_ENABLED` fermé par défaut (absent =
+`false`, valeur invalide = démarrage refusé). SN accepté
+seulement flag ouvert ET pack affecté effectivement
+`published` ; flag fermé, pack absent, draft ou reviewed
+refusent sans repli CI/TG, bootstrap compris. L'état de
+confirmation expert du tenant ne change pas au seul motif de
+la publication. Aucun déploiement ni tenant réel par cette
+PR : l'ouverture du flag en préprod/prod sera décidée
+séparément au déploiement.
