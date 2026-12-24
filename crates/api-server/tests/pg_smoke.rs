@@ -1786,3 +1786,161 @@ async fn pilot_togo_postgres_scenario(database_url: String) -> Result<()> {
     // Stockage temporaire supprimé par TempStorageGuard (Drop).
     Ok(())
 }
+
+/// #105 phase 4 sur PostgreSQL réel : dossier BLOCKED visible en
+/// file sans écriture, approve refusé, rejet sans motif refusé,
+/// rejeu bloqué sans correction puis proposition liée unique après
+/// correction à la source, zéro POSTED avant décision humaine.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_blocked_proposal_triage_and_replay() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(database_url.starts_with("postgres:"));
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-blocked-{s}");
+    let doc = format!("doc-blocked-{s}");
+    let ext = format!("ext-blocked-{s}");
+    let case = format!("case-blocked-{s}");
+    let payload = r#"{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF","supplier":{"name":"Fournisseur fictif","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000},"document":{"number":"F-PG-105","issue_date":"2026-01-05","confidence_bp":9000},"lines":[{"line_ref":"L1","description":"Service fictif","amount_ht":1000,"vat_rate_printed_pct":18,"vat_amount":180,"amount_ttc":1180,"confidence_bp":9000}],"totals":{"total_ht":1000,"total_vat":180,"total_ttc":1180,"arithmetic_consistent":false},"e_invoice":{"kind":"NONE","qr_code_present":false,"evidence":""},"tg_tax_attestation":{"status":"NOT_APPLICABLE"},"mobile_money":{"is_mobile_money":false},"quality":{"overall_confidence_bp":9000,"flags":[]}}"#;
+    sqlx::query("INSERT INTO tenants (id, name, country_code, created_at) VALUES ($1, 'PG blocked', 'CI', 'now')")
+        .bind(&tenant).execute(&pool).await?;
+    sqlx::query("INSERT INTO journal_codes (tenant_id, code, label, kind) VALUES ($1, 'HA', 'Achats', 'PURCHASES')")
+        .bind(&tenant).execute(&pool).await?;
+    sqlx::query("INSERT INTO source_documents (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, doc_type) VALUES ($1,$2,'UPLOAD','',$3,'application/pdf','now','PURCHASE_INVOICE')")
+        .bind(&doc).bind(&tenant).bind(format!("sha-blocked-{s}")).execute(&pool).await?;
+    sqlx::query("INSERT INTO extractions (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at) VALUES ($1,$2,$3,'test','1',$4,9000,'now')")
+        .bind(&ext).bind(&tenant).bind(&doc).bind(payload).execute(&pool).await?;
+    sqlx::query("INSERT INTO document_imputation_suggestions (extraction_id, tenant_id, decision_model, embedding_model, embedding_version, prompt_version, output_json, candidates_json, created_at) VALUES ($1,$2,'test','test','test','test',$3,'[]','now')")
+        .bind(&ext).bind(&tenant)
+        .bind(r#"{"decisions":[{"line_ref":"L1","selected_account":"699999","confidence_bp":9000,"candidate_rank":1}],"overall_confidence_bp":9000}"#)
+        .execute(&pool).await?;
+    sqlx::query("INSERT INTO proposal_blocked_cases (id, tenant_id, document_id, extraction_id, status, description, entry_date, refusals_json, confidence_bp, created_at) VALUES ($1,$2,$3,$4,'BLOCKED','Facture fournisseur F-PG-105','2026-01-05',$5,9000,'now')")
+        .bind(&case).bind(&tenant).bind(&doc).bind(&ext)
+        .bind(r#"[{"code":"ACCOUNT_UNKNOWN","message":"Compte suggéré absent du plan comptable : 699999.","line_ref":"L1"}]"#)
+        .execute(&pool).await?;
+    let token = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "pg-blocked".to_owned(),
+            token: token.clone(),
+            scopes: vec![ApiScope::Admin],
+            country_code: None,
+        }])
+        .await?;
+    let app = router(state);
+    let (status, list) = request(app.clone(), &token, "GET", "/hitl", "").await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(list["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == case && t["status"] == "BLOCKED" && t["entry_id"].is_null()));
+    let (status, detail) =
+        request(app.clone(), &token, "GET", &format!("/hitl/{case}"), "").await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(detail["entry"].is_null());
+    assert_eq!(detail["lines"].as_array().map(Vec::len), Some(0));
+    let (status, _) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{case}/approve"),
+        r#"{"note":"go"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{case}/reject"),
+        r#"{"note":""}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, replay) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{case}/replay"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["status"], "BLOCKED");
+    // Correction à la source par le chemin produit autorisé
+    // `POST /hitl/{case}/correct-source` (#105 revue Instinct) :
+    // `extractions` est append-only (trigger 0002/0004) et unique
+    // par document (0016), le payload ne se modifie ni ne se
+    // remplace. La correction porte sur la suggestion persistée,
+    // compte inconnu `699999` réimputé en `604`, auditée. Aucun
+    // SQL direct de correction.
+    let (status, corrected) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/{case}/correct-source"),
+        r#"{"line_ref":"L1","account_code":"604","note":"compte corrigé"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{corrected}");
+    assert_eq!(corrected["previous_account_code"], "699999");
+    assert_eq!(corrected["account_code"], "604");
+    // Rejeux concurrents sur PostgreSQL : sérialisés par le verrou
+    // de ligne du dossier dans la transaction de rejeu, une seule
+    // proposition liée, un seul `created`.
+    let uri = format!("/hitl/{case}/replay");
+    let (first, second) = tokio::join!(
+        request(app.clone(), &token, "POST", &uri, ""),
+        request(app.clone(), &token, "POST", &uri, ""),
+    );
+    let (first_status, replay) = first?;
+    let (second_status, second_replay) = second?;
+    assert_eq!(first_status, StatusCode::OK, "{replay}");
+    assert_eq!(second_status, StatusCode::OK, "{second_replay}");
+    assert_eq!(replay["status"], "PENDING_HITL");
+    assert_eq!(second_replay["status"], "PENDING_HITL");
+    assert_eq!(replay["linked_task_id"], second_replay["linked_task_id"]);
+    assert_ne!(replay["created"], second_replay["created"]);
+    let (status, again) = request(app.clone(), &token, "POST", &uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["linked_task_id"], replay["linked_task_id"]);
+    assert_eq!(again["created"], false);
+    let (status, audit) = request(app, &token, "GET", &format!("/hitl/{case}/audit"), "").await?;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    let actions: Vec<&str> = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .collect();
+    assert_eq!(
+        actions,
+        ["REPLAY_BLOCKED", "SOURCE_CORRECTED", "REPLAY_SUCCEEDED"],
+        "audit du rejeu atomique sur PostgreSQL"
+    );
+    // L'extraction d'origine est intacte (append-only).
+    let original: String = sqlx::query_scalar("SELECT payload_json FROM extractions WHERE id = $1")
+        .bind(&ext)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(original, payload);
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM journal_entries WHERE tenant_id = $1), \
+                (SELECT COUNT(*) FROM hitl_tasks WHERE tenant_id = $1), \
+                (SELECT COUNT(*) FROM journal_entries WHERE tenant_id = $1 AND status = 'POSTED')",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(counts, (1, 1, 0));
+    Ok(())
+}

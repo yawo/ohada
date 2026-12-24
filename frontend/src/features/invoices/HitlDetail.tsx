@@ -28,6 +28,7 @@ import {
 } from "./extraction"
 import {
   approveHitlTask,
+  correctBlockedSource,
   correctHitlTask,
   formatConfidenceBp,
   hitlTaskAuditKey,
@@ -37,12 +38,15 @@ import {
   loadHitlTaskAudit,
   proposalBadgeForLine,
   rejectHitlTask,
+  replayHitlTask,
   summarizeCorrectionLines,
   summarizeJournalLines,
   validateCorrectionLines,
   type CorrectionLineForm,
   type CorrectionResponse,
   type JournalLineView,
+  type ReplayResponse,
+  type SourceCorrectionResponse,
   type ResolutionResponse,
 } from "./hitl"
 
@@ -301,6 +305,29 @@ export function HitlDetail({
       })
     },
   })
+  const [sourceLineRef, setSourceLineRef] = useState<string | null>(null)
+  const [sourceAccount, setSourceAccount] = useState("")
+  const [sourceCorrection, setSourceCorrection] =
+    useState<SourceCorrectionResponse | null>(null)
+  const correctSource = useMutation({
+    mutationFn: (body: { line_ref: string; account_code: string }) =>
+      correctBlockedSource(taskId, { ...body, note: note || null }),
+    onSuccess: async (response) => {
+      setSourceCorrection(response)
+      await queryClient.invalidateQueries({ queryKey: hitlTaskKey(taskId) })
+      await queryClient.invalidateQueries({ queryKey: hitlTaskAuditKey(taskId) })
+    },
+  })
+  const [replayResult, setReplayResult] = useState<ReplayResponse | null>(null)
+  const replay = useMutation({
+    mutationFn: () => replayHitlTask(taskId),
+    onSuccess: async (response) => {
+      setReplayResult(response)
+      await queryClient.invalidateQueries({ queryKey: hitlTasksKey })
+      await queryClient.invalidateQueries({ queryKey: hitlTaskKey(taskId) })
+      await queryClient.invalidateQueries({ queryKey: hitlTaskAuditKey(taskId) })
+    },
+  })
   if (detail.isPending) return <p role="status">Chargement de la tâche…</p>
   if (detail.isError) {
     return (
@@ -319,9 +346,11 @@ export function HitlDetail({
   const suggestion = parseImputationSuggestion(data.imputation_suggestion)
   const proposal = data.entry_proposal
   const linesSummary = summarizeJournalLines(data.lines)
-  const isPosted = data.entry.status === "POSTED"
+  const isPosted = data.entry?.status === "POSTED"
   const isOpen = data.task.status === "OPEN"
-  const busy = resolve.isPending || correcting
+  const isBlocked = data.task.status === "BLOCKED"
+  const busy =
+    resolve.isPending || correcting || replay.isPending || correctSource.isPending
   const actionsDisabled = !canWrite || !isOpen || isPosted || busy
   // État décidé par le backend (#138), source unique écran/API :
   // manuel sans OCR (NONE) et v1/v2 complets approuvables, v2
@@ -329,7 +358,10 @@ export function HitlDetail({
   const extractionState = data.extraction_state
   const approveDisabled = actionsDisabled || !extractionState.approvable
   function submitResolution(action: "approve" | "reject") {
-    if (actionsDisabled || (action === "approve" && !extractionState.approvable) || resolving.current) return
+    if (resolving.current) return
+    if (action === "approve" && (actionsDisabled || !extractionState.approvable)) return
+    if (action === "reject" && !isOpen && !isBlocked) return
+    if (!canWrite || busy) return
     resolving.current = true
     resolve.mutate(action)
   }
@@ -341,19 +373,27 @@ export function HitlDetail({
           Retour à la file
         </Button>
         <ConfidenceBadge
-          confidenceBp={data.entry.confidence_bp}
+          confidenceBp={data.entry?.confidence_bp}
           thresholdBp={thresholdBp}
           confirmed={isPosted}
         />
       </div>
       <section className="space-y-2 rounded-lg border p-4" aria-labelledby="entry-title">
         <h2 id="entry-title" className="text-lg font-semibold">
-          {data.entry.description}
+          {data.entry?.description ?? "Proposition bloquée"}
         </h2>
         <p className="text-sm text-muted-foreground">
-          Écriture du {data.entry.entry_date} · statut {data.entry.status} ·
+          {data.entry
+            ? `Écriture du ${data.entry.entry_date} · statut ${data.entry.status} · `
+            : "Aucune écriture : refus dur en tri, rien de comptabilisé · "}
           tâche {data.task.status} · créée le {data.task.created_at}
         </p>
+        {isBlocked && (
+          <p className="text-sm font-medium">
+            Dossier bloqué : ni approuvable ni corrigeable. Corrigez la
+            source puis rejouez l'évaluation, ou rejetez avec motif.
+          </p>
+        )}
         {isPosted && (
           <p className="text-sm font-medium">
             Écriture comptabilisée : aucune modification ici, correction par
@@ -390,6 +430,12 @@ export function HitlDetail({
                 {typeof reason.detail === "string" && reason.detail !== "" && (
                   <p className="text-muted-foreground">{reason.detail}</p>
                 )}
+                {reason.detail !== null &&
+                  typeof reason.detail === "object" &&
+                  "message" in reason.detail &&
+                  typeof reason.detail.message === "string" && (
+                    <p className="text-muted-foreground">{reason.detail.message}</p>
+                  )}
               </li>
             ))}
           </ul>
@@ -599,6 +645,12 @@ export function HitlDetail({
               : ""}
           </p>
         )}
+        {data.entry === null ? (
+          <p className="text-sm text-muted-foreground">
+            Aucune ligne comptable : le refus est motivé ci-dessus, aucune
+            écriture fictive n'a été créée.
+          </p>
+        ) : (
         <div className="overflow-x-auto">
           <table className="w-full min-w-[34rem] text-sm">
             <thead>
@@ -654,6 +706,7 @@ export function HitlDetail({
             </tfoot>
           </table>
         </div>
+        )}
       </section>
       <section className="space-y-3 rounded-lg border p-4" aria-labelledby="actions-title">
         <h2 id="actions-title" className="font-semibold">
@@ -663,6 +716,103 @@ export function HitlDetail({
           <p className="text-sm text-muted-foreground">
             Lecture seule : les actions demandent le scope hitl.
           </p>
+        ) : isBlocked ? (
+          <>
+            <p className="text-sm text-muted-foreground">
+              Correction à la source : compte d'une ligne dans la
+              suggestion persistée, sans modifier la pièce ni créer
+              d'écriture. Rejouez ensuite l'évaluation.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <label className="grid gap-1 text-sm">
+                <span className="font-medium">Ligne à corriger</span>
+                <input
+                  className="w-28 rounded-md border bg-background px-3 py-2"
+                  value={
+                    sourceLineRef ??
+                    proposal?.refusals?.find((refusal) => refusal.line_ref)
+                      ?.line_ref ??
+                    "L1"
+                  }
+                  disabled={busy}
+                  onChange={(event) => setSourceLineRef(event.target.value)}
+                />
+              </label>
+              <label className="grid gap-1 text-sm">
+                <span className="font-medium">Compte d'achat corrigé</span>
+                <input
+                  className="w-40 rounded-md border bg-background px-3 py-2"
+                  placeholder="ex. 604"
+                  value={sourceAccount}
+                  disabled={busy}
+                  onChange={(event) => setSourceAccount(event.target.value)}
+                />
+              </label>
+              <Button
+                type="button"
+                variant="outline"
+                className="self-end"
+                disabled={busy || sourceAccount.trim() === ""}
+                onClick={() =>
+                  correctSource.mutate({
+                    line_ref:
+                      sourceLineRef ??
+                      proposal?.refusals?.find((refusal) => refusal.line_ref)
+                        ?.line_ref ??
+                      "L1",
+                    account_code: sourceAccount.trim(),
+                  })
+                }
+              >
+                {correctSource.isPending
+                  ? "Correction…"
+                  : "Corriger le compte à la source"}
+              </Button>
+            </div>
+            {sourceCorrection && (
+              <p role="status" className="text-sm">
+                Compte corrigé à la source : ligne {sourceCorrection.line_ref}{" "}
+                {sourceCorrection.previous_account_code ?? "non sélectionné"} →{" "}
+                {sourceCorrection.account_code}. Rejouez l'évaluation.
+              </p>
+            )}
+            <label className="grid gap-1 text-sm">
+              <span className="font-medium">Motif de rejet (obligatoire)</span>
+              <input
+                className="rounded-md border bg-background px-3 py-2"
+                value={note}
+                disabled={busy}
+                onChange={(event) => setNote(event.target.value)}
+              />
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                className="flex-1 sm:flex-none"
+                disabled={busy}
+                onClick={() => replay.mutate()}
+              >
+                {replay.isPending ? "Rejeu…" : "Rejouer après correction"}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                className="flex-1 sm:flex-none"
+                disabled={busy || note.trim() === ""}
+                onClick={() => submitResolution("reject")}
+              >
+                Rejeter
+              </Button>
+            </div>
+            {(resolve.isError || replay.isError || correctSource.isError) && (
+              <p role="alert" className="text-sm text-destructive">
+                {
+                  (resolve.error ?? replay.error ?? correctSource.error)
+                    ?.message
+                }
+              </p>
+            )}
+          </>
         ) : !isOpen ? (
           <p className="text-sm text-muted-foreground">
             Tâche {data.task.status.toLowerCase()} : plus aucune action.
@@ -727,6 +877,19 @@ export function HitlDetail({
           </>
         )}
       </section>
+      {replayResult && (
+        <p role="status" className="text-sm">
+          {replayResult.abstention_only
+            ? `Rejeu : abstention seule (aucun compte sélectionné), dossier toujours ${replayResult.status === "BLOCKED" ? "bloqué" : "rejeté"}, motifs d'origine conservés, aucune écriture créée.`
+            : replayResult.status === "BLOCKED" || replayResult.status === "REJECTED"
+            ? replayResult.linked_task_id
+              ? `Rejeu : écriture liée ${replayResult.status.toLowerCase()}, aucune renotification.`
+              : `Rejeu : toujours ${replayResult.status === "BLOCKED" ? "bloqué" : "rejeté"}, raisons mises à jour.`
+            : replayResult.status === "POSTED"
+              ? "Rejeu : écriture liée déjà comptabilisée, aucune renotification."
+              : `Rejeu : proposition liée en validation humaine (${replayResult.linked_task_id ?? ""}), rien de comptabilisé.`}
+        </p>
+      )}
       {resolution && (
         <section className="space-y-2 rounded-lg border p-4" aria-labelledby="audit-title">
           <h2 id="audit-title" className="font-semibold">

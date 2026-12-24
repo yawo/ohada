@@ -84,9 +84,10 @@ use core_accounting::country_pack::{
     CountryPackError, CountryPackResolver, PackProvenance, VatAccountMappingBook,
 };
 use core_accounting::{
-    propose_purchase_entry_with_vat_mappings, tax::TaxRuleBook, CountryCode as CoreCountryCode,
-    ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog, ProposalOutcome, ProposalRefusal,
-    ProposalRefusalCode, PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
+    propose_purchase_entry_with_vat_mappings, refusals_are_hard_block, tax::TaxRuleBook,
+    CountryCode as CoreCountryCode, ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog,
+    ProposalOutcome, ProposalRefusal, ProposalRefusalCode, PurchaseEntryProposal,
+    PurchaseProposalInput, Side, SuggestedPurchaseAccount, TenantHitlSettings,
 };
 #[cfg(test)]
 use core_accounting::{EntryGeneration, EntryStatus};
@@ -140,9 +141,12 @@ pub(crate) trait EntryStage: Send + Sync {
 /// Outcome of a stage that produced an entry.
 #[derive(Debug, Clone)]
 pub(crate) struct EntryStageOutcome {
-    pub entry_id: String,
+    /// `None` for a BLOCKED triage case (#105): no journal entry is
+    /// created, fictitious or otherwise.
+    pub entry_id: Option<String>,
     pub entry_status: String,
     pub hitl_task_id: Option<String>,
+    pub blocked_case_id: Option<String>,
 }
 
 /// Production entry stage: defers entry generation (see module docs).
@@ -556,6 +560,117 @@ fn validate_persisted_v2(
     }
 }
 
+/// Pièces persistées possédées d'une extraction relue en
+/// transaction (#105, revue Instinct) : détail, correction à la
+/// source et rejeu lisent la même extraction — celle du dossier
+/// (`proposal_blocked_cases.extraction_id`), jamais la dernière du
+/// document — et la valident par le même
+/// `validate_persisted_extraction` (#138 : cohérence brut/normalisé
+/// et les deux triplets de provenance).
+struct OwnedPersistedExtraction {
+    extraction_id: String,
+    schema_version: Option<String>,
+    payload_json: Option<String>,
+    pack_id: Option<String>,
+    pack_version: Option<String>,
+    content_hash: Option<String>,
+    normalized_json: Option<String>,
+    record_schema_version: Option<String>,
+    fragment_pack_id: Option<String>,
+    fragment_pack_version: Option<String>,
+    fragment_content_hash: Option<String>,
+    tenant_country_code: Option<String>,
+    confidence_bp: Option<i32>,
+}
+
+impl OwnedPersistedExtraction {
+    fn parts<'a>(
+        &'a self,
+        entry_tax_context_json: Option<Option<&'a str>>,
+    ) -> PersistedExtractionParts<'a> {
+        PersistedExtractionParts {
+            extraction_id: Some(&self.extraction_id),
+            schema_version: self.schema_version.as_deref(),
+            payload_json: self.payload_json.as_deref(),
+            pack_id: self.pack_id.as_deref(),
+            pack_version: self.pack_version.as_deref(),
+            content_hash: self.content_hash.as_deref(),
+            normalized_json: self.normalized_json.as_deref(),
+            record_schema_version: self.record_schema_version.as_deref(),
+            fragment_pack_id: self.fragment_pack_id.as_deref(),
+            fragment_pack_version: self.fragment_pack_version.as_deref(),
+            fragment_content_hash: self.fragment_content_hash.as_deref(),
+            tenant_country_code: self.tenant_country_code.as_deref(),
+            entry_tax_context_json,
+        }
+    }
+
+    /// Garde v2 de #138, sans écriture liée à contrôler.
+    fn validate(&self, resolver: &CountryPackResolver) -> ExtractionState {
+        validate_persisted_extraction(&self.parts(None), Some(resolver))
+    }
+
+    /// Même garde avec le contexte fiscal de l'écriture qui sera
+    /// liée : celui qui sera écrit pour une nouvelle proposition,
+    /// ou celui réellement persisté (`None` = NULL en base) pour
+    /// une écriture récupérée déjà créée mais non liée. Un triplet
+    /// divergent entre extraction, normalisé et contexte bloque
+    /// avant toute création/liaison, pas à l'approbation.
+    fn validate_with_entry_context(
+        &self,
+        resolver: &CountryPackResolver,
+        tax_context_json: Option<&str>,
+    ) -> ExtractionState {
+        validate_persisted_extraction(&self.parts(Some(tax_context_json)), Some(resolver))
+    }
+
+    fn consumer_payload(&self) -> Option<Value> {
+        let raw: Value = serde_json::from_str(self.payload_json.as_deref()?).ok()?;
+        let normalized = self
+            .normalized_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<Value>(json).ok());
+        Some(consumer_payload(
+            self.schema_version.as_deref().unwrap_or("1"),
+            &raw,
+            normalized.as_ref(),
+        ))
+    }
+}
+
+async fn load_persisted_extraction_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant_id: &str,
+    extraction_id: &str,
+) -> Result<Option<OwnedPersistedExtraction>, ApiError> {
+    let row = sqlx::query(
+        "SELECT x.id, x.confidence_bp, x.payload_json, x.schema_version,                 x.pack_id, x.pack_version, x.content_hash,                 n.normalized_json, n.record_schema_version,                 n.fragment_pack_id, n.fragment_pack_version,                 n.fragment_content_hash, tn.country_code AS tenant_country_code          FROM extractions x          JOIN tenants tn ON tn.id = x.tenant_id          LEFT JOIN extraction_normalized_v2 n            ON n.tenant_id = x.tenant_id AND n.extraction_id = x.id          WHERE x.tenant_id = $1 AND x.id = $2",
+    )
+    .bind(tenant_id)
+    .bind(extraction_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|row| {
+        let get = |name: &str| row.try_get::<Option<String>, _>(name).ok().flatten();
+        Ok(OwnedPersistedExtraction {
+            extraction_id: row.try_get("id")?,
+            schema_version: get("schema_version"),
+            payload_json: get("payload_json"),
+            pack_id: get("pack_id"),
+            pack_version: get("pack_version"),
+            content_hash: get("content_hash"),
+            normalized_json: get("normalized_json"),
+            record_schema_version: get("record_schema_version"),
+            fragment_pack_id: get("fragment_pack_id"),
+            fragment_pack_version: get("fragment_pack_version"),
+            fragment_content_hash: get("fragment_content_hash"),
+            tenant_country_code: get("tenant_country_code"),
+            confidence_bp: row.try_get("confidence_bp")?,
+        })
+    })
+    .transpose()
+}
+
 fn payload_issue_date(payload: &Value) -> &str {
     if is_v2_payload(payload) {
         payload["normalized"]["extraction"]["document"]["issue_date"]
@@ -816,9 +931,10 @@ pub(crate) async fn persist_entry_generation(
     }
     tx.commit().await?;
     Ok(EntryStageOutcome {
-        entry_id: draft.id.clone(),
+        entry_id: Some(draft.id.clone()),
         entry_status: target_status.to_owned(),
         hitl_task_id,
+        blocked_case_id: None,
     })
 }
 
@@ -1578,6 +1694,8 @@ struct DocumentView {
     entry_id: Option<String>,
     entry_status: Option<String>,
     hitl_task_id: Option<String>,
+    blocked_case_id: Option<String>,
+    blocked_status: Option<String>,
     statement_lines_count: i64,
     ingestion_steps: Vec<IngestionStepView>,
 }
@@ -1590,6 +1708,10 @@ fn derive_status(view: &DocumentView) -> &'static str {
     } else if matches!(view.entry_status.as_deref(), Some("POSTED")) {
         "POSTED"
     } else if matches!(view.entry_status.as_deref(), Some("REJECTED")) {
+        "REJECTED"
+    } else if matches!(view.blocked_status.as_deref(), Some("BLOCKED")) {
+        "BLOCKED"
+    } else if matches!(view.blocked_status.as_deref(), Some("REJECTED")) {
         "REJECTED"
     } else if view.extraction_id.is_some() {
         "EXTRACTED"
@@ -1605,6 +1727,7 @@ fn derive_status(view: &DocumentView) -> &'static str {
 fn entry_deferred_reason(view: &DocumentView) -> Option<&'static str> {
     if view.extraction_id.is_some()
         && view.entry_id.is_none()
+        && view.blocked_case_id.is_none()
         && view.error_message.is_none()
         && matches!(
             view.document_type.as_deref(),
@@ -2123,45 +2246,9 @@ pub(crate) async fn send_proposal_to_hitl(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_proposal_to_hitl_with_resolver(
-    pool: &AnyPool,
-    tenant_id: &str,
-    document_id: &str,
-    extraction_id: &str,
-    payload: &Value,
-    suggestion: &Value,
-    country: CoreCountryCode,
-    confidence_bp: u16,
-    now: &str,
-    injected_resolver: Option<&CountryPackResolver>,
-) -> Result<Option<EntryStageOutcome>, ApiError> {
-    // Reprise HITL (#110) : la proposition déjà enregistrée est
-    // renvoyée avant tout recalcul. Une ancienne ligne sans
-    // provenance, datée d'avant l'effet du pack courant, ne doit pas
-    // disparaître parce que le nouveau traitement la refuserait.
-    if let Some(existing) = existing_proposal_outcome(pool, tenant_id, extraction_id).await? {
-        return Ok(Some(existing));
-    }
-    let embedded;
-    let resolver = match injected_resolver {
-        Some(resolver) => resolver,
-        None => {
-            embedded = match CountryPackResolver::embedded() {
-                Ok(resolver) => resolver,
-                Err(_) => return Ok(None),
-            };
-            embedded
-        }
-    };
-    let Some((ProposalOutcome::Proposed(proposal), Some(provenance))) =
-        build_entry_proposal_with_resolver(payload, suggestion, country, resolver)
-    else {
-        return Ok(None);
-    };
-    let entry_id = Uuid::new_v4().to_string();
-    let task_id = Uuid::new_v4().to_string();
-    let entry_date = payload_issue_date(payload).to_owned();
+fn proposal_description(payload: &Value) -> String {
+    // Payload v2 (#138) : fournisseur/numéro sous l'enveloppe
+    // normalisée ; v1 : champs racine historiques.
     let (supplier, number) = if is_v2_payload(payload) {
         (
             payload["normalized"]["extraction"]["parties"]["supplier"]["legal_name"]
@@ -2185,133 +2272,109 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
                 .trim(),
         )
     };
-    let description = match (supplier.is_empty(), number.is_empty()) {
+    match (supplier.is_empty(), number.is_empty()) {
         (false, false) => format!("Facture fournisseur {supplier} {number}"),
         (false, true) => format!("Facture fournisseur {supplier}"),
         (true, false) => format!("Facture fournisseur {number}"),
         (true, true) => "Facture fournisseur".to_owned(),
-    };
+    }
+}
+
+pub(crate) fn refusals_json(refusals: &[ProposalRefusal]) -> Value {
+    json!(refusals
+        .iter()
+        .map(|refusal| json!({
+            "code": serde_name(&refusal.code),
+            "message": refusal.message,
+            "line_ref": refusal.line_ref,
+        }))
+        .collect::<Vec<_>>())
+}
+
+/// Dossier BLOCKED existant pour une extraction, quel que soit son
+/// statut : la reprise ne le recrée ni ne le rouvre.
+pub(crate) async fn existing_blocked_outcome(
+    pool: &AnyPool,
+    tenant_id: &str,
+    extraction_id: &str,
+) -> Result<Option<EntryStageOutcome>, ApiError> {
+    let row = sqlx::query(
+        "SELECT b.id, b.status, b.linked_entry_id, b.linked_task_id, \
+                e.status AS linked_entry_status \
+         FROM proposal_blocked_cases b \
+         LEFT JOIN journal_entries e \
+           ON e.tenant_id = b.tenant_id AND e.id = b.linked_entry_id \
+         WHERE b.tenant_id = $1 AND b.extraction_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(extraction_id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(|row| {
+        let status: String = row.try_get("status")?;
+        Ok(EntryStageOutcome {
+            entry_id: row.try_get("linked_entry_id")?,
+            // Statut réel de l'écriture liée (PENDING_HITL, POSTED,
+            // REJECTED), jamais un PENDING_HITL figé après décision.
+            entry_status: match row.try_get::<Option<String>, _>("linked_entry_status")? {
+                Some(linked_status) => linked_status,
+                None if status == "RESOLVED" => "PENDING_HITL".to_owned(),
+                None => status,
+            },
+            hitl_task_id: row.try_get("linked_task_id")?,
+            blocked_case_id: Some(row.try_get("id")?),
+        })
+    })
+    .transpose()
+}
+
+/// Crée le dossier BLOCKED (#105) : statut, pièce et raisons, aucune
+/// écriture ni ligne. Idempotent par extraction (unicité 0020) :
+/// une création concurrente renvoie le dossier gagnant.
+#[allow(clippy::too_many_arguments)]
+async fn create_blocked_case(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    extraction_id: &str,
+    payload: &Value,
+    suggestion: &Value,
+    confidence_bp: u16,
+    refusals: &[ProposalRefusal],
+    provenance: Option<&PackProvenance>,
+    now: &str,
+) -> Result<EntryStageOutcome, ApiError> {
+    let case_id = Uuid::new_v4().to_string();
     let overall_confidence = suggestion["output"]["overall_confidence_bp"]
         .as_u64()
         .and_then(|value| u16::try_from(value).ok())
         .filter(|value| *value <= 10_000)
         .unwrap_or(confidence_bp);
-    let tax_context = json!({
-        "country": match country { CoreCountryCode::Ci => "CI", CoreCountryCode::Tg => "TG" },
-        "entry_kind": "PURCHASE_INVOICE",
-        "source": "AI_PROPOSAL",
-        "total_ht_xof": proposal.total_ht_xof.to_string(),
-        "total_vat_xof": proposal.total_vat_xof.to_string(),
-        "total_ttc_xof": proposal.total_ttc_xof.to_string(),
-        "pack_id": provenance.pack_id.clone(),
-        "pack_version": provenance.pack_version.clone(),
-        "content_hash": provenance.content_hash.clone(),
-        "extraction_schema_version": if is_v2_payload(payload) { "2" } else { "1" },
-        "fragment_pack_id": payload["normalized"]["extraction_v2_pack_provenance"]["pack_id"],
-        "fragment_pack_version": payload["normalized"]["extraction_v2_pack_provenance"]["pack_version"],
-        "fragment_content_hash": payload["normalized"]["extraction_v2_pack_provenance"]["content_hash"],
-    })
-    .to_string();
+    let refusals_value = refusals_json(refusals);
     let mut tx = pool.begin().await?;
     let inserted = async {
         sqlx::query(
-            "INSERT INTO journal_entries \
-             (id, tenant_id, journal_code, entry_date, description, status, document_id, \
-              extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at) \
-             VALUES ($1, $2, 'HA', $3, $4, 'PENDING_HITL', $5, $6, NULL, $7, $8, $9, NULL)",
+            "INSERT INTO proposal_blocked_cases \
+             (id, tenant_id, document_id, extraction_id, status, description, \
+              entry_date, refusals_json, pack_id, pack_version, content_hash, \
+              confidence_bp, created_at) \
+             VALUES ($1, $2, $3, $4, 'BLOCKED', $5, $6, $7, $8, $9, $10, $11, $12)",
         )
-        .bind(&entry_id)
+        .bind(&case_id)
         .bind(tenant_id)
-        .bind(&entry_date)
-        .bind(&description)
         .bind(document_id)
         .bind(extraction_id)
+        .bind(proposal_description(payload))
+        .bind({
+            let d = payload_issue_date(payload);
+            (!d.is_empty()).then_some(d)
+        })
+        .bind(refusals_value.to_string())
+        .bind(provenance.map(|p| p.pack_id.clone()))
+        .bind(provenance.map(|p| p.pack_version.clone()))
+        .bind(provenance.map(|p| p.content_hash.clone()))
         .bind(i32::from(overall_confidence))
-        .bind(&tax_context)
         .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
-        for line in &proposal.lines {
-            let (debit, credit) = match line.side {
-                Side::Debit => (line.amount_xof, 0i64),
-                Side::Credit => (0i64, line.amount_xof),
-            };
-            sqlx::query(
-                "INSERT INTO journal_lines \
-                 (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, \
-                  third_party_id, label, tax_rule_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10)",
-            )
-            .bind(Uuid::new_v4().to_string())
-            .bind(tenant_id)
-            .bind(&entry_id)
-            .bind(i32::try_from(line.line_no).map_err(|_| (false, ApiError::internal()))?)
-            .bind(&line.account_code)
-            .bind(debit)
-            .bind(credit)
-            .bind(serde_name(&line.role))
-            .bind(&line.label)
-            .bind(&line.tax_rule_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
-        }
-        sqlx::query(
-            "INSERT INTO hitl_tasks \
-             (id, tenant_id, entry_id, document_id, status, created_at, assigned_to, \
-              resolved_by, resolved_at, resolution_note) \
-             VALUES ($1, $2, $3, $4, 'OPEN', $5, NULL, NULL, NULL, NULL)",
-        )
-        .bind(&task_id)
-        .bind(tenant_id)
-        .bind(&entry_id)
-        .bind(document_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
-        sqlx::query(
-            "INSERT INTO hitl_reasons \
-             (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
-             VALUES ($1, $2, $3, $4, 'BLOCKING', 'AI_PROPOSAL_HUMAN_VALIDATION', $5)",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(tenant_id)
-        .bind(&task_id)
-        .bind(serde_name(&HitlReasonCode::HumanValidationRequired))
-        .bind(
-            json!({
-                "confidence_bp": overall_confidence,
-                "total_ttc_xof": proposal.total_ttc_xof.to_string(),
-                "lines": proposal.lines.iter().map(|line| json!({
-                    "line_ref": line.line_ref,
-                    "account_code": line.account_code,
-                    "confidence_bp": line.confidence_bp,
-                    "candidate_rank": line.candidate_rank,
-                })).collect::<Vec<_>>(),
-            })
-            .to_string(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
-        // Marqueur d'unicité de la proposition initiale (0014) : seule
-        // cette insertion le crée. Extourne et remplacement copient
-        // extraction_id sans passer ici, ils restent donc possibles.
-        sqlx::query(
-            "INSERT INTO proposal_hitl_entries \
-             (tenant_id, extraction_id, entry_id, created_at, \
-              pack_id, pack_version, content_hash) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(tenant_id)
-        .bind(extraction_id)
-        .bind(&entry_id)
-        .bind(now)
-        .bind(&provenance.pack_id)
-        .bind(&provenance.pack_version)
-        .bind(&provenance.content_hash)
         .execute(&mut *tx)
         .await
         .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
@@ -2319,18 +2382,16 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
             &mut tx,
             tenant_id,
             "system:ai-proposal",
-            "SEND_TO_HITL",
+            "SEND_TO_BLOCKED",
             "HITL_TASK",
-            &task_id,
+            &case_id,
             json!({
-                "entry_id": entry_id,
                 "document_id": document_id,
                 "extraction_id": extraction_id,
-                "confidence_bp": overall_confidence,
-                "total_ttc_xof": proposal.total_ttc_xof.to_string(),
-                "pack_id": provenance.pack_id.clone(),
-                "pack_version": provenance.pack_version.clone(),
-                "content_hash": provenance.content_hash.clone(),
+                "refusals": refusals_value,
+                "pack_id": provenance.map(|p| p.pack_id.clone()),
+                "pack_version": provenance.map(|p| p.pack_version.clone()),
+                "content_hash": provenance.map(|p| p.content_hash.clone()),
             }),
         )
         .await
@@ -2341,10 +2402,815 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
     match inserted {
         Ok(()) => {
             tx.commit().await?;
+            Ok(EntryStageOutcome {
+                entry_id: None,
+                entry_status: "BLOCKED".to_owned(),
+                hitl_task_id: None,
+                blocked_case_id: Some(case_id),
+            })
+        }
+        Err((unique_violation, error)) => {
+            let _ = tx.rollback().await;
+            if unique_violation {
+                if let Some(existing) =
+                    existing_blocked_outcome(pool, tenant_id, extraction_id).await?
+                {
+                    return Ok(existing);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Verrouille la ligne du dossier dans la transaction courante
+/// (#105, revue Instinct : rejeu atomique et sérialisé). L'`UPDATE`
+/// sans effet métier prend le verrou d'écriture de la ligne —
+/// verrou de ligne PostgreSQL, réservation d'écriture SQLite (les
+/// autres écrivains attendent `busy_timeout`) — et efface au passage
+/// un éventuel `replay_claim` hérité de l'ancien rejeu non atomique :
+/// plus aucun claim commité avant l'évaluation, donc plus de dossier
+/// coincé après un arrêt. Renvoie `false` si le dossier n'existe pas
+/// pour ce tenant.
+async fn lock_blocked_case(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant_id: &str,
+    case_id: &str,
+) -> Result<bool, ApiError> {
+    let locked = sqlx::query(
+        "UPDATE proposal_blocked_cases SET replay_claim = NULL \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(case_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(locked.rows_affected() == 1)
+}
+
+/// Rejeu explicite d'un dossier BLOCKED (#105) après correction à la
+/// source : relance la vraie évaluation sur la dernière extraction et
+/// la suggestion persistées du document, sans effacer le dossier
+/// initial.
+///
+/// Atomique et sérialisé (revue Instinct) : une seule transaction
+/// verrouille le dossier (`lock_blocked_case`), relit son état,
+/// évalue (fonction pure), puis crée écriture + tâche, lie le
+/// dossier et écrit les audits, ou met à jour les raisons et
+/// l'audit de rejeu. Un arrêt avant le commit ne laisse rien de
+/// visible : ni claim, ni tâche orpheline non liée, la relance sur
+/// la même base est sûre. Un rejeu concurrent attend le verrou puis
+/// renvoie la proposition liée par le gagnant, sans renotifier
+/// (`created: false`) et avec le statut réel de l'écriture liée
+/// (PENDING_HITL, POSTED après approbation, REJECTED après rejet).
+/// Un rejeu infructueux sur un dossier déjà rejeté renvoie
+/// `REJECTED`, jamais un retour fictif à BLOCKED ; le statut du
+/// dossier n'est pas rouvert.
+pub(crate) async fn replay_blocked_case(
+    pool: &AnyPool,
+    tenant_id: &str,
+    case_id: &str,
+    actor: &str,
+    injected_resolver: Option<&CountryPackResolver>,
+) -> Result<Option<Value>, ApiError> {
+    replay_blocked_case_inner(pool, tenant_id, case_id, actor, injected_resolver, false).await
+}
+
+/// Injection d'échec pour le test d'atomicité : échoue après la
+/// création écriture/tâche, avant la liaison, dans la transaction.
+/// Le rollback doit tout effacer et la relance réussir.
+#[cfg(test)]
+pub(crate) async fn replay_blocked_case_failing_before_link(
+    pool: &AnyPool,
+    tenant_id: &str,
+    case_id: &str,
+    actor: &str,
+) -> Result<Option<Value>, ApiError> {
+    replay_blocked_case_inner(pool, tenant_id, case_id, actor, None, true).await
+}
+
+async fn replay_blocked_case_inner(
+    pool: &AnyPool,
+    tenant_id: &str,
+    case_id: &str,
+    actor: &str,
+    injected_resolver: Option<&CountryPackResolver>,
+    fail_before_link: bool,
+) -> Result<Option<Value>, ApiError> {
+    // Deux tentatives au plus : si l'envoi initial concurrent a créé
+    // la proposition (marqueur 0014) pendant notre transaction,
+    // l'insertion échoue en unicité, on rollback tout et la seconde
+    // tentative lie la proposition existante au lieu d'en créer une.
+    for attempt in 0..2 {
+        let mut tx = pool.begin().await?;
+        let result = replay_blocked_case_tx(
+            &mut tx,
+            tenant_id,
+            case_id,
+            actor,
+            injected_resolver,
+            fail_before_link,
+        )
+        .await;
+        match result {
+            Ok(value) => {
+                tx.commit().await?;
+                return Ok(value);
+            }
+            Err(ReplayFailure::UniqueProposal) if attempt == 0 => {
+                let _ = tx.rollback().await;
+            }
+            Err(ReplayFailure::Api(error)) => {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
+            Err(ReplayFailure::UniqueProposal) => {
+                let _ = tx.rollback().await;
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "blocked replay already in progress",
+                ));
+            }
+        }
+    }
+    unreachable!("la boucle de rejeu retourne toujours")
+}
+
+enum ReplayFailure {
+    Api(ApiError),
+    UniqueProposal,
+}
+
+impl From<ApiError> for ReplayFailure {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl From<sqlx::Error> for ReplayFailure {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Api(error.into())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replay_blocked_case_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant_id: &str,
+    case_id: &str,
+    actor: &str,
+    injected_resolver: Option<&CountryPackResolver>,
+    fail_before_link: bool,
+) -> Result<Option<Value>, ReplayFailure> {
+    if !lock_blocked_case(tx, tenant_id, case_id).await? {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT document_id, extraction_id, status, linked_entry_id, linked_task_id \
+         FROM proposal_blocked_cases WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(case_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let document_id: String = row.try_get("document_id")?;
+    let case_extraction_id: String = row.try_get("extraction_id")?;
+    let case_status: String = row.try_get("status")?;
+    // Déjà lié (rejeu répété, concurrent perdant, après décision
+    // humaine) : statut réel de l'écriture, aucune renotification.
+    if let (Some(entry_id), Some(task_id)) = (
+        row.try_get::<Option<String>, _>("linked_entry_id")?,
+        row.try_get::<Option<String>, _>("linked_task_id")?,
+    ) {
+        let entry_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM journal_entries WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(&entry_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        return Ok(Some(json!({
+            "task_id": case_id,
+            "blocked_case_id": case_id,
+            "linked_task_id": task_id,
+            "entry_id": entry_id,
+            "status": entry_status.unwrap_or_else(|| "PENDING_HITL".to_owned()),
+            "created": false,
+            "hard_block": false,
+            "abstention_only": false,
+        })));
+    }
+    // Source corrigée : l'extraction du dossier, la même que le
+    // détail et la correction à la source (#105, revue Instinct),
+    // et sa suggestion persistée, lues dans la même transaction.
+    // Absentes : pas un refus dur, le dossier reste en l'état et le
+    // rejeu est refusé explicitement (rollback, rien d'écrit).
+    let extraction = load_persisted_extraction_tx(tx, tenant_id, &case_extraction_id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no extraction to replay"))?;
+    let extraction_id = extraction.extraction_id.clone();
+    let embedded;
+    let resolver = match injected_resolver {
+        Some(resolver) => resolver,
+        None => {
+            embedded = CountryPackResolver::embedded().map_err(|_| ApiError::internal())?;
+            embedded
+        }
+    };
+    // Garde v2 de #138 avant toute résolution par rejeu : cohérence
+    // brut/normalisé et les deux triplets de provenance, comme au
+    // détail. Divergente : 409 explicite, rollback, dossier intact,
+    // aucune écriture, tâche ni notification — le dossier ne sort
+    // pas de BLOCKED pour échouer ensuite à l'approbation.
+    let extraction_state = extraction.validate(resolver);
+    if !extraction_state.approvable {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            extraction_state
+                .error
+                .unwrap_or_else(|| "extraction invalide".to_owned()),
+        )
+        .into());
+    }
+    // Même enveloppe consommateur que l'évaluation initiale (#138) :
+    // le brut v2 seul n'a ni date ni lignes au format attendu.
+    let payload = extraction
+        .consumer_payload()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "extraction unreadable"))?;
+    let confidence_bp = extraction
+        .confidence_bp
+        .and_then(|value| u16::try_from(value).ok())
+        .unwrap_or(0);
+    let suggestion_output: Option<String> = sqlx::query_scalar(
+        "SELECT output_json FROM document_imputation_suggestions \
+         WHERE tenant_id = $1 AND extraction_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(&extraction_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let suggestion = suggestion_output
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|output| json!({ "output": output }))
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no suggestion to replay"))?;
+    let country = match extraction.tenant_country_code.as_deref() {
+        Some("CI") => CoreCountryCode::Ci,
+        Some("TG") => CoreCountryCode::Tg,
+        _ => return Err(ApiError::internal().into()),
+    };
+    let now = now_iso();
+    match build_entry_proposal_with_resolver(&payload, &suggestion, country, resolver) {
+        Some((ProposalOutcome::Refused(refusals), provenance)) => {
+            // Cause toujours présente. Refus dur : raisons à jour sur
+            // le dossier initial. Abstention seule après correction :
+            // résultat explicite (`abstention_only`), mais les motifs
+            // durs d'origine du dossier ne sont pas remplacés par
+            // l'abstention tout en continuant à l'afficher comme
+            // refus dur ; statut inchangé (BLOCKED reste BLOCKED,
+            // REJECTED reste REJECTED, jamais rouvert), audit,
+            // aucune écriture.
+            let hard_block = refusals_are_hard_block(&refusals);
+            let refusals_value = refusals_json(&refusals);
+            if hard_block {
+                sqlx::query(
+                    "UPDATE proposal_blocked_cases \
+                     SET refusals_json = $1, pack_id = $2, pack_version = $3, \
+                         content_hash = $4 \
+                     WHERE tenant_id = $5 AND id = $6 AND linked_entry_id IS NULL",
+                )
+                .bind(refusals_value.to_string())
+                .bind(provenance.as_ref().map(|p| p.pack_id.clone()))
+                .bind(provenance.as_ref().map(|p| p.pack_version.clone()))
+                .bind(provenance.as_ref().map(|p| p.content_hash.clone()))
+                .bind(tenant_id)
+                .bind(case_id)
+                .execute(&mut **tx)
+                .await?;
+            }
+            write_audit_for_tenant(
+                tx,
+                tenant_id,
+                actor,
+                "REPLAY_BLOCKED",
+                "HITL_TASK",
+                case_id,
+                json!({
+                    "document_id": document_id,
+                    "extraction_id": extraction_id,
+                    "case_status": case_status,
+                    "hard_block": hard_block,
+                    "abstention_only": !hard_block,
+                    "refusals": refusals_value,
+                }),
+            )
+            .await?;
+            Ok(Some(json!({
+                "task_id": case_id,
+                "blocked_case_id": case_id,
+                "linked_task_id": Value::Null,
+                "entry_id": Value::Null,
+                "status": case_status,
+                "created": false,
+                "hard_block": hard_block,
+                "abstention_only": !hard_block,
+                "refusals": refusals_value,
+            })))
+        }
+        Some((ProposalOutcome::Proposed(proposal), Some(provenance))) => {
+            // Proposition déjà créée pour cette extraction mais non
+            // liée (arrêt de l'ancien rejeu entre création et
+            // liaison, ou envoi initial concurrent) : on la lie au
+            // lieu d'en créer une seconde.
+            let existing = sqlx::query(
+                "SELECT e.id AS entry_id, e.status AS entry_status, \
+                        e.tax_context_json AS tax_context_json, t.id AS task_id \
+                 FROM proposal_hitl_entries p \
+                 JOIN journal_entries e ON e.tenant_id = p.tenant_id AND e.id = p.entry_id \
+                 LEFT JOIN hitl_tasks t ON t.tenant_id = e.tenant_id AND t.entry_id = e.id \
+                 WHERE p.tenant_id = $1 AND p.extraction_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(&extraction_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            // Garde v2 avant de créer ou de lier, sur le contexte
+            // fiscal de l'écriture qui sera effectivement liée :
+            // contexte réellement persisté (NULL inclus) pour une
+            // écriture récupérée, contexte qui sera écrit pour une
+            // nouvelle proposition. Valider un contexte neuf puis
+            // lier une écriture au contexte divergent laisserait le
+            // dossier sortir de BLOCKED pour échouer à
+            // l'approbation : divergence = 409, rollback, dossier
+            // intact, ni liaison, ni audit, ni notification.
+            let persisted_context: Option<Option<String>> = match &existing {
+                Some(existing) => Some(existing.try_get("tax_context_json")?),
+                None => None,
+            };
+            let computed_context;
+            let entry_context: Option<&str> = match &persisted_context {
+                Some(persisted) => persisted.as_deref(),
+                None => {
+                    computed_context =
+                        proposal_tax_context_json(&payload, country, &proposal, &provenance);
+                    Some(&computed_context)
+                }
+            };
+            let extraction_state = extraction.validate_with_entry_context(resolver, entry_context);
+            if !extraction_state.approvable {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    extraction_state
+                        .error
+                        .unwrap_or_else(|| "extraction invalide".to_owned()),
+                )
+                .into());
+            }
+            let (entry_id, task_id, entry_status, created) = match existing {
+                Some(existing) => {
+                    let status: String = existing.try_get("entry_status")?;
+                    let task_id: Option<String> = existing.try_get("task_id")?;
+                    let Some(task_id) = task_id else {
+                        return Err(ApiError::internal().into());
+                    };
+                    let created = status == "PENDING_HITL";
+                    (
+                        existing.try_get::<String, _>("entry_id")?,
+                        task_id,
+                        status,
+                        created,
+                    )
+                }
+                None => {
+                    let (entry_id, task_id) = insert_proposal_hitl_tx(
+                        tx,
+                        tenant_id,
+                        &document_id,
+                        &extraction_id,
+                        &payload,
+                        &suggestion,
+                        country,
+                        confidence_bp,
+                        &now,
+                        &proposal,
+                        &provenance,
+                    )
+                    .await
+                    .map_err(|(unique, error)| {
+                        if unique {
+                            ReplayFailure::UniqueProposal
+                        } else {
+                            ReplayFailure::Api(error)
+                        }
+                    })?;
+                    (entry_id, task_id, "PENDING_HITL".to_owned(), true)
+                }
+            };
+            if fail_before_link {
+                // Test d'atomicité uniquement : tout ce qui précède
+                // doit disparaître au rollback.
+                return Err(ApiError::internal().into());
+            }
+            // Liaison dans la même transaction que la création et
+            // l'audit ; un dossier REJECTED garde son statut terminal.
+            let linked = sqlx::query(
+                "UPDATE proposal_blocked_cases \
+                 SET linked_entry_id = $1, linked_task_id = $2, \
+                     status = CASE WHEN status = 'BLOCKED' THEN 'RESOLVED' ELSE status END, \
+                     resolved_by = CASE WHEN status = 'BLOCKED' THEN $3 ELSE resolved_by END, \
+                     resolved_at = CASE WHEN status = 'BLOCKED' \
+                         THEN CAST(CURRENT_TIMESTAMP AS TEXT) ELSE resolved_at END \
+                 WHERE tenant_id = $4 AND id = $5 AND linked_entry_id IS NULL",
+            )
+            .bind(&entry_id)
+            .bind(&task_id)
+            .bind(actor)
+            .bind(tenant_id)
+            .bind(case_id)
+            .execute(&mut **tx)
+            .await?;
+            if linked.rows_affected() == 0 {
+                return Err(
+                    ApiError::new(StatusCode::CONFLICT, "blocked case already linked").into(),
+                );
+            }
+            write_audit_for_tenant(
+                tx,
+                tenant_id,
+                actor,
+                "REPLAY_SUCCEEDED",
+                "HITL_TASK",
+                case_id,
+                json!({
+                    "document_id": document_id,
+                    "extraction_id": extraction_id,
+                    "entry_id": entry_id,
+                    "linked_task_id": task_id,
+                }),
+            )
+            .await?;
+            Ok(Some(json!({
+                "task_id": case_id,
+                "blocked_case_id": case_id,
+                "linked_task_id": task_id,
+                "entry_id": entry_id,
+                "status": entry_status,
+                "created": created,
+                "hard_block": false,
+                "abstention_only": false,
+            })))
+        }
+        _ => Err(ApiError::new(StatusCode::CONFLICT, "proposal cannot be evaluated").into()),
+    }
+}
+
+/// Correction à la source autorisée (#105, revue Instinct) : le plus
+/// petit chemin produit pour lever un blocage de compte. Un humain
+/// (scope `hitl`, tenant du jeton) corrige le compte sélectionné
+/// d'une ligne dans la suggestion d'imputation persistée du dossier
+/// BLOCKED/REJECTED non lié. Le brut OCR/extraction n'est jamais
+/// modifié (append-only), aucune écriture ni ligne n'est fabriquée :
+/// seul le rejeu explicite réévalue ensuite. Compte validé contre le
+/// catalogue SYSCOHADA embarqué (existant, imputable, classe d'achat
+/// 2/3/6, même périmètre que l'évaluateur). Ancien compte, confiance
+/// et justification du modèle sont conservés dans l'audit
+/// `SOURCE_CORRECTED` (acteur, date via `audit_log.at`, note).
+/// Sérialisé avec le rejeu par le verrou de ligne du dossier, dans
+/// une seule transaction avec l'audit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn correct_blocked_source(
+    pool: &AnyPool,
+    tenant_id: &str,
+    case_id: &str,
+    actor: &str,
+    line_ref: &str,
+    account_code: &str,
+    note: Option<&str>,
+    injected_resolver: Option<&CountryPackResolver>,
+) -> Result<Option<Value>, ApiError> {
+    let line_ref = line_ref.trim();
+    let account_code = account_code.trim();
+    if line_ref.is_empty() || account_code.is_empty() {
+        return Err(bad_request("line_ref and account_code are required"));
+    }
+    let catalog = proposal_catalog().ok_or_else(ApiError::internal)?;
+    let account = catalog
+        .accounts()
+        .iter()
+        .find(|account| account.code.as_str() == account_code)
+        .ok_or_else(|| bad_request("unknown account"))?;
+    if !account.is_postable {
+        return Err(bad_request("account is not postable"));
+    }
+    if !matches!(account.class, 2 | 3 | 6) {
+        return Err(bad_request(
+            "account class is not a purchase class (2, 3, 6)",
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    let embedded;
+    let resolver = match injected_resolver {
+        Some(resolver) => resolver,
+        None => {
+            embedded = CountryPackResolver::embedded().map_err(|_| ApiError::internal())?;
+            embedded
+        }
+    };
+    let result = correct_blocked_source_tx(
+        &mut tx,
+        tenant_id,
+        case_id,
+        actor,
+        line_ref,
+        account_code,
+        note,
+        resolver,
+    )
+    .await;
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn correct_blocked_source_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant_id: &str,
+    case_id: &str,
+    actor: &str,
+    line_ref: &str,
+    account_code: &str,
+    note: Option<&str>,
+    resolver: &CountryPackResolver,
+) -> Result<Option<Value>, ApiError> {
+    if !lock_blocked_case(tx, tenant_id, case_id).await? {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT document_id, extraction_id, status, linked_entry_id \
+         FROM proposal_blocked_cases WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(case_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let document_id: String = row.try_get("document_id")?;
+    let extraction_id: String = row.try_get("extraction_id")?;
+    let case_status: String = row.try_get("status")?;
+    if row
+        .try_get::<Option<String>, _>("linked_entry_id")?
+        .is_some()
+        || !matches!(case_status.as_str(), "BLOCKED" | "REJECTED")
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "blocked case is already resolved",
+        ));
+    }
+    // Même extraction du dossier et même garde v2 que détail et
+    // rejeu (#105, revue Instinct) : une provenance divergente ou un
+    // brut/normalisé incohérent refuse la correction (409) au lieu
+    // de laisser corriger puis échouer au rejeu. La ligne corrigée
+    // doit exister dans cette extraction (jamais de ligne
+    // fabriquée) ; le payload n'est que lu.
+    let extraction = load_persisted_extraction_tx(tx, tenant_id, &extraction_id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "extraction unreadable"))?;
+    let extraction_state = extraction.validate(resolver);
+    if !extraction_state.approvable {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            extraction_state
+                .error
+                .unwrap_or_else(|| "extraction invalide".to_owned()),
+        ));
+    }
+    let payload = extraction
+        .consumer_payload()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "extraction unreadable"))?;
+    // Lignes v1 à la racine, lignes v2 sous l'enveloppe normalisée.
+    let lines = if is_v2_payload(&payload) {
+        &payload["normalized"]["extraction"]["lines"]
+    } else {
+        &payload["lines"]
+    };
+    let line_known = lines
+        .as_array()
+        .is_some_and(|lines| lines.iter().any(|line| line["line_ref"] == line_ref));
+    if !line_known {
+        return Err(bad_request("line_ref is not in the extraction"));
+    }
+    let suggestion_row = sqlx::query(
+        "SELECT output_json, candidates_json FROM document_imputation_suggestions \
+         WHERE tenant_id = $1 AND extraction_id = $2",
+    )
+    .bind(tenant_id)
+    .bind(&extraction_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no suggestion to correct"))?;
+    let mut output: Value =
+        serde_json::from_str(&suggestion_row.try_get::<String, _>("output_json")?)
+            .map_err(|_| ApiError::internal())?;
+    let candidates: Value =
+        serde_json::from_str(&suggestion_row.try_get::<String, _>("candidates_json")?)
+            .unwrap_or_else(|_| json!([]));
+    // Rang du compte corrigé parmi les candidats du modèle, s'il y
+    // figurait ; sinon null (choix humain hors candidats).
+    let candidate_rank = candidates
+        .as_array()
+        .and_then(|by_line| {
+            by_line
+                .iter()
+                .find(|entry| entry["line_ref"] == line_ref)
+                .and_then(|entry| entry["candidates"].as_array())
+                .and_then(|list| {
+                    list.iter()
+                        .position(|candidate| candidate["code"] == account_code)
+                })
+        })
+        .map(|position| position + 1);
+    let decisions = output["decisions"]
+        .as_array_mut()
+        .ok_or_else(ApiError::internal)?;
+    let (previous_account, previous_confidence, previous_rationale) =
+        match decisions.iter_mut().find(|d| d["line_ref"] == line_ref) {
+            Some(decision) => {
+                let previous = (
+                    decision["selected_account"].clone(),
+                    decision["confidence_bp"].clone(),
+                    decision["rationale"].clone(),
+                );
+                decision["selected_account"] = json!(account_code);
+                decision["candidate_rank"] = json!(candidate_rank);
+                decision["rationale"] = json!(format!(
+                    "Correction humaine par {actor} (ancien compte {}).{}",
+                    previous.0.as_str().unwrap_or("non sélectionné"),
+                    note.map(|note| format!(" Motif : {note}"))
+                        .unwrap_or_default()
+                ));
+                previous
+            }
+            None => {
+                // Suggestion absente pour une ligne réelle (abstention
+                // mêlée à un blocage dur) : la décision humaine est
+                // ajoutée, confiance modèle 0, auditée comme telle.
+                decisions.push(json!({
+                    "line_ref": line_ref,
+                    "selected_account": account_code,
+                    "candidate_rank": candidate_rank,
+                    "confidence_bp": 0,
+                    "rationale": format!(
+                        "Correction humaine par {actor} (aucune suggestion du modèle).{}",
+                        note.map(|note| format!(" Motif : {note}"))
+                            .unwrap_or_default()
+                    ),
+                    "product_category_hint": Value::Null,
+                }));
+                (Value::Null, Value::Null, Value::Null)
+            }
+        };
+    let updated = sqlx::query(
+        "UPDATE document_imputation_suggestions SET output_json = $1 \
+         WHERE tenant_id = $2 AND extraction_id = $3",
+    )
+    .bind(output.to_string())
+    .bind(tenant_id)
+    .bind(&extraction_id)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError::internal());
+    }
+    write_audit_for_tenant(
+        tx,
+        tenant_id,
+        actor,
+        "SOURCE_CORRECTED",
+        "HITL_TASK",
+        case_id,
+        json!({
+            "document_id": document_id,
+            "extraction_id": extraction_id,
+            "line_ref": line_ref,
+            "previous_account_code": previous_account,
+            "previous_confidence_bp": previous_confidence,
+            "previous_rationale": previous_rationale,
+            "account_code": account_code,
+            "candidate_rank": candidate_rank,
+            "note": note,
+        }),
+    )
+    .await?;
+    Ok(Some(json!({
+        "task_id": case_id,
+        "blocked_case_id": case_id,
+        "line_ref": line_ref,
+        "previous_account_code": previous_account,
+        "account_code": account_code,
+        "status": case_status,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_proposal_to_hitl_with_resolver(
+    pool: &AnyPool,
+    tenant_id: &str,
+    document_id: &str,
+    extraction_id: &str,
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    confidence_bp: u16,
+    now: &str,
+    injected_resolver: Option<&CountryPackResolver>,
+) -> Result<Option<EntryStageOutcome>, ApiError> {
+    // Reprise HITL (#110) : la proposition déjà enregistrée est
+    // renvoyée avant tout recalcul. Une ancienne ligne sans
+    // provenance, datée d'avant l'effet du pack courant, ne doit pas
+    // disparaître parce que le nouveau traitement la refuserait.
+    if let Some(existing) = existing_proposal_outcome(pool, tenant_id, extraction_id).await? {
+        return Ok(Some(existing));
+    }
+    // Dossier BLOCKED déjà créé pour cette extraction (#105) :
+    // renvoyé tel quel, jamais recréé ni rouvert silencieusement.
+    if let Some(existing) = existing_blocked_outcome(pool, tenant_id, extraction_id).await? {
+        return Ok(Some(existing));
+    }
+    let embedded;
+    let resolver = match injected_resolver {
+        Some(resolver) => resolver,
+        None => {
+            embedded = match CountryPackResolver::embedded() {
+                Ok(resolver) => resolver,
+                Err(_) => return Ok(None),
+            };
+            embedded
+        }
+    };
+    let (proposal, provenance) =
+        match build_entry_proposal_with_resolver(payload, suggestion, country, resolver) {
+            Some((ProposalOutcome::Proposed(proposal), Some(provenance))) => (proposal, provenance),
+            // Refus métier dur et motivé (#105, ADR 001 §3) : dossier
+            // BLOCKED visible en file HITL, sans écriture fictive.
+            // Abstention seule (compte non sélectionné / suggestion
+            // absente) : résultat valide à revoir, pas un blocage
+            // dur — aucun dossier, aucune écriture fabriquée, le
+            // document reste EXTRACTED avec le motif visible dans
+            // `entry_proposal`. Une panne d'ingestion ou de
+            // résolution (None) n'est pas un refus dur non plus.
+            Some((ProposalOutcome::Refused(refusals), _))
+                if !refusals_are_hard_block(&refusals) =>
+            {
+                return Ok(None);
+            }
+            Some((ProposalOutcome::Refused(refusals), provenance)) => {
+                return create_blocked_case(
+                    pool,
+                    tenant_id,
+                    document_id,
+                    extraction_id,
+                    payload,
+                    suggestion,
+                    confidence_bp,
+                    &refusals,
+                    provenance.as_ref(),
+                    now,
+                )
+                .await
+                .map(Some);
+            }
+            _ => return Ok(None),
+        };
+    let mut tx = pool.begin().await?;
+    let inserted = insert_proposal_hitl_tx(
+        &mut tx,
+        tenant_id,
+        document_id,
+        extraction_id,
+        payload,
+        suggestion,
+        country,
+        confidence_bp,
+        now,
+        &proposal,
+        &provenance,
+    )
+    .await;
+    match inserted {
+        Ok((entry_id, task_id)) => {
+            tx.commit().await?;
             Ok(Some(EntryStageOutcome {
-                entry_id,
+                entry_id: Some(entry_id),
                 entry_status: "PENDING_HITL".to_owned(),
                 hitl_task_id: Some(task_id),
+                blocked_case_id: None,
             }))
         }
         Err((unique_violation, error)) => {
@@ -2364,6 +3230,187 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
     }
 }
 
+/// Contexte fiscal écrit sur l'écriture de proposition : source
+/// unique, relue telle quelle par la garde v2 au rejeu avant
+/// création/liaison (#105) puis au détail/à l'approbation (#138).
+fn proposal_tax_context_json(
+    payload: &Value,
+    country: CoreCountryCode,
+    proposal: &PurchaseEntryProposal,
+    provenance: &PackProvenance,
+) -> String {
+    json!({
+        "country": match country { CoreCountryCode::Ci => "CI", CoreCountryCode::Tg => "TG" },
+        "entry_kind": "PURCHASE_INVOICE",
+        "source": "AI_PROPOSAL",
+        "total_ht_xof": proposal.total_ht_xof.to_string(),
+        "total_vat_xof": proposal.total_vat_xof.to_string(),
+        "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+        "pack_id": provenance.pack_id.clone(),
+        "pack_version": provenance.pack_version.clone(),
+        "content_hash": provenance.content_hash.clone(),
+        "extraction_schema_version": if is_v2_payload(payload) { "2" } else { "1" },
+        "fragment_pack_id": payload["normalized"]["extraction_v2_pack_provenance"]["pack_id"],
+        "fragment_pack_version": payload["normalized"]["extraction_v2_pack_provenance"]["pack_version"],
+        "fragment_content_hash": payload["normalized"]["extraction_v2_pack_provenance"]["content_hash"],
+    })
+    .to_string()
+}
+
+/// Crée écriture `PENDING_HITL` + lignes + tâche + raisons +
+/// marqueur 0014 + audit `SEND_TO_HITL` dans la transaction de
+/// l'appelant (#92/#105) : l'envoi initial y met sa propre
+/// transaction, le rejeu BLOCKED la partage avec la liaison du
+/// dossier et l'audit `REPLAY_SUCCEEDED` (atomicité). L'erreur
+/// porte le drapeau de violation d'unicité (marqueur 0014) pour
+/// que l'appelant renvoie ou lie la proposition gagnante.
+#[allow(clippy::too_many_arguments)]
+async fn insert_proposal_hitl_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant_id: &str,
+    document_id: &str,
+    extraction_id: &str,
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    confidence_bp: u16,
+    now: &str,
+    proposal: &PurchaseEntryProposal,
+    provenance: &PackProvenance,
+) -> Result<(String, String), (bool, ApiError)> {
+    let entry_id = Uuid::new_v4().to_string();
+    let task_id = Uuid::new_v4().to_string();
+    let entry_date = payload_issue_date(payload).to_owned();
+    let description = proposal_description(payload);
+    let overall_confidence = suggestion["output"]["overall_confidence_bp"]
+        .as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| *value <= 10_000)
+        .unwrap_or(confidence_bp);
+    let tax_context = proposal_tax_context_json(payload, country, proposal, provenance);
+    sqlx::query(
+        "INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, document_id, \
+          extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at) \
+         VALUES ($1, $2, 'HA', $3, $4, 'PENDING_HITL', $5, $6, NULL, $7, $8, $9, NULL)",
+    )
+    .bind(&entry_id)
+    .bind(tenant_id)
+    .bind(&entry_date)
+    .bind(&description)
+    .bind(document_id)
+    .bind(extraction_id)
+    .bind(i32::from(overall_confidence))
+    .bind(&tax_context)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    for line in &proposal.lines {
+        let (debit, credit) = match line.side {
+            Side::Debit => (line.amount_xof, 0i64),
+            Side::Credit => (0i64, line.amount_xof),
+        };
+        sqlx::query(
+            "INSERT INTO journal_lines \
+             (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, \
+              third_party_id, label, tax_rule_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(tenant_id)
+        .bind(&entry_id)
+        .bind(i32::try_from(line.line_no).map_err(|_| (false, ApiError::internal()))?)
+        .bind(&line.account_code)
+        .bind(debit)
+        .bind(credit)
+        .bind(serde_name(&line.role))
+        .bind(&line.label)
+        .bind(&line.tax_rule_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    }
+    sqlx::query(
+        "INSERT INTO hitl_tasks \
+         (id, tenant_id, entry_id, document_id, status, created_at, assigned_to, \
+          resolved_by, resolved_at, resolution_note) \
+         VALUES ($1, $2, $3, $4, 'OPEN', $5, NULL, NULL, NULL, NULL)",
+    )
+    .bind(&task_id)
+    .bind(tenant_id)
+    .bind(&entry_id)
+    .bind(document_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    sqlx::query(
+        "INSERT INTO hitl_reasons \
+         (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
+         VALUES ($1, $2, $3, $4, 'BLOCKING', 'AI_PROPOSAL_HUMAN_VALIDATION', $5)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(tenant_id)
+    .bind(&task_id)
+    .bind(serde_name(&HitlReasonCode::HumanValidationRequired))
+    .bind(
+        json!({
+            "confidence_bp": overall_confidence,
+            "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+            "lines": proposal.lines.iter().map(|line| json!({
+                "line_ref": line.line_ref,
+                "account_code": line.account_code,
+                "confidence_bp": line.confidence_bp,
+                "candidate_rank": line.candidate_rank,
+            })).collect::<Vec<_>>(),
+        })
+        .to_string(),
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    // Marqueur d'unicité de la proposition initiale (0014) : seule
+    // cette insertion le crée. Extourne et remplacement copient
+    // extraction_id sans passer ici, ils restent donc possibles.
+    sqlx::query(
+        "INSERT INTO proposal_hitl_entries \
+         (tenant_id, extraction_id, entry_id, created_at, \
+          pack_id, pack_version, content_hash) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(tenant_id)
+    .bind(extraction_id)
+    .bind(&entry_id)
+    .bind(now)
+    .bind(&provenance.pack_id)
+    .bind(&provenance.pack_version)
+    .bind(&provenance.content_hash)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    write_audit_for_tenant(
+        tx,
+        tenant_id,
+        "system:ai-proposal",
+        "SEND_TO_HITL",
+        "HITL_TASK",
+        &task_id,
+        json!({
+            "entry_id": entry_id,
+            "document_id": document_id,
+            "extraction_id": extraction_id,
+            "confidence_bp": overall_confidence,
+            "total_ttc_xof": proposal.total_ttc_xof.to_string(),
+            "pack_id": provenance.pack_id.clone(),
+            "pack_version": provenance.pack_version.clone(),
+            "content_hash": provenance.content_hash.clone(),
+        }),
+    )
+    .await
+    .map_err(|error| (false, error))?;
+    Ok((entry_id, task_id))
+}
 async fn existing_proposal_outcome(
     pool: &AnyPool,
     tenant_id: &str,
@@ -2385,9 +3432,10 @@ async fn existing_proposal_outcome(
     .await?;
     row.map(|row| {
         Ok(EntryStageOutcome {
-            entry_id: row.try_get("entry_id")?,
+            entry_id: Some(row.try_get("entry_id")?),
             entry_status: row.try_get("entry_status")?,
             hitl_task_id: row.try_get("task_id")?,
+            blocked_case_id: None,
         })
     })
     .transpose()
@@ -2642,6 +3690,22 @@ async fn load_document_view(
         }
         None => None,
     };
+    let blocked = sqlx::query(
+        "SELECT id, status FROM proposal_blocked_cases \
+         WHERE tenant_id = $1 AND document_id = $2 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await?;
+    let (blocked_case_id, blocked_status) = match blocked {
+        Some(row) => (
+            Some(row.try_get::<String, _>("id")?),
+            Some(row.try_get::<String, _>("status")?),
+        ),
+        None => (None, None),
+    };
     let statement_lines_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM statement_lines WHERE tenant_id = $1 AND document_id = $2",
     )
@@ -2669,6 +3733,8 @@ async fn load_document_view(
         entry_id,
         entry_status,
         hitl_task_id,
+        blocked_case_id,
+        blocked_status,
         statement_lines_count,
         ingestion_steps,
     }))
@@ -2696,6 +3762,8 @@ fn document_json(view: &DocumentView) -> Value {
             "entry_id": view.entry_id,
             "entry_status": view.entry_status,
             "hitl_task_id": view.hitl_task_id,
+            "blocked_case_id": view.blocked_case_id,
+            "blocked_status": view.blocked_status,
             "entry_deferred_reason": entry_deferred_reason(view),
             "statement_lines_count": view.statement_lines_count,
             "ingestion_steps": view.ingestion_steps.iter().map(|step| json!({
@@ -2998,14 +4066,19 @@ pub(crate) async fn upload_document(
     let mut entry_id = None;
     let mut entry_status = None;
     let mut hitl_task_id = None;
+    let mut blocked_case_id = None;
     let mut pipeline_error = None;
     match process_document(&ingestion, &state.pool, &command).await {
         Ok(IngestionOutcome::Completed(Some(outcome))) => {
-            entry_id = Some(outcome.entry_id.clone());
+            entry_id = outcome.entry_id.clone();
             entry_status = Some(outcome.entry_status.clone());
             hitl_task_id = outcome.hitl_task_id.clone();
+            blocked_case_id = outcome.blocked_case_id.clone();
             if let Some(task_id) = &outcome.hitl_task_id {
                 state.notify_pending_hitl(&tenant_id, task_id);
+            }
+            if let Some(case_id) = &outcome.blocked_case_id {
+                state.notify_pending_hitl(&tenant_id, case_id);
             }
         }
         Ok(IngestionOutcome::Completed(None)) => {}
@@ -3030,7 +4103,7 @@ pub(crate) async fn upload_document(
             "DOCUMENT_INGEST",
             "SOURCE_DOCUMENT",
             &document_id,
-            json!({ "entry_id": entry_id, "entry_status": entry_status, "hitl_task_id": hitl_task_id, "error": pipeline_error }),
+            json!({ "entry_id": entry_id, "entry_status": entry_status, "hitl_task_id": hitl_task_id, "blocked_case_id": blocked_case_id, "error": pipeline_error }),
         )
         .await;
         let _ = tx.commit().await;
@@ -3275,20 +4348,59 @@ async fn existing_entry_outcome(
     .fetch_optional(pool)
     .await
     .map_err(|_| "persistence operation failed".to_owned())?;
-    row.map(|row| {
-        Ok(EntryStageOutcome {
-            entry_id: row
-                .try_get("entry_id")
-                .map_err(|_| "persistence operation failed".to_owned())?,
+    if let Some(row) = row {
+        return Ok(Some(EntryStageOutcome {
+            entry_id: Some(
+                row.try_get("entry_id")
+                    .map_err(|_| "persistence operation failed".to_owned())?,
+            ),
             entry_status: row
                 .try_get("entry_status")
                 .map_err(|_| "persistence operation failed".to_owned())?,
             hitl_task_id: row
                 .try_get("task_id")
                 .map_err(|_| "persistence operation failed".to_owned())?,
+            blocked_case_id: None,
+        }));
+    }
+    // Dossier BLOCKED (#105) : l'étape ENTRY a abouti à un tri, elle
+    // ne doit pas rejouer toute seule ; seul le rejeu explicite relance
+    // l'évaluation.
+    let blocked = sqlx::query(
+        "SELECT id, status, linked_entry_id, linked_task_id \
+         FROM proposal_blocked_cases \
+         WHERE tenant_id = $1 AND document_id = $2 \
+         ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(tenant_id)
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| "persistence operation failed".to_owned())?;
+    blocked
+        .map(|row| {
+            let status: String = row
+                .try_get("status")
+                .map_err(|_| "persistence operation failed".to_owned())?;
+            Ok(EntryStageOutcome {
+                entry_id: row
+                    .try_get("linked_entry_id")
+                    .map_err(|_| "persistence operation failed".to_owned())?,
+                entry_status: if status == "RESOLVED" {
+                    "PENDING_HITL".to_owned()
+                } else {
+                    status
+                },
+                hitl_task_id: row
+                    .try_get("linked_task_id")
+                    .map_err(|_| "persistence operation failed".to_owned())?,
+                blocked_case_id: Some(
+                    row.try_get("id")
+                        .map_err(|_| "persistence operation failed".to_owned())?,
+                ),
+            })
         })
-    })
-    .transpose()
+        .transpose()
 }
 
 async fn clear_document_error(
@@ -5014,6 +6126,8 @@ mod tests {
             entry_id: None,
             entry_status: None,
             hitl_task_id: None,
+            blocked_case_id: None,
+            blocked_status: None,
             statement_lines_count: 0,
             ingestion_steps: Vec::new(),
         };
@@ -5045,6 +6159,8 @@ mod tests {
                 entry_id: None,
                 entry_status: None,
                 hitl_task_id: None,
+                blocked_case_id: None,
+                blocked_status: None,
                 statement_lines_count: 0,
                 ingestion_steps: Vec::new(),
             }
@@ -5079,6 +6195,8 @@ mod tests {
                 entry_id: None,
                 entry_status: None,
                 hitl_task_id: None,
+                blocked_case_id: None,
+                blocked_status: None,
                 statement_lines_count: 0,
                 ingestion_steps: Vec::new(),
             }

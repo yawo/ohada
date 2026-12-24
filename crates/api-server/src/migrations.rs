@@ -118,6 +118,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0019_extraction_v2.sql",
         include_str!("../../../migrations/0019_extraction_v2.sql"),
     ),
+    (
+        "0020_proposal_blocked_cases.sql",
+        include_str!("../../../migrations/0020_proposal_blocked_cases.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -202,6 +206,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0019_extraction_v2.sql",
         include_str!("../../../migrations/0019_extraction_v2.sql"),
+    ),
+    (
+        "0020_proposal_blocked_cases.sql",
+        include_str!("../../../migrations/0020_proposal_blocked_cases.sql"),
     ),
 ];
 
@@ -511,7 +519,14 @@ mod tests {
         .execute(&pool)
         .await?;
         for (version, sql) in SQLITE_MIGRATIONS {
-            if *version == SQLITE_VEC_MIGRATION || *version == "0018_match_entry_claims.sql" {
+            if *version == SQLITE_VEC_MIGRATION
+                || matches!(
+                    *version,
+                    "0018_match_entry_claims.sql"
+                        | "0019_extraction_v2.sql"
+                        | "0020_proposal_blocked_cases.sql"
+                )
+            {
                 continue;
             }
             let rebuild = TABLE_REBUILD_MIGRATIONS.contains(version);
@@ -684,6 +699,102 @@ mod tests {
             .fetch_one(&pool)
             .await?;
         assert_eq!(suggestions, 4, "historique intact apres refus");
+        pool.close().await;
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
+    /// #105 (rebase sur #138) : 0020 s'applique sur une base déjà
+    /// migrée jusqu'à 0019 (extraction v2 de main) avec historique
+    /// v2 existant, sans le modifier ni créer de dossier rétroactif ;
+    /// relance idempotente.
+    #[tokio::test]
+    async fn migration_0020_applies_over_0019_history() -> Result<()> {
+        let dir = std::env::temp_dir().join("ohada-migration-0020-history.db");
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        sqlx::query(&format!(
+            "CREATE TABLE {MIGRATION_TABLE} (version TEXT PRIMARY KEY)"
+        ))
+        .execute(&pool)
+        .await?;
+        for (version, sql) in SQLITE_MIGRATIONS {
+            if *version == SQLITE_VEC_MIGRATION || *version == "0020_proposal_blocked_cases.sql" {
+                continue;
+            }
+            let rebuild = TABLE_REBUILD_MIGRATIONS.contains(version);
+            if rebuild {
+                sqlx::query("PRAGMA foreign_keys=OFF")
+                    .execute(&pool)
+                    .await?;
+            }
+            sqlx::raw_sql(&migration_sql(version, sql))
+                .execute(&pool)
+                .await
+                .with_context(|| format!("applying migration {version}"))?;
+            if rebuild {
+                sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
+            }
+        }
+        // Historique fictif post-0019 : extraction v2 + normalisé +
+        // proposition en attente, avant l'arrivée du tri BLOCKED.
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-tg', 'Cabinet fictif', 'TG', 'now');
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-tg', 'HA', 'Achats', 'PURCHASES');
+             INSERT INTO source_documents
+               (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, document_subtype)
+             VALUES ('doc-v2', 'tenant-tg', 'UPLOAD', '', 'sha-v2', 'application/pdf', 'now', 'invoice');
+             INSERT INTO extractions
+               (id, document_id, model, schema_version, payload_json, created_at, tenant_id)
+             VALUES ('ext-v2', 'doc-v2', 'fictif', '2', '{}', 'now', 'tenant-tg');
+             INSERT INTO extraction_normalized_v2
+               (extraction_id, tenant_id, record_schema_version, normalized_json,
+                fragment_pack_id, fragment_pack_version, fragment_content_hash, created_at)
+             VALUES ('ext-v2', 'tenant-tg', '2', '{}', 'extraction-v2-tg', '1.0.0', 'sha256:fictif', 'now');
+             INSERT INTO journal_entries
+               (id, tenant_id, journal_code, entry_date, description, status, document_id, extraction_id, created_at)
+             VALUES ('entry-v2', 'tenant-tg', 'HA', '2026-01-05', 'facture fictive', 'PENDING_HITL', 'doc-v2', 'ext-v2', 'now');
+             INSERT INTO hitl_tasks
+               (id, tenant_id, entry_id, document_id, status, created_at)
+             VALUES ('task-v2', 'tenant-tg', 'entry-v2', 'doc-v2', 'OPEN', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        pool.close().await;
+
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let applied = applied_versions(&file_url).await?;
+        assert!(applied.contains("0019_extraction_v2.sql"));
+        assert!(applied.contains("0020_proposal_blocked_cases.sql"));
+        // Relance : idempotente.
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        assert_eq!(applied, applied_versions(&file_url).await?);
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM extraction_normalized_v2), \
+                    (SELECT COUNT(*) FROM journal_entries WHERE status = 'PENDING_HITL'), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE status = 'OPEN'), \
+                    (SELECT COUNT(*) FROM proposal_blocked_cases)",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            counts,
+            (1, 1, 1, 0),
+            "historique intact, aucun dossier rétroactif"
+        );
         pool.close().await;
         let _ = std::fs::remove_file(&dir);
         Ok(())

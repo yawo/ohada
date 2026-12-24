@@ -172,8 +172,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Taches HITL ouvertes
-         * @description Exige le scope read. Liste paginee des taches ouvertes du tenant.
+         * Taches HITL ouvertes et dossiers BLOCKED
+         * @description Exige le scope read. Liste paginee des taches ouvertes et des dossiers BLOCKED en tri du tenant (#105, entry_id null, jamais approuvables).
          */
         get: operations["listTasks"];
         put?: never;
@@ -192,7 +192,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Nombre de taches HITL ouvertes
+         * Nombre de taches HITL ouvertes et dossiers BLOCKED
          * @description Exige le scope read. Point de comptage pour le polling.
          */
         get: operations["countTasks"];
@@ -255,7 +255,7 @@ export interface paths {
         put?: never;
         /**
          * Approuver une tache HITL
-         * @description Exige le scope hitl. L'ecriture passe a POSTED.
+         * @description Exige le scope hitl. L'ecriture passe a POSTED. Un dossier BLOCKED est refuse (409) : correction a la source puis rejeu.
          */
         post: operations["approveTask"];
         delete?: never;
@@ -295,9 +295,49 @@ export interface paths {
         put?: never;
         /**
          * Rejeter une tache HITL
-         * @description Exige le scope hitl. L'ecriture passe a REJECTED.
+         * @description Exige le scope hitl. L'ecriture passe a REJECTED. Pour un dossier BLOCKED, le motif (note) est obligatoire (400 sans motif), journalise, sans comptabilisation.
          */
         post: operations["rejectTask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/hitl/{task_id}/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rejouer un dossier BLOCKED
+         * @description Exige le scope hitl. Rejeu atomique et serialise : relance la vraie evaluation apres correction a la source, sans effacer le dossier initial. Cause levee : une seule proposition liee PENDING_HITL, created=true pour le seul rejeu qui la cree/lie (notification unique). Rejeu repete : statut reel de l'ecriture liee (PENDING_HITL, POSTED, REJECTED), created=false, sans renotification. Cause presente : statut reel du dossier (BLOCKED ou REJECTED), raisons a jour, aucune ecriture.
+         */
+        post: operations["replayBlockedTask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/hitl/{task_id}/correct-source": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Corriger le compte a la source d'un dossier BLOCKED
+         * @description Exige le scope hitl. Plus petit chemin autorise de correction a la source (#105) : corrige le compte selectionne d'une ligne dans la suggestion d'imputation persistee du dossier BLOCKED/REJECTED non lie, sans modifier le brut OCR/extraction et sans creer d'ecriture ni de ligne. Compte valide contre le catalogue SYSCOHADA (existant, imputable, classe d'achat 2/3/6). Ancien compte, confiance et justification du modele conserves dans l'audit SOURCE_CORRECTED. Le rejeu explicite reste separe.
+         */
+        post: operations["correctBlockedSource"];
         delete?: never;
         options?: never;
         head?: never;
@@ -725,18 +765,23 @@ export interface components {
         TaskSummary: {
             /** @description Identifiant TEXT (UUID) */
             id: string;
-            /** @description Identifiant TEXT (UUID) de l'ecriture */
-            entry_id: string;
+            /** @description Identifiant TEXT (UUID) de l'ecriture, null pour un dossier BLOCKED sans ecriture */
+            entry_id: string | null;
             /** @description Horodatage TEXT (CURRENT_TIMESTAMP) */
             created_at: string;
             /**
              * Format: date
              * @description Date d'ecriture YYYY-MM-DD
              */
-            entry_date: string;
+            entry_date: string | null;
             description: string;
             /** @description Confiance en points de base */
             confidence_bp: number | null;
+            /**
+             * @description OPEN : tache en validation ; BLOCKED : dossier en tri, jamais approuvable (#105)
+             * @enum {string}
+             */
+            status: "OPEN" | "BLOCKED";
         };
         TaskListResponse: {
             tasks: components["schemas"]["TaskSummary"][];
@@ -796,14 +841,16 @@ export interface components {
         };
         TaskInfo: {
             id: string;
-            entry_id: string;
+            entry_id: string | null;
             document_id: string | null;
             /** @enum {string} */
-            status: "OPEN" | "APPROVED" | "REJECTED" | "CORRECTED";
+            status: "OPEN" | "APPROVED" | "REJECTED" | "CORRECTED" | "BLOCKED" | "RESOLVED";
             created_at: string;
             resolved_by: string | null;
             resolved_at: string | null;
             resolution_note: string | null;
+            /** @description Tache de la proposition liee apres rejeu BLOCKED reussi */
+            linked_task_id?: string | null;
         };
         EntryInfo: {
             /** @enum {string} */
@@ -824,7 +871,8 @@ export interface components {
         };
         TaskDetail: {
             task: components["schemas"]["TaskInfo"];
-            entry: components["schemas"]["EntryInfo"];
+            /** @description Ecriture, ou null pour un dossier BLOCKED sans proposition liee (#105) */
+            entry: components["schemas"]["EntryInfo"] | null;
             /** @description Payload d'extraction selon version persistée : v1 brut (extraction.schema.json) ou enveloppe v2 {extraction_schema_version:"2", document_type, document_subtype, normalized} (#113), ou null */
             extraction: unknown;
             extraction_state: components["schemas"]["ExtractionState"];
@@ -841,9 +889,47 @@ export interface components {
         };
         ResolutionResponse: {
             task_id: string;
-            entry_id: string;
+            entry_id: string | null;
             /** @enum {string} */
             status: "POSTED" | "REJECTED";
+        };
+        ReplayResponse: {
+            task_id: string;
+            blocked_case_id: string;
+            linked_task_id: string | null;
+            entry_id: string | null;
+            /**
+             * @description Statut reel : dossier (BLOCKED/REJECTED) si la cause persiste, sinon statut de l'ecriture liee (PENDING_HITL, POSTED apres approbation, REJECTED apres rejet).
+             * @enum {string}
+             */
+            status: "BLOCKED" | "REJECTED" | "PENDING_HITL" | "POSTED";
+            /** @description true seulement si ce rejeu a cree/lie la proposition en attente (notification unique) ; false pour un rejeu repete ou infructueux. */
+            created: boolean;
+            /** @description true si le rejeu infructueux porte encore un refus metier dur (motifs du dossier mis a jour) ; false sinon. */
+            hard_block: boolean;
+            /** @description true si le rejeu ne rend qu'une abstention (compte non selectionne / suggestion absente) : aucune ecriture creee, motifs durs d'origine du dossier conserves, statut inchange (un dossier rejete n'est pas rouvert). */
+            abstention_only: boolean;
+            refusals?: {
+                code?: string;
+                message?: string;
+                line_ref?: string | null;
+            }[];
+        };
+        SourceCorrectionRequest: {
+            /** @description Reference de la ligne extraite a corriger (doit exister dans l'extraction). */
+            line_ref: string;
+            /** @description Compte d'achat SYSCOHADA existant, imputable, classe 2, 3 ou 6. */
+            account_code: string;
+            note?: string | null;
+        };
+        SourceCorrectionResponse: {
+            task_id: string;
+            blocked_case_id: string;
+            line_ref: string;
+            previous_account_code: string | null;
+            account_code: string;
+            /** @enum {string} */
+            status: "BLOCKED" | "REJECTED";
         };
         ReversalResponse: {
             entry_id: string;
@@ -1018,7 +1104,7 @@ export interface components {
              * @description Statut derive: ERROR si error_message est present, sinon statut de l'ecriture, de l'extraction ou du triage
              * @enum {string}
              */
-            status: "RECEIVED" | "ACCEPTED" | "IGNORED" | "EXTRACTED" | "PENDING_HITL" | "POSTED" | "REJECTED" | "ERROR";
+            status: "RECEIVED" | "ACCEPTED" | "IGNORED" | "EXTRACTED" | "PENDING_HITL" | "BLOCKED" | "POSTED" | "REJECTED" | "ERROR";
             error_message?: string | null;
             extraction_id?: string | null;
             extraction_state: components["schemas"]["ExtractionState"];
@@ -1027,6 +1113,10 @@ export interface components {
             /** @enum {string|null} */
             entry_status?: "DRAFT" | "PENDING_HITL" | "POSTED" | "REJECTED" | null;
             hitl_task_id?: string | null;
+            /** @description Dossier BLOCKED en tri (#105), sans ecriture */
+            blocked_case_id?: string | null;
+            /** @enum {string|null} */
+            blocked_status?: "BLOCKED" | "REJECTED" | "RESOLVED" | null;
             /** @description SUGGESTION_ONLY en mode Vertex quand une suggestion est enregistrée sans écriture (proposition refusée ou facture de vente). Une proposition d achat valide part en PENDING_HITL (#92), entry_deferred_reason est alors null. IMPUTATION_UNAVAILABLE si la facture est extraite sans suggestion ni écriture. */
             entry_deferred_reason?: string | null;
             /** @description Suggestion d'imputation pour la dernière extraction. Ne crée ni écriture ni tâche HITL. */
@@ -1784,6 +1874,66 @@ export interface operations {
                     "application/json": components["schemas"]["ResolutionResponse"];
                 };
             };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    replayBlockedTask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT (UUID) de la tache HITL */
+                task_id: components["parameters"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resultat du rejeu */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReplayResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    correctBlockedSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT (UUID) de la tache HITL */
+                task_id: components["parameters"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceCorrectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Correction a la source enregistree et auditee */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceCorrectionResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];

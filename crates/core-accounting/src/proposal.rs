@@ -112,6 +112,54 @@ pub enum ProposalRefusalCode {
     Overflow,
 }
 
+impl ProposalRefusalCode {
+    /// Abstention du modèle (#105, revue Instinct) : aucun compte
+    /// sélectionné ou aucune suggestion pour la ligne. C'est un
+    /// résultat valide à revoir (l'imputation définit le compte non
+    /// sélectionné comme `needs_human_review`), pas un refus métier
+    /// dur : aucun dossier BLOCKED, aucune écriture fabriquée, le
+    /// document reste lisible avec le motif de refus. Tous les
+    /// autres codes sont des refus durs (donnée comptable invalide,
+    /// règle fiscale, compte inconnu/non imputable/interdit,
+    /// totaux incohérents…) : dossier BLOCKED en tri, jamais
+    /// approuvable, correction à la source + rejeu. Le `match` est
+    /// exhaustif : un nouveau code doit être classé ici.
+    pub fn is_abstention(self) -> bool {
+        match self {
+            Self::AccountNotSelected | Self::AccountSuggestionMissing => true,
+            Self::CurrencyNotXof
+            | Self::QualityFlagsPresent
+            | Self::IssueDateMissing
+            | Self::IssueDateInvalid
+            | Self::PackNotEffectiveOnDate
+            | Self::PackProvenanceMismatch
+            | Self::NoLines
+            | Self::DuplicateLineRef
+            | Self::LineAmountMissing
+            | Self::LineAmountNotPositive
+            | Self::TotalsMissing
+            | Self::TotalsInconsistent
+            | Self::VatNotValidated
+            | Self::AccountUnknown
+            | Self::AccountNotPostable
+            | Self::AccountClassNotAllowed
+            | Self::Overflow => false,
+        }
+    }
+
+    /// Refus métier dur au sens ADR 001 §3 (voir `is_abstention`).
+    pub fn is_hard_block(self) -> bool {
+        !self.is_abstention()
+    }
+}
+
+/// Un ensemble de refus est un blocage dur dès qu'un motif dur est
+/// présent ; une abstention seule (ou mêlée à aucun motif dur) ne
+/// crée pas de dossier BLOCKED.
+pub fn refusals_are_hard_block(refusals: &[ProposalRefusal]) -> bool {
+    refusals.iter().any(|refusal| refusal.code.is_hard_block())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProposalRefusal {
     pub code: ProposalRefusalCode,
@@ -240,94 +288,104 @@ pub fn propose_purchase_entry_with_vat_mappings(
     }
 
     // --- Comptes d'achat suggérés (le modèle ne propose que des comptes) ---
+    // Le montant HT est validé indépendamment de la présence du
+    // compte (#105, revue Instinct) : une ligne en abstention
+    // (compte non sélectionné / suggestion absente) avec un HT
+    // illisible ou non positif porte aussi le refus dur du montant,
+    // sinon une autre ligne valide couvrant les totaux imprimés
+    // masquerait le blocage et le document resterait EXTRACTED.
     let mut purchase_lines: Vec<ProposedEntryLine> = Vec::new();
     for line in &input.lines {
-        let Some(suggestion) = input
+        let suggestion = input
             .suggestions
             .iter()
-            .find(|suggestion| suggestion.line_ref == line.line_ref)
-        else {
-            refusals.push(ProposalRefusal::for_line(
+            .find(|suggestion| suggestion.line_ref == line.line_ref);
+        let mut selected: Option<(&str, u16, Option<u8>)> = None;
+        match suggestion {
+            None => refusals.push(ProposalRefusal::for_line(
                 ProposalRefusalCode::AccountSuggestionMissing,
                 "Aucune suggestion de compte pour cette ligne.",
                 &line.line_ref,
-            ));
-            continue;
-        };
-        let Some(code) = suggestion.account_code.as_deref() else {
-            refusals.push(ProposalRefusal::for_line(
-                ProposalRefusalCode::AccountNotSelected,
-                "Le modèle n'a sélectionné aucun compte pour cette ligne.",
-                &line.line_ref,
-            ));
-            continue;
-        };
-        let account = match AccountCode::new(code) {
-            Ok(account) => account,
-            Err(_) => {
+            )),
+            Some(suggestion) => match suggestion.account_code.as_deref() {
+                None => refusals.push(ProposalRefusal::for_line(
+                    ProposalRefusalCode::AccountNotSelected,
+                    "Le modèle n'a sélectionné aucun compte pour cette ligne.",
+                    &line.line_ref,
+                )),
+                Some(code) => match AccountCode::new(code) {
+                    Err(_) => refusals.push(ProposalRefusal::for_line(
+                        ProposalRefusalCode::AccountUnknown,
+                        format!("Compte suggéré invalide : {code}."),
+                        &line.line_ref,
+                    )),
+                    Ok(account) if !catalog.contains(&account) => {
+                        refusals.push(ProposalRefusal::for_line(
+                            ProposalRefusalCode::AccountUnknown,
+                            format!("Compte suggéré absent du plan comptable : {code}."),
+                            &line.line_ref,
+                        ))
+                    }
+                    Ok(account) if !catalog.is_postable(&account) => {
+                        refusals.push(ProposalRefusal::for_line(
+                            ProposalRefusalCode::AccountNotPostable,
+                            format!("Compte suggéré non imputable : {code}."),
+                            &line.line_ref,
+                        ))
+                    }
+                    // Même périmètre que la recherche de candidats :
+                    // immobilisations, stocks et charges. Jamais la TVA
+                    // (445x), le fournisseur (401) ou un compte de produits.
+                    Ok(account) if !matches!(account.class(), 2 | 3 | 6) => {
+                        refusals.push(ProposalRefusal::for_line(
+                            ProposalRefusalCode::AccountClassNotAllowed,
+                            format!("Compte suggéré hors classes d'achat (2, 3, 6) : {code}."),
+                            &line.line_ref,
+                        ))
+                    }
+                    Ok(_) => {
+                        selected =
+                            Some((code, suggestion.confidence_bp, suggestion.candidate_rank));
+                    }
+                },
+            },
+        }
+        // Contrôle du montant HT, compte présent ou non.
+        let amount_ht = match line.amount_ht {
+            None => {
                 refusals.push(ProposalRefusal::for_line(
-                    ProposalRefusalCode::AccountUnknown,
-                    format!("Compte suggéré invalide : {code}."),
+                    ProposalRefusalCode::LineAmountMissing,
+                    "Montant HT illisible pour cette ligne.",
                     &line.line_ref,
                 ));
-                continue;
+                None
             }
+            Some(amount) if amount <= 0 => {
+                refusals.push(ProposalRefusal::for_line(
+                    ProposalRefusalCode::LineAmountNotPositive,
+                    "Montant HT nul ou négatif : avoirs et lignes nulles non proposés.",
+                    &line.line_ref,
+                ));
+                None
+            }
+            Some(amount) => Some(amount),
         };
-        if !catalog.contains(&account) {
-            refusals.push(ProposalRefusal::for_line(
-                ProposalRefusalCode::AccountUnknown,
-                format!("Compte suggéré absent du plan comptable : {code}."),
-                &line.line_ref,
-            ));
-            continue;
+        if let (Some((code, confidence_bp, candidate_rank)), Some(amount_ht)) =
+            (selected, amount_ht)
+        {
+            purchase_lines.push(ProposedEntryLine {
+                line_no: 0, // renuméroté à la fin
+                line_ref: Some(line.line_ref.clone()),
+                account_code: code.to_owned(),
+                side: Side::Debit,
+                amount_xof: amount_ht,
+                role: LineRole::Principal,
+                label: Some(line.description.clone()),
+                tax_rule_id: None,
+                confidence_bp: Some(confidence_bp),
+                candidate_rank,
+            });
         }
-        if !catalog.is_postable(&account) {
-            refusals.push(ProposalRefusal::for_line(
-                ProposalRefusalCode::AccountNotPostable,
-                format!("Compte suggéré non imputable : {code}."),
-                &line.line_ref,
-            ));
-            continue;
-        }
-        // Même périmètre que la recherche de candidats : immobilisations,
-        // stocks et charges. Jamais la TVA (445x), le fournisseur (401)
-        // ou un compte de produits.
-        if !matches!(account.class(), 2 | 3 | 6) {
-            refusals.push(ProposalRefusal::for_line(
-                ProposalRefusalCode::AccountClassNotAllowed,
-                format!("Compte suggéré hors classes d'achat (2, 3, 6) : {code}."),
-                &line.line_ref,
-            ));
-            continue;
-        }
-        let Some(amount_ht) = line.amount_ht else {
-            refusals.push(ProposalRefusal::for_line(
-                ProposalRefusalCode::LineAmountMissing,
-                "Montant HT illisible pour cette ligne.",
-                &line.line_ref,
-            ));
-            continue;
-        };
-        if amount_ht <= 0 {
-            refusals.push(ProposalRefusal::for_line(
-                ProposalRefusalCode::LineAmountNotPositive,
-                "Montant HT nul ou négatif : avoirs et lignes nulles non proposés.",
-                &line.line_ref,
-            ));
-            continue;
-        }
-        purchase_lines.push(ProposedEntryLine {
-            line_no: 0, // renuméroté à la fin
-            line_ref: Some(line.line_ref.clone()),
-            account_code: code.to_owned(),
-            side: Side::Debit,
-            amount_xof: amount_ht,
-            role: LineRole::Principal,
-            label: Some(line.description.clone()),
-            tax_rule_id: None,
-            confidence_bp: Some(suggestion.confidence_bp),
-            candidate_rank: suggestion.candidate_rank,
-        });
     }
 
     // --- TVA : recalculée depuis les règles vérifiées, jamais reprise
@@ -534,21 +592,27 @@ pub fn propose_purchase_entry_with_vat_mappings(
             return ProposalOutcome::Refused(refusals);
         }
     };
-    let lines_ht: Option<i64> = input
-        .lines
-        .iter()
-        .filter_map(|line| line.amount_ht)
-        .try_fold(0i64, |sum, amount| sum.checked_add(amount));
-    match lines_ht {
-        Some(sum) if sum == total_ht => {}
-        Some(_) => refusals.push(ProposalRefusal::new(
-            ProposalRefusalCode::TotalsInconsistent,
-            "Somme des lignes HT différente du total HT imprimé.",
-        )),
-        None => refusals.push(ProposalRefusal::new(
-            ProposalRefusalCode::Overflow,
-            "Dépassement de capacité i64 sur les montants.",
-        )),
+    // Somme des HT seulement si tous les montants sont lisibles :
+    // un HT absent est déjà un refus dur (LineAmountMissing), et la
+    // somme partielle des autres lignes ne prouve ni cohérence ni
+    // incohérence avec le total imprimé.
+    if input.lines.iter().all(|line| line.amount_ht.is_some()) {
+        let lines_ht: Option<i64> = input
+            .lines
+            .iter()
+            .filter_map(|line| line.amount_ht)
+            .try_fold(0i64, |sum, amount| sum.checked_add(amount));
+        match lines_ht {
+            Some(sum) if sum == total_ht => {}
+            Some(_) => refusals.push(ProposalRefusal::new(
+                ProposalRefusalCode::TotalsInconsistent,
+                "Somme des lignes HT différente du total HT imprimé.",
+            )),
+            None => refusals.push(ProposalRefusal::new(
+                ProposalRefusalCode::Overflow,
+                "Dépassement de capacité i64 sur les montants.",
+            )),
+        }
     }
     if line_vat_total != total_vat {
         refusals.push(ProposalRefusal::new(
@@ -1018,6 +1082,111 @@ mod tests {
             refusal_codes(&outcome),
             vec![ProposalRefusalCode::AccountSuggestionMissing]
         );
+    }
+
+    /// #105 : seule l'abstention (compte non sélectionné / suggestion
+    /// absente) n'est pas un blocage dur ; mêlée à un motif dur,
+    /// l'ensemble reste un blocage dur.
+    #[test]
+    fn abstention_alone_is_not_a_hard_block() {
+        let abstention = [
+            ProposalRefusal::new(ProposalRefusalCode::AccountNotSelected, "abstention"),
+            ProposalRefusal::new(ProposalRefusalCode::AccountSuggestionMissing, "abstention"),
+        ];
+        assert!(!refusals_are_hard_block(&abstention));
+        assert!(abstention.iter().all(|r| r.code.is_abstention()));
+        let mut mixed = abstention.to_vec();
+        mixed.push(ProposalRefusal::new(
+            ProposalRefusalCode::TotalsInconsistent,
+            "dur",
+        ));
+        assert!(refusals_are_hard_block(&mixed));
+        for code in [
+            ProposalRefusalCode::AccountUnknown,
+            ProposalRefusalCode::AccountNotPostable,
+            ProposalRefusalCode::AccountClassNotAllowed,
+            ProposalRefusalCode::VatNotValidated,
+            ProposalRefusalCode::CurrencyNotXof,
+        ] {
+            assert!(code.is_hard_block(), "{code:?}");
+        }
+    }
+
+    /// #105, revue Instinct : l'abstention ne masque pas un refus
+    /// dur de montant sur la même ligne. Ligne valide couvrant à
+    /// elle seule les totaux imprimés + ligne en abstention au HT
+    /// illisible (ou nul, ou suggestion absente) : les deux motifs
+    /// sont présents et l'ensemble est un blocage dur. La vraie
+    /// abstention seule (HT lisible, totaux cohérents) reste sans
+    /// motif dur.
+    #[test]
+    fn abstention_line_amount_is_validated_independently() {
+        // Abstention + HT illisible, autre ligne couvrant les totaux.
+        let outcome = propose(&input(
+            vec![
+                line("L1", Some(100_000), Some(1800), Some(18_000), Some(118_000)),
+                line("L2", None, None, None, None),
+            ],
+            vec![suggestion("L1", Some("604")), suggestion("L2", None)],
+            (Some(100_000), Some(18_000), Some(118_000)),
+        ));
+        let codes = refusal_codes(&outcome);
+        assert!(
+            codes.contains(&ProposalRefusalCode::AccountNotSelected),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains(&ProposalRefusalCode::LineAmountMissing),
+            "{codes:?}"
+        );
+        let ProposalOutcome::Refused(refusals) = &outcome else {
+            panic!("expected refusal");
+        };
+        assert!(refusals_are_hard_block(refusals));
+        assert!(refusals.iter().any(|r| {
+            r.code == ProposalRefusalCode::LineAmountMissing && r.line_ref.as_deref() == Some("L2")
+        }));
+
+        // Suggestion absente + HT nul : même blocage dur.
+        let outcome = propose(&input(
+            vec![
+                line("L1", Some(100_000), None, None, Some(100_000)),
+                line("L2", Some(0), None, None, Some(0)),
+            ],
+            vec![suggestion("L1", Some("604"))],
+            (Some(100_000), Some(0), Some(100_000)),
+        ));
+        let codes = refusal_codes(&outcome);
+        assert!(
+            codes.contains(&ProposalRefusalCode::AccountSuggestionMissing),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains(&ProposalRefusalCode::LineAmountNotPositive),
+            "{codes:?}"
+        );
+        let ProposalOutcome::Refused(refusals) = &outcome else {
+            panic!("expected refusal");
+        };
+        assert!(refusals_are_hard_block(refusals));
+
+        // Vraie abstention seule : HT lisible, aucun motif dur ajouté.
+        let outcome = propose(&input(
+            vec![
+                line("L1", Some(100_000), Some(1800), Some(18_000), Some(118_000)),
+                line("L2", Some(50_000), Some(1800), Some(9_000), Some(59_000)),
+            ],
+            vec![suggestion("L1", Some("604")), suggestion("L2", None)],
+            (Some(150_000), Some(27_000), Some(177_000)),
+        ));
+        assert_eq!(
+            refusal_codes(&outcome),
+            vec![ProposalRefusalCode::AccountNotSelected]
+        );
+        let ProposalOutcome::Refused(refusals) = &outcome else {
+            panic!("expected refusal");
+        };
+        assert!(!refusals_are_hard_block(refusals));
     }
 
     #[test]
