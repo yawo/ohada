@@ -2042,6 +2042,29 @@ pub(crate) fn recorded_provenance(
     })
 }
 
+/// Collection indispensable v2 absente/illisible, représentée
+/// vide au normalisé (`lines`, `statement.lines`,
+/// `quality.field_confidence`) : refus dur de proposition, tri
+/// BLOCKED avec chemin et motif — jamais assimilée à lue, et
+/// l'imputation n'a pas à échouer avant l'évaluation (lignes
+/// vides = aucune suggestion possible).
+pub(crate) fn v2_indispensable_collection_block(payload: &Value) -> bool {
+    is_v2_payload(payload)
+        && payload["normalized"]["validation"]["flags"]
+            .as_array()
+            .is_some_and(|flags| {
+                flags.iter().any(|flag| {
+                    matches!(
+                        flag["code"].as_str(),
+                        Some("MISSING_VALUE" | "UNREADABLE_VALUE")
+                    ) && matches!(
+                        flag["field_path"].as_str(),
+                        Some("lines" | "statement.lines" | "quality.field_confidence")
+                    )
+                })
+            })
+}
+
 fn build_proposal_with_tax_book(
     payload: &Value,
     suggestion: &Value,
@@ -2084,6 +2107,20 @@ fn build_proposal_with_tax_book(
             })
             .unwrap_or_default();
         if let Some(flags) = payload["normalized"]["validation"]["flags"].as_array() {
+            // quality.flags marquée absente/illisible est vidée au
+            // normalisé (#150) : un warning brut bloquant ne doit
+            // pas perdre son refus dur. validate_quality le porte
+            // en MODEL_QUALITY_FLAG (detail = code du modèle) ;
+            // on le réinjecte sans doublon quand il a été vidé.
+            for flag in flags {
+                if flag["code"] == "MODEL_QUALITY_FLAG" {
+                    if let Some(detail) = flag["detail"].as_str() {
+                        if !quality_flags.iter().any(|existing| existing == detail) {
+                            quality_flags.push(detail.to_owned());
+                        }
+                    }
+                }
+            }
             // Seuls les flags touchant montants/date/devise bloquent
             // la proposition ; un champ optionnel absent (null+flag)
             // reste tracé au normalisé sans refuser l'écriture.
@@ -2110,8 +2147,27 @@ fn build_proposal_with_tax_book(
                     && (path.starts_with("totals.")
                         || path.starts_with("lines")
                         || path == "document.issue_date"
-                        || path == "parties.supplier.legal_name"));
-                blocking.then(|| code.to_owned())
+                        || path == "parties.supplier.legal_name"
+                        // Collections indispensables illisibles ou
+                        // absentes, représentées vides au normalisé :
+                        // jamais assimilées à lues, dossier BLOCKED.
+                        || matches!(
+                            path,
+                            "statement.lines" | "quality.field_confidence"
+                        )));
+                // Chemin conservé dans le motif pour ces
+                // collections : le dossier BLOCKED doit dire
+                // quelle collection est illisible/absente.
+                blocking.then(|| {
+                    if matches!(
+                        path,
+                        "lines" | "statement.lines" | "quality.field_confidence"
+                    ) {
+                        format!("{code}:{path}")
+                    } else {
+                        code.to_owned()
+                    }
+                })
             }));
         }
         PurchaseProposalInput {
@@ -2756,10 +2812,21 @@ async fn replay_blocked_case_tx(
     .bind(&extraction_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let suggestion = suggestion_output
+    let suggestion = match suggestion_output
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .map(|output| json!({ "output": output }))
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no suggestion to replay"))?;
+    {
+        Some(suggestion) => suggestion,
+        // Collection indispensable illisible : aucune suggestion
+        // n'a pu être produite à l'ingestion, le rejeu réévalue
+        // quand même et reste BLOCKED avec chemin et motif.
+        None if v2_indispensable_collection_block(&payload) => {
+            json!({ "output": { "decisions": [] } })
+        }
+        None => {
+            return Err(ApiError::new(StatusCode::CONFLICT, "no suggestion to replay").into());
+        }
+    };
     let country = match extraction.tenant_country_code.as_deref() {
         Some("CI") => CoreCountryCode::Ci,
         Some("TG") => CoreCountryCode::Tg,
@@ -4007,6 +4074,33 @@ async fn insert_statement_lines(
             .as_array()
             .ok_or_else(|| "statement extraction has no lines".to_owned())?
     };
+    // Collection indispensable v2 absente/illisible (#150
+    // revue) : le chemin relevé saute l'étape d'écriture, le
+    // garde doit donc être ici, avant toute persistance de ligne
+    // ou suggestion de rapprochement. Échec fermé, chemin et
+    // motif conservés. Le refus repose uniquement sur les
+    // statuts ABSENT/UNREADABLE : un relevé sans mouvement
+    // (lignes vides, soldes égaux, rien d'illisible) reste
+    // légitime et passe.
+    if is_v2_payload(payload) {
+        if let Some(flags) = payload["normalized"]["validation"]["flags"].as_array() {
+            if let Some(flag) = flags.iter().find(|flag| {
+                matches!(
+                    flag["code"].as_str(),
+                    Some("MISSING_VALUE" | "UNREADABLE_VALUE")
+                ) && matches!(
+                    flag["field_path"].as_str(),
+                    Some("statement.lines" | "quality.field_confidence")
+                )
+            }) {
+                return Err(format!(
+                    "statement collection unavailable: {}:{}",
+                    flag["code"].as_str().unwrap_or_default(),
+                    flag["field_path"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+    }
     // v2 (#138) : les refus de solde v1 sont restaurés. Le
     // normaliseur signale clôture/intermédiaire incohérents ;
     // échec métier avant toute ligne ou suggestion, montants

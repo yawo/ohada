@@ -17487,6 +17487,158 @@ rules:
         Ok(())
     }
 
+    /// #150 revue : le chemin relevé saute l'étape d'écriture, le
+    /// garde collection indispensable doit être avant persistance.
+    /// `statement.lines` ou `quality.field_confidence` illisible :
+    /// upload puis reprise échouent fermés, chemin et motif
+    /// conservés, zéro ligne, zéro rapprochement, aucun import
+    /// SUCCEEDED.
+    #[tokio::test]
+    async fn extraction_v2_statement_unreadable_collection_refused_upload_and_resume() -> Result<()>
+    {
+        for path in ["statement.lines", "quality.field_confidence"] {
+            let mut payload = v2_fixture("bank_statement");
+            payload["quality"]["field_confidence"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "field_path": path,
+                    "confidence_bp": 0,
+                    "status": "UNREADABLE",
+                }));
+            let storage_dir = test_storage_dir();
+            let ingestion = Ingestion {
+                storage_dir: storage_dir.clone(),
+                jev: Arc::new(MockJev(ai_pipeline::JevTriage {
+                    is_accounting_document: true,
+                    document_type: Some(ai_pipeline::DocumentType::BankStatement),
+                    complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+                    document_subtype: Some("bank_statement".to_owned()),
+                })),
+                gemini: Arc::new(MockGemini {
+                    response: payload.to_string(),
+                }),
+                entry_stage: Arc::new(FixtureEntryStage),
+                pack_resolver: None,
+                extraction_version: crate::ingestion::ExtractionVersion::V2,
+            };
+            let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+            sqlx::query(
+                "INSERT INTO financial_accounts (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at) \
+                 VALUES ('fa-v2', 'tenant-a', 'BANK', 'Compte fictif v2', '520', 'BQ', 'now')",
+            )
+            .execute(&pool)
+            .await?;
+            let (status, value) = upload(
+                app.clone(),
+                &tokens.a,
+                "/documents?financial_account_id=fa-v2",
+                "application/pdf",
+                format!("%PDF-1.4 releve collection illisible {path}").into_bytes(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{path} : {value}");
+            let document_id = value["document"]["id"].as_str().unwrap().to_owned();
+            {
+                let (label, document) = ("upload", &value["document"]);
+                assert_eq!(document["status"], "ERROR", "{label} {path} : {document}");
+                assert_eq!(document["statement_lines_count"], 0, "{label} {path}");
+                let step = step_view(document, "STATEMENT_LINES");
+                assert_eq!(step["status"], "FAILED", "{label} {path} : {step}");
+                assert!(
+                    step["error_message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(path)),
+                    "{label} chemin+motif {path} : {step}"
+                );
+            }
+            // Reprise explicite : même refus, toujours rien persisté.
+            let (status, value) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/documents/{document_id}/resume?financial_account_id=fa-v2"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "reprise {path} : {value}");
+            assert_eq!(
+                value["document"]["status"], "ERROR",
+                "reprise {path} : {value}"
+            );
+            assert_eq!(
+                step_view(&value["document"], "STATEMENT_LINES")["status"],
+                "FAILED",
+                "reprise {path} : {value}"
+            );
+            let counts: (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM statement_lines WHERE document_id = $1), \
+                        (SELECT COUNT(*) FROM match_suggestions m JOIN statement_lines l \
+                           ON l.id = m.statement_line_id WHERE l.document_id = $1)",
+            )
+            .bind(&document_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(counts, (0, 0), "zéro ligne/rapprochement {path}");
+            let _ = std::fs::remove_dir_all(storage_dir);
+        }
+        Ok(())
+    }
+
+    /// #150 arbitrage : relevé v2 sans mouvement (lignes vides,
+    /// soldes égaux, aucun statut ABSENT/UNREADABLE) = import
+    /// légitime, pas un refus. Seul le tableau vidé par
+    /// assainissement (statut illisible) est refusé, test ci-dessus.
+    #[tokio::test]
+    async fn extraction_v2_statement_no_movement_passes() -> Result<()> {
+        let mut payload = v2_fixture("bank_statement");
+        payload["statement"]["lines"] = json!([]);
+        payload["statement"]["closing_balance_xof"] =
+            payload["statement"]["opening_balance_xof"].clone();
+        let storage_dir = test_storage_dir();
+        let ingestion = Ingestion {
+            storage_dir: storage_dir.clone(),
+            jev: Arc::new(MockJev(ai_pipeline::JevTriage {
+                is_accounting_document: true,
+                document_type: Some(ai_pipeline::DocumentType::BankStatement),
+                complexity: Some(ai_pipeline::DocumentComplexity::Complex),
+                document_subtype: Some("bank_statement".to_owned()),
+            })),
+            gemini: Arc::new(MockGemini {
+                response: payload.to_string(),
+            }),
+            entry_stage: Arc::new(FixtureEntryStage),
+            pack_resolver: None,
+            extraction_version: crate::ingestion::ExtractionVersion::V2,
+        };
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        sqlx::query(
+            "INSERT INTO financial_accounts (id, tenant_id, kind, label, ledger_account_code, journal_code, created_at) \
+             VALUES ('fa-v2', 'tenant-a', 'BANK', 'Compte fictif v2', '520', 'BQ', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, value) = upload(
+            app,
+            &tokens.a,
+            "/documents?financial_account_id=fa-v2",
+            "application/pdf",
+            b"%PDF-1.4 releve sans mouvement fictif".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "EXTRACTED", "{document}");
+        assert_eq!(document["statement_lines_count"], 0, "{document}");
+        assert_eq!(
+            step_view(document, "STATEMENT_LINES")["status"],
+            "SUCCEEDED",
+            "{document}"
+        );
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
     /// #113 : sélecteur explicite validé, v2 défaut sans sélecteur
     /// pour les 3 cas de profil, v1 uniquement explicite.
     #[test]
@@ -18129,6 +18281,181 @@ rules:
                 .and_then(|value| value.to_str().ok()),
             Some("https://app.example.com")
         );
+        Ok(())
+    }
+
+    /// Bug préprod 24/12, vrai parcours dossier v2 : une
+    /// collection facultative illisible est représentée vide et
+    /// le dossier reste PENDING_HITL ; une collection
+    /// indispensable illisible (`lines`,
+    /// `quality.field_confidence`) entre en tri BLOCKED avec
+    /// chemin et motif, sans écriture ni tâche approuvable,
+    /// zéro POSTED. Aucune erreur Serde « expected a sequence ».
+    #[tokio::test]
+    async fn v2_unreadable_collection_optional_pending_indispensable_blocked() -> Result<()> {
+        let catalog = r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+            {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+            ]}"#;
+        let payload = |number: &str, path: &str| {
+            let mut payload = v2_fixture("invoice");
+            payload["country_code_detected"] = json!("CI");
+            payload["document"]["number"] = json!(number);
+            payload["document"]["issue_date"] = json!("2026-06-15");
+            payload["document"]["due_date"] = json!("2026-07-15");
+            payload["quality"]["overall_confidence_bp"] = json!(10000);
+            if number.contains("ALTERED") {
+                // Warning brut bloquant, collection ensuite marquée
+                // illisible : vidée au normalisé, refus dur conservé.
+                payload["quality"]["flags"] = json!(["SUSPECTED_ALTERED"]);
+            }
+            payload["quality"]["field_confidence"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "field_path": path,
+                    "confidence_bp": 0,
+                    "status": "UNREADABLE",
+                }));
+            payload
+        };
+
+        for (number, path, expected_status) in [
+            (
+                "F-CI-COLL-OPT",
+                "parties.supplier.tax_identifiers",
+                "PENDING_HITL",
+            ),
+            ("F-CI-COLL-LINES", "lines", "BLOCKED"),
+            ("F-CI-COLL-CONF", "quality.field_confidence", "BLOCKED"),
+            // quality.flags vide illisible : facultatif non bloquant.
+            ("F-CI-COLL-FLAGS-EMPTY", "quality.flags", "PENDING_HITL"),
+            // Warning brut bloquant perdu par le vidage : refus dur.
+            ("F-CI-COLL-FLAGS-ALTERED", "quality.flags", "BLOCKED"),
+        ] {
+            let storage_dir = test_storage_dir();
+            let mut ingestion = invoice_ingestion(storage_dir.clone());
+            ingestion.gemini = Arc::new(MockGemini {
+                response: payload(number, path).to_string(),
+            });
+            ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+                "CI",
+                catalog,
+                "604",
+                Some("604"),
+                10_000,
+            )?);
+            let ingestion =
+                ingestion.with_extraction_version(crate::ingestion::ExtractionVersion::V2);
+            let (app, pool, tokens) =
+                test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
+            let (status, value) = upload(
+                app.clone(),
+                &tokens.a,
+                "/documents",
+                "application/pdf",
+                format!("%PDF-1.4 facture fictive collection {path}").into_bytes(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{path} : {value}");
+            let document = &value["document"];
+            assert_eq!(document["status"], expected_status, "{path} : {document}");
+            let document_id = document["id"].as_str().expect("doc").to_owned();
+            // Normalisé persisté : collection vide, jamais null ;
+            // statut illisible conservé en flag chemin + motif.
+            let normalized: String = sqlx::query_scalar(
+                "SELECT normalized_json FROM extraction_normalized_v2 \
+                 WHERE tenant_id='tenant-a'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            let normalized: Value = serde_json::from_str(&normalized)?;
+            let emptied = match path {
+                "parties.supplier.tax_identifiers" => {
+                    &normalized["extraction"]["parties"]["supplier"]["tax_identifiers"]
+                }
+                "lines" => &normalized["extraction"]["lines"],
+                "quality.flags" => &normalized["extraction"]["quality"]["flags"],
+                _ => &normalized["extraction"]["quality"]["field_confidence"],
+            };
+            assert_eq!(emptied, &json!([]), "{path} vide au normalisé");
+            assert!(
+                normalized["validation"]["flags"]
+                    .as_array()
+                    .is_some_and(|flags| flags.iter().any(|flag| {
+                        flag["code"] == "UNREADABLE_VALUE" && flag["field_path"] == path
+                    })),
+                "flag {path} : {normalized}"
+            );
+            let counts: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1), \
+                        (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1 AND status='POSTED'), \
+                        (SELECT COUNT(*) FROM proposal_blocked_cases WHERE tenant_id='tenant-a' AND document_id=$1)",
+            )
+            .bind(&document_id)
+            .fetch_one(&pool)
+            .await?;
+            if expected_status == "PENDING_HITL" {
+                assert_eq!(counts, (1, 0, 0), "facultative : {path}");
+                assert_eq!(document["entry_proposal"]["status"], "PROPOSED");
+            } else {
+                assert_eq!(counts, (0, 0, 1), "indispensable : {path}");
+                // Chemin et motif conservés sur le dossier
+                // (vérifiés dans le détail ci-dessous).
+                // Détail BLOCKED via API, approbation refusée.
+                let case_id: String = sqlx::query_scalar(
+                    "SELECT id FROM proposal_blocked_cases \
+                     WHERE tenant_id='tenant-a' AND document_id=$1",
+                )
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+                let (status, detail) =
+                    fetch_json(app.clone(), &tokens.a, &format!("/hitl/{case_id}")).await;
+                assert_eq!(status, StatusCode::OK, "{detail}");
+                assert_eq!(detail["task"]["status"], "BLOCKED");
+                assert!(
+                    detail["reasons"].as_array().is_some_and(|reasons| {
+                        reasons.iter().any(|reason| {
+                            reason["detail"]["message"].as_str().is_some_and(|message| {
+                                if number.contains("ALTERED") {
+                                    message.contains("SUSPECTED_ALTERED")
+                                } else {
+                                    message.contains(&format!("UNREADABLE_VALUE:{path}"))
+                                }
+                            })
+                        })
+                    }),
+                    "motif {path} : {detail}"
+                );
+                // Rejeu explicite sans suggestion persistée :
+                // réévalué, toujours BLOCKED, rien créé.
+                let (status, replay) = fetch_json_req(
+                    app.clone(),
+                    &tokens.a,
+                    "POST",
+                    &format!("/hitl/{case_id}/replay"),
+                    "",
+                )
+                .await?;
+                assert_eq!(status, StatusCode::OK, "rejeu {path} : {replay}");
+                assert_eq!(replay["status"], "BLOCKED", "rejeu {path} : {replay}");
+                assert_eq!(replay["hard_block"], true, "rejeu {path} : {replay}");
+                let (status, approved) = fetch_json_req(
+                    app.clone(),
+                    &tokens.a,
+                    "POST",
+                    &format!("/hitl/{case_id}/approve"),
+                    r#"{"note":"tentative approbation BLOCKED"}"#,
+                )
+                .await?;
+                assert_eq!(
+                    status,
+                    StatusCode::CONFLICT,
+                    "BLOCKED jamais approuvable {path} : {approved}"
+                );
+            }
+            std::fs::remove_dir_all(storage_dir)?;
+        }
         Ok(())
     }
 

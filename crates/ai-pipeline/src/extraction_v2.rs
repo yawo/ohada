@@ -676,17 +676,14 @@ pub fn normalize_extraction_v2(
         .map_err(|error| ExtractionV2Error::InvalidRecord(error.to_string()))?;
     // Contradiction statut/valeur : un champ marqué absent ou
     // illisible ne peut pas porter de valeur dans la sortie
-    // normalisée. On met à `null` sur un clone ; le JSON brut
-    // d'entrée n'est jamais modifié.
-    let mut sanitized = raw.clone();
-    let mut contradicted_paths = Vec::new();
-    for field in &declared.quality.field_confidence {
-        if field.status != FieldStatusV2::Read
-            && null_value_at_path(&mut sanitized, &field.field_path)
-        {
-            contradicted_paths.push(field.field_path.clone());
-        }
-    }
+    // normalisée. Scalaire/objet : `null` sur un clone. Collection
+    // du schéma (Vec, jamais nullable) : `[]`, jamais `null` —
+    // sinon la relecture du clone échoue en
+    // « invalid type: null, expected a sequence ». Le JSON brut
+    // d'entrée n'est jamais modifié, et le statut déclaré reste
+    // porté par les flags : une collection illisible représentée
+    // vide n'est pas assimilée à lue.
+    let (sanitized, contradicted_paths) = sanitize_declared(raw, &declared);
     let extraction: ExtractionV2 = serde_json::from_value(sanitized)
         .map_err(|error| ExtractionV2Error::InvalidRecord(error.to_string()))?;
     if extraction.schema_version != "2" {
@@ -695,7 +692,13 @@ pub fn normalize_extraction_v2(
             extraction.schema_version
         )));
     }
-    let validation = validate_extraction(&extraction, context, pack, &contradicted_paths);
+    let validation = validate_extraction(
+        &extraction,
+        &declared.quality,
+        context,
+        pack,
+        &contradicted_paths,
+    );
     Ok(NormalizedExtractionV2 {
         record_schema_version: "2".to_owned(),
         source_schema_version: extraction.schema_version.clone(),
@@ -719,7 +722,8 @@ pub fn normalize_extraction_v2_json(
 
 /// Extraction normalisée attendue depuis le brut (#138, 3e revue) :
 /// le seul écart admis est la mise à `null` d'un champ marqué absent
-/// ou illisible alors qu'une valeur était lue. Tout autre écart —
+/// ou illisible alors qu'une valeur était lue (collection du
+/// schéma : `[]`, jamais `null`). Tout autre écart —
 /// montant lu devenu `null`, clé disparue, valeur modifiée — n'aurait
 /// pas été produit par le normaliseur. Renvoie aussi les chemins
 /// contredits, qui doivent porter le flag correspondant.
@@ -734,15 +738,7 @@ pub fn expected_normalized_extraction(
             .filter(|segments| resolve_field_path(raw, segments).is_some())
             .ok_or_else(|| ExtractionV2Error::InvalidFieldPath(field.field_path.clone()))?;
     }
-    let mut sanitized = raw.clone();
-    let mut contradicted_paths = Vec::new();
-    for field in &declared.quality.field_confidence {
-        if field.status != FieldStatusV2::Read
-            && null_value_at_path(&mut sanitized, &field.field_path)
-        {
-            contradicted_paths.push(field.field_path.clone());
-        }
-    }
+    let (mut sanitized, contradicted_paths) = sanitize_declared(raw, &declared);
     // Champ additif AIRSI : le normaliseur sérialise toujours la
     // clé (`null` si absente) ; un brut antérieur sans la clé
     // attend donc `null`, pas une clé disparue ni une valeur.
@@ -756,6 +752,87 @@ pub fn expected_normalized_extraction(
         }
     }
     Ok((sanitized, contradicted_paths))
+}
+
+/// Collections entières du schéma v2 (`Vec`, type `array` non
+/// nullable) et
+/// leur rôle dans la proposition. Facultative absente/illisible :
+/// représentée `[]`, statut conservé en flag, pas de blocage à
+/// elle seule. Indispensable illisible (lignes de facture, lignes
+/// de relevé, confiances par champ) : représentée `[]` pour rester
+/// lisible, mais le flag chemin+motif bloque la proposition et
+/// route le dossier en tri BLOCKED côté consommateur — jamais
+/// assimilée à une collection lue vide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectionKind {
+    Optional,
+    Indispensable,
+}
+
+fn collection_kind(field_path: &str) -> Option<CollectionKind> {
+    match field_path {
+        "parties.supplier.tax_identifiers"
+        | "parties.client.tax_identifiers"
+        | "tax_evidence.exemptions"
+        | "penalties"
+        | "quality.flags" => Some(CollectionKind::Optional),
+        "lines" | "statement.lines" | "quality.field_confidence" => {
+            Some(CollectionKind::Indispensable)
+        }
+        _ => None,
+    }
+}
+
+/// Clone assaini partagé normalisation/relecture : même écart
+/// admis des deux côtés, brut intact. Renvoie aussi les chemins
+/// contredits (valeur présente malgré ABSENT/UNREADABLE ; pour une
+/// collection, tableau non vide retiré — un tableau déjà vide ne
+/// contredit rien, son statut reste porté par le flag qualité).
+fn sanitize_declared(raw: &Value, declared: &ExtractionV2) -> (Value, Vec<String>) {
+    let mut sanitized = raw.clone();
+    let mut contradicted_paths = Vec::new();
+    for field in &declared.quality.field_confidence {
+        if field.status == FieldStatusV2::Read {
+            continue;
+        }
+        let removed = if collection_kind(&field.field_path).is_some() {
+            empty_collection_at_path(&mut sanitized, &field.field_path)
+        } else {
+            null_value_at_path(&mut sanitized, &field.field_path)
+        };
+        if removed {
+            contradicted_paths.push(field.field_path.clone());
+        }
+    }
+    (sanitized, contradicted_paths)
+}
+
+/// Représente vide la collection au chemin si elle porte des
+/// éléments. Renvoie `true` si des éléments ont été retirés.
+fn empty_collection_at_path(root: &mut Value, field_path: &str) -> bool {
+    let Some(segments) = parse_field_path(field_path) else {
+        return false;
+    };
+    let mut current = root;
+    for segment in &segments {
+        let Some(next) = current.get_mut(segment.name) else {
+            return false;
+        };
+        current = next;
+        if let Some(index) = segment.index {
+            let Some(next) = current.get_mut(index) else {
+                return false;
+            };
+            current = next;
+        }
+    }
+    match current.as_array() {
+        Some(items) if !items.is_empty() => {
+            *current = Value::Array(Vec::new());
+            true
+        }
+        _ => false,
+    }
 }
 
 fn country_code_str(country: CountryCode) -> &'static str {
@@ -920,6 +997,7 @@ fn null_value_at_path(root: &mut Value, field_path: &str) -> bool {
 
 fn validate_extraction(
     extraction: &ExtractionV2,
+    declared_quality: &QualityV2,
     context: &ExtractionV2Context,
     pack: &ResolvedCountryPack,
     contradicted_paths: &[String],
@@ -929,13 +1007,17 @@ fn validate_extraction(
         flags.push(
             ValidationFlagCodeV2::FieldValueContradictsStatus,
             field_path,
-            "champ marqué absent ou illisible mais valeur présente ; mise à null dans la sortie normalisée, JSON brut inchangé",
+            if collection_kind(field_path).is_some() {
+                "collection marquée absente ou illisible mais éléments présents ; représentée vide dans la sortie normalisée, JSON brut inchangé"
+            } else {
+                "champ marqué absent ou illisible mais valeur présente ; mise à null dans la sortie normalisée, JSON brut inchangé"
+            },
         );
     }
 
     validate_currency_country(extraction, context, &mut flags);
     validate_subtype_coherence(extraction, &mut flags);
-    validate_quality(extraction, &mut flags);
+    validate_quality(declared_quality, &mut flags);
     validate_parties(extraction, &mut flags);
     let issue_date = validate_document_dates(extraction, context, &mut flags);
     validate_pack_period(extraction, pack, issue_date.as_deref(), &mut flags);
@@ -1060,8 +1142,15 @@ fn validate_subtype_coherence(extraction: &ExtractionV2, flags: &mut Flags) {
     }
 }
 
-fn validate_quality(extraction: &ExtractionV2, flags: &mut Flags) {
-    for flag in &extraction.quality.flags {
+fn validate_quality(declared_quality: &QualityV2, flags: &mut Flags) {
+    // Flags déclarés (brut), pas ceux du normalisé : si
+    // `quality.flags` est marquée absente/illisible, elle est
+    // représentée vide au normalisé, mais un warning brut
+    // bloquant (SUSPECTED_ALTERED, MULTI_PAGE_INCOMPLETE, ...)
+    // doit conserver son refus dur côté consommateur — jamais
+    // perdu par le vidage. Collection vide déclarée : aucun
+    // flag fabriqué, cas facultatif non bloquant conservé.
+    for flag in &declared_quality.flags {
         flags.push(
             ValidationFlagCodeV2::ModelQualityFlag,
             "quality.flags",
@@ -1069,7 +1158,12 @@ fn validate_quality(extraction: &ExtractionV2, flags: &mut Flags) {
         );
     }
     let mut seen_paths = BTreeSet::new();
-    for field in &extraction.quality.field_confidence {
+    // Statuts déclarés, pas ceux du normalisé : si
+    // `quality.field_confidence` elle-même est marquée
+    // absente/illisible, le normalisé la représente vide et ses
+    // propres statuts disparaîtraient — le chemin et le motif
+    // doivent survivre en flag (collection indispensable).
+    for field in &declared_quality.field_confidence {
         if !seen_paths.insert(field.field_path.clone()) {
             flags.push(
                 ValidationFlagCodeV2::DuplicateFieldConfidence,
@@ -1079,11 +1173,32 @@ fn validate_quality(extraction: &ExtractionV2, flags: &mut Flags) {
         }
         match field.status {
             FieldStatusV2::Read => {}
-            FieldStatusV2::Absent => flags.missing(&field.field_path),
+            FieldStatusV2::Absent => {
+                if collection_kind(&field.field_path).is_some() {
+                    // Même garde que Flags::missing : un illisible
+                    // déjà signalé sur ce chemin prime.
+                    if !flags.flags.iter().any(|flag| {
+                        flag.code == ValidationFlagCodeV2::UnreadableValue
+                            && flag.field_path == field.field_path
+                    }) {
+                        flags.push(
+                            ValidationFlagCodeV2::MissingValue,
+                            &field.field_path,
+                            "collection absente, représentée vide dans la sortie normalisée",
+                        );
+                    }
+                } else {
+                    flags.missing(&field.field_path);
+                }
+            }
             FieldStatusV2::Unreadable => flags.push(
                 ValidationFlagCodeV2::UnreadableValue,
                 &field.field_path,
-                "valeur illisible, laissée à null",
+                if collection_kind(&field.field_path).is_some() {
+                    "collection illisible, représentée vide dans la sortie normalisée sans être assimilée à lue"
+                } else {
+                    "valeur illisible, laissée à null"
+                },
             ),
         }
     }
@@ -2119,6 +2234,233 @@ mod tests {
             raw_text_before
         );
         assert!(raw["totals"]["total_ttc"].is_number());
+    }
+
+    /// Bug préprod 24/12 : une collection marquée ABSENT ou
+    /// UNREADABLE était mise à `null` par le normaliseur, puis la
+    /// relecture du clone échouait (« invalid type: null,
+    /// expected a sequence »). Le brut préprod n'étant pas
+    /// disponible, le chemin exact n'est pas confirmé : on couvre
+    /// toutes les collections du schéma. Facultative : `[]` +
+    /// statut en flag. Indispensable illisible : `[]` + chemin et
+    /// motif en flag, jamais assimilée à lue (le consommateur
+    /// bloque, dossier BLOCKED). Brut intact, relecture
+    /// brut -> normalisé cohérente des deux côtés.
+    #[test]
+    fn absent_or_unreadable_collection_is_emptied_never_nulled() {
+        let mark = |raw: &mut Value, path: &str, status: &str| {
+            raw["quality"]["field_confidence"]
+                .as_array_mut()
+                .expect("field_confidence array")
+                .push(json!({
+                    "field_path": path,
+                    "confidence_bp": 0,
+                    "status": status
+                }));
+        };
+        let flag_at =
+            |normalized: &NormalizedExtractionV2, code: ValidationFlagCodeV2, path: &str| {
+                normalized
+                    .validation
+                    .flags
+                    .iter()
+                    .any(|flag| flag.code == code && flag.field_path == path)
+            };
+
+        // Facultatives non vides : vidées, contradiction + statut
+        // signalés, aucune valeur retirée ne ressort.
+        for (path, status, code) in [
+            (
+                "parties.supplier.tax_identifiers",
+                "ABSENT",
+                ValidationFlagCodeV2::MissingValue,
+            ),
+            (
+                "parties.supplier.tax_identifiers",
+                "UNREADABLE",
+                ValidationFlagCodeV2::UnreadableValue,
+            ),
+            (
+                "tax_evidence.exemptions",
+                "UNREADABLE",
+                ValidationFlagCodeV2::UnreadableValue,
+            ),
+            ("penalties", "ABSENT", ValidationFlagCodeV2::MissingValue),
+        ] {
+            let mut raw = fixture_value("invoice");
+            mark(&mut raw, path, status);
+            let raw_before = raw.clone();
+            let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+            let extraction_json =
+                serde_json::to_value(&normalized.extraction).expect("extraction JSON");
+            let emptied = match path {
+                "parties.supplier.tax_identifiers" => {
+                    &extraction_json["parties"]["supplier"]["tax_identifiers"]
+                }
+                "tax_evidence.exemptions" => &extraction_json["tax_evidence"]["exemptions"],
+                _ => &extraction_json["penalties"],
+            };
+            assert_eq!(emptied, &json!([]), "{path} {status} représentée vide");
+            assert!(
+                flag_at(&normalized, code, path),
+                "statut {status} conservé pour {path} : {:?}",
+                normalized.validation.flags
+            );
+            assert!(flag_at(
+                &normalized,
+                ValidationFlagCodeV2::FieldValueContradictsStatus,
+                path
+            ));
+            // Relecture : l'attendu brut -> normalisé est le même
+            // écart, chemin contredit inclus.
+            let (expected, contradicted) = expected_normalized_extraction(&raw).expect("expected");
+            assert_eq!(extraction_json, expected, "relecture cohérente {path}");
+            assert!(contradicted.iter().any(|p| p == path));
+            assert_eq!(raw, raw_before, "brut inchangé {path}");
+        }
+
+        // Facultative déjà vide marquée illisible : pas de
+        // contradiction fabriquée, statut quand même signalé.
+        let mut raw = fixture_value("invoice");
+        assert_eq!(raw["quality"]["flags"], json!([]));
+        mark(&mut raw, "quality.flags", "UNREADABLE");
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+        assert!(normalized.extraction.quality.flags.is_empty());
+        assert!(flag_at(
+            &normalized,
+            ValidationFlagCodeV2::UnreadableValue,
+            "quality.flags"
+        ));
+        assert!(!flag_at(
+            &normalized,
+            ValidationFlagCodeV2::FieldValueContradictsStatus,
+            "quality.flags"
+        ));
+
+        // quality.flags non vide marquée illisible : vidée au
+        // normalisé, mais le warning brut bloquant survit en
+        // MODEL_QUALITY_FLAG pour le refus dur consommateur.
+        let mut raw = fixture_value("invoice");
+        raw["quality"]["flags"] = json!(["SUSPECTED_ALTERED", "MULTI_PAGE_INCOMPLETE"]);
+        mark(&mut raw, "quality.flags", "UNREADABLE");
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+        assert!(normalized.extraction.quality.flags.is_empty());
+        for detail in ["SUSPECTED_ALTERED", "MULTI_PAGE_INCOMPLETE"] {
+            assert!(
+                normalized.validation.flags.iter().any(|flag| {
+                    flag.code == ValidationFlagCodeV2::ModelQualityFlag && flag.detail == detail
+                }),
+                "warning brut conservé {detail} : {:?}",
+                normalized.validation.flags
+            );
+        }
+
+        // Indispensable `lines` absente puis illisible : vidée,
+        // chemin + motif en flags (MissingLines inclus), relecture
+        // cohérente. Le blocage dossier est prouvé côté API.
+        for (status, code) in [
+            ("ABSENT", ValidationFlagCodeV2::MissingValue),
+            ("UNREADABLE", ValidationFlagCodeV2::UnreadableValue),
+        ] {
+            let mut raw = fixture_value("invoice");
+            mark(&mut raw, "lines", status);
+            let raw_before = raw.clone();
+            let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+            assert!(normalized.extraction.lines.is_empty(), "lines {status}");
+            assert!(flag_at(&normalized, code, "lines"), "motif lines {status}");
+            assert!(has_flag(&normalized, ValidationFlagCodeV2::MissingLines));
+            assert!(flag_at(
+                &normalized,
+                ValidationFlagCodeV2::FieldValueContradictsStatus,
+                "lines"
+            ));
+            let (expected, contradicted) = expected_normalized_extraction(&raw).expect("expected");
+            assert_eq!(
+                serde_json::to_value(&normalized.extraction).expect("extraction JSON"),
+                expected,
+                "relecture cohérente lines {status}"
+            );
+            assert!(contradicted.iter().any(|p| p == "lines"));
+            assert_eq!(raw, raw_before, "brut inchangé lines {status}");
+        }
+
+        // Indispensable `statement.lines` illisible (relevé).
+        let mut raw = fixture_value("bank_statement");
+        mark(&mut raw, "statement.lines", "UNREADABLE");
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-03-01");
+        assert!(normalized
+            .extraction
+            .statement
+            .as_ref()
+            .expect("statement")
+            .lines
+            .is_empty());
+        assert!(flag_at(
+            &normalized,
+            ValidationFlagCodeV2::UnreadableValue,
+            "statement.lines"
+        ));
+        let (expected, _) = expected_normalized_extraction(&raw).expect("expected");
+        assert_eq!(
+            serde_json::to_value(&normalized.extraction).expect("extraction JSON"),
+            expected,
+            "relecture cohérente statement.lines"
+        );
+
+        // Indispensable `quality.field_confidence` illisible : le
+        // normalisé la représente vide, mais chemin et motif
+        // survivent en flag — jamais un dossier silencieusement
+        // approuvable sans statuts.
+        let mut raw = fixture_value("invoice");
+        mark(&mut raw, "quality.field_confidence", "UNREADABLE");
+        let normalized = normalize_value(&raw, CountryCode::Tg, "2026-04-15");
+        assert!(normalized.extraction.quality.field_confidence.is_empty());
+        assert!(flag_at(
+            &normalized,
+            ValidationFlagCodeV2::UnreadableValue,
+            "quality.field_confidence"
+        ));
+        assert!(flag_at(
+            &normalized,
+            ValidationFlagCodeV2::FieldValueContradictsStatus,
+            "quality.field_confidence"
+        ));
+        let (expected, contradicted) = expected_normalized_extraction(&raw).expect("expected");
+        assert_eq!(
+            serde_json::to_value(&normalized.extraction).expect("extraction JSON"),
+            expected,
+            "relecture cohérente quality.field_confidence"
+        );
+        assert!(contradicted.iter().any(|p| p == "quality.field_confidence"));
+
+        // `null` fourni directement par le modèle : non confirmé
+        // par le repro (le message Serde vient de la relecture du
+        // clone assaini, le schéma rejette un `null` d'entrée).
+        // Frontière d'entrée inchangée : refus explicite, aucune
+        // tolérance globale aux JSON invalides.
+        for path in ["lines", "parties.supplier.tax_identifiers"] {
+            let mut raw = fixture_value("invoice");
+            match path {
+                "lines" => raw["lines"] = Value::Null,
+                _ => raw["parties"]["supplier"]["tax_identifiers"] = Value::Null,
+            }
+            let resolver = CountryPackResolver::embedded().expect("embedded packs");
+            let pack = resolver
+                .explicit_pack(CountryCode::Tg)
+                .expect("explicit pack");
+            let result = normalize_extraction_v2(
+                &raw,
+                &ExtractionV2Context {
+                    tenant_country: CountryCode::Tg,
+                    reference_date: "2026-04-15".to_owned(),
+                },
+                pack,
+            );
+            assert!(
+                matches!(result, Err(ExtractionV2Error::SchemaValidation(_))),
+                "null direct {path} refusé au schéma, obtenu {result:?}"
+            );
+        }
     }
 
     #[test]
