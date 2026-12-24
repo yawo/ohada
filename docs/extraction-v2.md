@@ -5,10 +5,11 @@
 - `OHADA_EXTRACTION_VERSION=v1|v2` : sélecteur explicite et validé,
   indépendant de `OHADA_AI_PROVIDER`. Toute autre valeur refuse le
   démarrage.
-- Sans sélecteur : `OHADA_PROFILE=fictitious-test` active v2 par
-  défaut (profil test fictif) ; tout autre profil, dont la
-  production, reste v1 par défaut. `OHADA_PROFILE` inconnu refuse
-  aussi le démarrage.
+- Sans sélecteur : v2 est le défaut des nouvelles extractions
+  pour tout profil valide (absent, `production`,
+  `fictitious-test`), indépendamment du provider. v1 ne
+  s'obtient qu'avec `OHADA_EXTRACTION_VERSION=v1`.
+  `OHADA_PROFILE` inconnu refuse aussi le démarrage.
 - Pas de shadow mode, pas de double appel OCR : une extraction =
   un appel, dans la version sélectionnée. Si v2 échoue (schéma,
   sous-type incohérent, transport), l'erreur est persistée sur le
@@ -43,9 +44,9 @@
 
 ## Retour à v1 (rollback)
 
-- Poser `OHADA_EXTRACTION_VERSION=v1` (ou retirer
-  `OHADA_PROFILE=fictitious-test`) et redémarrer : les nouvelles
-  extractions repartent en v1.
+- Poser `OHADA_EXTRACTION_VERSION=v1` puis redémarrer : les
+  nouvelles extractions repartent en v1. Retirer le profil test
+  ne suffit plus, le défaut sans sélecteur étant v2.
 - Les données déjà persistées ne sont ni réécrites ni retraitées :
   les extractions v2 restent relues comme v2, avec leurs deux
   triplets de provenance, après le retour à v1.
