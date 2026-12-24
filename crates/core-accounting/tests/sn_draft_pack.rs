@@ -83,14 +83,20 @@ fn sn_draft_pack_loads_isolated_and_unverified_rules_route_to_hitl() {
 }
 
 #[test]
-fn embedded_resolver_has_no_sn_assignment_and_no_fallback() {
+fn embedded_resolver_sn_assignment_is_published_v1_2_no_fallback() {
     let resolver = CountryPackResolver::embedded().expect("packs embarqués");
-    assert!(resolver
+    // Affectation explicite SN 1.2.0 published embarquée ; le
+    // draft 1.0.0 reste relecture seule, jamais affectable.
+    let sn = resolver
         .resolve_explicit(CountryCode::Sn, "2026-06-15")
-        .is_err());
-    assert!(resolver.explicit_pack(CountryCode::Sn).is_err());
+        .expect("SN 1.2.0");
+    assert_eq!(sn.manifest().pack_id, "sn-2026-v1-2");
+    assert_eq!(sn.manifest().status, CountryPackStatus::Published);
     assert!(resolver
         .resolve(CountryCode::Sn, "sn-2026-v1", "2026-06-15")
+        .is_err());
+    assert!(resolver
+        .resolve(CountryCode::Sn, "sn-2026-v1-1", "2026-06-15")
         .is_err());
     // CI/TG inchangés.
     assert_eq!(

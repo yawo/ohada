@@ -306,7 +306,7 @@
       "post": {
         "operationId": "createTenant",
         "summary": "Creation de tenant avec seed des journaux et parametres HITL",
-        "description": "Exige le scope admin. Cree le tenant (country_code CI, TG ou SN (#112 : SN refuse flag ferme ou pack sn-2026-v1 draft non publie, aucun repli)), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).",
+        "description": "Exige le scope admin. Cree le tenant (country_code CI, TG ou SN (#112 : SN accepte seulement flag OHADA_SN_ENABLED ouvert et pack affecte sn-2026-v1-2 published, aucun repli)), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).",
         "security": [
           {
             "bearerAuth": []

@@ -438,7 +438,7 @@ curl http://127.0.0.1:8080/healthz
 | `OHADA_AI_PROVIDER` | `legacy` | `vertex` pour le parcours Google. |
 | `OHADA_PROFILE` | `production` | Profil validé (`production` ou `fictitious-test`) ; inconnu = démarrage refusé. Ne choisit plus la version d'extraction. |
 | `OHADA_EXTRACTION_VERSION` | `v2` | Sélecteur explicite `v1` ou `v2`, indépendant du profil et du provider ; absent = v2 pour les nouvelles extractions. Retour v1 = poser `v1` puis redémarrer (retirer le profil test ne suffit plus), sans réécrire le persisté. Cf. `docs/extraction-v2.md`. |
-| `OHADA_SN_ENABLED` | `false` | Flag Sénégal (#112), fermé par défaut ; même ouvert, le pack draft `sn-2026-v1` non publié refuse la création de tenant SN, aucun repli CI/TG. Valeur invalide = démarrage bloqué. |
+| `OHADA_SN_ENABLED` | `false` | Flag Sénégal (#112), fermé par défaut ; SN accepté seulement flag ouvert et pack affecté `sn-2026-v1-2` (1.2.0, published, e-facture hors périmètre) effectivement publié, aucun repli CI/TG. Absent = `false`, valeur invalide = démarrage refusé. Ouverture du flag = décision de déploiement séparée. |
 | `GOOGLE_CLOUD_PROJECT` | — | Projet Vertex en mode `vertex`. |
 | `OHADA_VERTEX_CATALOG_PATH`, `OHADA_VERTEX_INDEX_PATH` | — | Catalogue JSON validé et snapshot Gemini requis en mode `vertex`. |
 | `OHADA_VERTEX_GENERATION_MODEL` | `gemini-3.8-flash` | Modèle Vertex pour la génération structurée (triage et extraction). |

@@ -150,7 +150,7 @@ impl TaxRuleBook {
             // #112 : aucun historique SN, jamais de repli CI/TG.
             CountryCode::Sn => {
                 return Err(TaxError::InvalidRule(
-                    "no historical tax rules for SN (draft pack, not activated)".to_owned(),
+                    "no historical tax rules for SN".to_owned(),
                 ))
             }
         };
