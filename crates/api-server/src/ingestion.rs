@@ -189,10 +189,21 @@ pub enum ExtractionVersion {
 }
 
 impl ExtractionVersion {
+    /// Lecture commune (#140 revue) : `NotPresent` seul autorise le
+    /// défaut ; une valeur présente mais non UTF-8 est une erreur
+    /// identifiant la variable, jamais traitée comme absente.
+    fn read_env(name: &'static str) -> Result<Option<String>, PipelineError> {
+        match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(PipelineError::VertexConfig(name)),
+        }
+    }
+
     pub fn from_env() -> Result<Self, PipelineError> {
         Self::resolve(
-            std::env::var("OHADA_PROFILE").ok().as_deref(),
-            std::env::var("OHADA_EXTRACTION_VERSION").ok().as_deref(),
+            Self::read_env("OHADA_PROFILE")?.as_deref(),
+            Self::read_env("OHADA_EXTRACTION_VERSION")?.as_deref(),
         )
     }
 
@@ -228,9 +239,9 @@ impl ExtractionVersion {
 
     pub fn validate_startup_env() -> Result<Self, PipelineError> {
         Self::validate_startup_config(
-            std::env::var("OHADA_PROFILE").ok().as_deref(),
-            std::env::var("OHADA_EXTRACTION_VERSION").ok().as_deref(),
-            std::env::var("OHADA_AI_PROVIDER").ok().as_deref(),
+            Self::read_env("OHADA_PROFILE")?.as_deref(),
+            Self::read_env("OHADA_EXTRACTION_VERSION")?.as_deref(),
+            Self::read_env("OHADA_AI_PROVIDER")?.as_deref(),
         )
     }
 }
