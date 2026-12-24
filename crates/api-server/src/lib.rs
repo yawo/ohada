@@ -13960,7 +13960,23 @@ rules:
     #[tokio::test]
     async fn tg_200_inflight_resume_and_blocked_replay_keep_origin_triplet() -> Result<()> {
         use core_accounting::country_pack::{CountryPackResolver, PackProvenance};
-        let (app, pool, tokens) = test_app().await?;
+        // Ingestion réelle sans injection : registre embarqué
+        // courant 2.1.0 (pack_resolver None partout), étape
+        // suggestion production, extraction v2 par défaut.
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_catalog(
+            "TG",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"611","label":"Transports sur achats","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "611",
+        )?);
+        let ingestion = ingestion.with_extraction_version(
+            crate::ingestion::ExtractionVersion::resolve(None, None)
+                .map_err(|_| anyhow::anyhow!("default extraction version"))?,
+        );
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         let embedded = CountryPackResolver::embedded()?;
         let current = embedded.explicit_pack(core_accounting::CountryCode::Tg)?;
         assert_eq!(current.manifest().pack_id, "tg-2026-v2-1");
@@ -14009,8 +14025,10 @@ rules:
         ] {
             sqlx::query(
                 "INSERT INTO source_documents \
-                 (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, doc_type) \
-                 VALUES ($1, 'tenant-b', 'UPLOAD', '', $2, 'application/pdf', 'now', 'PURCHASE_INVOICE')",
+                 (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, doc_type, \
+                  triage_status, complexity) \
+                 VALUES ($1, 'tenant-b', 'UPLOAD', '', $2, 'application/pdf', 'now', 'PURCHASE_INVOICE', \
+                         'ACCEPTED', 'SIMPLE')",
             )
             .bind(doc)
             .bind(format!("sha-{doc}"))
@@ -14097,27 +14115,25 @@ rules:
             assert_eq!(context["content_hash"], origin.content_hash);
         };
 
-        // Reprise 2.0.0 sous courant 2.1.0 : PENDING_HITL, 4453,
-        // zéro POSTED, reprise répétée sans doublon.
-        seed_suggestion("ext-200-resume", "611").await?;
-        let outcome = ingestion::send_proposal_to_hitl(
-            &pool,
-            "tenant-b",
-            "doc-200-resume",
-            "ext-200-resume",
-            &consumer,
-            &suggestion("611"),
-            core_accounting::CountryCode::Tg,
-            9500,
-            "2026-01-06T00:00:00Z",
+        // Reprise 2.0.0 sous courant 2.1.0 par la vraie route
+        // HTTP : extraction persistée rechargée en base (aucun
+        // helper en mémoire, aucun payload fourni par le test),
+        // PENDING_HITL, 4453, zéro POSTED, reprise répétée sans
+        // doublon.
+        let (status, resumed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/documents/doc-200-resume/resume",
+            "",
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
-        .expect("reprise 2.0.0 proposée");
-        assert_eq!(outcome.entry_status, "PENDING_HITL");
-
-        let entry_id = outcome.entry_id.clone().expect("entry");
-        let task_id = outcome.hitl_task_id.clone().expect("task");
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        let document = &resumed["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "{document}");
+        assert_eq!(document["extraction_id"], "ext-200-resume");
+        let entry_id = document["entry_id"].as_str().expect("entry").to_owned();
+        let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
         let (marker, context) = triplet_of(entry_id.clone()).await?;
         assert_origin(&marker, &context);
         let counts: (i64, i64, i64) = sqlx::query_as(
@@ -14128,21 +14144,18 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(counts, (0, 1, 1), "zéro POSTED avant décision");
-        let again = ingestion::send_proposal_to_hitl(
-            &pool,
-            "tenant-b",
-            "doc-200-resume",
-            "ext-200-resume",
-            &consumer,
-            &suggestion("611"),
-            core_accounting::CountryCode::Tg,
-            9500,
-            "2026-01-06T00:00:00Z",
+        let (status, resumed_again) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/documents/doc-200-resume/resume",
+            "",
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
-        .expect("reprise répétée");
-        assert_eq!(again.entry_id.as_deref(), Some(entry_id.as_str()));
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{resumed_again}");
+        assert_eq!(resumed_again["document"]["entry_id"], entry_id);
+        assert_eq!(resumed_again["document"]["hitl_task_id"], task_id);
+        assert_eq!(resumed_again["document"]["extraction_id"], "ext-200-resume");
         let entries: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-b' AND document_id='doc-200-resume'",
         )
@@ -14165,6 +14178,14 @@ rules:
         .await?;
         assert_eq!(status, StatusCode::OK, "{approved}");
         assert_eq!(approved["status"], "POSTED");
+        let totals: (i64, i64) = sqlx::query_as(
+            "SELECT COALESCE(SUM(debit),0), COALESCE(SUM(credit),0) \
+             FROM journal_lines WHERE entry_id = $1",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(totals, (118000, 118000), "POSTED équilibré exact (reprise)");
 
         // BLOCKED 2.0.0 : refus dur, correction produit, rejeu
         // sous courant 2.1.0 = proposition liée triplet 2.0.0.
@@ -14249,6 +14270,7 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(totals, (118000, 118000), "POSTED équilibré exact");
+        std::fs::remove_dir_all(&storage_dir).ok();
         Ok(())
     }
 
