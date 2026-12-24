@@ -12,11 +12,13 @@ par une.
 - **Périmètre :** `specs/tax_rules_ci.yaml` (version 1), `specs/tax_rules_tg.yaml`
   (version 1), `CLAUDE.md` (sections 3 à 5) et, depuis #111, les mappings TVA
   des packs v2 `country-packs/ci/ci-2026-v2/` (brouillon non activé) et
-  `country-packs/tg/tg-2026-v2/` (`vat_account_mappings.yaml` ; pack
-  courant TG des nouveaux traitements, statut `reviewed` pour les
-  sept mappings confirmés — pas une certification fiscale complète,
-  six règles TG restent non vérifiées ; CI reste sur `ci-2026-v1`,
-  `tg-2026-v1` en relecture seule par triplet d'origine).
+  `country-packs/tg/tg-2026-v2-1/` (pack courant TG des nouveaux
+  traitements, version 2.1.0, statut `reviewed` : sept mappings
+  TVA confirmés le 2026-12-23 et six règles fiscales revues le
+  2026-12-24, FEC documentaire seulement — pas une certification
+  fiscale complète ; CI reste sur `ci-2026-v1`, `tg-2026-v2`
+  2.0.0 et `tg-2026-v1` 1.0.0 intacts en relecture seule par
+  triplet exact).
 - **Règle du projet :** **rien n'est codé en dur sans validation écrite.**
   Toute règle marquée `[À VÉRIFIER]` dans `CLAUDE.md` ou `verified: false`
   dans les fichiers YAML ne doit pas être implémentée en dur sans validation
@@ -24,9 +26,22 @@ par une.
 
 ## Comptage — exhaustivité
 
+Confirmé pour le pack courant TG `tg-2026-v2-1` (2.1.0, `reviewed`) :
+
+- Sept mappings TVA confirmés par écrit le 2026-12-23 (§ 5) et six
+  règles fiscales revues le 2026-12-24 (§ 3 et § 5.2) :
+  `TG_VAT_TURNOVER_THRESHOLD`, `TG_FEC_REQUIREMENTS` (documentaire
+  seulement, calendrier FEC encore en attente — voir § 3.2),
+  `TG_WITHHOLDING_ART99_3/5/20`, `TG_WITHHOLDING_ART98_NON_RESIDENT`
+  (convention fiscale à vérifier au cas par cas).
+
+Historique ou encore en attente (ne pas confondre avec le pack courant) :
+
 - Règles `verified: false` dans `specs/tax_rules_ci.yaml` : **7**
-- Règles `verified: false` dans `specs/tax_rules_tg.yaml` : **6**
-- Total YAML : **13 règles à valider**
+- Règles `verified: false` dans `specs/tax_rules_tg.yaml` historique : **6**
+  (les six règles TG correspondantes sont confirmées dans le pack
+  courant ci-dessus ; le fichier historique reste inchangé)
+- Total YAML historique : **13 règles**
 - Mentions `[À VÉRIFIER]` dans `CLAUDE.md` : **10 occurrences**
   - 2 sont des mentions de principe (définition du statut au § 1 et rappel de
     la règle au § 6) : elles sont reprises dans l'en-tête ci-dessus, pas en
@@ -188,80 +203,101 @@ Légende des champs :
 
 ### 3.1 TVA
 
-- [ ] **TG_VAT_TURNOVER_THRESHOLD** — Énoncé actuel : assujettissement à
+- [x] **TG_VAT_TURNOVER_THRESHOLD** — Énoncé actuel : assujettissement à
   la TVA par seuil de chiffre d'affaires — source secondaire : 100 000 000
   FCFA, sans seuil pour les professions libérales
-  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
-  - Manque : confirmation du seuil de 100 000 000 FCFA (la source est
-    secondaire) ; confirmation de l'absence de seuil pour les professions
-    libérales ; référence du texte (LPF ou autre).
-  - Source attendue : OTR Togo ; expert-comptable.
+  (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
+  - Confirmé (pack courant, § 5.2) : CA annuel strictement supérieur à
+    100 000 000 FCFA depuis le 2025-01-01, professions libérales de
+    plein droit, transition 2025-2027 pour les entreprises déjà
+    assujetties au 2024-12-31 selon l'ancien régime (ancien seuil
+    60 M FCFA), maintenues même si leur CA est désormais sous le
+    nouveau seuil de 100 M FCFA ; sortie anticipée distincte de
+    l'option volontaire de 5 ans (art. 176).
+  - Reste en attente : rien sur le seuil ; transition, sortie
+    anticipée et option sont documentées sans être modélisées par
+    le schéma, aucun nouveau comparateur dans le moteur.
+  - Sources : lettre du 2026-12-23, circulaire OTR n°001 du 14/01/2025.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (TVA TG,
     seuil de chiffre d'affaires).
-  - Validé : [ ] — Date : ______ — Validateur : ______
+  - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
 
 ### 3.2 Facture Électronique Certifiée (FEC)
 
-- [ ] **TG_FEC_REQUIREMENTS** — Énoncé actuel : la FEC est introduite par
+- [x] **TG_FEC_REQUIREMENTS** — Énoncé actuel : la FEC est introduite par
   la loi de finances 2026, mise en œuvre progressive. Elle doit porter un
   QR code, un numéro unique et une empreinte. En attendant, vérifier la
   présence d'une facture normalisée (art. 64 LPF)
-  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
-  - Manque : les mentions obligatoires exactes de la FEC ; le calendrier de
-    mise en œuvre progressive par catégorie.
-  - Source attendue : OTR Togo (loi de finances 2026) ; expert-comptable.
+  (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
+  - Confirmé documentairement (pack courant, § 5.2) : numéro unique,
+    QR et empreinte quand le dispositif sera opérationnel ; aucun
+    blocage pour absence de FEC, facture papier valide pendant la
+    transition (LPF art. 64).
+  - Reste en attente : calendrier officiel de mise en œuvre (aucun au
+    2026-12-24, dispositif non opérationnel) et mentions exactes par
+    catégorie.
+  - Sources : lettre du 2026-12-24, LPF art. 62 (LF 2026
+    n°2025-002), arrêté n°029/MFB/CAB/UPF du 19/02/2026.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (FEC,
     « mentions obligatoires et calendrier par catégorie »).
-  - Validé : [ ] — Date : ______ — Validateur : ______
+  - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
 
 ### 3.3 Retenues à la source — prestataires résidents (art. 99 LPF)
 
-- [ ] **TG_WITHHOLDING_ART99_3** — Énoncé actuel : retenue de 3 % pour un
+- [x] **TG_WITHHOLDING_ART99_3** — Énoncé actuel : retenue de 3 % pour un
   prestataire résident avec attestation de régularité fiscale en cours de
   validité (art. 99 LPF). Versement au plus tard le 15 du mois suivant,
   avec attestation de retenue remise au prestataire
-  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
-  - Manque : la base de calcul (les honoraires hors taxe ne sont cités que
-    comme exemple d'une source secondaire) ; confirmation du taux et de sa
-    condition.
-  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
+  - Confirmé (pack courant, § 5.2) : taux et condition, assiette brute
+    HT, attestation valable 3 mois calendaires (LPF art. 10),
+    reversement au plus tard le 15 du mois suivant, attestation
+    individuelle de retenue.
+  - Reste en attente : rien sur la règle ; échéance et validité
+    d'attestation documentées sans être modélisées par le schéma.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
     « base de calcul : honoraires hors taxe ») — partagée avec les deux
     règles art. 99 suivantes.
-  - Validé : [ ] — Date : ______ — Validateur : ______
+  - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
 
-- [ ] **TG_WITHHOLDING_ART99_5** — Énoncé actuel : retenue de 5 % pour un
+- [x] **TG_WITHHOLDING_ART99_5** — Énoncé actuel : retenue de 5 % pour un
   prestataire résident avec NIF seulement, sans attestation valable
-  (art. 99 LPF) (`specs/tax_rules_tg.yaml`, `verified: false` ;
-  `CLAUDE.md` § 4).
-  - Manque : la base de calcul (honoraires hors taxe, source secondaire) ;
-    confirmation du taux et de sa condition.
-  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  (art. 99 LPF) (`specs/tax_rules_tg.yaml` historique inchangé ;
+  règle `verified: true` dans le pack courant `tg-2026-v2-1`,
+  revue du 2026-12-24, voir § 5.2).
+  - Confirmé (pack courant, § 5.2) : taux et condition, assiette brute
+    HT, reversement au plus tard le 15 du mois suivant, attestation
+    individuelle de retenue.
+  - Reste en attente : rien sur la règle ; échéance documentée sans
+    être modélisée par le schéma.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
     base de calcul) — partagée avec les deux autres règles art. 99.
-  - Validé : [ ] — Date : ______ — Validateur : ______
+  - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
 
-- [ ] **TG_WITHHOLDING_ART99_20** — Énoncé actuel : retenue de 20 % pour un
+- [x] **TG_WITHHOLDING_ART99_20** — Énoncé actuel : retenue de 20 % pour un
   prestataire résident sans attestation valable ni NIF (art. 99 LPF),
   avec annexe nominative obligatoire au versement
-  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
-  - Manque : la base de calcul (honoraires hors taxe, source secondaire) ;
-    confirmation du taux et de sa condition ; contenu de l'annexe nominative.
-  - Source attendue : OTR Togo (art. 99 LPF) ; expert-comptable.
+  (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
+  - Confirmé (pack courant, § 5.2) : taux et condition, assiette brute
+    HT, annexe nominative Dimana, reversement au plus tard le 15 du
+    mois suivant, attestation individuelle de retenue.
+  - Reste en attente : rien sur la règle ; annexe et échéance
+    documentées sans être modélisées par le schéma.
   - Couvre aussi : mention `[À VÉRIFIER]` de `CLAUDE.md` § 4 (art. 99,
     base de calcul) — partagée avec les deux autres règles art. 99.
-  - Validé : [ ] — Date : ______ — Validateur : ______
+  - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
 
 ### 3.4 Retenues à la source — prestataires non résidents (art. 98 LPF)
 
-- [ ] **TG_WITHHOLDING_ART98_NON_RESIDENT** — Énoncé actuel : retenue de
+- [x] **TG_WITHHOLDING_ART98_NON_RESIDENT** — Énoncé actuel : retenue de
   20 % pour un prestataire non résident, sous réserve des conventions
   fiscales, versée dans le mois qui suit le paiement (art. 98 LPF)
-  (`specs/tax_rules_tg.yaml`, `verified: false` ; `CLAUDE.md` § 4).
-  - Manque : la base de calcul ; les conventions fiscales applicables et
-    leur effet sur le taux ; confirmation du délai de versement.
-  - Source attendue : OTR Togo (art. 98 LPF) ; expert-comptable.
-  - Validé : [ ] — Date : ______ — Validateur : ______
+  (`specs/tax_rules_tg.yaml` historique inchangé ; règle `verified: true` dans le pack courant `tg-2026-v2-1`, revue du 2026-12-24, voir § 5.2).
+  - Confirmé (pack courant, § 5.2) : 20 % brut HT, champ de l'art. 98
+    LPF, versement dans le mois suivant.
+  - Reste en attente : convention fiscale applicable à vérifier au
+    cas par cas, jamais présumée.
+  - Validé : [x] — Date : 2026-12-24 — Validateur : expert-comptable togolais (lettres citées § 5.2, non reproduites)
 
 ---
 
@@ -293,16 +329,19 @@ v2 CI/TG), jamais en dur dans le code, aucun taux supposé.
 le **2026-12-23**, suite à l'échange du 2026-12-22 ; les **7
 mappings TG** (4431/4441/4449/4451/4452/4453/4454) sont
 `verified: true` avec cette référence, `expert_validation` tracée
-au manifeste du pack. Le pack `tg-2026-v2` est passé **reviewed**
-(périmètre exact : ces sept mappings) et le résolveur l'affecte
-explicitement aux **nouveaux traitements TG**, sans tri « latest »
-ni repli silencieux. Ce n'est **pas** une certification fiscale
-complète : les six autres règles TG restent `verified: false`,
-donc pas de statut `published`. `tg-2026-v1` reste résoluble par
-triplet d'origine pour la relecture, la reprise et le rejeu des
-dossiers existants, hors des affectations courantes ; sans
-triplet, règles historiques figées ; triplet divergent jamais
-reporté sur le pack courant. Validation humaine inchangée :
+au manifeste du pack. Le pack `tg-2026-v2` (2.0.0) est passé
+**reviewed** pour ces sept mappings, puis `tg-2026-v2-1` (2.1.0,
+revue du **2026-12-24**, § 5.2) marque aussi les six règles
+fiscales restantes `verified: true` ; le résolveur affecte
+explicitement `tg-2026-v2-1` aux **nouveaux traitements TG**,
+sans tri « latest » ni repli silencieux. Ce n'est **pas** une
+certification fiscale complète (FEC documentaire seulement,
+détails non modélisés § 5.2), donc pas de statut `published`.
+`tg-2026-v2` et `tg-2026-v1` restent intacts à l'octet et
+résolubles par triplet exact pour la relecture, la reprise et le
+rejeu des dossiers existants, hors des affectations courantes ;
+sans triplet, règles historiques figées ; triplet partiel ou
+divergent jamais complété ni reporté sur le pack courant. Validation humaine inchangée :
 aucun POSTED avant décision humaine.
 **Côte d'Ivoire :** mappings toujours `verified: false`, non
 activés (CI reste sur `ci-2026-v1`) ; au niveau du livre de mappings, un mapping non vérifié
@@ -312,7 +351,7 @@ et le routage part en revue humaine avec son motif bloquant
 s'appuie sur un mapping non validé**. Le pack brouillon CI v2
 n'est **pas branché sur le flux courant** ; le binaire de
 production charge les packs embarqués (courants ci-2026-v1 /
-tg-2026-v2, relecture tg-2026-v1) sans injection.
+tg-2026-v2-1, relecture tg-2026-v2 et tg-2026-v1) sans injection.
 Preuves, et seulement ce qui suit. Le test d'intégration
 `crates/core-accounting/tests/draft_pack_unverified_vat_mapping.rs`
 injecte un pack brouillon construit dans le test et démontre le
@@ -334,7 +373,7 @@ approbation humaine. Le test
 prouve reprise et rejeu BLOCKED d'un dossier tamponné
 tg-2026-v1 en ventilation/provenance v1 (4452), jamais recalculés
 par le pack courant. La provenance réelle du pack
-(`pack_id`/`pack_version`/`content_hash` du manifeste v2) est
+(`pack_id`/`pack_version`/`content_hash` du manifeste courant) est
 vérifiée sur l'extraction, la proposition HITL et le contexte
 fiscal de l'écriture. Aucun écran HITL n'est démontré.
 **Ventilation par nature (#111) : le routeur d'ingestion résout
@@ -398,7 +437,8 @@ services extérieurs 62-63).
 - [x] **Mappings TVA TG** (4431/4441/4449/4451/4452/4453/4454) —
   confirmés par écrit le **2026-12-23** par l'expert-comptable
   togolais, suite à l'échange du 2026-12-22 ; `verified: true`
-  dans `country-packs/tg/tg-2026-v2/vat_account_mappings.yaml`,
+  dans `vat_account_mappings.yaml` des packs `tg-2026-v2` puis
+  `tg-2026-v2-1` (inchangé à l'octet),
   `expert_validation` tracée au manifeste. 4453 (transport,
   charge 61) et 4454 (services extérieurs et autres charges,
   62/63) explicitement applicables SYSCOHADA, ajoutés au
@@ -410,14 +450,17 @@ services extérieurs 62-63).
   - **Taux** unique 18 % (CGI art. 195), pas de taux réduit
     standard — déjà la règle vérifiée `TG_VAT_STANDARD` du pack.
   - **Seuil d'assujettissement** depuis le 2025-01-01 : obligatoire
-    au-delà de 100 000 000 FCFA de CA annuel ; entreprises déjà
-    assujetties au 2024-12-31 sur l'ancien seuil de 60 M FCFA
-    maintenues trois exercices (jusqu'au 2027-12-31) même sous
-    100 M ; option volontaire sous le seuil, engagement 5 ans.
-    La règle `TG_VAT_TURNOVER_THRESHOLD` reste `verified: false`
-    dans le pack : le paramétrage (transition, option, professions
-    assujetties de plein droit) n'est pas implémenté ni validé
-    comme règle par cette PR.
+    pour un CA annuel **strictement supérieur** à 100 000 000 FCFA
+    (lettre du 2026-12-23 + circulaire OTR n°001 du 14/01/2025) ;
+    professions libérales assujetties de plein droit ; entreprises
+    déjà assujetties au 2024-12-31 sur l'ancien seuil de 60 M FCFA
+    maintenues pendant la transition 2025-2027 même sous 100 M ;
+    sortie anticipée distincte de l'option volontaire de 5 ans
+    (art. 176). `TG_VAT_TURNOVER_THRESHOLD` est `verified: true`
+    dans `tg-2026-v2-1` (revue du 2026-12-24) ; aucun nouveau
+    comparateur n'est encodé dans le moteur, transition, sortie
+    anticipée et option restent documentées sans être modélisées
+    par le schéma.
   - **Liquidation** à chaque échéance : solde 443 (collectée)
     contre 445 (déductible) ; positif → crédit 4441 (TVA due),
     négatif → débit 4449 (crédit à reporter).
@@ -426,10 +469,30 @@ services extérieurs 62-63).
     certaines professions (libérales, commissionnaires de
     transport aérien/maritime…) assujetties de plein droit quel
     que soit le CA.
-- [ ] Règles TG en attente inchangées : **6 règles `verified: false`**
-  (§ 3 : seuil TVA, FEC, retenues art. 98/99) — aucune n'est activée
-  par cette confirmation des mappings.
-  - Confirmé par écrit : [x] — Date : 2026-12-23 — Validateur :
+- [x] **Six règles TG revues le 2026-12-24** — `verified: true`
+  dans `country-packs/tg/tg-2026-v2-1/tax_rules.yaml`, source et
+  périmètre précis par règle dans `verification_note`/`scope`,
+  lettres citées sans être reproduites. Aucun taux, montant,
+  logique de calcul ni règle HITL ne change ; aucun nouveau champ
+  YAML. Détails que le schéma ne modélise pas, documentés ici :
+  - `TG_FEC_REQUIREMENTS` : numéro unique, QR et empreinte quand
+    le dispositif sera opérationnel ; **validation documentaire
+    seulement** — non opérationnel au 2026-12-24, pas de
+    calendrier officiel, facture papier valide pendant la
+    transition (LPF art. 64) ; **aucun blocage ni motif HITL pour
+    absence de FEC**. Sources : lettre du 2026-12-24, LPF art. 62
+    (LF 2026 n°2025-002), arrêté n°029/MFB/CAB/UPF du 19/02/2026.
+  - Retenues art. 99 : 3 % résident avec attestation valable
+    (3 mois calendaires, LPF art. 10), 5 % résident avec NIF sans
+    attestation valable, 20 % résident sans NIF ni attestation
+    avec annexe nominative Dimana ; assiette brute HT,
+    reversement au plus tard le 15 du mois suivant, attestation
+    individuelle de retenue. Échéances, annexe et validité
+    d'attestation ne sont pas modélisées par le schéma.
+  - `TG_WITHHOLDING_ART98_NON_RESIDENT` : 20 % brut HT, champ de
+    l'art. 98 LPF, versement dans le mois suivant ; convention
+    fiscale applicable à vérifier au cas par cas, jamais présumée.
+  - Confirmé par écrit : [x] — Date : 2026-12-24 — Validateur :
     expert-comptable togolais
 
 ### 5.3 Arrondis et équilibre

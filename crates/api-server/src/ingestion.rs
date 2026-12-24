@@ -702,7 +702,7 @@ pub struct Ingestion {
     pub gemini: Arc<dyn GeminiClient + Send + Sync>,
     pub(crate) entry_stage: Arc<dyn EntryStage + Send + Sync>,
     /// Registre de packs injecté (tests) ; `None` = packs embarqués
-    /// courants (ci-2026-v1 / tg-2026-v2) + relecture tg-2026-v1.
+    /// courants (ci-2026-v1 / tg-2026-v2-1) + relecture tg-2026-v2/tg-2026-v1.
     /// La production ne l'injecte jamais.
     pub(crate) pack_resolver: Option<Arc<CountryPackResolver>>,
     pub(crate) extraction_version: ExtractionVersion,
@@ -5875,7 +5875,7 @@ mod tests {
     }
 
     /// #111, fixtures d'ingestion : pack réel `tg-2026-v2`
-    /// (reviewed, pack courant TG) résolu par provenance. Pour chaque nature — 61,
+    /// (reviewed, relecture seule) résolu par provenance exacte. Pour chaque nature — 61,
     /// 62, 63, autre achat, immobilisation — le compte TVA, le
     /// montant exact recalculé par le moteur (18 % de 100 000) et
     /// l'équilibre sont vérifiés sur la proposition d'ingestion.
@@ -6140,11 +6140,11 @@ mod tests {
                 .expect("new proposal computed");
         assert!(matches!(outcome, ProposalOutcome::Proposed(_)));
         let provenance = provenance.expect("dated provenance");
-        assert_eq!(provenance.pack_id, "tg-2026-v2");
-        assert_eq!(provenance.pack_version, "2.0.0");
+        assert_eq!(provenance.pack_id, "tg-2026-v2-1");
+        assert_eq!(provenance.pack_version, "2.1.0");
         assert_eq!(
             provenance.content_hash,
-            "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
+            "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
         );
     }
 
