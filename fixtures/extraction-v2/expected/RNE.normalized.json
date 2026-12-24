@@ -129,9 +129,9 @@
     "pack_version": "1.0.0"
   },
   "pack_provenance": {
-    "content_hash": "sha256:1d071fe9fe717b3fbae9b87f44595453cce33653c8cebf3870f98e999cbedc9b",
-    "pack_id": "ci-2026-v1",
-    "pack_version": "1.0.0"
+    "content_hash": "sha256:c6d45c77fa20df03ef88f9ae8aa7a37484bc2d5dd71e3c3143dd98d761d2ef71",
+    "pack_id": "ci-2026-v2-1",
+    "pack_version": "2.1.0"
   },
   "record_schema_version": "2",
   "source_schema_version": "2",

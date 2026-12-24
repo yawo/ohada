@@ -1365,7 +1365,10 @@ mod tests {
         ));
         assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::VatNotValidated));
 
-        // Taux réduit CI 9 % : règle non vérifiée
+        // Taux réduit CI 9 % : vérifié dans le pack courant
+        // 2.1.0 depuis le 2026-01-17 (point 1), proposition
+        // équilibrée ; avant cette date, refus ; sous le livre
+        // historique ci-2026-v1, règle non vérifiée, refus.
         let mut reduced = input(
             vec![line(
                 "L1",
@@ -1379,6 +1382,21 @@ mod tests {
         );
         reduced.issue_date = Some("2026-02-01".to_owned());
         let outcome = propose(&reduced);
+        let ProposalOutcome::Proposed(proposal) = outcome else {
+            panic!("9 % vérifié proposé, got {outcome:?}");
+        };
+        assert_eq!(proposal.total_vat_xof, 9_000);
+        assert_eq!(proposal.total_debit_xof, 109_000);
+        assert_eq!(proposal.total_credit_xof, 109_000);
+        reduced.issue_date = Some("2026-01-05".to_owned());
+        let outcome = propose(&reduced);
+        assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::VatNotValidated));
+        reduced.issue_date = Some("2026-02-01".to_owned());
+        let historical = TaxRuleBook::from_yaml(include_str!(
+            "../../../country-packs/ci/ci-2026-v1/tax_rules.yaml"
+        ))
+        .expect("ci v1 tax rules");
+        let outcome = propose_purchase_entry(&reduced, &catalog(), &historical);
         assert!(refusal_codes(&outcome).contains(&ProposalRefusalCode::VatNotValidated));
 
         // Taux sans règle applicable

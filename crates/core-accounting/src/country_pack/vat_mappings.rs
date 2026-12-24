@@ -339,8 +339,9 @@ mod tests {
             assert_eq!(manifest.pack_id, pack_id);
             assert_eq!(manifest.pack_version, "2.0.0");
             match country {
-                // CI : draft, aucune validation, mappings non vérifiés,
-                // pack non affecté (courant CI = ci-2026-v1).
+                // CI v2 historique : draft, aucune validation,
+                // mappings non vérifiés, relecture seule
+                // (courant CI = ci-2026-v2-1).
                 CountryCode::Ci => {
                     assert_eq!(manifest.status, CountryPackStatus::Draft);
                     assert!(manifest.expert_validation.is_none());

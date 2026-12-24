@@ -98,14 +98,14 @@ fn embedded_resolver_sn_assignment_is_published_v1_2_no_fallback() {
     assert!(resolver
         .resolve(CountryCode::Sn, "sn-2026-v1-1", "2026-06-15")
         .is_err());
-    // CI/TG inchangés.
+    // CI 2.1.0/TG inchangés par SN.
     assert_eq!(
         resolver
             .resolve_explicit(CountryCode::Ci, "2026-06-15")
             .expect("CI")
             .manifest()
             .pack_id,
-        "ci-2026-v1"
+        "ci-2026-v2-1"
     );
     assert_eq!(
         resolver

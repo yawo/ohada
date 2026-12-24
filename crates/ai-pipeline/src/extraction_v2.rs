@@ -2301,14 +2301,37 @@ mod tests {
     fn printed_vat_rate_is_checked_against_resolved_pack_only() {
         let mut raw = fixture_value("FNE");
         raw["lines"][0]["vat_rate_printed_bp"] = json!(900);
+        // Pack courant CI 2.1.0 : TVA réduite 9 % vérifiée depuis
+        // le 2026-01-17 (point 1), aucun flag à cette date.
         let normalized = normalize_value(&raw, CountryCode::Ci, "2026-03-11");
-        assert!(has_flag(
+        assert_eq!(normalized.pack_provenance.pack_id, "ci-2026-v2-1");
+        assert!(!has_flag(
             &normalized,
             ValidationFlagCodeV2::UnverifiedPrintedVatRate
         ));
         assert!(!has_flag(
             &normalized,
             ValidationFlagCodeV2::PrintedVatRateNotInPack
+        ));
+        // Même taux sous le pack historique ci-2026-v1 en
+        // relecture : règle non vérifiée, flag conservé.
+        let resolver = CountryPackResolver::embedded().expect("embedded packs");
+        let historical = resolver
+            .resolve_named(CountryCode::Ci, "ci-2026-v1")
+            .expect("CI v1 reread");
+        let normalized = normalize_extraction_v2(
+            &raw,
+            &ExtractionV2Context {
+                tenant_country: CountryCode::Ci,
+                reference_date: "2026-03-11".to_owned(),
+            },
+            historical,
+        )
+        .expect("historical payload normalizes");
+        assert_eq!(normalized.pack_provenance.pack_id, "ci-2026-v1");
+        assert!(has_flag(
+            &normalized,
+            ValidationFlagCodeV2::UnverifiedPrintedVatRate
         ));
 
         raw["document"]["issue_date"] = json!("2026-01-10");

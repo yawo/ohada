@@ -67,10 +67,11 @@ pub struct AppState {
     /// meme origine que l'API, aucun CORS. `None` = API seule.
     frontend_dist: Option<PathBuf>,
     /// Registre de packs pays injecté (tests) ; `None` = packs
-    /// embarqués courants (`ci-2026-v1` / `tg-2026-v2-1` /
-    /// `sn-2026-v1-2` published, mappings TVA réels) plus
-    /// `tg-2026-v2`, `tg-2026-v1`, `sn-2026-v1` et
-    /// `sn-2026-v1-1` en relecture seule.
+    /// embarqués courants (`ci-2026-v2-1` reviewed /
+    /// `tg-2026-v2-1` / `sn-2026-v1-2` published, mappings TVA
+    /// réels) plus `ci-2026-v1`, `ci-2026-v2`, `tg-2026-v2`,
+    /// `tg-2026-v1`, `sn-2026-v1` et `sn-2026-v1-1` en relecture
+    /// seule.
     /// Le binaire de production ne l'injecte jamais.
     country_pack_resolver: Option<Arc<core_accounting::country_pack::CountryPackResolver>>,
     /// #112 : flag Sénégal, désactivé par défaut. SN accepté
@@ -202,7 +203,7 @@ impl AppState {
     /// défaut pour SN : flag fermé, pack absent du résolveur ou
     /// pack non publié refusent, sans repli sur un autre pays.
     /// CI/TG inchangés : leur pack explicite courant résolu est
-    /// affectable (le draft CI historique reste créable).
+    /// affectable (CI 2.1.0 reviewed reste créable, pas published).
     fn ensure_tenant_country_assignable(
         &self,
         country: CountryCode,
@@ -5507,6 +5508,8 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
         assert_eq!(value["id"], "tenant-c");
         assert_eq!(value["country_code"], "CI");
+        // Affectation par défaut à la création : pack CI courant.
+        assert_eq!(value["country_pack_id"], "ci-2026-v2-1");
         assert_eq!(value["hitl_amount_threshold_xof"], "1000000");
         assert_eq!(
             value["journals"].as_array().map(Vec::len),
@@ -5823,6 +5826,8 @@ mod tests {
         assert_eq!(value["country_pack_id"], "tg-2026-v2-1");
         assert_eq!(value["accounting_regime"], "SMT");
         assert_eq!(value["expert_confirmation_status"], "CONFIRMED");
+        // Tenant CI préexistant seedé ci-2026-v1 : aucun backfill,
+        // settings garde le pack stocké malgré le courant 2.1.0.
         let settings = request(app, &tokens.a, "GET", "/tenants/tenant-a/settings", "").await;
         assert_eq!(settings.status(), StatusCode::OK);
         let settings: Value =
@@ -6187,7 +6192,9 @@ mod tests {
         .await?;
         let after = snapshot(pool.clone()).await?;
         assert_eq!(before, after, "historique lignes/provenance inchangé");
-        // Config backfillée depuis l'affectation explicite courante.
+        // Config backfillée par la migration 0021 figée (affectation
+        // d'alors, ci-2026-v1) : historique, pas le courant 2.1.0,
+        // aucun backfill des tenants existants.
         let config: Vec<(String, Option<String>, String, Option<String>, String)> = sqlx::query_as(
             "SELECT id, country_pack_id, accounting_regime,
                         country_pack_effective_from, expert_confirmation_status
@@ -7477,12 +7484,12 @@ mod tests {
         .bind(document["id"].as_str().unwrap())
         .fetch_one(&pool)
         .await?;
-        assert_eq!(extraction_pack.0.as_deref(), Some("ci-2026-v1"));
-        assert_eq!(extraction_pack.1.as_deref(), Some("1.0.0"));
-        assert!(extraction_pack
-            .2
-            .as_deref()
-            .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() == 71));
+        assert_eq!(extraction_pack.0.as_deref(), Some("ci-2026-v2-1"));
+        assert_eq!(extraction_pack.1.as_deref(), Some("2.1.0"));
+        assert_eq!(
+            extraction_pack.2.as_deref(),
+            Some("sha256:c6d45c77fa20df03ef88f9ae8aa7a37484bc2d5dd71e3c3143dd98d761d2ef71")
+        );
         let proposal_pack: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT pack_id, pack_version, content_hash FROM proposal_hitl_entries \
              WHERE tenant_id = 'tenant-a'",
@@ -13934,8 +13941,18 @@ mod tests {
             .iter()
             .find(|rule| rule["id"] == "CI_VAT_REDUCED_9")
             .expect("CI_VAT_REDUCED_9");
-        assert_eq!(reduced["verified"], false);
+        // Pack courant 2.1.0 : TVA réduite 9 % vérifiée (point 1),
+        // taux réduits AIRSI toujours non vérifiés (point 3).
+        assert_eq!(reduced["verified"], true);
         assert_eq!(reduced["effective_from"], "2026-01-17");
+        for id in [
+            "CI_AIRSI_REDUCED_2",
+            "CI_AIRSI_REDUCED_1_5",
+            "CI_AIRSI_REDUCED_0_2",
+        ] {
+            let rule = rules.iter().find(|rule| rule["id"] == id).expect(id);
+            assert_eq!(rule["verified"], false, "{id}");
+        }
         assert!(rules.iter().all(|rule| rule["country"] == "CI"));
 
         let (status, value) = fetch_json_req(
@@ -14015,7 +14032,8 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(value["status"], "POSTED");
 
-        // Règle connue mais non vérifiée : le serveur seul l'envoie en HITL.
+        // TVA réduite 9 % vérifiée dans le pack courant 2.1.0
+        // depuis le 2026-01-17 : POSTED.
         let (status, value) = fetch_json_req(
             app.clone(),
             &tokens.a,
@@ -14029,6 +14047,24 @@ mod tests {
         )
         .await?;
         assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(value["status"], "POSTED");
+
+        // Règle connue mais non vérifiée (taux réduit AIRSI
+        // référencé sur une ligne) : le serveur seul l'envoie en
+        // HITL, jamais POSTED automatique.
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            r#"{"journal_code":"VE","entry_date":"2026-06-15","description":"AIRSI réduit référencé",
+                "confidence_bp":9900,
+                "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1180","line_role":"THIRD_PARTY"},
+                         {"account_code":"4478","side":"CREDIT","amount_xof":"180","line_role":"VAT_OUTPUT","tax_rule_id":"CI_AIRSI_REDUCED_2"},
+                         {"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"OTHER"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
         assert_eq!(value["status"], "PENDING_HITL");
         let reasons = value["reasons"].as_array().expect("reasons array");
         let reason = reasons
@@ -14036,7 +14072,7 @@ mod tests {
             .find(|reason| reason["code"] == "UNVERIFIED_TAX_RULE")
             .expect("UNVERIFIED_TAX_RULE reason");
         assert_eq!(reason["policy_id"], "UNVERIFIED_TAX_RULE");
-        assert_eq!(reason["detail"], "CI_VAT_REDUCED_9");
+        assert_eq!(reason["detail"], "CI_AIRSI_REDUCED_2");
 
         // Identifiant inconnu, d'un autre pays, hors période : 400.
         for (body, expected_error) in [
@@ -14158,7 +14194,7 @@ rules:
         let mut manifest = CountryPackManifest {
             manifest_schema_version: 1,
             country_code: CountryCode::Ci,
-            pack_id: "ci-2026-v1".to_owned(),
+            pack_id: "ci-2026-v2-1".to_owned(),
             pack_version: "0.1.0".to_owned(),
             finance_law_year: 2026,
             effective_from: "2026-01-01".to_owned(),
@@ -14197,13 +14233,13 @@ rules:
         )?;
         let resolver = CountryPackResolver::from_packs(vec![pack])?;
 
-        // Flux courant embarqué : CI v1 sans mappings, TG v2 avec
-        // les sept mappings vérifiés (aucun motif bloquant).
+        // Flux courant embarqué : CI 2.1.0 et TG 2.1.0 avec
+        // mappings vérifiés (aucun motif bloquant).
         let embedded = CountryPackResolver::embedded()?;
-        assert!(embedded
-            .explicit_pack(CountryCode::Ci)?
-            .vat_mapping_book()
-            .is_none());
+        let ci = embedded.explicit_pack(CountryCode::Ci)?;
+        assert_eq!(ci.manifest().pack_id, "ci-2026-v2-1");
+        assert!(ci.vat_mapping_book().is_some());
+        assert!(ci.unverified_vat_mapping_reasons().is_empty());
         let tg = embedded.explicit_pack(CountryCode::Tg)?;
         assert_eq!(tg.manifest().pack_id, "tg-2026-v2-1");
         assert!(tg.vat_mapping_book().is_some());
@@ -15019,6 +15055,361 @@ rules:
         Ok(())
     }
 
+    /// #111, affectation CI 2.1.0 : reprise et rejeu BLOCKED de
+    /// dossiers antérieurs tamponnés ci-2026-v1 (1.0.0) et
+    /// ci-2026-v2 (2.0.0), registre embarqué sans injection,
+    /// comme `tg_200_inflight_resume_and_blocked_replay_keep_origin_triplet`.
+    /// Provenance d'origine intacte (extraction, proposition,
+    /// contexte fiscal), aucun réestampillage sur 2.1.0, aucun
+    /// doublon, zéro POSTED avant décision humaine.
+    #[tokio::test]
+    async fn ci_v1_v2_inflight_resume_and_blocked_replay_keep_origin_triplet() -> Result<()> {
+        use core_accounting::country_pack::{CountryPackResolver, PackProvenance};
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_catalog(
+            "CI",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"611","label":"Transports sur achats","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "611",
+        )?);
+        let ingestion = ingestion.with_extraction_version(
+            crate::ingestion::ExtractionVersion::resolve(None, None)
+                .map_err(|_| anyhow::anyhow!("default extraction version"))?,
+        );
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let embedded = CountryPackResolver::embedded()?;
+        let current = embedded.explicit_pack(core_accounting::CountryCode::Ci)?;
+        assert_eq!(current.manifest().pack_id, "ci-2026-v2-1");
+        assert_eq!(current.manifest().pack_version, "2.1.0");
+
+        // (étiquette, triplet d'origine exact, compte TVA attendu :
+        // v1 sans mappings = 4452, v2 mappings = 4453 transport).
+        let origins: [(&str, PackProvenance, &str); 2] = [
+            (
+                "v1",
+                PackProvenance {
+                    pack_id: "ci-2026-v1".to_owned(),
+                    pack_version: "1.0.0".to_owned(),
+                    content_hash:
+                        "sha256:1d071fe9fe717b3fbae9b87f44595453cce33653c8cebf3870f98e999cbedc9b"
+                            .to_owned(),
+                },
+                "4452",
+            ),
+            (
+                "v2",
+                PackProvenance {
+                    pack_id: "ci-2026-v2".to_owned(),
+                    pack_version: "2.0.0".to_owned(),
+                    content_hash:
+                        "sha256:a5b57d5b8c341aeff500d8c7f0b877fec6a887befa1a8e699df9d2a1f621ed04"
+                            .to_owned(),
+                },
+                "4453",
+            ),
+        ];
+
+        for (label, origin, vat_account) in &origins {
+            let origin_pack =
+                embedded.resolve_provenance(core_accounting::CountryCode::Ci, origin)?;
+            assert_eq!(origin_pack.provenance(), *origin);
+            assert!(!embedded.is_current_pack(&origin.pack_id));
+
+            let mut raw = v2_fixture("invoice");
+            raw["country_code_detected"] = json!("CI");
+            raw["document"]["issue_date"] = json!("2026-01-05");
+            raw["document"]["due_date"] = json!("2026-02-05");
+            raw["lines"][0]["description"] = json!("Transport fictif");
+            let normalized = ai_pipeline::extraction_v2::normalize_extraction_v2(
+                &raw,
+                &ai_pipeline::extraction_v2::ExtractionV2Context {
+                    tenant_country: core_accounting::CountryCode::Ci,
+                    reference_date: "2026-12-24".to_owned(),
+                },
+                origin_pack,
+            )
+            .map_err(|e| anyhow::anyhow!("normalize {label}: {e}"))?;
+            assert_eq!(normalized.pack_provenance, *origin);
+            let normalized_json = serde_json::to_string(&normalized)?;
+            let consumer = json!({
+                "extraction_schema_version": "2",
+                "document_type": raw["document_type"],
+                "document_subtype": raw["document_subtype"],
+                "normalized": serde_json::from_str::<Value>(&normalized_json)?,
+            });
+            let suggestion = |account: &str| {
+                json!({"output": {
+                    "overall_confidence_bp": 9999,
+                    "decisions": [{"line_ref": "L1", "selected_account": account,
+                                   "confidence_bp": 9999, "candidate_rank": 1,
+                                   "rationale": "fixture transition CI"}]
+                }})
+            };
+            let resume_doc = format!("doc-ci-{label}-resume");
+            let resume_ext = format!("ext-ci-{label}-resume");
+            let blocked_doc = format!("doc-ci-{label}-blocked");
+            let blocked_ext = format!("ext-ci-{label}-blocked");
+            for (doc, ext) in [(&resume_doc, &resume_ext), (&blocked_doc, &blocked_ext)] {
+                sqlx::query(
+                    "INSERT INTO source_documents \
+                     (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, doc_type, \
+                      triage_status, complexity) \
+                     VALUES ($1, 'tenant-a', 'UPLOAD', '', $2, 'application/pdf', 'now', 'PURCHASE_INVOICE', \
+                             'ACCEPTED', 'SIMPLE')",
+                )
+                .bind(doc)
+                .bind(format!("sha-{doc}"))
+                .execute(&pool)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO extractions \
+                     (id, tenant_id, document_id, model, schema_version, payload_json, \
+                      confidence_bp, created_at, pack_id, pack_version, content_hash) \
+                     VALUES ($1, 'tenant-a', $2, 'test', '2', $3, 9500, 'now', $4, $5, $6)",
+                )
+                .bind(ext)
+                .bind(doc)
+                .bind(raw.to_string())
+                .bind(&origin.pack_id)
+                .bind(&origin.pack_version)
+                .bind(&origin.content_hash)
+                .execute(&pool)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO extraction_normalized_v2 \
+                     (extraction_id, tenant_id, record_schema_version, normalized_json, \
+                      fragment_pack_id, fragment_pack_version, fragment_content_hash, created_at) \
+                     VALUES ($1, 'tenant-a', $2, $3, $4, $5, $6, 'now')",
+                )
+                .bind(ext)
+                .bind(&normalized.record_schema_version)
+                .bind(&normalized_json)
+                .bind(&normalized.extraction_v2_pack_provenance.pack_id)
+                .bind(&normalized.extraction_v2_pack_provenance.pack_version)
+                .bind(&normalized.extraction_v2_pack_provenance.content_hash)
+                .execute(&pool)
+                .await?;
+            }
+            let triplet_of = |entry_id: String| {
+                let pool = pool.clone();
+                async move {
+                    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+                        "SELECT pack_id, pack_version, content_hash FROM proposal_hitl_entries \
+                             WHERE tenant_id = 'tenant-a' AND entry_id = $1",
+                    )
+                    .bind(&entry_id)
+                    .fetch_one(&pool)
+                    .await?;
+                    let context: String = sqlx::query_scalar(
+                        "SELECT tax_context_json FROM journal_entries WHERE id = $1",
+                    )
+                    .bind(&entry_id)
+                    .fetch_one(&pool)
+                    .await?;
+                    let context: Value = serde_json::from_str(&context)?;
+                    Ok::<_, anyhow::Error>((marker, context))
+                }
+            };
+            let assert_origin = |marker: &(Option<String>, Option<String>, Option<String>),
+                                 context: &Value| {
+                assert_eq!(
+                    marker,
+                    &(
+                        Some(origin.pack_id.clone()),
+                        Some(origin.pack_version.clone()),
+                        Some(origin.content_hash.clone())
+                    ),
+                    "triplet proposition = {label} d'origine, pas 2.1.0"
+                );
+                assert_eq!(context["pack_id"], origin.pack_id);
+                assert_eq!(context["pack_version"], origin.pack_version);
+                assert_eq!(context["content_hash"], origin.content_hash);
+            };
+
+            // Reprise sous courant 2.1.0 par la vraie route HTTP :
+            // PENDING_HITL, compte TVA du pack d'origine, zéro
+            // POSTED, reprise répétée sans doublon.
+            let (status, resumed) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/documents/{resume_doc}/resume"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{label}: {resumed}");
+            let document = &resumed["document"];
+            assert_eq!(document["status"], "PENDING_HITL", "{label}: {document}");
+            assert_eq!(document["extraction_id"], resume_ext.as_str());
+            let entry_id = document["entry_id"].as_str().expect("entry").to_owned();
+            let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
+            let (marker, context) = triplet_of(entry_id.clone()).await?;
+            assert_origin(&marker, &context);
+            let counts: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1 AND status='POSTED'), \
+                        (SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1), \
+                        (SELECT COUNT(*) FROM hitl_tasks WHERE tenant_id='tenant-a' AND document_id=$1)",
+            )
+            .bind(&resume_doc)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(counts, (0, 1, 1), "{label}: zéro POSTED avant décision");
+            let (status, resumed_again) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/documents/{resume_doc}/resume"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{label}: {resumed_again}");
+            assert_eq!(resumed_again["document"]["entry_id"], entry_id);
+            assert_eq!(resumed_again["document"]["hitl_task_id"], task_id);
+            let entries: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1",
+            )
+            .bind(&resume_doc)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(entries, 1, "{label}: reprise sans doublon");
+            let (status, detail) =
+                fetch_json(app.clone(), &tokens.a, &format!("/hitl/{task_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {detail}");
+            assert_eq!(detail["extraction_state"]["kind"], "V2");
+            assert_eq!(detail["extraction_state"]["approvable"], true);
+            assert_eq!(
+                detail["entry_proposal"]["lines"][1]["account_code"], *vat_account,
+                "{label}: ventilation du pack d'origine"
+            );
+            let (status, approved) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{task_id}/approve"),
+                r#"{"note":"dossier CI antérieur validé"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{label}: {approved}");
+            assert_eq!(approved["status"], "POSTED");
+            let totals: (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(SUM(debit),0), COALESCE(SUM(credit),0) \
+                 FROM journal_lines WHERE entry_id = $1",
+            )
+            .bind(&entry_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                totals,
+                (118000, 118000),
+                "{label}: POSTED équilibré (reprise)"
+            );
+
+            // BLOCKED antérieur : refus dur, correction produit,
+            // rejeu sous courant 2.1.0 = proposition liée triplet
+            // d'origine, zéro POSTED avant décision.
+            sqlx::query(
+                "INSERT INTO document_imputation_suggestions \
+                 (extraction_id, tenant_id, decision_model, embedding_model, \
+                  embedding_version, prompt_version, output_json, candidates_json, created_at) \
+                 VALUES ($1, 'tenant-a', 'test', 'test', 'test', 'test', $2, '[]', 'now')",
+            )
+            .bind(&blocked_ext)
+            .bind(suggestion("699999")["output"].to_string())
+            .execute(&pool)
+            .await?;
+            let outcome = ingestion::send_proposal_to_hitl(
+                &pool,
+                "tenant-a",
+                &blocked_doc,
+                &blocked_ext,
+                &consumer,
+                &suggestion("699999"),
+                core_accounting::CountryCode::Ci,
+                9500,
+                "2026-01-06T00:00:00Z",
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+            .expect("dossier BLOCKED CI antérieur");
+            assert_eq!(outcome.entry_status, "BLOCKED", "{label}");
+            let case_id = outcome.blocked_case_id.clone().expect("case");
+            let (status, corrected) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{case_id}/correct-source"),
+                r#"{"line_ref":"L1","account_code":"611"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{label}: {corrected}");
+            let (status, replay) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{case_id}/replay"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{label}: {replay}");
+            assert_eq!(replay["status"], "PENDING_HITL", "{label}: {replay}");
+            let linked_entry = replay["entry_id"].as_str().expect("linked").to_owned();
+            let linked_task = replay["linked_task_id"]
+                .as_str()
+                .expect("linked task")
+                .to_owned();
+            let (marker, context) = triplet_of(linked_entry.clone()).await?;
+            assert_origin(&marker, &context);
+            let posted: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1 AND status='POSTED'",
+            )
+            .bind(&blocked_doc)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(posted, 0, "{label}: zéro POSTED avant décision (rejeu)");
+            let origin_row: (String, String, String) = sqlx::query_as(
+                "SELECT pack_id, pack_version, content_hash FROM extractions WHERE id = $1",
+            )
+            .bind(&blocked_ext)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                origin_row,
+                (
+                    origin.pack_id.clone(),
+                    origin.pack_version.clone(),
+                    origin.content_hash.clone()
+                ),
+                "{label}: extraction d'origine jamais réécrite"
+            );
+            let (status, approved) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("/hitl/{linked_task}/approve"),
+                r#"{"note":"rejeu CI antérieur validé"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{label}: {approved}");
+            assert_eq!(approved["status"], "POSTED");
+            let totals: (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(SUM(debit),0), COALESCE(SUM(credit),0) \
+                 FROM journal_lines WHERE entry_id = $1",
+            )
+            .bind(&linked_entry)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                totals,
+                (118000, 118000),
+                "{label}: POSTED équilibré (rejeu)"
+            );
+        }
+        std::fs::remove_dir_all(&storage_dir).ok();
+        Ok(())
+    }
+
     /// Triplet partiel (#141, revue) : identifiant absent mais
     /// version ou empreinte présente = refus explicite en reprise
     /// (dossier BLOCKED, aucune écriture) et en rejeu, jamais un
@@ -15188,8 +15579,10 @@ rules:
         Ok(())
     }
 
-    /// Résolveur embarqué de production (courants ci-v1/tg-v2 +
-    /// relecture tg-v1), sans injection : les parcours v2/BLOCKED
+    /// Résolveur embarqué de production (courants
+    /// ci-2026-v2-1/tg-2026-v2-1/sn-2026-v1-2 + relecture
+    /// ci-2026-v1/ci-2026-v2/tg-2026-v2/tg-2026-v1/sn anciens),
+    /// sans injection : les parcours v2/BLOCKED
     /// ci-dessous passent par le pack courant réel.
     fn tg_v2_resolver() -> Result<Arc<core_accounting::country_pack::CountryPackResolver>> {
         Ok(Arc::new(
@@ -15529,69 +15922,67 @@ rules:
         Ok(())
     }
 
-    /// #111, revue #145 : dossier CI fictif par le vrai chemin
-    /// upload -> extraction -> suggestion -> proposition ->
-    /// PENDING_HITL, résolveur isolé portant le pack réel
-    /// ci-2026-v2-1 (affectation de test uniquement, embarqué
-    /// inchangé CI v1). Taux AIRSI réduit imprimé 2 % reconnu
+    /// #111/#147 rejoué sur le vrai pack courant : dossier CI
+    /// fictif par le vrai chemin upload -> extraction ->
+    /// suggestion -> proposition -> PENDING_HITL, résolveur
+    /// embarqué sans injection (ci-2026-v2-1 reviewed courant).
+    /// Taux AIRSI réduit imprimé 2 % reconnu
     /// pour information (quatrième écrit Diago : pas de retenue
     /// côté acheteur) : proposition classique 604/4452 au débit,
     /// 401 au TTC intégral, zéro 4478, total_airsi_xof "0", note
     /// non bloquante lisible dans le détail HITL via l'API, zéro
     /// POSTED à confiance maximale, POSTED seulement après
     /// approbation humaine. Reconnaissance 1,5 % et 0,2 % aussi.
-    /// Même taux 1,5 % sous le pack courant CI v1 : refus motivé
+    /// Même taux 1,5 % sous l'ancien pack ci-2026-v1 épinglé
+    /// dans son résolveur isolé : refus motivé
     /// AIRSI_NOT_VALIDATED, dossier BLOCKED, aucune écriture —
     /// la reconnaissance ne fuit pas hors du triplet 2.1.0.
     #[tokio::test]
-    async fn ci_airsi_reduced_real_dossier_path_isolated_pack_2_1_0() -> Result<()> {
+    async fn ci_airsi_reduced_real_dossier_path_current_pack_2_1_0_no_injection() -> Result<()> {
         use core_accounting::country_pack::{
-            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
+            CountryPackManifest, CountryPackResolver, ResolvedCountryPack,
         };
-        const MANIFEST: &str = include_str!("../../../country-packs/ci/ci-2026-v2-1/manifest.yaml");
-        const TAX_RULES: &str =
-            include_str!("../../../country-packs/ci/ci-2026-v2-1/tax_rules.yaml");
-        const MAPPINGS: &str =
-            include_str!("../../../country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml");
-        let manifest = CountryPackManifest::from_yaml_with_file_contents(
-            MANIFEST,
+        // Vrai courant embarqué, triplet exact, aucune injection
+        // dans les parcours 200/150/20 bp ni les refus ci-dessous.
+        let current = CountryPackResolver::embedded()?
+            .explicit_pack(CountryCode::Ci)?
+            .provenance();
+        assert_eq!(current.pack_id, "ci-2026-v2-1");
+        assert_eq!(current.pack_version, "2.1.0");
+        assert_eq!(
+            current.content_hash,
+            "sha256:c6d45c77fa20df03ef88f9ae8aa7a37484bc2d5dd71e3c3143dd98d761d2ef71"
+        );
+        // Ancien pack v1 réel, résolveur isolé pour le seul refus
+        // 1,5 % hors reconnaissance.
+        const V1_MANIFEST: &str =
+            include_str!("../../../country-packs/ci/ci-2026-v1/manifest.yaml");
+        const V1_TAX_RULES: &str =
+            include_str!("../../../country-packs/ci/ci-2026-v1/tax_rules.yaml");
+        let v1_manifest = CountryPackManifest::from_yaml_with_file_contents(
+            V1_MANIFEST,
             [
                 (
-                    "country-packs/ci/ci-2026-v2-1/tax_rules.yaml",
-                    TAX_RULES.as_bytes(),
+                    "country-packs/ci/ci-2026-v1/tax_rules.yaml",
+                    V1_TAX_RULES.as_bytes(),
                 ),
                 (
-                    "country-packs/ci/ci-2026-v2-1/hitl_policies.yaml",
-                    include_bytes!("../../../country-packs/ci/ci-2026-v2-1/hitl_policies.yaml")
+                    "country-packs/ci/ci-2026-v1/hitl_policies.yaml",
+                    include_bytes!("../../../country-packs/ci/ci-2026-v1/hitl_policies.yaml")
                         as &[u8],
                 ),
                 (
-                    "country-packs/ci/ci-2026-v2-1/journal_codes.yaml",
-                    include_bytes!("../../../country-packs/ci/ci-2026-v2-1/journal_codes.yaml"),
-                ),
-                (
-                    "country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml",
-                    MAPPINGS.as_bytes(),
+                    "country-packs/ci/ci-2026-v1/journal_codes.yaml",
+                    include_bytes!("../../../country-packs/ci/ci-2026-v1/journal_codes.yaml"),
                 ),
             ],
         )?;
-        let pack = ResolvedCountryPack::with_vat_mapping_book(
-            manifest,
-            TaxRuleBook::from_yaml(TAX_RULES)?,
-            Some(VatAccountMappingBook::from_yaml(MAPPINGS)?),
-        )?;
-        assert_eq!(pack.provenance().pack_id, "ci-2026-v2-1");
-        let resolver = Arc::new(
-            CountryPackResolver::from_packs(vec![pack])?
-                .with_explicit_assignment(CountryCode::Ci, "ci-2026-v2-1")?,
-        );
-        // Embarqué inchangé : aucune affectation courante 2.1.0.
-        assert_eq!(
-            CountryPackResolver::embedded()?
-                .explicit_pack(CountryCode::Ci)?
-                .manifest()
-                .pack_id,
-            "ci-2026-v1"
+        let v1_pack = ResolvedCountryPack::new(v1_manifest, TaxRuleBook::from_yaml(V1_TAX_RULES)?)?;
+        assert_eq!(v1_pack.provenance().pack_id, "ci-2026-v1");
+        assert_eq!(v1_pack.provenance().pack_version, "1.0.0");
+        let v1_resolver = Arc::new(
+            CountryPackResolver::from_packs(vec![v1_pack])?
+                .with_explicit_assignment(CountryCode::Ci, "ci-2026-v1")?,
         );
 
         let extraction = |rate: &str, number: &str| {
@@ -15612,23 +16003,21 @@ rules:
             {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
             ]}"#;
 
-        // --- Pack 2.1.0 isolé, taux imprimé 2 % ---
+        // --- Pack courant 2.1.0 sans injection, taux imprimé 2 % ---
         let storage_dir = test_storage_dir();
         let mut ingestion = invoice_ingestion(storage_dir.clone());
         ingestion.gemini = Arc::new(MockGemini {
             response: extraction("2", "F-CI-AIRSI-2"),
         });
-        ingestion.entry_stage = Arc::new(
-            suggestion_stage_with_choice("CI", catalog, "604", Some("604"), 10_000)?
-                .with_pack_resolver(resolver.clone()),
-        );
-        let ingestion = ingestion.with_pack_resolver(resolver.clone());
-        let (app, pool, tokens) = test_app_with_ingestion_and_cors(
-            Some(ingestion),
-            Vec::new(),
-            Some((*resolver).clone()),
-        )
-        .await?;
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "CI",
+            catalog,
+            "604",
+            Some("604"),
+            10_000,
+        )?);
+        let (app, pool, tokens) =
+            test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
         let (status, value) = upload(
             app.clone(),
             &tokens.a,
@@ -15674,6 +16063,48 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(counts, (0, 1, 1), "zéro POSTED à confiance maximale");
+        // Triplet exact 2.1.0 : extraction, proposition et
+        // contexte fiscal du nouveau dossier, sans injection.
+        let extraction_triplet: (String, String, String) = sqlx::query_as(
+            "SELECT pack_id, pack_version, content_hash FROM extractions \
+             WHERE tenant_id='tenant-a' AND document_id=$1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            extraction_triplet,
+            (
+                current.pack_id.clone(),
+                current.pack_version.clone(),
+                current.content_hash.clone()
+            )
+        );
+        let proposal_triplet: (String, String, String, String) = sqlx::query_as(
+            "SELECT p.pack_id, p.pack_version, p.content_hash, e.tax_context_json \
+             FROM proposal_hitl_entries p \
+             JOIN journal_entries e ON e.id = p.entry_id \
+             WHERE p.tenant_id='tenant-a' AND e.document_id=$1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            (
+                proposal_triplet.0.as_str(),
+                proposal_triplet.1.as_str(),
+                proposal_triplet.2.as_str()
+            ),
+            (
+                current.pack_id.as_str(),
+                current.pack_version.as_str(),
+                current.content_hash.as_str()
+            )
+        );
+        let tax_context: Value = serde_json::from_str(&proposal_triplet.3)?;
+        assert_eq!(tax_context["pack_id"], current.pack_id);
+        assert_eq!(tax_context["pack_version"], current.pack_version);
+        assert_eq!(tax_context["content_hash"], current.content_hash);
         // Détail HITL via l'API : tâche, avertissement, lignes persistées.
         let (status, detail) =
             fetch_json(app.clone(), &tokens.a, &format!("/hitl/{task_id}")).await;
@@ -15718,7 +16149,7 @@ rules:
         assert_eq!(approved["status"], "POSTED");
         std::fs::remove_dir_all(storage_dir)?;
 
-        // --- Reconnaissance 1,5 % et 0,2 % sous pack 2.1.0 isolé ---
+        // --- Reconnaissance 1,5 % et 0,2 % sous pack courant 2.1.0 ---
         for (rate, number, rule_id) in [
             ("1.5", "F-CI-AIRSI-15", "CI_AIRSI_REDUCED_1_5"),
             ("0.2", "F-CI-AIRSI-02", "CI_AIRSI_REDUCED_0_2"),
@@ -15728,17 +16159,15 @@ rules:
             ingestion.gemini = Arc::new(MockGemini {
                 response: extraction(rate, number),
             });
-            ingestion.entry_stage = Arc::new(
-                suggestion_stage_with_choice("CI", catalog, "604", Some("604"), 10_000)?
-                    .with_pack_resolver(resolver.clone()),
-            );
-            let ingestion = ingestion.with_pack_resolver(resolver.clone());
-            let (app, _pool, tokens) = test_app_with_ingestion_and_cors(
-                Some(ingestion),
-                Vec::new(),
-                Some((*resolver).clone()),
-            )
-            .await?;
+            ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+                "CI",
+                catalog,
+                "604",
+                Some("604"),
+                10_000,
+            )?);
+            let (app, _pool, tokens) =
+                test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
             let (status, value) = upload(
                 app,
                 &tokens.a,
@@ -15784,17 +16213,15 @@ rules:
             ingestion.gemini = Arc::new(MockGemini {
                 response: extraction(rate, number),
             });
-            ingestion.entry_stage = Arc::new(
-                suggestion_stage_with_choice("CI", catalog, "604", Some("604"), 10_000)?
-                    .with_pack_resolver(resolver.clone()),
-            );
-            let ingestion = ingestion.with_pack_resolver(resolver.clone());
-            let (app, pool, tokens) = test_app_with_ingestion_and_cors(
-                Some(ingestion),
-                Vec::new(),
-                Some((*resolver).clone()),
-            )
-            .await?;
+            ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+                "CI",
+                catalog,
+                "604",
+                Some("604"),
+                10_000,
+            )?);
+            let (app, pool, tokens) =
+                test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
             let (status, value) = upload(
                 app,
                 &tokens.a,
@@ -15824,21 +16251,23 @@ rules:
             std::fs::remove_dir_all(storage_dir)?;
         }
 
-        // --- Même dossier 1,5 % sous CI v1 courant : refus motivé ---
+        // --- Même dossier 1,5 % sous ancien CI v1 isolé : refus motivé ---
         let storage_dir = test_storage_dir();
         let mut ingestion = invoice_ingestion(storage_dir.clone());
         ingestion.gemini = Arc::new(MockGemini {
             response: extraction("1.5", "F-CI-AIRSI-15-V1"),
         });
-        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
-            "CI",
-            catalog,
-            "604",
-            Some("604"),
-            10_000,
-        )?);
-        let (app, pool, tokens) =
-            test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
+        ingestion.entry_stage = Arc::new(
+            suggestion_stage_with_choice("CI", catalog, "604", Some("604"), 10_000)?
+                .with_pack_resolver(v1_resolver.clone()),
+        );
+        let ingestion = ingestion.with_pack_resolver(v1_resolver.clone());
+        let (app, pool, tokens) = test_app_with_ingestion_and_cors(
+            Some(ingestion),
+            Vec::new(),
+            Some((*v1_resolver).clone()),
+        )
+        .await?;
         let (status, value) = upload(
             app.clone(),
             &tokens.a,
@@ -15875,54 +16304,55 @@ rules:
 
     /// #111, re-revue #145 : vrai flux extraction v2 (défaut) du
     /// taux AIRSI réduit. Donnée normalisée `airsi_rate_printed_bp`
-    /// portée jusqu'au moteur : pack CI 2.1.0 isolé = proposition
+    /// portée jusqu'au moteur : pack CI 2.1.0 courant embarqué
+    /// sans injection = proposition
     /// classique persistée équilibrée, 401 au TTC intégral, zéro
     /// 4478, total_airsi_xof "0", note non bloquante pas de
     /// retenue côté acheteur, zéro POSTED ; présent illisible
     /// (null + UNREADABLE) = refus motivé, absent (null +
     /// ABSENT) = proposition sans note ; valeur
-    /// extraite hors CI 2.1.0 (Togo courant, CI v1 courant) =
+    /// extraite hors CI 2.1.0 (Togo courant, ancien CI v1
+    /// épinglé en résolveur isolé) =
     /// refus motivé AIRSI_NOT_VALIDATED, jamais silencieux.
     #[tokio::test]
     async fn ci_airsi_reduced_v2_normalized_real_flow() -> Result<()> {
         use core_accounting::country_pack::{
-            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
+            CountryPackManifest, CountryPackResolver, ResolvedCountryPack,
         };
-        const MANIFEST: &str = include_str!("../../../country-packs/ci/ci-2026-v2-1/manifest.yaml");
-        const TAX_RULES: &str =
-            include_str!("../../../country-packs/ci/ci-2026-v2-1/tax_rules.yaml");
-        const MAPPINGS: &str =
-            include_str!("../../../country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml");
-        let manifest = CountryPackManifest::from_yaml_with_file_contents(
-            MANIFEST,
+        // Courant embarqué 2.1.0 sans injection pour les parcours
+        // CI ci-dessous ; ancien v1 réel épinglé en isolé pour le
+        // seul refus hors reconnaissance.
+        let current = CountryPackResolver::embedded()?
+            .explicit_pack(CountryCode::Ci)?
+            .provenance();
+        assert_eq!(current.pack_id, "ci-2026-v2-1");
+        assert_eq!(current.pack_version, "2.1.0");
+        const V1_MANIFEST: &str =
+            include_str!("../../../country-packs/ci/ci-2026-v1/manifest.yaml");
+        const V1_TAX_RULES: &str =
+            include_str!("../../../country-packs/ci/ci-2026-v1/tax_rules.yaml");
+        let v1_manifest = CountryPackManifest::from_yaml_with_file_contents(
+            V1_MANIFEST,
             [
                 (
-                    "country-packs/ci/ci-2026-v2-1/tax_rules.yaml",
-                    TAX_RULES.as_bytes(),
+                    "country-packs/ci/ci-2026-v1/tax_rules.yaml",
+                    V1_TAX_RULES.as_bytes(),
                 ),
                 (
-                    "country-packs/ci/ci-2026-v2-1/hitl_policies.yaml",
-                    include_bytes!("../../../country-packs/ci/ci-2026-v2-1/hitl_policies.yaml")
+                    "country-packs/ci/ci-2026-v1/hitl_policies.yaml",
+                    include_bytes!("../../../country-packs/ci/ci-2026-v1/hitl_policies.yaml")
                         as &[u8],
                 ),
                 (
-                    "country-packs/ci/ci-2026-v2-1/journal_codes.yaml",
-                    include_bytes!("../../../country-packs/ci/ci-2026-v2-1/journal_codes.yaml"),
-                ),
-                (
-                    "country-packs/ci/ci-2026-v2-1/vat_account_mappings.yaml",
-                    MAPPINGS.as_bytes(),
+                    "country-packs/ci/ci-2026-v1/journal_codes.yaml",
+                    include_bytes!("../../../country-packs/ci/ci-2026-v1/journal_codes.yaml"),
                 ),
             ],
         )?;
-        let pack = ResolvedCountryPack::with_vat_mapping_book(
-            manifest,
-            TaxRuleBook::from_yaml(TAX_RULES)?,
-            Some(VatAccountMappingBook::from_yaml(MAPPINGS)?),
-        )?;
-        let ci_resolver = Arc::new(
-            CountryPackResolver::from_packs(vec![pack])?
-                .with_explicit_assignment(CountryCode::Ci, "ci-2026-v2-1")?,
+        let v1_pack = ResolvedCountryPack::new(v1_manifest, TaxRuleBook::from_yaml(V1_TAX_RULES)?)?;
+        let v1_resolver = Arc::new(
+            CountryPackResolver::from_packs(vec![v1_pack])?
+                .with_explicit_assignment(CountryCode::Ci, "ci-2026-v1")?,
         );
         let catalog = r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
             {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
@@ -15988,12 +16418,12 @@ rules:
             Ok((value, app, pool, tokens, storage_dir))
         }
 
-        // --- CI 2.1.0 isolé, taux v2 lu 200 bp ---
+        // --- CI 2.1.0 courant sans injection, taux v2 lu 200 bp ---
         let (value, app, pool, tokens, storage_dir) = upload_v2(
             payload("CI", "F-CI-AIRSI-V2-2", json!(200), "READ"),
             "CI",
             catalog,
-            Some(ci_resolver.clone()),
+            None,
             false,
             "facture fictive CI AIRSI v2",
         )
@@ -16028,7 +16458,15 @@ rules:
             normalized["extraction"]["lines"][0]["airsi_rate_printed_bp"], 200,
             "normalisé : {normalized}"
         );
-        assert_eq!(normalized["pack_provenance"]["pack_id"], "ci-2026-v2-1");
+        assert_eq!(normalized["pack_provenance"]["pack_id"], current.pack_id);
+        assert_eq!(
+            normalized["pack_provenance"]["pack_version"],
+            current.pack_version
+        );
+        assert_eq!(
+            normalized["pack_provenance"]["content_hash"],
+            current.content_hash
+        );
         let posted: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1 AND status='POSTED'",
         )
@@ -16059,7 +16497,7 @@ rules:
                 payload("CI", number, json!(rate), "READ"),
                 "CI",
                 catalog,
-                Some(ci_resolver.clone()),
+                None,
                 false,
                 "facture fictive CI AIRSI hors liste",
             )
@@ -16089,7 +16527,7 @@ rules:
             payload("CI", "F-CI-AIRSI-V2-ILLISIBLE", Value::Null, "UNREADABLE"),
             "CI",
             catalog,
-            Some(ci_resolver.clone()),
+            None,
             false,
             "facture fictive CI AIRSI illisible",
         )
@@ -16121,7 +16559,7 @@ rules:
             payload("CI", "F-CI-AIRSI-V2-ABSENT", Value::Null, "ABSENT"),
             "CI",
             catalog,
-            Some(ci_resolver),
+            None,
             false,
             "facture fictive CI sans AIRSI",
         )
@@ -16166,12 +16604,12 @@ rules:
         assert_eq!(entries, 0);
         std::fs::remove_dir_all(storage_dir)?;
 
-        // --- CI v1 courant, valeur v2 extraite = refus motivé ---
+        // --- Ancien CI v1 isolé, valeur v2 extraite = refus motivé ---
         let (value, _app, pool, _tokens, storage_dir) = upload_v2(
             payload("CI", "F-CI-AIRSI-V2-V1", json!(150), "READ"),
             "CI",
             catalog,
-            None,
+            Some(v1_resolver),
             false,
             "facture fictive CI v1 AIRSI v2",
         )
@@ -16184,7 +16622,7 @@ rules:
                 .is_some_and(|refusals| refusals
                     .iter()
                     .any(|refusal| refusal["code"] == "AIRSI_NOT_VALIDATED")),
-            "refus CI v1 : {document}"
+            "refus ancien CI v1 : {document}"
         );
         let entries: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1",
@@ -16193,6 +16631,136 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(entries, 0);
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #111, affectation CI 2.1.0 : création d'un tenant CI sans
+    /// pack demandé = ci-2026-v2-1 stocké (API + base + settings),
+    /// demande neuve ci-2026-v1/ci-2026-v2 refusée sans création,
+    /// et nouveau dossier daté hors période refusé sans repli
+    /// sur les packs en relecture (aucune écriture).
+    #[tokio::test]
+    async fn ci_2_1_0_tenant_creation_old_pack_refusal_and_out_of_period() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let created = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-ci-210", "name": "Cabinet CI fictif", "country_code": "CI",
+                "accounting_regime": "NORMAL"}"#,
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["country_code"], "CI");
+        assert_eq!(value["country_pack_id"], "ci-2026-v2-1");
+        let stored: (String, String) = sqlx::query_as(
+            "SELECT country_code, country_pack_id FROM tenants WHERE id = 'tenant-ci-210'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stored, ("CI".to_owned(), "ci-2026-v2-1".to_owned()));
+        let new_token = value["token"].as_str().expect("token").to_owned();
+        let settings = request(
+            app.clone(),
+            &new_token,
+            "GET",
+            "/tenants/tenant-ci-210/settings",
+            "",
+        )
+        .await;
+        assert_eq!(settings.status(), StatusCode::OK);
+        let settings: Value =
+            serde_json::from_slice(&to_bytes(settings.into_body(), usize::MAX).await?)?;
+        assert_eq!(settings["country_pack_id"], "ci-2026-v2-1");
+
+        // Affectation neuve aux anciens packs : refusée, zéro
+        // tenant créé, aucun repli silencieux.
+        for (id, pack_id) in [
+            ("tenant-ci-v1", "ci-2026-v1"),
+            ("tenant-ci-v2", "ci-2026-v2"),
+        ] {
+            let refused = request(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                "/tenants",
+                &format!(
+                    r#"{{"id": "{id}", "name": "Refusé", "country_code": "CI",
+                        "country_pack_id": "{pack_id}"}}"#
+                ),
+            )
+            .await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{pack_id}");
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(count, 0, "{pack_id}: zéro création");
+        }
+
+        // Nouveau dossier CI daté 2025-12-31, résolveur embarqué
+        // sans injection : refus hors période du pack courant
+        // exact, dossier BLOCKED, aucune écriture, pas de repli
+        // sur v1/v2 en relecture.
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: r#"{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+              "supplier":{"name":"Fournisseur fictif CI","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":10000},
+              "document":{"number":"F-CI-2025","issue_date":"2025-12-31","confidence_bp":10000},
+              "lines":[{"line_ref":"L1","description":"Marchandises fictives","amount_ht":100000,"vat_rate_printed_pct":18,
+                "vat_amount":18000,"amount_ttc":118000,"confidence_bp":10000}],
+              "totals":{"total_ht":100000,"total_vat":18000,"total_ttc":118000,"arithmetic_consistent":true},
+              "e_invoice":{"kind":"NONE","qr_code_present":false,"evidence":""},
+              "tg_tax_attestation":{"status":"NOT_APPLICABLE"},
+              "mobile_money":{"is_mobile_money":false},
+              "quality":{"overall_confidence_bp":10000,"flags":[]}}"#
+                .to_owned(),
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "CI",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "604",
+            Some("604"),
+            10_000,
+        )?);
+        let (app, pool, tokens) =
+            test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
+        let (status, value) = upload(
+            app,
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture fictive CI 2025".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "BLOCKED", "document : {document}");
+        assert!(
+            document["entry_proposal"]["refusals"]
+                .as_array()
+                .is_some_and(|refusals| refusals.iter().any(|refusal| {
+                    refusal["code"] == "PACK_NOT_EFFECTIVE_ON_DATE"
+                        && refusal["message"]
+                            .as_str()
+                            .is_some_and(|message| message.contains("ci-2026-v2-1"))
+                })),
+            "refus hors période pack courant exact : {document}"
+        );
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1",
+        )
+        .bind(document["id"].as_str().expect("doc"))
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 0, "aucune écriture hors période");
         std::fs::remove_dir_all(storage_dir)?;
         Ok(())
     }

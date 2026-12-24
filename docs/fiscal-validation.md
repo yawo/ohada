@@ -11,15 +11,17 @@ par une.
 - **Date du dossier :** 2026-12-10
 - **Périmètre :** `specs/tax_rules_ci.yaml` (version 1), `specs/tax_rules_tg.yaml`
   (version 1), `CLAUDE.md` (sections 3 à 5) et, depuis #111, les mappings TVA
-  des packs v2 `country-packs/ci/ci-2026-v2/` (brouillon non activé),
-  `country-packs/ci/ci-2026-v2-1/` (2.1.0, `reviewed`, revue CI
-  partielle du 2026-12-24, **non affecté** : le pack CI courant
-  reste `ci-2026-v1`, le pilote reste au Togo) et
+  des packs v2 `country-packs/ci/ci-2026-v2/` (2.0.0, relecture
+  seule), `country-packs/ci/ci-2026-v2-1/` (2.1.0, `reviewed`,
+  revue CI partielle du 2026-12-24, **pack CI courant**
+  explicitement affecté aux nouveaux dossiers, pilote toujours
+  au Togo ; `ci-2026-v1` et `ci-2026-v2` intacts en relecture
+  seule par triplet exact) et
   `country-packs/tg/tg-2026-v2-1/` (pack courant TG des nouveaux
   traitements, version 2.1.0, statut `published` : sept mappings
   TVA confirmés le 2026-12-23 et six règles fiscales revues le
   2026-12-24, FEC documentaire seulement — pas une certification
-  fiscale complète ; CI reste sur `ci-2026-v1`, `tg-2026-v2`
+  fiscale complète ; `tg-2026-v2`
   2.0.0 et `tg-2026-v1` 1.0.0 intacts en relecture seule par
   triplet exact).
 - **Règle du projet :** **rien n'est codé en dur sans validation écrite.**
@@ -29,7 +31,7 @@ par une.
 
 ## Comptage — exhaustivité
 
-Revue CI partielle pour le pack **non affecté** `ci-2026-v2-1`
+Revue CI partielle pour le pack courant `ci-2026-v2-1`
 (2.1.0, `reviewed`, jamais `published`) — réponse signée de
 Moussa Diago, expert-comptable, reçue le 2026-12-24, citée par
 point sans être reproduite (§ 2 et § 5.1) :
@@ -74,8 +76,12 @@ point sans être reproduite (§ 2 et § 5.1) :
   au réel → acheteur hors réel, assiette HT de la vente, débit
   `411` du montant total, crédit `701` du net et `4478` de
   l'AIRSI, selon le quatrième écrit Diago du 2026-12-24.
-- Aucune affectation : CI courant = `ci-2026-v1` ;
-  `ci-2026-v1` et `ci-2026-v2` intacts à l'octet.
+- Affectation explicite : CI courant = `ci-2026-v2-1`
+  (2.1.0, `reviewed`, jamais `published`) pour les nouveaux
+  dossiers et la création de tenant CI ; `ci-2026-v1` et
+  `ci-2026-v2` intacts à l'octet, relecture seule par triplet
+  exact (reprise/rejeu des dossiers antérieurs, aucun
+  réestampillage, aucun backfill tenant/dossier).
 
 Confirmé pour le pack courant TG `tg-2026-v2-1` (2.1.0, `published`) :
 
@@ -156,7 +162,7 @@ Légende des champs :
 
 ### 2.1 TVA
 
-- [x] **CI_VAT_REDUCED_9** (confirmé dans `ci-2026-v2-1` non affecté, point 1) — Énoncé actuel : TVA au taux réduit de 9 %,
+- [x] **CI_VAT_REDUCED_9** (confirmé dans `ci-2026-v2-1` courant, point 1) — Énoncé actuel : TVA au taux réduit de 9 %,
   applicable uniquement à une liste de produits (ordonnance 2026-03 du
   7 janvier 2026, effectif le 17 janvier 2026). Exemples cités : lait,
   produits pétroliers, riz et viande de luxe, aliments pour bétail. Le taux
@@ -172,7 +178,7 @@ Légende des champs :
 
 ### 2.2 Facture Normalisée Électronique (FNE)
 
-- [x] **CI_FNE_VAT_DEDUCTION** (confirmé dans `ci-2026-v2-1` non affecté, point 2) — Énoncé actuel : une facture d'achat soumise
+- [x] **CI_FNE_VAT_DEDUCTION** (confirmé dans `ci-2026-v2-1` courant, point 2) — Énoncé actuel : une facture d'achat soumise
   à TVA sans FNE ni RNE, dont le fournisseur n'est pas dans une catégorie
   dispensée, est mise en attente de validation humaine (`PENDING_HITL`) avec
   alerte fiscale ; pour un fournisseur dispensé, ne pas bloquer mais tracer
@@ -212,7 +218,7 @@ Légende des champs :
   - Source attendue : DGI CI.
   - Validé : [ ] — Date : ______ — Validateur : ______
 
-- [x] **CI_AIRSI_SERVICE_WITHHOLDING_2** (confirmé dans `ci-2026-v2-1` non affecté, point 4) — Énoncé actuel : retenue de 2 %
+- [x] **CI_AIRSI_SERVICE_WITHHOLDING_2** (confirmé dans `ci-2026-v2-1` courant, point 4) — Énoncé actuel : retenue de 2 %
   sur les paiements faits par une entreprise au régime réel à un prestataire
   de services relevant de la taxe de l'entreprenant
   (`specs/tax_rules_ci.yaml`, `verified: false` ; `CLAUDE.md` § 4).
@@ -248,14 +254,15 @@ Légende des champs :
     `[À VÉRIFIER]` de `CLAUDE.md` § 4 (AIRSI).
   - Validé : [ ] — Date : ______ — Validateur : ______
 
-### 2.4 Revue CI partielle du 2026-12-24 — pack `ci-2026-v2-1` non affecté
+### 2.4 Revue CI partielle du 2026-12-24 — pack `ci-2026-v2-1` courant
 
 Réponse signée de Moussa Diago, expert-comptable, reçue le
 2026-12-24, citée par point sans être reproduite. Le pack
 `ci-2026-v2-1` (2.1.0) est `reviewed` pour cette revue partielle,
-jamais `published` ; **aucune affectation** (CI courant =
-`ci-2026-v1`, pilote au Togo), `ci-2026-v1` et `ci-2026-v2`
-intacts à l'octet, YAML historiques inchangés.
+jamais `published` ; **affecté explicitement aux nouveaux
+dossiers CI** (pilote toujours au Togo), `ci-2026-v1` et
+`ci-2026-v2` intacts à l'octet en relecture seule, YAML
+historiques inchangés.
 
 - Point 1 — `CI_VAT_REDUCED_9` `verified: true` : 9 % depuis le
   17/01/2026, ordonnance n° 2026-03 du 07/01 et communiqué DGI du
@@ -276,7 +283,7 @@ intacts à l'octet, YAML historiques inchangés.
 - Point 3 — **ouvert** : AIRSI ventes/importations, l'expert
   distingue 2 %, 1,5 % et 0,2 % (note DGI n° 042 et CGI) ; le
   pack historique dit 2,5 %, 1,5 % et 0,2 %. Écart corrigé dans
-  le nouveau pack non affecté : `CI_AIRSI_REDUCED_2` à 200
+  le pack 2.1.0 : `CI_AIRSI_REDUCED_2` à 200
   points de base, distinct de la retenue de services de 2 %.
   Les trois taux réduits restent `verified: false` uniquement
   faute de liste officielle des produits DGI ; aucun changement
@@ -475,17 +482,18 @@ sans triplet, règles historiques figées ; triplet partiel ou
 divergent jamais complété ni reporté sur le pack courant. Validation humaine inchangée :
 aucun POSTED avant décision humaine.
 **Côte d'Ivoire :** les sept mappings sont `verified: true` dans
-le pack **non affecté** `ci-2026-v2-1` (2.1.0, `reviewed`, point 7
+le pack courant `ci-2026-v2-1` (2.1.0, `reviewed`, point 7
 de la revue partielle du 2026-12-24, § 2.4/§ 5.1), toujours
-`verified: false` dans `ci-2026-v2` ; aucune activation (CI reste
-sur `ci-2026-v1`) ; au niveau du livre de mappings, un mapping non vérifié
+`verified: false` dans `ci-2026-v2` en relecture seule ; au niveau du livre de mappings, un mapping non vérifié
 refuse l'usage automatique (`VatAccountMappingBook::automatic_use`)
 et le routage part en revue humaine avec son motif bloquant
 (`route_automatic`) ; **aucune déclaration, même brouillon, ne
 s'appuie sur un mapping non validé**. Le pack brouillon CI v2
 n'est **pas branché sur le flux courant** ; le binaire de
-production charge les packs embarqués (courants ci-2026-v1 /
-tg-2026-v2-1, relecture tg-2026-v2 et tg-2026-v1) sans injection.
+production charge les packs embarqués (courants
+ci-2026-v2-1 / tg-2026-v2-1 / sn-2026-v1-2, relecture
+ci-2026-v1, ci-2026-v2, tg-2026-v2, tg-2026-v1, sn-2026-v1 et
+sn-2026-v1-1) sans injection.
 Preuves, et seulement ce qui suit. Le test d'intégration
 `crates/core-accounting/tests/draft_pack_unverified_vat_mapping.rs`
 injecte un pack brouillon construit dans le test et démontre le
@@ -516,7 +524,7 @@ immobilisations (classe 2), transport facturé séparément
 (charges 61), services extérieurs et autres charges (62/63),
 autres achats sinon ; compte et libellé viennent des données du
 pack, aucun taux ni montant en dur. La facture transport du test
-produit donc 4453. Sans livre de mappings (ci-2026-v1 courant,
+produit donc 4453. Sans livre de mappings (ci-2026-v1 et
 tg-2026-v1 en relecture, affichage historique figé), le
 comportement antérieur est inchangé (4451 classe 2, 4452 sinon) ;
 la validation humaine comme les blocages existants sont
@@ -551,7 +559,7 @@ stricte 4451/4452/4453/4454 selon la nature de la dépense
 (immobilisations / achats classe 60 / transport charge 61 /
 services extérieurs 62-63).
 
-### 5.1 Côte d'Ivoire — revue partielle du 2026-12-24, pack non affecté
+### 5.1 Côte d'Ivoire — revue partielle du 2026-12-24, pack courant
 
 - [x] **Mappings TVA CI** (point 7) — confirmés par la réponse
   signée de Moussa Diago, expert-comptable, reçue le 2026-12-24
@@ -564,10 +572,11 @@ services extérieurs 62-63).
   immobilisations, `4452` marchandises/matières/fournitures,
   `4453` transport facturé séparément, `4454` services extérieurs
   et autres charges.
-- Version **non affectée** : `ci-2026-v2-1` (2.1.0) est
+- Version **courante affectée** : `ci-2026-v2-1` (2.1.0) est
   `reviewed`, jamais `published` (trois taux réduits AIRSI encore
-  `verified: false`) ; le pack CI courant reste `ci-2026-v1`, le
-  pilote reste au Togo, `ci-2026-v2` reste non affecté.
+  `verified: false`) ; affectation explicite aux nouveaux
+  dossiers CI, pilote toujours au Togo, `ci-2026-v1` et
+  `ci-2026-v2` en relecture seule.
 - Point 3 seul ouvert (§ 2.4) : liste officielle DGI des
   produits aux taux réduits AIRSI ventes/importations (taux
   confirmés, liste produits non publiée) ; quatrième écrit du
@@ -716,7 +725,7 @@ Le draft historique ci-dessus (`sn-2026-v1`, 1.0.0) reste intact
 `published` : le point 7 reste ouvert. Source : réponse écrite
 de Moussa Diago, expert-comptable, reçue le 2026-12-24, citée
 par point sans être reproduite ; date de revue, pas date
-d'effet. Pilote = Togo, pack CI courant = `ci-2026-v1`,
+d'effet. Pilote = Togo, pack CI courant = `ci-2026-v2-1`,
 `OHADA_SN_ENABLED` fermé, aucun tenant SN réel même flag ouvert,
 aucun repli CI/TG.
 

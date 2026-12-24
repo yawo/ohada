@@ -91,7 +91,8 @@ croisées entre elles.
   affectés, 4478 autres impôts et contributions retenus à la
   source. Ajout explicite et tracé par compte (`source.page`),
   pas une modification silencieuse du plan commun ; aucun autre
-  compte touché. Le pack CI 2.1.0 reste non affecté.
+  compte touché. Le pack CI 2.1.0 est le pack CI courant
+  affecté aux nouveaux dossiers (reviewed, pas published).
 
 ## Limites et incertitudes connues
 
