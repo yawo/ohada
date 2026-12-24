@@ -15,7 +15,7 @@
     "schema_version": { "const": "1" },
     "document_type": { "enum": ["PURCHASE_INVOICE", "SALES_INVOICE", "BANK_STATEMENT", "MOBILE_MONEY_STATEMENT", "OTHER"] },
     "currency": { "enum": ["XOF", "OTHER", "UNREADABLE"] },
-    "country_code_detected": { "enum": ["CI", "TG", "OTHER", "UNKNOWN"] },
+    "country_code_detected": { "enum": ["CI", "TG", "SN", "OTHER", "UNKNOWN"] },
     "supplier": {
       "type": "object", "additionalProperties": false,
       "required": ["name", "tax_id", "tax_id_kind", "confidence_bp"],

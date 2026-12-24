@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use api_server::{
-    connect_database, parse_cors_origins, parse_tenant_credentials, resolve_bind_address, router,
-    run_migrations, seed_accounts, AppState,
+    connect_database, parse_cors_origins, parse_sn_enabled, parse_tenant_credentials,
+    resolve_bind_address, router, run_migrations, seed_accounts, AppState,
 };
 use std::env;
 
@@ -25,6 +25,12 @@ async fn main() -> Result<()> {
     // avant toute opération DB, indépendamment des clés provider.
     api_server::ingestion::ExtractionVersion::validate_startup_env()
         .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
+    // #112 : flag SN fermé par défaut, valeur illisible = démarrage bloqué.
+    let sn_enabled = match env::var("OHADA_SN_ENABLED") {
+        Ok(value) => parse_sn_enabled(Some(&value))?,
+        Err(env::VarError::NotPresent) => parse_sn_enabled(None)?,
+        Err(error) => anyhow::bail!("OHADA_SN_ENABLED unreadable: {error}"),
+    };
     let database_url = env::var("DATABASE_URL").context("DATABASE_URL must be set")?;
     let address = resolve_bind_address(
         env::var("API_BIND_ADDR").ok().as_deref(),
@@ -48,7 +54,7 @@ async fn main() -> Result<()> {
     // le démarrage plutôt que de servir un ledger inutilisable.
     let seeded = seed_accounts(&pool).await?;
     eprintln!("seeded {seeded} accounts from embedded SYSCOHADA catalog");
-    let mut state = AppState::new(pool, token_hash_key)?;
+    let mut state = AppState::new(pool, token_hash_key)?.with_sn_enabled(sn_enabled);
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
     }

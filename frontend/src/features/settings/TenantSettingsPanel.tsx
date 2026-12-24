@@ -68,7 +68,12 @@ export default function TenantSettingsPanel() {
       : settings.isPending ? <p role="status">Chargement des réglages…</p>
       : settings.isError ? <p role="alert" className="text-destructive">{settings.error.message}</p>
       : <>
-        <p className="text-sm">Pays : <strong>{settings.data.country_code === "CI" ? "Côte d’Ivoire" : "Togo"}</strong></p>
+        <p className="text-sm">Pays : <strong>{{ CI: "Côte d’Ivoire", TG: "Togo", SN: "Sénégal (brouillon, hors production)" }[settings.data.country_code]}</strong>
+          {" · Pack : "}<strong>{settings.data.country_pack_id ?? "—"}</strong>
+          {" · Régime : "}<strong>{settings.data.accounting_regime}</strong>
+          {" · Effet : "}<strong>{settings.data.country_pack_effective_from ?? "—"}</strong>
+          {" · Confirmation expert : "}<strong>{settings.data.expert_confirmation_status === "CONFIRMED" ? "confirmée" : "en attente"}</strong>
+        </p>
         {tenant.scopes.includes("admin") ? <SettingsEditor key={tenantId} settings={settings.data} /> : <>
           <dl className="grid gap-3 text-sm sm:grid-cols-3">
             <div><dt>{fields[0].label}</dt><dd className="font-semibold">{settings.data.hitl_amount_threshold_xof === "0" ? "Désactivé" : formatXof(settings.data.hitl_amount_threshold_xof)}</dd></div>

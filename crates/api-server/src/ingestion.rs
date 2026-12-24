@@ -445,6 +445,7 @@ fn validate_persisted_v2(
         let declared = match normalized.tenant_country_code {
             CoreCountryCode::Ci => "CI",
             CoreCountryCode::Tg => "TG",
+            CoreCountryCode::Sn => "SN",
         };
         if declared != tenant_country {
             return v2_invalid("extraction v2 invalide : pays du normalisé divergent du tenant");
@@ -548,6 +549,7 @@ fn validate_persisted_v2(
         let country = match normalized.tenant_country_code {
             CoreCountryCode::Ci => "CI",
             CoreCountryCode::Tg => "TG",
+            CoreCountryCode::Sn => "SN",
         };
         if context["source"] != "AI_PROPOSAL"
             || context["extraction_schema_version"] != "2"
@@ -1100,6 +1102,7 @@ async fn load_tenant_settings(
     let country = match country_code.as_str() {
         "CI" => CoreCountryCode::Ci,
         "TG" => CoreCountryCode::Tg,
+        "SN" => CoreCountryCode::Sn,
         _ => return Ok(None),
     };
     let amount_threshold_xof: i64 = row.try_get("hitl_amount_threshold_xof")?;
@@ -2697,6 +2700,7 @@ async fn replay_blocked_case_tx(
     let country = match extraction.tenant_country_code.as_deref() {
         Some("CI") => CoreCountryCode::Ci,
         Some("TG") => CoreCountryCode::Tg,
+        Some("SN") => CoreCountryCode::Sn,
         _ => return Err(ApiError::internal().into()),
     };
     let now = now_iso();
@@ -3318,7 +3322,7 @@ fn proposal_tax_context_json(
     provenance: Option<&PackProvenance>,
 ) -> String {
     json!({
-        "country": match country { CoreCountryCode::Ci => "CI", CoreCountryCode::Tg => "TG" },
+        "country": match country { CoreCountryCode::Ci => "CI", CoreCountryCode::Tg => "TG", CoreCountryCode::Sn => "SN" },
         "entry_kind": "PURCHASE_INVOICE",
         "source": "AI_PROPOSAL",
         "total_ht_xof": proposal.total_ht_xof.to_string(),
@@ -3720,6 +3724,13 @@ async fn load_document_view(
                     payload,
                     suggestion,
                     CoreCountryCode::Tg,
+                    extraction_provenance.as_ref(),
+                    resolver,
+                ),
+                Some("SN") => entry_proposal_json_for_pack_resolver(
+                    payload,
+                    suggestion,
+                    CoreCountryCode::Sn,
                     extraction_provenance.as_ref(),
                     resolver,
                 ),
@@ -4334,6 +4345,7 @@ fn document_input(
         country_code: match country {
             CoreCountryCode::Ci => ai_pipeline::CountryCode::Ci,
             CoreCountryCode::Tg => ai_pipeline::CountryCode::Tg,
+            CoreCountryCode::Sn => ai_pipeline::CountryCode::Sn,
         },
         channel: match document.channel.as_str() {
             "WHATSAPP" => ai_pipeline::DocumentChannel::Whatsapp,

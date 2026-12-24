@@ -110,6 +110,12 @@ impl TaxRuleBook {
         let yaml = match country {
             CountryCode::Ci => Self::HISTORICAL_CI_RULES_YAML,
             CountryCode::Tg => Self::HISTORICAL_TG_RULES_YAML,
+            // #112 : aucun historique SN, jamais de repli CI/TG.
+            CountryCode::Sn => {
+                return Err(TaxError::InvalidRule(
+                    "no historical tax rules for SN (draft pack, not activated)".to_owned(),
+                ))
+            }
         };
         Self::from_yaml(yaml)
     }

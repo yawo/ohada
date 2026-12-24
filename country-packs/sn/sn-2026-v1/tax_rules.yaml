@@ -1,0 +1,78 @@
+# Country Pack Sénégal v1 (#112) — BROUILLON, hors production.
+# Pilote = Togo. Aucune valeur fiscale togolaise transposée : les
+# hypothèses ci-dessous viennent du CGI sénégalais (loi n°2012-31,
+# édition DGID 2025, loi de finances 2025 n°2025-02) et restent
+# toutes `verified: false` tant qu'un expert-comptable sénégalais
+# ne les a pas confirmées par écrit, même processus qu'au Togo.
+# Rien n'est activé : pack absent des affectations courantes,
+# création de tenant SN refusée par le vrai parcours (flag fermé,
+# pack non publié), aucun repli sur un autre pays.
+version: 1
+country: SN
+rules:
+  - id: SN_VAT_STANDARD
+    country: SN
+    kind: VAT
+    rate_bp: 1800
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/loi-reglement"
+    verified: false
+    verification_note: "Hypothèse à confirmer : taux normal 18 % (CGI art. 369, édition DGID 2025 ; page taux DGID). Revue expert-comptable SN requise avant tout usage."
+    scope: "TVA au taux normal, assujettis au régime réel. Échéance hypothèse : 15 du mois suivant (CGI art. 363), canal SENTAX selon centre. À confirmer."
+  - id: SN_VAT_TOURIST_REDUCED_10
+    country: SN
+    kind: VAT
+    rate_bp: 1000
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: false
+    verification_note: "Hypothèse à confirmer : taux réduit 10 % hébergement touristique agréé (CGI art. 369). Périmètre d'agrément à confirmer par expert SN."
+    scope: "Prestations d'hébergement touristique agréé uniquement. À confirmer."
+  - id: SN_VAT_LIABILITY_CGU_CEILING
+    country: SN
+    kind: VAT
+    rate_bp: null
+    amount_xof: 50000000
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: false
+    verification_note: "Hypothèse à confirmer : pas de seuil général d'assujettissement TVA (CGI art. 354) ; personnes physiques CA TTC <= 50M FCFA à la CGU qui remplace la TVA (CGI art. 134-135), réel simplifié/normal au-delà (art. 126/130), professions libérales au réel quel que soit le CA (art. 136). Aucun comparateur encodé."
+    scope: "Plafond CGU personnes physiques, pas un seuil TVA général. À confirmer."
+  - id: SN_WITHHOLDING_THIRD_PARTIES_5
+    country: SN
+    kind: WITHHOLDING
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: false
+    verification_note: "Hypothèse à confirmer : retenue 5 % brut HT sur prestations payées à des personnes physiques non au réel, facture >= 25 000 FCFA (CGI art. 200), reversement 15 du mois suivant. Champ exact à confirmer par expert SN."
+    scope: "Sommes versées à des tiers prestataires résidents visés par l'art. 200. À confirmer."
+  - id: SN_WITHHOLDING_RENT_5
+    country: SN
+    kind: WITHHOLDING
+    rate_bp: 500
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: false
+    verification_note: "Hypothèse à confirmer : retenue 5 % loyer brut HT, non obligatoire sous 150 000 FCFA mensuels par local (CGI art. 201). À confirmer par expert SN."
+    scope: "Loyers versés à des bailleurs personnes physiques. À confirmer."
+  - id: SN_E_INVOICE_ART447
+    country: SN
+    kind: E_INVOICE
+    rate_bp: null
+    amount_xof: null
+    effective_from: null
+    effective_to: null
+    source_url: "https://www.dgid.sn/ressources"
+    verified: false
+    verification_note: "Hypothèse à confirmer : facture électronique posée par CGI art. 447 (LF 2025 n°2025-02), portail public/plateforme administration, modalités et calendrier renvoyés à un arrêté non publié au 2026-12-24 selon sources consultées. Aucun blocage encodé pour absence de e-facture."
+    scope: "Mentions facture (nom/adresse/NINEA, numéro séquentiel, taxes, TTC) et dématérialisation à venir. À confirmer."

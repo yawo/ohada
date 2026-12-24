@@ -72,6 +72,20 @@ pub struct AppState {
     /// en relecture seule.
     /// Le binaire de production ne l'injecte jamais.
     country_pack_resolver: Option<Arc<core_accounting::country_pack::CountryPackResolver>>,
+    /// #112 : flag Sénégal, désactivé par défaut. Même activé, le
+    /// pack draft non publié refuse la création SN par le vrai
+    /// parcours ; le flag seul n'ouvre jamais un tenant SN.
+    sn_enabled: bool,
+}
+
+/// Parse strict du flag SN (#112) : absent/`false`/`0` = fermé,
+/// `true`/`1` = ouvert, toute autre valeur présente bloque.
+pub fn parse_sn_enabled(value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(other) => bail!("OHADA_SN_ENABLED invalid value: {other}"),
+    }
 }
 
 #[derive(Clone)]
@@ -97,6 +111,7 @@ fn country_code_str(country: CountryCode) -> &'static str {
     match country {
         CountryCode::Ci => "CI",
         CountryCode::Tg => "TG",
+        CountryCode::Sn => "SN",
     }
 }
 
@@ -138,6 +153,7 @@ impl AppState {
             cors_origins: Vec::new(),
             frontend_dist: None,
             country_pack_resolver: None,
+            sn_enabled: false,
         })
     }
 
@@ -171,6 +187,80 @@ impl AppState {
     ) -> Self {
         self.country_pack_resolver = Some(Arc::new(resolver));
         self
+    }
+
+    pub fn with_sn_enabled(mut self, enabled: bool) -> Self {
+        self.sn_enabled = enabled;
+        self
+    }
+
+    /// Garde d'affectation pays/pack à la création d'un tenant
+    /// (#112) : décision sur le résultat réel du résolveur (injecté
+    /// en test, embarqué en production) et le statut du pack
+    /// résolu, jamais sur une condition codée en dur. Fermé par
+    /// défaut pour SN : flag fermé, pack absent du résolveur ou
+    /// pack non publié refusent, sans repli sur un autre pays.
+    /// CI/TG inchangés : leur pack explicite courant résolu est
+    /// affectable (le draft CI historique reste créable).
+    fn ensure_tenant_country_assignable(
+        &self,
+        country: CountryCode,
+        requested_pack_id: Option<&str>,
+    ) -> std::result::Result<String, String> {
+        use core_accounting::country_pack::{CountryPackResolver, CountryPackStatus};
+        let embedded;
+        let resolver = match &self.country_pack_resolver {
+            Some(injected) => injected.as_ref(),
+            None => {
+                embedded = CountryPackResolver::embedded()
+                    .map_err(|error| format!("country pack registry unavailable: {error}"))?;
+                embedded
+            }
+        };
+        let assigned_pack_id = CountryPackResolver::explicit_pack_id(country);
+        if let Some(requested) = requested_pack_id {
+            if requested != assigned_pack_id {
+                // Distinguer, via le résolveur réel, pack absent et
+                // pack présent mais non affectable à ce pays.
+                return Err(match resolver.resolve_named(country, requested) {
+                    Err(_) => format!(
+                        "country pack {requested} absent/not published for {}",
+                        country_code_str(country)
+                    ),
+                    Ok(pack) => format!(
+                        "country pack {requested} not assignable for {}: status {:?}, assigned pack is {assigned_pack_id}",
+                        country_code_str(country),
+                        pack.manifest().status
+                    ),
+                });
+            }
+        }
+        // CI/TG inchangés : sans pack demandé, l'affectation
+        // explicite courante s'applique telle quelle (un résolveur
+        // fixture injecté pour un autre pays ne les bloque pas).
+        if country != CountryCode::Sn && requested_pack_id.is_none() {
+            return Ok(assigned_pack_id.to_owned());
+        }
+        if country == CountryCode::Sn && !self.sn_enabled {
+            return Err(
+                "SN tenant creation refused: SN disabled by feature flag OHADA_SN_ENABLED"
+                    .to_owned(),
+            );
+        }
+        let pack = resolver.explicit_pack(country).map_err(|_| {
+            format!(
+                "{} tenant creation refused: country pack {assigned_pack_id} absent/not published, no fallback to another country",
+                country_code_str(country)
+            )
+        })?;
+        if country == CountryCode::Sn && pack.manifest().status != CountryPackStatus::Published {
+            return Err(format!(
+                "SN tenant creation refused: {} is draft/not published (status {:?}), expert confirmation pending",
+                pack.manifest().pack_id,
+                pack.manifest().status
+            ));
+        }
+        Ok(pack.manifest().pack_id.clone())
     }
 
     pub(crate) fn storage_dir(&self) -> Option<PathBuf> {
@@ -261,13 +351,28 @@ impl AppState {
                 .copied()
                 .flatten()
                 .unwrap_or(CountryCode::Tg);
+            // Garde résolveur/statut (#112) : SN flag fermé, pack
+            // absent ou non publié refuse le bootstrap, aucun
+            // tenant créé, aucun repli autre pays.
+            let assigned_pack_id = self
+                .ensure_tenant_country_assignable(country, None)
+                .map_err(anyhow::Error::msg)?;
             sqlx::query(
-                "INSERT INTO tenants (id, name, country_code, created_at) \
-                 VALUES ($1, $1, $2, CAST(CURRENT_TIMESTAMP AS TEXT)) \
+                "INSERT INTO tenants (id, name, country_code, created_at, \
+                 country_pack_id, country_pack_effective_from, \
+                 expert_confirmation_status) \
+                 VALUES ($1, $1, $2, CAST(CURRENT_TIMESTAMP AS TEXT), $3, \
+                 '2026-01-01', $4) \
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(tenant_id)
             .bind(country_code_str(country))
+            .bind(&assigned_pack_id)
+            .bind(if country == CountryCode::Tg {
+                "CONFIRMED"
+            } else {
+                "PENDING"
+            })
             .execute(&mut *tx)
             .await?;
         }
@@ -321,6 +426,7 @@ pub fn parse_tenant_credentials(value: &str) -> Result<Vec<TenantCredential>> {
         let (tenant_id, country_code) = match raw_tenant_id.rsplit_once('@') {
             Some((id, "CI")) if !id.is_empty() => (id, Some(CountryCode::Ci)),
             Some((id, "TG")) if !id.is_empty() => (id, Some(CountryCode::Tg)),
+            Some((id, "SN")) if !id.is_empty() => (id, Some(CountryCode::Sn)),
             _ => (raw_tenant_id, None),
         };
         let actor_id = fields.get(1).copied().unwrap_or_default();
@@ -3555,6 +3661,10 @@ struct CreateTenantRequest {
     id: String,
     name: String,
     country_code: String,
+    #[serde(default)]
+    country_pack_id: Option<String>,
+    #[serde(default)]
+    accounting_regime: Option<String>,
     #[serde(default, deserialize_with = "de_xof_opt")]
     hitl_amount_threshold_xof: Option<i64>,
     #[serde(default)]
@@ -3624,9 +3734,27 @@ async fn create_tenant(
     if tenant_id.is_empty() || name.is_empty() {
         return Err(bad_request("tenant id and name must not be empty"));
     }
-    if !matches!(request.country_code.as_str(), "CI" | "TG") {
-        return Err(bad_request("country_code must be CI or TG"));
+    let country = match request.country_code.as_str() {
+        "CI" => CountryCode::Ci,
+        "TG" => CountryCode::Tg,
+        "SN" => CountryCode::Sn,
+        _ => return Err(bad_request("country_code must be CI, TG or SN")),
+    };
+    let accounting_regime = request.accounting_regime.as_deref().unwrap_or("NORMAL");
+    if !matches!(accounting_regime, "SMT" | "NORMAL") {
+        return Err(bad_request("accounting_regime must be SMT or NORMAL"));
     }
+    // Garde résolveur/statut (#112) : pack demandé absent ou non
+    // affectable, SN flag fermé/pack absent/pack non publié
+    // refusent sur le résultat réel du résolveur, sans repli.
+    let assigned_pack = state
+        .ensure_tenant_country_assignable(country, request.country_pack_id.as_deref())
+        .map_err(bad_request)?;
+    let expert_confirmation_status = if country == CountryCode::Tg {
+        "CONFIRMED"
+    } else {
+        "PENDING"
+    };
     let threshold = request
         .hitl_amount_threshold_xof
         .unwrap_or(DEFAULT_HITL_AMOUNT_THRESHOLD_XOF);
@@ -3646,13 +3774,19 @@ async fn create_tenant(
         return Err(conflict("tenant already exists"));
     }
     sqlx::query(
-        "INSERT INTO tenants (id, name, country_code, hitl_amount_threshold_xof, created_at) \
-         VALUES ($1, $2, $3, $4, CAST(CURRENT_TIMESTAMP AS TEXT))",
+        "INSERT INTO tenants (id, name, country_code, hitl_amount_threshold_xof, created_at, \
+         country_pack_id, accounting_regime, country_pack_effective_from, \
+         expert_confirmation_status) \
+         VALUES ($1, $2, $3, $4, CAST(CURRENT_TIMESTAMP AS TEXT), $5, $6, \
+         '2026-01-01', $7)",
     )
     .bind(&tenant_id)
     .bind(&name)
     .bind(&request.country_code)
     .bind(threshold)
+    .bind(&assigned_pack)
+    .bind(accounting_regime)
+    .bind(expert_confirmation_status)
     .execute(&mut *tx)
     .await?;
 
@@ -3736,6 +3870,8 @@ async fn create_tenant(
         &tenant_id,
         json!({
             "country_code": request.country_code,
+            "country_pack_id": assigned_pack.clone(),
+            "accounting_regime": accounting_regime,
             "journals": journal_codes.len(),
             "financial_accounts": created_accounts.len(),
             "token_id": token_id,
@@ -3749,6 +3885,10 @@ async fn create_tenant(
             "id": tenant_id,
             "name": name,
             "country_code": request.country_code,
+            "country_pack_id": assigned_pack.clone(),
+            "accounting_regime": accounting_regime,
+            "country_pack_effective_from": "2026-01-01",
+            "expert_confirmation_status": expert_confirmation_status,
             "hitl_amount_threshold_xof": threshold.to_string(),
             "journals": journal_codes,
             "financial_accounts": created_accounts,
@@ -3793,6 +3933,7 @@ async fn load_tenant_ledger_settings(
     let country = match row.try_get::<String, _>("country_code")?.as_str() {
         "CI" => CountryCode::Ci,
         "TG" => CountryCode::Tg,
+        "SN" => CountryCode::Sn,
         _ => return Ok(None),
     };
     Ok(Some(TenantLedgerSettings {
@@ -3992,6 +4133,7 @@ async fn list_tax_rules(
     let country = match tenant.country {
         CountryCode::Ci => "CI",
         CountryCode::Tg => "TG",
+        CountryCode::Sn => "SN",
     };
     let tax_rules: Vec<_> = book
         .rules
@@ -4570,6 +4712,7 @@ async fn submit_journal_entry(
         "country": match tenant.country {
             CountryCode::Ci => "CI",
             CountryCode::Tg => "TG",
+        CountryCode::Sn => "SN",
         },
         "entry_kind": match entry_kind {
             EntryKind::PurchaseInvoice => "PURCHASE_INVOICE",
@@ -4815,7 +4958,7 @@ mod tests {
         sqlx::raw_sql(
             "CREATE TABLE tenants (
                  id TEXT PRIMARY KEY, name TEXT NOT NULL,
-                 country_code TEXT NOT NULL CHECK (country_code IN ('CI', 'TG')),
+                 country_code TEXT NOT NULL CHECK (country_code IN ('CI', 'TG', 'SN')),
                  currency TEXT NOT NULL DEFAULT 'XOF' CHECK (currency = 'XOF'),
                  hitl_amount_threshold_xof BIGINT NOT NULL DEFAULT 1000000
                      CHECK (hitl_amount_threshold_xof >= 0),
@@ -4823,11 +4966,18 @@ mod tests {
                      CHECK (hitl_confidence_threshold_bp BETWEEN 0 AND 10000),
                  reconciliation_date_window_days INTEGER NOT NULL DEFAULT 3
                      CHECK (reconciliation_date_window_days BETWEEN 0 AND 365),
-                 created_at TEXT NOT NULL
+                 created_at TEXT NOT NULL,
+                 country_pack_id TEXT,
+                 accounting_regime TEXT NOT NULL DEFAULT 'NORMAL'
+                     CHECK (accounting_regime IN ('SMT', 'NORMAL')),
+                 country_pack_effective_from TEXT,
+                 expert_confirmation_status TEXT NOT NULL DEFAULT 'PENDING'
+                     CHECK (expert_confirmation_status IN ('PENDING', 'CONFIRMED'))
              );
-             INSERT INTO tenants (id, name, country_code, created_at)
-             VALUES ('tenant-a', 'Cabinet A', 'CI', 'now'),
-                    ('tenant-b', 'Cabinet B', 'TG', 'now');
+             INSERT INTO tenants (id, name, country_code, created_at, country_pack_id,
+                 country_pack_effective_from, expert_confirmation_status)
+             VALUES ('tenant-a', 'Cabinet A', 'CI', 'now', 'ci-2026-v1', '2026-01-01', 'PENDING'),
+                    ('tenant-b', 'Cabinet B', 'TG', 'now', 'tg-2026-v2-1', '2026-01-01', 'CONFIRMED');
              CREATE TABLE api_tokens (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor TEXT NOT NULL,
                  token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
@@ -5471,6 +5621,405 @@ mod tests {
         let disabled_value: Value =
             serde_json::from_slice(&to_bytes(disabled.into_body(), usize::MAX).await?)?;
         assert_eq!(disabled_value["hitl_amount_threshold_xof"], "0");
+        Ok(())
+    }
+
+    /// Résolveur fixture isolé portant le vrai pack SN draft
+    /// (fichiers du repo, empreintes vérifiées) : jamais embarqué,
+    /// jamais le vrai parcours de création.
+    fn sn_draft_resolver() -> Result<core_accounting::country_pack::CountryPackResolver> {
+        use core_accounting::country_pack::{
+            CountryPackManifest, CountryPackResolver, CountryPackStatus, ResolvedCountryPack,
+            VatAccountMappingBook,
+        };
+        const MANIFEST: &str = include_str!("../../../country-packs/sn/sn-2026-v1/manifest.yaml");
+        const TAX: &str = include_str!("../../../country-packs/sn/sn-2026-v1/tax_rules.yaml");
+        const HITL: &str = include_str!("../../../country-packs/sn/sn-2026-v1/hitl_policies.yaml");
+        const JOURNAL: &str =
+            include_str!("../../../country-packs/sn/sn-2026-v1/journal_codes.yaml");
+        const MAPPINGS: &str =
+            include_str!("../../../country-packs/sn/sn-2026-v1/vat_account_mappings.yaml");
+        let manifest = CountryPackManifest::from_yaml_with_file_contents(
+            MANIFEST,
+            [
+                ("country-packs/sn/sn-2026-v1/tax_rules.yaml", TAX.as_bytes()),
+                (
+                    "country-packs/sn/sn-2026-v1/hitl_policies.yaml",
+                    HITL.as_bytes(),
+                ),
+                (
+                    "country-packs/sn/sn-2026-v1/journal_codes.yaml",
+                    JOURNAL.as_bytes(),
+                ),
+                (
+                    "country-packs/sn/sn-2026-v1/vat_account_mappings.yaml",
+                    MAPPINGS.as_bytes(),
+                ),
+            ],
+        )?;
+        assert_eq!(manifest.status, CountryPackStatus::Draft);
+        assert!(manifest.expert_validation.is_none());
+        let pack = ResolvedCountryPack::with_vat_mapping_book(
+            manifest,
+            TaxRuleBook::from_yaml(TAX)?,
+            Some(VatAccountMappingBook::from_yaml(MAPPINGS)?),
+        )?;
+        Ok(CountryPackResolver::from_packs(vec![pack])?
+            .with_explicit_assignment(CountryCode::Sn, "sn-2026-v1")?)
+    }
+
+    /// #112 : SN refusé vrai parcours, cas séparés sur le résultat
+    /// réel du résolveur : flag fermé, flag ouvert pack absent du
+    /// résolveur embarqué, flag ouvert pack draft présent au
+    /// résolveur. Aucune ligne pour l'ID SN demandé (pas de repli
+    /// CI/TG). CI/TG créables avec config pays/pack/régime.
+    #[tokio::test]
+    async fn sn_tenant_creation_refused_flag_off_absent_and_draft_pack() -> Result<()> {
+        let (app, pool, tokens, state) = test_app_with_ingestion_state(None).await?;
+        // 1) Flag fermé (défaut), résolveur embarqué.
+        // 2) Flag ouvert, résolveur embarqué : pack SN absent.
+        for (router_app, needle) in [
+            (app.clone(), "OHADA_SN_ENABLED"),
+            (router(state.with_sn_enabled(true)), "absent/not published"),
+        ] {
+            let refused = request(
+                router_app,
+                &tokens.a,
+                "POST",
+                "/tenants",
+                r#"{"id": "tenant-sn", "name": "Cabinet SN fictif", "country_code": "SN",
+                    "accounting_regime": "SMT"}"#,
+            )
+            .await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            let body =
+                String::from_utf8(to_bytes(refused.into_body(), usize::MAX).await?.to_vec())?;
+            assert!(body.contains(needle), "{body}");
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-sn'")
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(count, 0, "aucune ligne ID SN, aucun repli autre pays");
+        }
+        // 3) Flag ouvert, pack draft présent au résolveur fixture :
+        // refus sur le statut réel Draft, toujours aucune ligne.
+        let (draft_app, draft_pool, draft_tokens, draft_state) =
+            test_app_with_ingestion_and_cors_state(None, Vec::new(), Some(sn_draft_resolver()?))
+                .await?;
+        let refused = request(
+            router(draft_state.with_sn_enabled(true)),
+            &draft_tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-sn", "name": "Cabinet SN fictif", "country_code": "SN",
+                "accounting_regime": "SMT"}"#,
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = String::from_utf8(to_bytes(refused.into_body(), usize::MAX).await?.to_vec())?;
+        assert!(body.contains("draft/not published"), "{body}");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-sn'")
+            .fetch_one(&draft_pool)
+            .await?;
+        assert_eq!(count, 0, "flag seul n'ouvre pas un tenant SN draft");
+        drop(draft_app);
+        // Pack demandé absent du résolveur refusé aussi pour TG,
+        // sans ligne pour l'ID demandé.
+        let absent = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-x", "name": "X", "country_code": "TG",
+                "country_pack_id": "tg-inexistant"}"#,
+        )
+        .await;
+        assert_eq!(absent.status(), StatusCode::BAD_REQUEST);
+        let body = String::from_utf8(to_bytes(absent.into_body(), usize::MAX).await?.to_vec())?;
+        assert!(body.contains("absent/not published"), "{body}");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tenants WHERE id = 'tenant-x'")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 0);
+        // Bootstrap SN refusé par la même garde résolveur/statut.
+        let (_, _, _, boot_state) = test_app_with_ingestion_state(None).await?;
+        let boot = boot_state
+            .bootstrap_tokens(vec![TenantCredential {
+                tenant_id: "tenant-sn-boot".to_owned(),
+                actor_id: "admin".to_owned(),
+                token: "token-sn-boot-fictif".to_owned(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(CountryCode::Sn),
+            }])
+            .await;
+        assert!(boot.is_err(), "bootstrap SN flag fermé refusé");
+        // TG créable, config affichée création + settings.
+        let created = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants",
+            r#"{"id": "tenant-tg2", "name": "Cabinet TG2", "country_code": "TG",
+                "accounting_regime": "SMT"}"#,
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await?)?;
+        assert_eq!(value["country_pack_id"], "tg-2026-v2-1");
+        assert_eq!(value["accounting_regime"], "SMT");
+        assert_eq!(value["expert_confirmation_status"], "CONFIRMED");
+        let settings = request(app, &tokens.a, "GET", "/tenants/tenant-a/settings", "").await;
+        assert_eq!(settings.status(), StatusCode::OK);
+        let settings: Value =
+            serde_json::from_slice(&to_bytes(settings.into_body(), usize::MAX).await?)?;
+        assert_eq!(settings["country_code"], "CI");
+        assert_eq!(settings["country_pack_id"], "ci-2026-v1");
+        assert_eq!(settings["accounting_regime"], "NORMAL");
+        assert_eq!(settings["expert_confirmation_status"], "PENDING");
+        Ok(())
+    }
+
+    /// #112 : tenant SN fictif monté en fixture isolée uniquement
+    /// (insertion directe, jamais POST /tenants), dossier fictif,
+    /// vrai traitement comptable par la route de soumission :
+    /// tâche HITL persistée motif UNVERIFIED_TAX_RULE, aucune
+    /// écriture POSTED, aucune automatisation même à confiance max.
+    #[tokio::test]
+    async fn sn_isolated_fixture_tenant_unverified_rules_persist_hitl_no_posted() -> Result<()> {
+        let (app, pool, tokens) = test_app_with_pack_resolver(sn_draft_resolver()?).await?;
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at, country_pack_id,
+                 accounting_regime, country_pack_effective_from, expert_confirmation_status)
+             VALUES ('tenant-sn', 'Cabinet SN fictif', 'SN', 'now', 'sn-2026-v1',
+                 'SMT', '2026-01-01', 'PENDING');
+             INSERT INTO journal_codes (tenant_id, code, label, kind, is_active)
+             VALUES ('tenant-sn', 'VE', 'Ventes', 'SALES', 1),
+                    ('tenant-sn', 'HA', 'Achats', 'PURCHASES', 1);
+             INSERT INTO source_documents (id, tenant_id, channel, storage_uri, sha256)
+             VALUES ('doc-sn-fictif', 'tenant-sn', 'UPLOAD', 'fixture://sn', 'fixture');",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at)
+             VALUES ('token-sn', 'tenant-sn', 'admin', $1, 'admin', 'now')",
+        )
+        .bind(hash_token(&tokens.hash_key, "token-sn-fictif")?)
+        .execute(&pool)
+        .await?;
+        let body = r#"{"journal_code":"VE","entry_date":"2026-06-15",
+            "description":"Vente fictive SN","document_id":"doc-sn-fictif",
+            "confidence_bp":10000,
+            "lines":[{"account_code":"411","side":"DEBIT","amount_xof":"118000","line_role":"THIRD_PARTY"},
+                     {"account_code":"4431","side":"CREDIT","amount_xof":"18000","line_role":"VAT_OUTPUT","tax_rule_id":"SN_VAT_STANDARD"},
+                     {"account_code":"701","side":"CREDIT","amount_xof":"100000","line_role":"OTHER"}]}"#;
+        let (status, value) = fetch_json_req(
+            app.clone(),
+            "token-sn-fictif",
+            "POST",
+            "/tenants/tenant-sn/journal-entries",
+            body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["status"], "PENDING_HITL", "{value}");
+        let task_id = value["hitl_task_id"]
+            .as_str()
+            .expect("hitl_task_id")
+            .to_owned();
+        // Tâche persistée ouverte + motif lu en base et au détail.
+        let task: (String, String) = sqlx::query_as(
+            "SELECT status, entry_id FROM hitl_tasks WHERE id = $1 AND tenant_id = 'tenant-sn'",
+        )
+        .bind(&task_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(task.0, "OPEN");
+        let reason_codes: Vec<String> = sqlx::query_scalar(
+            "SELECT reason_code FROM hitl_reasons WHERE task_id = $1 ORDER BY policy_id",
+        )
+        .bind(&task_id)
+        .fetch_all(&pool)
+        .await?;
+        assert!(
+            reason_codes
+                .iter()
+                .all(|code| code == "UNVERIFIED_TAX_RULE")
+                && !reason_codes.is_empty(),
+            "{reason_codes:?}"
+        );
+        let (status, detail) = fetch_json_req(
+            app,
+            "token-sn-fictif",
+            "GET",
+            &format!("/hitl/{task_id}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        assert!(detail["reasons"].as_array().is_some_and(|reasons| reasons
+            .iter()
+            .any(|reason| reason["reason_code"] == "UNVERIFIED_TAX_RULE")));
+        // Aucune automatisation : zéro POSTED pour le tenant SN,
+        // écriture en attente équilibrée persistée.
+        let posted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries
+             WHERE tenant_id = 'tenant-sn' AND status = 'POSTED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(posted, 0);
+        let totals: (i64, i64) = sqlx::query_as(
+            "SELECT CAST(COALESCE(SUM(debit), 0) AS BIGINT),
+                    CAST(COALESCE(SUM(credit), 0) AS BIGINT)
+             FROM journal_lines WHERE tenant_id = 'tenant-sn' AND entry_id = $1",
+        )
+        .bind(&task.1)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(totals, (118_000, 118_000));
+        Ok(())
+    }
+
+    /// #112 : vraie migration 0021 sur schéma pré-0021 (tenants
+    /// CI/TG sans colonnes config) : lignes tenants, écritures,
+    /// lignes comptables et provenance pack comparées avant/après,
+    /// pas seulement un compteur dans un schéma déjà migré.
+    #[tokio::test]
+    #[allow(clippy::type_complexity)]
+    async fn migration_0021_preserves_history_lines_and_provenance() -> Result<()> {
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::raw_sql(
+            "CREATE TABLE tenants (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                 country_code TEXT NOT NULL CHECK (country_code IN ('CI', 'TG')),
+                 currency TEXT NOT NULL DEFAULT 'XOF',
+                 hitl_amount_threshold_xof BIGINT NOT NULL DEFAULT 1000000,
+                 hitl_confidence_threshold_bp INTEGER NOT NULL DEFAULT 8500,
+                 created_at TEXT NOT NULL,
+                 reconciliation_date_window_days INTEGER NOT NULL DEFAULT 3);
+             INSERT INTO tenants VALUES
+                 ('tenant-a', 'Cabinet A', 'CI', 'XOF', 500000, 9000, '2026-01-02', 5),
+                 ('tenant-b', 'Cabinet B', 'TG', 'XOF', 0, 8500, '2026-01-03', 3);
+             CREATE TABLE journal_entries (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL,
+                 entry_date TEXT NOT NULL, description TEXT NOT NULL);
+             INSERT INTO journal_entries VALUES
+                 ('entry-a', 'tenant-a', 'POSTED', '2026-02-01', 'Vente CI historique'),
+                 ('entry-b', 'tenant-b', 'POSTED', '2026-02-02', 'Achat TG historique');
+             CREATE TABLE journal_lines (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, entry_id TEXT NOT NULL,
+                 line_no INTEGER NOT NULL, account_code TEXT NOT NULL,
+                 debit INTEGER NOT NULL, credit INTEGER NOT NULL);
+             INSERT INTO journal_lines VALUES
+                 ('l1', 'tenant-a', 'entry-a', 1, '411', 118000, 0),
+                 ('l2', 'tenant-a', 'entry-a', 2, '4431', 0, 18000),
+                 ('l3', 'tenant-a', 'entry-a', 3, '701', 0, 100000),
+                 ('l4', 'tenant-b', 'entry-b', 1, '604', 100000, 0),
+                 ('l5', 'tenant-b', 'entry-b', 2, '4452', 18000, 0),
+                 ('l6', 'tenant-b', 'entry-b', 3, '401', 0, 118000);
+             CREATE TABLE extractions (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, payload_json TEXT NOT NULL,
+                 pack_id TEXT, pack_version TEXT, content_hash TEXT);
+             INSERT INTO extractions VALUES
+                 ('ext-a', 'tenant-a', '{}', NULL, NULL, NULL),
+                 ('ext-b', 'tenant-b', '{}', 'tg-2026-v2', '2.0.0', 'hash-tg-v2');
+             CREATE TABLE proposal_hitl_entries (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+                 pack_id TEXT, pack_version TEXT, content_hash TEXT);
+             INSERT INTO proposal_hitl_entries VALUES
+                 ('prop-b', 'tenant-b', 'tg-2026-v2', '2.0.0', 'hash-tg-v2');",
+        )
+        .execute(&pool)
+        .await?;
+        let snapshot = |pool: AnyPool| async move {
+            let tenants: Vec<(String, String, String, i64, i64, String, i64)> = sqlx::query_as(
+                "SELECT id, name, country_code, hitl_amount_threshold_xof,
+                        hitl_confidence_threshold_bp, created_at,
+                        reconciliation_date_window_days
+                 FROM tenants ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            let entries: Vec<(String, String, String, String, String)> = sqlx::query_as(
+                "SELECT id, tenant_id, status, entry_date, description
+                 FROM journal_entries ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            let lines: Vec<(String, String, String, i64, String, i64, i64)> = sqlx::query_as(
+                "SELECT id, tenant_id, entry_id, line_no, account_code, debit, credit
+                 FROM journal_lines ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            let extractions: Vec<(
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = sqlx::query_as(
+                "SELECT id, tenant_id, pack_id, pack_version, content_hash
+                 FROM extractions ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            let proposals: Vec<(
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = sqlx::query_as(
+                "SELECT id, tenant_id, pack_id, pack_version, content_hash
+                 FROM proposal_hitl_entries ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await?;
+            Ok::<_, anyhow::Error>((tenants, entries, lines, extractions, proposals))
+        };
+        let before = snapshot(pool.clone()).await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/sqlite/0021_senegal_draft_tenant_config.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        let after = snapshot(pool.clone()).await?;
+        assert_eq!(before, after, "historique lignes/provenance inchangé");
+        // Config backfillée depuis l'affectation explicite courante.
+        let config: Vec<(String, Option<String>, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, country_pack_id, accounting_regime,
+                        country_pack_effective_from, expert_confirmation_status
+                 FROM tenants ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            config,
+            vec![
+                (
+                    "tenant-a".to_owned(),
+                    Some("ci-2026-v1".to_owned()),
+                    "NORMAL".to_owned(),
+                    Some("2026-01-01".to_owned()),
+                    "PENDING".to_owned()
+                ),
+                (
+                    "tenant-b".to_owned(),
+                    Some("tg-2026-v2-1".to_owned()),
+                    "NORMAL".to_owned(),
+                    Some("2026-01-01".to_owned()),
+                    "CONFIRMED".to_owned()
+                ),
+            ]
+        );
         Ok(())
     }
 

@@ -283,6 +283,27 @@ mod tests {
                     TG_V2_MAPPINGS.as_bytes(),
                 ),
             ],
+            CountryCode::Sn => vec![
+                (
+                    "country-packs/sn/sn-2026-v1/tax_rules.yaml",
+                    include_bytes!("../../../../country-packs/sn/sn-2026-v1/tax_rules.yaml")
+                        as &[u8],
+                ),
+                (
+                    "country-packs/sn/sn-2026-v1/hitl_policies.yaml",
+                    include_bytes!("../../../../country-packs/sn/sn-2026-v1/hitl_policies.yaml"),
+                ),
+                (
+                    "country-packs/sn/sn-2026-v1/journal_codes.yaml",
+                    include_bytes!("../../../../country-packs/sn/sn-2026-v1/journal_codes.yaml"),
+                ),
+                (
+                    "country-packs/sn/sn-2026-v1/vat_account_mappings.yaml",
+                    include_bytes!(
+                        "../../../../country-packs/sn/sn-2026-v1/vat_account_mappings.yaml"
+                    ),
+                ),
+            ],
         }
     }
 
@@ -326,6 +347,10 @@ mod tests {
                         .expect("validation TG tracée");
                     assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-23"));
                 }
+                CountryCode::Sn => {
+                    assert_eq!(manifest.status, CountryPackStatus::Draft);
+                    assert!(manifest.expert_validation.is_none());
+                }
             }
 
             let book = VatAccountMappingBook::from_yaml(mappings_yaml).expect("mappings parse");
@@ -354,6 +379,9 @@ mod tests {
                             .as_deref()
                             .is_some_and(|note| note.contains("2026-12-23"))
                 })),
+                CountryCode::Sn => {
+                    assert!(book.mappings.iter().all(|mapping| !mapping.verified))
+                }
             }
             assert!(book
                 .mappings

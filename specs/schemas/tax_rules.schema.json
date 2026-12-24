@@ -8,7 +8,7 @@
   "required": ["version", "country", "rules"],
   "properties": {
     "version": { "type": "integer", "minimum": 1 },
-    "country": { "enum": ["CI", "TG"] },
+    "country": { "enum": ["CI", "TG", "SN"] },
     "rules": {
       "type": "array",
       "items": { "$ref": "#/$defs/rule" }
@@ -29,7 +29,7 @@
       ],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
-        "country": { "enum": ["CI", "TG"] },
+        "country": { "enum": ["CI", "TG", "SN"] },
         "kind": { "enum": ["VAT", "WITHHOLDING", "E_INVOICE", "AIRSI"] },
         "rate_bp": { "type": ["integer", "null"], "minimum": 0, "maximum": 10000 },
         "amount_xof": { "type": ["integer", "null"], "minimum": 0 },

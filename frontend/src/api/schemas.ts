@@ -75,7 +75,7 @@ export const HitlReasonCodeSchema = z.enum([
 export const SeveritySchema = z.enum(["BLOCKING", "WARNING"])
 
 /** Pays du tenant (spec : CountryCode). */
-export const CountryCodeSchema = z.enum(["CI", "TG"])
+export const CountryCodeSchema = z.enum(["CI", "TG", "SN"])
 
 /** Scope d'un jeton (spec : MeResponse.scopes, minuscules). */
 export const ScopeSchema = z.enum(["read", "hitl", "admin"])

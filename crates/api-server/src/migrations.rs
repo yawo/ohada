@@ -33,7 +33,11 @@ const SQLITE_VEC_MIGRATION: &str = "0006_account_embeddings_sqlite.sql";
 /// Migrations qui reconstruisent des tables sous SQLite (memes que dans
 /// `scripts/migrate.py`) : les cles etrangeres sont coupees le temps de
 /// l'operation, puis verifiees avant de les reactiver.
-const TABLE_REBUILD_MIGRATIONS: &[&str] = &["0004_tenant_isolation.sql", "0009_authentication.sql"];
+const TABLE_REBUILD_MIGRATIONS: &[&str] = &[
+    "0004_tenant_isolation.sql",
+    "0009_authentication.sql",
+    "0021_senegal_draft_tenant_config.sql",
+];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application SQLite.
 /// Ordre identique a `MIGRATIONS["sqlite"]` de `scripts/migrate.py`.
@@ -121,6 +125,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0020_proposal_blocked_cases.sql",
         include_str!("../../../migrations/0020_proposal_blocked_cases.sql"),
+    ),
+    (
+        "0021_senegal_draft_tenant_config.sql",
+        include_str!("../../../migrations/sqlite/0021_senegal_draft_tenant_config.sql"),
     ),
 ];
 
@@ -210,6 +218,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0020_proposal_blocked_cases.sql",
         include_str!("../../../migrations/0020_proposal_blocked_cases.sql"),
+    ),
+    (
+        "0021_senegal_draft_tenant_config.sql",
+        include_str!("../../../migrations/pg/0021_senegal_draft_tenant_config.sql"),
     ),
 ];
 

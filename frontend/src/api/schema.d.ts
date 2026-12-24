@@ -135,7 +135,7 @@ export interface paths {
         put?: never;
         /**
          * Creation de tenant avec seed des journaux et parametres HITL
-         * @description Exige le scope admin. Cree le tenant (country_code CI ou TG), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).
+         * @description Exige le scope admin. Cree le tenant (country_code CI, TG ou SN (#112 : SN refuse flag ferme ou pack sn-2026-v1 draft non publie, aucun repli)), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).
          */
         post: operations["createTenant"];
         delete?: never;
@@ -739,7 +739,10 @@ export interface components {
             id: string;
             name: string;
             /** @enum {string} */
-            country_code: "CI" | "TG";
+            country_code: "CI" | "TG" | "SN";
+            country_pack_id?: string | null;
+            /** @enum {string} */
+            accounting_regime?: "SMT" | "NORMAL";
             /** @description Seuil HITL de montant TTC ; defaut 1000000, 0 = desactive */
             hitl_amount_threshold_xof?: components["schemas"]["XofAmount"];
             financial_accounts?: components["schemas"]["CreateFinancialAccountRequest"][];
@@ -748,7 +751,14 @@ export interface components {
             id: string;
             name: string;
             /** @enum {string} */
-            country_code: "CI" | "TG";
+            country_code: "CI" | "TG" | "SN";
+            country_pack_id: string | null;
+            /** @enum {string} */
+            accounting_regime: "SMT" | "NORMAL";
+            /** Format: date */
+            country_pack_effective_from: string | null;
+            /** @enum {string} */
+            expert_confirmation_status: "PENDING" | "CONFIRMED";
             hitl_amount_threshold_xof: components["schemas"]["XofAmount"];
             /** @description Codes des journaux par defaut crees (HA, VE, BQ, CA, OD, AN, MM) */
             journals: string[];
@@ -1207,7 +1217,14 @@ export interface components {
         TenantSettings: {
             tenant_id: string;
             /** @enum {string} */
-            country_code: "CI" | "TG";
+            country_code: "CI" | "TG" | "SN";
+            country_pack_id: string | null;
+            /** @enum {string} */
+            accounting_regime: "SMT" | "NORMAL";
+            /** Format: date */
+            country_pack_effective_from: string | null;
+            /** @enum {string} */
+            expert_confirmation_status: "PENDING" | "CONFIRMED";
             hitl_amount_threshold_xof: components["schemas"]["XofAmount"];
             /** @description Seuil de confiance en points de base (8500 = 0.85) */
             hitl_confidence_threshold_bp: number;
@@ -1363,7 +1380,14 @@ export interface components {
         TaxRuleView: {
             id: string;
             /** @enum {string} */
-            country: "CI" | "TG";
+            country: "CI" | "TG" | "SN";
+            country_pack_id?: string | null;
+            /** @enum {string} */
+            accounting_regime?: "SMT" | "NORMAL";
+            /** Format: date */
+            country_pack_effective_from?: string | null;
+            /** @enum {string} */
+            expert_confirmation_status?: "PENDING" | "CONFIRMED";
             /** @enum {string} */
             kind: "VAT" | "WITHHOLDING" | "E_INVOICE" | "AIRSI";
             rate_bp?: number | null;
@@ -1379,7 +1403,14 @@ export interface components {
         };
         TaxRuleListResponse: {
             /** @enum {string} */
-            country: "CI" | "TG";
+            country: "CI" | "TG" | "SN";
+            country_pack_id?: string | null;
+            /** @enum {string} */
+            accounting_regime?: "SMT" | "NORMAL";
+            /** Format: date */
+            country_pack_effective_from?: string | null;
+            /** @enum {string} */
+            expert_confirmation_status?: "PENDING" | "CONFIRMED";
             tax_rules: components["schemas"]["TaxRuleView"][];
         };
     };
