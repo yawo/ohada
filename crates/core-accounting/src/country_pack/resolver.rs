@@ -5,13 +5,24 @@
 //! sélection silencieuse du « dernier » pack, et un document hors de
 //! la période d'effet du pack choisi est refusé plutôt que
 //! réinterprété avec un autre pack. L'affectation explicite actuelle
-//! CI/TG (`ci-2026-v1` / `tg-2026-v1`, brouillons) est une constante
-//! nommée, pas un tri par date : l'affectation par tenant viendra
-//! avec le modèle tenant/régime, sans changer ce contrat.
+//! CI/TG (`ci-2026-v1` brouillon / `tg-2026-v2` reviewed pour les
+//! sept mappings TVA confirmés, pas une certification fiscale
+//! complète) est une constante nommée, pas un tri par date ni un
+//! repli silencieux : l'affectation par tenant viendra avec le
+//! modèle tenant/régime, sans changer ce contrat.
+//!
+//! Deux jeux distincts : les packs *courants* (affectables aux
+//! nouveaux traitements, périodes sans chevauchement par pays) et
+//! le *registre de relecture* immuable (packs courants plus les
+//! packs retirés des affectations, ex. `tg-2026-v1`, résolubles
+//! uniquement par triplet d'origine enregistré). Les périodes des
+//! deux manifestes TG se chevauchent depuis le 01/01/2026 : le
+//! contrôle de non-chevauchement s'applique au jeu courant, jamais
+//! en réécrivant les dates des manifestes (partie de l'empreinte).
 
 use super::{
-    validate_country_pack_manifests, CountryPackError, CountryPackManifest, CountryPackStatus,
-    VatAccountMappingBook,
+    validate_country_pack_manifests, validate_reread_registry_manifests, CountryPackError,
+    CountryPackManifest, CountryPackStatus, VatAccountMappingBook,
 };
 use crate::model::CountryCode;
 use crate::model::HitlReason;
@@ -36,8 +47,8 @@ pub struct ResolvedCountryPack {
     manifest: CountryPackManifest,
     tax_rule_book: TaxRuleBook,
     /// Livre de mappings TVA du pack, si le manifeste en déclare un
-    /// (#111). `None` pour les packs courants v1 : aucun mapping
-    /// n'est alors consulté ni activé dans le flux courant.
+    /// (#111). `None` pour `ci-2026-v1` et pour `tg-2026-v1` en
+    /// relecture : aucun mapping n'est alors consulté.
     vat_mapping_book: Option<VatAccountMappingBook>,
 }
 
@@ -85,7 +96,7 @@ impl ResolvedCountryPack {
     /// (#111) : tout traitement fiscal automatique s'appuyant sur ce
     /// pack part en revue humaine avec ces motifs. Vide si le pack
     /// ne déclare pas de mappings (flux courant v1) ou s'ils sont
-    /// tous vérifiés.
+    /// tous vérifiés (cas du pack courant TG v2).
     pub fn unverified_vat_mapping_reasons(&self) -> Vec<HitlReason> {
         self.vat_mapping_book
             .as_ref()
@@ -104,13 +115,16 @@ impl ResolvedCountryPack {
 
 struct EmbeddedPack {
     manifest_yaml: &'static str,
-    files: [(&'static str, &'static [u8]); 3],
+    files: &'static [(&'static str, &'static [u8])],
 }
 
-const EMBEDDED_PACKS: [EmbeddedPack; 2] = [
+/// Packs courants embarqués : affectables aux nouveaux traitements.
+/// CI reste `ci-2026-v1` ; TG est explicitement `tg-2026-v2`
+/// (manifeste, livre fiscal et mappings réels, aucune injection).
+const EMBEDDED_CURRENT_PACKS: [EmbeddedPack; 2] = [
     EmbeddedPack {
         manifest_yaml: include_str!("../../../../country-packs/ci/ci-2026-v1/manifest.yaml"),
-        files: [
+        files: &[
             (
                 "country-packs/ci/ci-2026-v1/tax_rules.yaml",
                 include_bytes!("../../../../country-packs/ci/ci-2026-v1/tax_rules.yaml"),
@@ -126,93 +140,159 @@ const EMBEDDED_PACKS: [EmbeddedPack; 2] = [
         ],
     },
     EmbeddedPack {
-        manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v1/manifest.yaml"),
-        files: [
+        manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v2/manifest.yaml"),
+        files: &[
             (
-                "country-packs/tg/tg-2026-v1/tax_rules.yaml",
-                include_bytes!("../../../../country-packs/tg/tg-2026-v1/tax_rules.yaml"),
+                "country-packs/tg/tg-2026-v2/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2/tax_rules.yaml"),
             ),
             (
-                "country-packs/tg/tg-2026-v1/hitl_policies.yaml",
-                include_bytes!("../../../../country-packs/tg/tg-2026-v1/hitl_policies.yaml"),
+                "country-packs/tg/tg-2026-v2/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2/hitl_policies.yaml"),
             ),
             (
-                "country-packs/tg/tg-2026-v1/journal_codes.yaml",
-                include_bytes!("../../../../country-packs/tg/tg-2026-v1/journal_codes.yaml"),
+                "country-packs/tg/tg-2026-v2/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/tg/tg-2026-v2/vat_account_mappings.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2/vat_account_mappings.yaml"),
             ),
         ],
     },
 ];
 
+/// Packs retirés des affectations courantes mais conservés au
+/// registre de relecture immuable : un dossier existant tamponné
+/// `tg-2026-v1` se relit avec son pack d'origine, jamais reporté
+/// sur le pack courant. Aucun nouveau traitement ne peut les
+/// recevoir par l'affectation explicite.
+const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 1] = [EmbeddedPack {
+    manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v1/manifest.yaml"),
+    files: &[
+        (
+            "country-packs/tg/tg-2026-v1/tax_rules.yaml",
+            include_bytes!("../../../../country-packs/tg/tg-2026-v1/tax_rules.yaml"),
+        ),
+        (
+            "country-packs/tg/tg-2026-v1/hitl_policies.yaml",
+            include_bytes!("../../../../country-packs/tg/tg-2026-v1/hitl_policies.yaml"),
+        ),
+        (
+            "country-packs/tg/tg-2026-v1/journal_codes.yaml",
+            include_bytes!("../../../../country-packs/tg/tg-2026-v1/journal_codes.yaml"),
+        ),
+    ],
+}];
+
+fn load_embedded_pack(embedded: &EmbeddedPack) -> Result<ResolvedCountryPack, CountryPackError> {
+    let manifest = CountryPackManifest::from_yaml_with_file_contents(
+        embedded.manifest_yaml,
+        embedded.files.iter().copied(),
+    )?;
+    let tax_yaml = embedded
+        .files
+        .iter()
+        .find(|(path, _)| path.ends_with("/tax_rules.yaml"))
+        .map(|(_, bytes)| *bytes)
+        .ok_or(CountryPackError::MissingRequiredRuleFile { kind: "tax_rules" })?;
+    let tax_yaml = std::str::from_utf8(tax_yaml)
+        .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
+    let tax_rule_book = TaxRuleBook::from_yaml(tax_yaml)
+        .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
+    let vat_mapping_book = match &manifest.rule_files.vat_account_mappings {
+        Some(reference) => {
+            let bytes = embedded
+                .files
+                .iter()
+                .find(|(path, _)| *path == reference.path)
+                .map(|(_, bytes)| *bytes)
+                .ok_or(CountryPackError::MissingRuleFile {
+                    kind: "vat_account_mappings",
+                    path: reference.path.clone(),
+                })?;
+            let yaml = std::str::from_utf8(bytes)
+                .map_err(|error| CountryPackError::InvalidVatMappingBook(error.to_string()))?;
+            Some(
+                VatAccountMappingBook::from_yaml(yaml)
+                    .map_err(|error| CountryPackError::InvalidVatMappingBook(error.to_string()))?,
+            )
+        }
+        None => None,
+    };
+    ResolvedCountryPack::with_vat_mapping_book(manifest, tax_rule_book, vat_mapping_book)
+}
+
 /// Registre de packs validés. La résolution est exacte et explicite.
+///
+/// `packs` est le registre de relecture immuable complet ;
+/// `current_identities` désigne, par triplet complet, le
+/// sous-ensemble courant, seul affectable aux nouveaux traitements
+/// et seul soumis au contrôle de non-chevauchement des périodes.
+/// Un même `pack_id` peut exister en plusieurs versions au
+/// registre : l'identifiant seul ne désigne jamais un pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CountryPackResolver {
     packs: Vec<ResolvedCountryPack>,
-    /// Affectations explicites injectées (tests #111 : pack brouillon
-    /// par le parcours normal, provenance réelle). Vide en
-    /// production : l'affectation constante v1 s'applique.
+    current_identities: Vec<PackProvenance>,
+    /// Affectations explicites injectées (tests : pack par le
+    /// parcours normal, provenance réelle). Vide en production :
+    /// l'affectation constante courante s'applique. Une injection
+    /// ne peut viser qu'un pack du jeu courant du résolveur
+    /// construit, jamais un pack de relecture seule.
     explicit_assignments: Vec<(CountryCode, String)>,
 }
 
 impl CountryPackResolver {
     /// Packs embarqués dans le binaire (`country-packs/`), chargés et
     /// validés une fois : manifestes stricts, hash des fichiers,
-    /// livre fiscal cohérent, périodes sans chevauchement par pays.
+    /// livres fiscaux et mappings cohérents, périodes courantes sans
+    /// chevauchement par pays, registre de relecture à identités
+    /// uniques. Courants : `ci-2026-v1`, `tg-2026-v2`. Relecture
+    /// seule en plus : `tg-2026-v1`.
     pub fn embedded() -> Result<&'static Self, CountryPackError> {
         static EMBEDDED: OnceLock<Result<CountryPackResolver, CountryPackError>> = OnceLock::new();
         EMBEDDED
             .get_or_init(|| {
-                let mut packs = Vec::with_capacity(EMBEDDED_PACKS.len());
-                for embedded in &EMBEDDED_PACKS {
-                    let manifest = CountryPackManifest::from_yaml_with_file_contents(
-                        embedded.manifest_yaml,
-                        embedded.files,
-                    )?;
-                    let tax_yaml = embedded
-                        .files
-                        .iter()
-                        .find(|(path, _)| path.ends_with("/tax_rules.yaml"))
-                        .map(|(_, bytes)| *bytes)
-                        .ok_or(CountryPackError::MissingRequiredRuleFile { kind: "tax_rules" })?;
-                    let tax_yaml = std::str::from_utf8(tax_yaml)
-                        .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
-                    let tax_rule_book = TaxRuleBook::from_yaml(tax_yaml)
-                        .map_err(|error| CountryPackError::InvalidTaxRuleBook(error.to_string()))?;
-                    let vat_mapping_book = match &manifest.rule_files.vat_account_mappings {
-                        Some(reference) => {
-                            let bytes = embedded
-                                .files
-                                .iter()
-                                .find(|(path, _)| *path == reference.path)
-                                .map(|(_, bytes)| *bytes)
-                                .ok_or(CountryPackError::MissingRuleFile {
-                                    kind: "vat_account_mappings",
-                                    path: reference.path.clone(),
-                                })?;
-                            let yaml = std::str::from_utf8(bytes).map_err(|error| {
-                                CountryPackError::InvalidVatMappingBook(error.to_string())
-                            })?;
-                            Some(VatAccountMappingBook::from_yaml(yaml).map_err(|error| {
-                                CountryPackError::InvalidVatMappingBook(error.to_string())
-                            })?)
-                        }
-                        None => None,
-                    };
-                    packs.push(ResolvedCountryPack::with_vat_mapping_book(
-                        manifest,
-                        tax_rule_book,
-                        vat_mapping_book,
-                    )?);
-                }
-                Self::from_packs(packs)
+                let current = EMBEDDED_CURRENT_PACKS
+                    .iter()
+                    .map(load_embedded_pack)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let reread_only = EMBEDDED_REREAD_PACKS
+                    .iter()
+                    .map(load_embedded_pack)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Self::from_current_and_reread_packs(current, reread_only)
             })
             .as_ref()
             .map_err(Clone::clone)
     }
 
+    /// Construit un résolveur dont tous les packs fournis sont
+    /// courants (et donc aussi au registre de relecture) : périodes
+    /// sans chevauchement exigées. Chemin des tests qui injectent
+    /// un pack nommé ; la production utilise [`Self::embedded`].
     pub fn from_packs(packs: Vec<ResolvedCountryPack>) -> Result<Self, CountryPackError> {
-        let manifests: Vec<_> = packs.iter().map(|pack| pack.manifest.clone()).collect();
-        validate_country_pack_manifests(&manifests)?;
+        Self::from_current_and_reread_packs(packs, Vec::new())
+    }
+
+    /// Construit un résolveur en séparant jeu courant et packs de
+    /// relecture seule. Le jeu courant passe le contrôle de
+    /// non-chevauchement ; le registre complet (courants +
+    /// relecture) passe le contrôle d'identités uniques, périodes
+    /// chevauchantes tolérées pour les packs retirés.
+    pub fn from_current_and_reread_packs(
+        current: Vec<ResolvedCountryPack>,
+        reread_only: Vec<ResolvedCountryPack>,
+    ) -> Result<Self, CountryPackError> {
+        let current_manifests: Vec<_> = current.iter().map(|pack| pack.manifest.clone()).collect();
+        validate_country_pack_manifests(&current_manifests)?;
+        let current_identities: Vec<PackProvenance> =
+            current.iter().map(|pack| pack.provenance()).collect();
+        let mut packs = current;
+        packs.extend(reread_only);
+        let registry_manifests: Vec<_> = packs.iter().map(|pack| pack.manifest.clone()).collect();
+        validate_reread_registry_manifests(&registry_manifests)?;
         for pack in &packs {
             pack.manifest.validate_tax_rule_book(&pack.tax_rule_book)?;
             if let Some(book) = &pack.vat_mapping_book {
@@ -221,20 +301,27 @@ impl CountryPackResolver {
         }
         Ok(Self {
             packs,
+            current_identities,
             explicit_assignments: Vec::new(),
         })
     }
 
-    /// Injecte une affectation explicite pays -> pack nommé (#111,
-    /// test fictif uniquement) : la provenance tamponnée est celle
-    /// du pack réel injecté, jamais un renommage. Le pack doit
-    /// exister dans le registre et appartenir au pays.
+    /// Injecte une affectation explicite pays -> pack nommé (tests
+    /// uniquement) : la provenance tamponnée est celle du pack
+    /// réel injecté, jamais un renommage. Le pack doit appartenir
+    /// au pays et au jeu courant de ce résolveur : un pack de
+    /// relecture seule (ex. tg-2026-v1 embarqué) ne peut pas être
+    /// réaffecté aux nouveaux traitements par cette voie.
     pub fn with_explicit_assignment(
         mut self,
         country: CountryCode,
         pack_id: &str,
     ) -> Result<Self, CountryPackError> {
-        self.resolve_named(country, pack_id)?;
+        // Affectation limitée au jeu courant : un pack présent
+        // uniquement en relecture ne devient jamais courant par
+        // cette voie, même si son identifiant est celui affecté
+        // par défaut.
+        self.current_named(country, pack_id)?;
         self.explicit_assignments
             .retain(|(assigned, _)| *assigned != country);
         self.explicit_assignments
@@ -256,21 +343,80 @@ impl CountryPackResolver {
     pub fn explicit_pack_id(country: CountryCode) -> &'static str {
         match country {
             CountryCode::Ci => "ci-2026-v1",
-            CountryCode::Tg => "tg-2026-v1",
+            CountryCode::Tg => "tg-2026-v2",
         }
     }
 
-    /// Résolution complète : pays du tenant, pack nommé, date du
-    /// document/écriture dans la période d'effet du pack.
-    pub fn resolve(
+    /// Vrai si ce pack précis (triplet complet) est courant.
+    fn is_current(&self, pack: &ResolvedCountryPack) -> bool {
+        self.current_identities.contains(&pack.provenance())
+    }
+
+    /// Packs courants portant cet identifiant pour ce pays.
+    /// Plusieurs versions courantes d'un même identifiant sont
+    /// possibles sur des périodes disjointes ; un pack de
+    /// relecture seule n'y figure jamais.
+    fn current_candidates(
         &self,
         country: CountryCode,
         pack_id: &str,
-        document_date: &str,
+    ) -> Result<Vec<&ResolvedCountryPack>, CountryPackError> {
+        let named: Vec<&ResolvedCountryPack> = self
+            .packs
+            .iter()
+            .filter(|pack| pack.manifest.pack_id == pack_id)
+            .collect();
+        if named.is_empty() {
+            return Err(CountryPackError::UnknownPackId(pack_id.to_owned()));
+        }
+        let current: Vec<&ResolvedCountryPack> = named
+            .iter()
+            .copied()
+            .filter(|pack| self.is_current(pack))
+            .collect();
+        if current.is_empty() {
+            // Présent au registre mais en relecture seule : pas
+            // affectable, donc inconnu du jeu courant.
+            return Err(CountryPackError::UnknownPackId(pack_id.to_owned()));
+        }
+        if current
+            .iter()
+            .all(|pack| pack.manifest.country_code != country)
+        {
+            return Err(CountryPackError::PackCountryMismatch {
+                pack_id: pack_id.to_owned(),
+                expected: super::manifest::country_code_str(country).to_owned(),
+                actual: super::manifest::country_code_str(current[0].manifest.country_code)
+                    .to_owned(),
+            });
+        }
+        Ok(current
+            .into_iter()
+            .filter(|pack| pack.manifest.country_code == country)
+            .collect())
+    }
+
+    /// Pack courant nommé, sans contrôle de date : refusé si
+    /// plusieurs versions courantes portent l'identifiant (la date
+    /// départage alors via [`Self::resolve`]).
+    fn current_named(
+        &self,
+        country: CountryCode,
+        pack_id: &str,
     ) -> Result<&ResolvedCountryPack, CountryPackError> {
+        let candidates = self.current_candidates(country, pack_id)?;
+        match candidates.as_slice() {
+            [pack] => Ok(pack),
+            _ => Err(CountryPackError::AmbiguousPackId(pack_id.to_owned())),
+        }
+    }
+
+    fn check_effective_on(
+        pack: &ResolvedCountryPack,
+        document_date: &str,
+    ) -> Result<(), CountryPackError> {
         validate_date(document_date)
             .map_err(|_| CountryPackError::InvalidDate(document_date.to_owned()))?;
-        let pack = self.resolve_named(country, pack_id)?;
         let manifest = &pack.manifest;
         if document_date < manifest.effective_from.as_str()
             || document_date > manifest.effective_to_or_open_ended()
@@ -282,11 +428,46 @@ impl CountryPackResolver {
                 effective_to: manifest.effective_to.clone(),
             });
         }
-        Ok(pack)
+        Ok(())
+    }
+
+    /// Résolution complète d'un nouveau traitement : pays du
+    /// tenant, pack nommé **du jeu courant**, date du
+    /// document/écriture dans la période d'effet. Un pack de
+    /// relecture seule est refusé même nommé explicitement ; si
+    /// plusieurs versions courantes portent l'identifiant, la
+    /// date choisit celle en vigueur (périodes disjointes), sans
+    /// jamais prendre la première du registre.
+    pub fn resolve(
+        &self,
+        country: CountryCode,
+        pack_id: &str,
+        document_date: &str,
+    ) -> Result<&ResolvedCountryPack, CountryPackError> {
+        validate_date(document_date)
+            .map_err(|_| CountryPackError::InvalidDate(document_date.to_owned()))?;
+        let candidates = self.current_candidates(country, pack_id)?;
+        let effective: Vec<&ResolvedCountryPack> = candidates
+            .iter()
+            .copied()
+            .filter(|pack| Self::check_effective_on(pack, document_date).is_ok())
+            .collect();
+        match effective.as_slice() {
+            [pack] => Ok(pack),
+            [] => Err(CountryPackError::PackNotEffectiveOnDate {
+                pack_id: candidates[0].manifest.pack_id.clone(),
+                date: document_date.to_owned(),
+                effective_from: candidates[0].manifest.effective_from.clone(),
+                effective_to: candidates[0].manifest.effective_to.clone(),
+            }),
+            _ => Err(CountryPackError::AmbiguousPackId(pack_id.to_owned())),
+        }
     }
 
     /// Résolution du pack explicitement affecté au pays, à la date du
-    /// document/écriture. Chemin de production actuel.
+    /// document/écriture. Chemin de production actuel. Si
+    /// l'identifiant affecté n'est présent qu'en relecture, refus :
+    /// il ne devient pas courant par défaut.
     pub fn resolve_explicit(
         &self,
         country: CountryCode,
@@ -300,25 +481,35 @@ impl CountryPackResolver {
     /// Réservé à l'adaptateur de compatibilité
     /// `TaxRuleBook::for_country` et aux lectures catalogue : tout
     /// calcul sur un document/écriture passe par `resolve` daté.
+    /// Limité au jeu courant, comme toute affectation.
     pub fn explicit_pack(
         &self,
         country: CountryCode,
     ) -> Result<&ResolvedCountryPack, CountryPackError> {
-        self.resolve_named(country, self.assigned_pack_id(country))
+        self.current_named(country, self.assigned_pack_id(country))
     }
 
-    /// Pack nommé explicitement, sans contrôle de date (relecture
-    /// d'une provenance déjà enregistrée, catalogue).
+    /// Pack nommé explicitement au registre de relecture, sans
+    /// contrôle de date (catalogue, identité épinglée). Refusé si
+    /// plusieurs versions portent l'identifiant : la relecture
+    /// d'un dossier passe par le triplet complet
+    /// ([`Self::resolve_provenance`]), jamais par la première
+    /// correspondance.
     pub fn resolve_named(
         &self,
         country: CountryCode,
         pack_id: &str,
     ) -> Result<&ResolvedCountryPack, CountryPackError> {
-        let pack = self
+        let named: Vec<&ResolvedCountryPack> = self
             .packs
             .iter()
-            .find(|pack| pack.manifest.pack_id == pack_id)
-            .ok_or_else(|| CountryPackError::UnknownPackId(pack_id.to_owned()))?;
+            .filter(|pack| pack.manifest.pack_id == pack_id)
+            .collect();
+        let pack = match named.as_slice() {
+            [] => return Err(CountryPackError::UnknownPackId(pack_id.to_owned())),
+            [pack] => *pack,
+            _ => return Err(CountryPackError::AmbiguousPackId(pack_id.to_owned())),
+        };
         if pack.manifest.country_code != country {
             return Err(CountryPackError::PackCountryMismatch {
                 pack_id: pack_id.to_owned(),
@@ -329,37 +520,89 @@ impl CountryPackResolver {
         Ok(pack)
     }
 
-    /// Retrouve le pack d'origine d'une provenance déjà enregistrée :
-    /// même `pack_id`, même `pack_version` et même `content_hash`,
-    /// sans contrôle de date. Toute divergence est refusée
-    /// explicitement plutôt que réinterprétée avec le pack actuel.
+    /// Retrouve le pack d'origine d'une provenance déjà enregistrée,
+    /// sur l'identité complète (`pack_id` + `pack_version` +
+    /// `content_hash`), sans contrôle de date. Plusieurs versions
+    /// d'un même identifiant au registre : seule la correspondance
+    /// exacte du triplet est retenue, quelle que soit sa position.
+    /// Toute divergence est refusée explicitement plutôt que
+    /// réinterprétée avec le pack actuel.
     pub fn resolve_provenance(
         &self,
         country: CountryCode,
         provenance: &PackProvenance,
     ) -> Result<&ResolvedCountryPack, CountryPackError> {
-        let pack = self.resolve_named(country, &provenance.pack_id)?;
-        if pack.manifest.pack_version != provenance.pack_version
-            || pack.manifest.content_hash != provenance.content_hash
-        {
-            return Err(CountryPackError::ProvenanceMismatch {
-                pack_id: provenance.pack_id.clone(),
-                recorded_version: provenance.pack_version.clone(),
-                recorded_hash: provenance.content_hash.clone(),
-                actual_version: pack.manifest.pack_version.clone(),
-                actual_hash: pack.manifest.content_hash.clone(),
-            });
+        let named: Vec<&ResolvedCountryPack> = self
+            .packs
+            .iter()
+            .filter(|pack| pack.manifest.pack_id == provenance.pack_id)
+            .collect();
+        if named.is_empty() {
+            return Err(CountryPackError::UnknownPackId(provenance.pack_id.clone()));
         }
+        if let Some(pack) = named.iter().find(|pack| {
+            pack.manifest.pack_version == provenance.pack_version
+                && pack.manifest.content_hash == provenance.content_hash
+        }) {
+            if pack.manifest.country_code != country {
+                return Err(CountryPackError::PackCountryMismatch {
+                    pack_id: provenance.pack_id.clone(),
+                    expected: super::manifest::country_code_str(country).to_owned(),
+                    actual: super::manifest::country_code_str(pack.manifest.country_code)
+                        .to_owned(),
+                });
+            }
+            return Ok(pack);
+        }
+        Err(CountryPackError::ProvenanceMismatch {
+            pack_id: provenance.pack_id.clone(),
+            recorded_version: provenance.pack_version.clone(),
+            recorded_hash: provenance.content_hash.clone(),
+            actual_version: named[0].manifest.pack_version.clone(),
+            actual_hash: named[0].manifest.content_hash.clone(),
+        })
+    }
+
+    /// Comme [`Self::resolve_provenance`], avec le contrôle de date
+    /// appliqué à ce même pack exact (relecture d'un dossier :
+    /// période du pack d'origine, pas celle d'une autre version
+    /// du même identifiant ni du pack courant).
+    pub fn resolve_provenance_on_date(
+        &self,
+        country: CountryCode,
+        provenance: &PackProvenance,
+        document_date: &str,
+    ) -> Result<&ResolvedCountryPack, CountryPackError> {
+        let pack = self.resolve_provenance(country, provenance)?;
+        Self::check_effective_on(pack, document_date)?;
         Ok(pack)
     }
 
+    /// Registre de relecture complet (courants + relecture seule).
     pub fn packs(&self) -> &[ResolvedCountryPack] {
         &self.packs
     }
+
+    /// Packs courants, seuls affectables aux nouveaux traitements.
+    pub fn current_packs(&self) -> Vec<&ResolvedCountryPack> {
+        self.packs
+            .iter()
+            .filter(|pack| self.is_current(pack))
+            .collect()
+    }
+
+    /// Vrai si le pack nommé est dans le jeu courant (affectable),
+    /// faux pour un pack de relecture seule ou inconnu.
+    pub fn is_current_pack(&self, pack_id: &str) -> bool {
+        self.current_identities
+            .iter()
+            .any(|identity| identity.pack_id == pack_id)
+    }
 }
 
-/// Statut des packs embarqués : brouillon tant qu'un expert-comptable
-/// local n'a pas validé les règles. Exposé pour les tests et l'audit.
+/// Statut du pack courant embarqué du pays (CI brouillon, TG
+/// reviewed pour les sept mappings TVA). Exposé pour les tests et
+/// l'audit ; ne vaut pas certification fiscale complète.
 pub fn embedded_pack_status(country: CountryCode) -> Result<CountryPackStatus, CountryPackError> {
     Ok(CountryPackResolver::embedded()?
         .explicit_pack(country)?
@@ -378,43 +621,113 @@ mod tests {
     const SPECS_JOURNALS: &[u8] = include_bytes!("../../../../specs/journal_codes.yaml");
 
     #[test]
-    fn embedded_packs_are_draft_copies_of_current_yaml() {
+    fn embedded_current_packs_are_ci_v1_and_tg_v2_reviewed() {
         let resolver = CountryPackResolver::embedded().expect("embedded packs load");
-        assert_eq!(resolver.packs().len(), 2);
-        for (country, pack_id, unverified) in [
-            (CountryCode::Ci, "ci-2026-v1", 7),
-            (CountryCode::Tg, "tg-2026-v1", 6),
-        ] {
-            let pack = resolver
-                .resolve(country, pack_id, "2026-06-15")
-                .expect("explicit pack resolves on document date");
-            assert_eq!(pack.manifest.status, CountryPackStatus::Draft);
-            assert_eq!(pack.manifest.pack_version, "1.0.0");
-            assert_eq!(
-                pack.tax_rule_book
-                    .rules
-                    .iter()
-                    .filter(|rule| !rule.verified)
-                    .count(),
-                unverified,
-                "règles non vérifiées inchangées pour {pack_id}"
-            );
-            assert_eq!(pack.provenance().pack_id, pack_id);
-            assert_eq!(pack.provenance().content_hash, pack.manifest.content_hash);
-        }
-        // Copies exactes des YAML actuels : aucun résultat ne bouge.
+        // Registre de relecture complet vs jeu courant affectable.
+        assert_eq!(resolver.packs().len(), 3);
+        let current_ids: Vec<&str> = resolver
+            .current_packs()
+            .iter()
+            .map(|pack| pack.manifest.pack_id.as_str())
+            .collect();
+        assert_eq!(current_ids, ["ci-2026-v1", "tg-2026-v2"]);
+        assert!(resolver.is_current_pack("tg-2026-v2"));
+        assert!(!resolver.is_current_pack("tg-2026-v1"));
         assert_eq!(
-            EMBEDDED_PACKS[0].files[0].1, CI_SPECS_TAX,
+            CountryPackResolver::explicit_pack_id(CountryCode::Ci),
+            "ci-2026-v1"
+        );
+        assert_eq!(
+            CountryPackResolver::explicit_pack_id(CountryCode::Tg),
+            "tg-2026-v2"
+        );
+
+        let ci = resolver
+            .resolve_explicit(CountryCode::Ci, "2026-06-15")
+            .expect("CI current resolves");
+        assert_eq!(ci.manifest.status, CountryPackStatus::Draft);
+        assert_eq!(ci.manifest.pack_version, "1.0.0");
+        assert!(ci.vat_mapping_book().is_none());
+
+        let tg = resolver
+            .resolve_explicit(CountryCode::Tg, "2026-06-15")
+            .expect("TG current resolves");
+        assert_eq!(tg.manifest.pack_id, "tg-2026-v2");
+        assert_eq!(tg.manifest.pack_version, "2.0.0");
+        // reviewed, ni active (inexistant) ni published : six règles
+        // fiscales restent non vérifiées, la revue couvre exactement
+        // les sept mappings TVA confirmés le 2026-12-23.
+        assert_eq!(tg.manifest.status, CountryPackStatus::Reviewed);
+        assert_eq!(
+            tg.tax_rule_book
+                .rules
+                .iter()
+                .filter(|rule| !rule.verified)
+                .count(),
+            6
+        );
+        let validation = tg
+            .manifest
+            .expert_validation
+            .as_ref()
+            .expect("expert validation preserved");
+        assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-23"));
+        assert!(validation.sources[0].contains("4431/4441/4449/4451/4452/4453/4454"));
+        let mappings = tg.vat_mapping_book().expect("real VAT mappings loaded");
+        assert_eq!(mappings.mappings.len(), 7);
+        assert!(mappings.mappings.iter().all(|mapping| mapping.verified));
+        assert!(tg.unverified_vat_mapping_reasons().is_empty());
+        // Empreinte inchangée par draft -> reviewed (statut hors hash).
+        assert_eq!(
+            tg.manifest.content_hash,
+            "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
+        );
+        assert_eq!(tg.provenance().pack_version, "2.0.0");
+
+        // Dates des deux manifestes TG inchangées (partie du hash),
+        // périodes ouvertes qui se chevauchent : seul le jeu courant
+        // est soumis au non-chevauchement.
+        let tg_v1 = resolver
+            .resolve_named(CountryCode::Tg, "tg-2026-v1")
+            .expect("TG v1 reread resolves by name");
+        for pack in [tg, tg_v1] {
+            assert_eq!(pack.manifest.effective_from, "2026-01-01");
+            assert_eq!(pack.manifest.effective_to, None);
+        }
+        assert_eq!(tg_v1.manifest.status, CountryPackStatus::Draft);
+        assert!(tg_v1.vat_mapping_book().is_none());
+
+        // Copies exactes des YAML : aucun taux/seuil ne bouge.
+        assert_eq!(
+            EMBEDDED_CURRENT_PACKS[0].files[0].1, CI_SPECS_TAX,
             "tax_rules CI copié à l'octet"
         );
         assert_eq!(
-            EMBEDDED_PACKS[1].files[0].1, TG_SPECS_TAX,
-            "tax_rules TG copié à l'octet"
+            EMBEDDED_CURRENT_PACKS[1].files[0].1, TG_SPECS_TAX,
+            "tax_rules TG v2 copié à l'octet"
         );
-        for embedded in &EMBEDDED_PACKS {
+        assert_eq!(
+            EMBEDDED_REREAD_PACKS[0].files[0].1, TG_SPECS_TAX,
+            "tax_rules TG v1 copié à l'octet"
+        );
+        for embedded in EMBEDDED_CURRENT_PACKS.iter().chain(&EMBEDDED_REREAD_PACKS) {
             assert_eq!(embedded.files[1].1, SPECS_HITL);
             assert_eq!(embedded.files[2].1, SPECS_JOURNALS);
         }
+    }
+
+    #[test]
+    fn reread_only_pack_cannot_be_reassigned_to_new_processing() {
+        let resolver = CountryPackResolver::embedded()
+            .expect("embedded packs load")
+            .clone();
+        // tg-2026-v1 est au registre mais hors jeu courant :
+        // l'injection d'affectation la refuse, pas de réactivation
+        // silencieuse pour les nouveaux traitements.
+        assert!(matches!(
+            resolver.with_explicit_assignment(CountryCode::Tg, "tg-2026-v1"),
+            Err(CountryPackError::UnknownPackId(_))
+        ));
     }
 
     #[test]
@@ -455,9 +768,9 @@ mod tests {
         }
     }
 
-    /// Valeurs épinglées des packs que le flux v1 utilise (#113) :
-    /// les ajouts v2 vivent hors pack et ne doivent changer ni la
-    /// version ni le hash enregistrés en provenance.
+    /// Valeurs épinglées des packs v1 (#113) : ci-2026-v1 courant,
+    /// tg-2026-v1 en relecture seule. Ni version ni hash enregistrés
+    /// en provenance ne doivent changer.
     const PINNED_V1_PACKS: [(CountryCode, &str, &str, &str); 2] = [
         (
             CountryCode::Ci,
@@ -477,7 +790,11 @@ mod tests {
     fn v1_packs_keep_exact_pinned_version_and_hash() {
         let resolver = CountryPackResolver::embedded().expect("embedded packs load");
         for (country, pack_id, version, hash) in PINNED_V1_PACKS {
-            let pack = resolver.explicit_pack(country).expect("explicit pack");
+            // Relecture par nom/triplet : tg-2026-v1 n'est plus le
+            // pack courant TG mais son identité épinglée ne bouge pas.
+            let pack = resolver
+                .resolve_named(country, pack_id)
+                .expect("v1 pack in reread registry");
             assert_eq!(pack.manifest.pack_id, pack_id);
             assert_eq!(pack.manifest.pack_version, version);
             assert_eq!(pack.manifest.content_hash, hash);
@@ -512,6 +829,160 @@ mod tests {
                 Err(CountryPackError::ProvenanceMismatch { .. })
             ));
         }
+        // Triplet v2 réel : relecture du pack courant TG.
+        let recorded_v2 = PackProvenance {
+            pack_id: "tg-2026-v2".to_owned(),
+            pack_version: "2.0.0".to_owned(),
+            content_hash: "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
+                .to_owned(),
+        };
+        assert_eq!(
+            resolver
+                .resolve_provenance(CountryCode::Tg, &recorded_v2)
+                .expect("v2 provenance resolves")
+                .provenance(),
+            recorded_v2
+        );
+        // Triplet divergent jamais reporté sur le pack courant :
+        // version v1 avec hash v2 (et inversement) refusées.
+        for diverged in [
+            PackProvenance {
+                pack_id: "tg-2026-v1".to_owned(),
+                pack_version: "1.0.0".to_owned(),
+                content_hash: recorded_v2.content_hash.clone(),
+            },
+            PackProvenance {
+                pack_id: "tg-2026-v2".to_owned(),
+                pack_version: "1.0.0".to_owned(),
+                content_hash: recorded_v2.content_hash.clone(),
+            },
+        ] {
+            assert!(matches!(
+                resolver.resolve_provenance(CountryCode::Tg, &diverged),
+                Err(CountryPackError::ProvenanceMismatch { .. })
+            ));
+        }
+    }
+
+    /// Deux versions sous le même `pack_id` au registre (courante
+    /// v2, historique v1 en relecture, périodes chevauchantes) :
+    /// la relecture suit le triplet exact, quelle que soit la
+    /// position, la date s'applique à ce pack, le nom seul est
+    /// ambigu, et l'affectation courante reste la v2.
+    #[test]
+    fn provenance_resolves_exact_version_among_same_pack_id() {
+        let embedded = CountryPackResolver::embedded().expect("embedded packs load");
+        let current = embedded
+            .explicit_pack(CountryCode::Tg)
+            .expect("TG current")
+            .clone();
+        assert_eq!(current.manifest.pack_id, "tg-2026-v2");
+        // Historique fictif : même identifiant, version 1.0.0,
+        // période close fin 2026, empreinte recalculée.
+        let mut historical = current.clone();
+        historical.manifest.pack_version = "1.0.0".to_owned();
+        historical.manifest.effective_to = Some("2026-12-31".to_owned());
+        historical
+            .manifest
+            .refresh_content_hash()
+            .expect("hash historical");
+        let historical_provenance = historical.provenance();
+        assert_ne!(historical_provenance, current.provenance());
+
+        // Courant d'abord, historique ensuite : l'ancien code
+        // prenait la première correspondance par identifiant et
+        // refusait le triplet historique exact.
+        let resolver = CountryPackResolver::from_current_and_reread_packs(
+            vec![current.clone()],
+            vec![historical],
+        )
+        .expect("registry with two versions of tg-2026-v2");
+        let reread = resolver
+            .resolve_provenance(CountryCode::Tg, &historical_provenance)
+            .expect("exact historical triplet resolves");
+        assert_eq!(reread.provenance(), historical_provenance);
+        assert_eq!(
+            resolver
+                .resolve_provenance(CountryCode::Tg, &current.provenance())
+                .expect("exact current triplet resolves")
+                .provenance(),
+            current.provenance()
+        );
+        // Date appliquée au pack exact : hors période historique
+        // refusé, alors que le pack courant ouvert l'accepterait.
+        assert!(resolver
+            .resolve_provenance_on_date(CountryCode::Tg, &historical_provenance, "2026-06-15")
+            .is_ok());
+        assert!(matches!(
+            resolver.resolve_provenance_on_date(
+                CountryCode::Tg,
+                &historical_provenance,
+                "2027-01-15"
+            ),
+            Err(CountryPackError::PackNotEffectiveOnDate { .. })
+        ));
+        // Nom seul ambigu, affectation courante inchangée.
+        assert!(matches!(
+            resolver.resolve_named(CountryCode::Tg, "tg-2026-v2"),
+            Err(CountryPackError::AmbiguousPackId(_))
+        ));
+        assert_eq!(
+            resolver
+                .resolve_explicit(CountryCode::Tg, "2027-01-15")
+                .expect("current pack still assigned")
+                .provenance(),
+            current.provenance()
+        );
+        assert_eq!(resolver.current_packs().len(), 1);
+    }
+
+    /// Identifiant affecté par défaut présent uniquement en
+    /// relecture : il ne devient pas courant, ni par résolution
+    /// explicite, ni par résolution nommée datée, ni par
+    /// injection d'affectation. Le triplet reste relisible.
+    #[test]
+    fn assigned_pack_only_in_reread_never_becomes_current() {
+        let embedded = CountryPackResolver::embedded().expect("embedded packs load");
+        let tg_v2 = embedded
+            .explicit_pack(CountryCode::Tg)
+            .expect("TG current")
+            .clone();
+        let ci = embedded
+            .explicit_pack(CountryCode::Ci)
+            .expect("CI current")
+            .clone();
+        // tg-2026-v2 (affecté par défaut à TG) seulement en
+        // relecture ; seul ci-2026-v1 est courant.
+        let resolver =
+            CountryPackResolver::from_current_and_reread_packs(vec![ci], vec![tg_v2.clone()])
+                .expect("registry with TG pack in reread only");
+        assert!(!resolver.is_current_pack("tg-2026-v2"));
+        assert!(matches!(
+            resolver.resolve_explicit(CountryCode::Tg, "2026-06-15"),
+            Err(CountryPackError::UnknownPackId(_))
+        ));
+        assert!(matches!(
+            resolver.explicit_pack(CountryCode::Tg),
+            Err(CountryPackError::UnknownPackId(_))
+        ));
+        assert!(matches!(
+            resolver.resolve(CountryCode::Tg, "tg-2026-v2", "2026-06-15"),
+            Err(CountryPackError::UnknownPackId(_))
+        ));
+        assert!(matches!(
+            resolver
+                .clone()
+                .with_explicit_assignment(CountryCode::Tg, "tg-2026-v2"),
+            Err(CountryPackError::UnknownPackId(_))
+        ));
+        // Relecture par triplet exact toujours possible.
+        assert_eq!(
+            resolver
+                .resolve_provenance(CountryCode::Tg, &tg_v2.provenance())
+                .expect("reread by triplet")
+                .provenance(),
+            tg_v2.provenance()
+        );
     }
 
     #[test]
@@ -533,6 +1004,17 @@ mod tests {
         ));
         assert!(matches!(
             resolver.resolve_explicit(CountryCode::Ci, "15/06/2026"),
+            Err(CountryPackError::InvalidDate(_))
+        ));
+        // Datation stricte TG v2 : avant le 01/01/2026 refus explicite,
+        // aucun repli sur tg-2026-v1 ni sur l'historique figé.
+        assert!(matches!(
+            resolver.resolve_explicit(CountryCode::Tg, "2025-12-31"),
+            Err(CountryPackError::PackNotEffectiveOnDate { ref pack_id, .. })
+                if pack_id == "tg-2026-v2"
+        ));
+        assert!(matches!(
+            resolver.resolve_explicit(CountryCode::Tg, ""),
             Err(CountryPackError::InvalidDate(_))
         ));
     }

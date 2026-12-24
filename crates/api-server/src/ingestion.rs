@@ -701,9 +701,9 @@ pub struct Ingestion {
     pub jev: Arc<dyn JevClient + Send + Sync>,
     pub gemini: Arc<dyn GeminiClient + Send + Sync>,
     pub(crate) entry_stage: Arc<dyn EntryStage + Send + Sync>,
-    /// Registre de packs injecté (#111, tests) ; `None` = packs
-    /// embarqués v1 du flux courant. La production ne l'injecte
-    /// jamais.
+    /// Registre de packs injecté (tests) ; `None` = packs embarqués
+    /// courants (ci-2026-v1 / tg-2026-v2) + relecture tg-2026-v1.
+    /// La production ne l'injecte jamais.
     pub(crate) pack_resolver: Option<Arc<CountryPackResolver>>,
     pub(crate) extraction_version: ExtractionVersion,
 }
@@ -1844,6 +1844,27 @@ pub(crate) fn build_entry_proposal_with_resolver(
     Some((outcome, Some(provenance)))
 }
 
+/// Proposition pour un dossier déjà extrait (reprise, rejeu
+/// BLOCKED) : cohérente avec l'extraction d'origine, jamais
+/// recalculée avec le pack courant quand un triplet est enregistré
+/// — un dossier tamponné tg-2026-v1 avant la bascule v2 se relit,
+/// se reprend et se rejoue avec tg-2026-v1 (relecture), sans
+/// réécriture de sa provenance. Triplet divergent : refus dur
+/// explicite, jamais reporté sur le pack courant. Sans triplet :
+/// règles historiques figées, provenance absente conservée.
+fn build_entry_proposal_for_origin(
+    payload: &Value,
+    suggestion: &Value,
+    country: CoreCountryCode,
+    resolver: &CountryPackResolver,
+    origin: Option<&PackProvenance>,
+) -> Option<(ProposalOutcome, Option<PackProvenance>)> {
+    let outcome = build_entry_proposal_for_display_with_resolver(
+        payload, suggestion, country, origin, resolver,
+    )?;
+    Some((outcome, origin.cloned()))
+}
+
 /// Refus explicite de datation (#110) : date absente ou invalide,
 /// jamais de repli non daté.
 fn refused_invalid_issue_date(issue_date: &str) -> ProposalOutcome {
@@ -1921,7 +1942,10 @@ fn build_entry_proposal_for_display_with_resolver(
                 }
             };
             let issue_date = payload_issue_date(payload);
-            match resolver.resolve(country, &provenance.pack_id, issue_date) {
+            // Date contrôlée sur le pack exact du triplet, pas sur
+            // une autre version du même identifiant ni sur le
+            // pack courant (#141, revue).
+            match resolver.resolve_provenance_on_date(country, provenance, issue_date) {
                 Ok(_) => {}
                 Err(CountryPackError::InvalidDate(_)) => {
                     return Some(refused_invalid_issue_date(issue_date));
@@ -1957,18 +1981,24 @@ fn build_entry_proposal_for_display_with_resolver(
 }
 
 /// Provenance enregistrée reconstruite depuis ses trois colonnes /
-/// champs. `pack_id` absent = ligne sans provenance (historique
-/// figé). `pack_id` présent mais version ou empreinte absente =
-/// provenance partielle, qui échouera la vérification
-/// `resolve_provenance` et sera signalée, jamais complétée avec le
-/// pack courant.
+/// champs. Seul le triplet entièrement absent désigne le dossier
+/// historique sans provenance (règles figées). Tout triplet
+/// partiel — identifiant absent mais version ou empreinte
+/// présente, comme identifiant présent sans version/empreinte —
+/// est conservé tel quel (champs absents vides) : il échouera
+/// `resolve_provenance` en refus explicite, sans calcul sur les
+/// règles figées ni création d'écriture, en reprise comme en
+/// rejeu, et jamais complété avec le pack courant.
 pub(crate) fn recorded_provenance(
     pack_id: Option<&str>,
     pack_version: Option<&str>,
     content_hash: Option<&str>,
 ) -> Option<PackProvenance> {
-    pack_id.map(|pack_id| PackProvenance {
-        pack_id: pack_id.to_owned(),
+    if pack_id.is_none() && pack_version.is_none() && content_hash.is_none() {
+        return None;
+    }
+    Some(PackProvenance {
+        pack_id: pack_id.unwrap_or_default().to_owned(),
         pack_version: pack_version.unwrap_or_default().to_owned(),
         content_hash: content_hash.unwrap_or_default().to_owned(),
     })
@@ -2670,7 +2700,16 @@ async fn replay_blocked_case_tx(
         _ => return Err(ApiError::internal().into()),
     };
     let now = now_iso();
-    match build_entry_proposal_with_resolver(&payload, &suggestion, country, resolver) {
+    // Rejeu cohérent avec l'extraction d'origine : triplet
+    // enregistré relu tel quel (tg-2026-v1 en relecture après la
+    // bascule v2), sans triplet règles figées, divergent refusé.
+    let origin = recorded_provenance(
+        extraction.pack_id.as_deref(),
+        extraction.pack_version.as_deref(),
+        extraction.content_hash.as_deref(),
+    );
+    match build_entry_proposal_for_origin(&payload, &suggestion, country, resolver, origin.as_ref())
+    {
         Some((ProposalOutcome::Refused(refusals), provenance)) => {
             // Cause toujours présente. Refus dur : raisons à jour sur
             // le dossier initial. Abstention seule après correction :
@@ -2727,7 +2766,7 @@ async fn replay_blocked_case_tx(
                 "refusals": refusals_value,
             })))
         }
-        Some((ProposalOutcome::Proposed(proposal), Some(provenance))) => {
+        Some((ProposalOutcome::Proposed(proposal), provenance)) => {
             // Proposition déjà créée pour cette extraction mais non
             // liée (arrêt de l'ancien rejeu entre création et
             // liaison, ou envoi initial concurrent) : on la lie au
@@ -2761,8 +2800,12 @@ async fn replay_blocked_case_tx(
             let entry_context: Option<&str> = match &persisted_context {
                 Some(persisted) => persisted.as_deref(),
                 None => {
-                    computed_context =
-                        proposal_tax_context_json(&payload, country, &proposal, &provenance);
+                    computed_context = proposal_tax_context_json(
+                        &payload,
+                        country,
+                        &proposal,
+                        provenance.as_ref(),
+                    );
                     Some(&computed_context)
                 }
             };
@@ -2803,7 +2846,7 @@ async fn replay_blocked_case_tx(
                         confidence_bp,
                         &now,
                         &proposal,
-                        &provenance,
+                        provenance.as_ref(),
                     )
                     .await
                     .map_err(|(unique, error)| {
@@ -3165,40 +3208,64 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
             embedded
         }
     };
-    let (proposal, provenance) =
-        match build_entry_proposal_with_resolver(payload, suggestion, country, resolver) {
-            Some((ProposalOutcome::Proposed(proposal), Some(provenance))) => (proposal, provenance),
-            // Refus métier dur et motivé (#105, ADR 001 §3) : dossier
-            // BLOCKED visible en file HITL, sans écriture fictive.
-            // Abstention seule (compte non sélectionné / suggestion
-            // absente) : résultat valide à revoir, pas un blocage
-            // dur — aucun dossier, aucune écriture fabriquée, le
-            // document reste EXTRACTED avec le motif visible dans
-            // `entry_proposal`. Une panne d'ingestion ou de
-            // résolution (None) n'est pas un refus dur non plus.
-            Some((ProposalOutcome::Refused(refusals), _))
-                if !refusals_are_hard_block(&refusals) =>
-            {
-                return Ok(None);
-            }
-            Some((ProposalOutcome::Refused(refusals), provenance)) => {
-                return create_blocked_case(
-                    pool,
-                    tenant_id,
-                    document_id,
-                    extraction_id,
-                    payload,
-                    suggestion,
-                    confidence_bp,
-                    &refusals,
-                    provenance.as_ref(),
-                    now,
-                )
-                .await
-                .map(Some);
-            }
-            _ => return Ok(None),
-        };
+    // Reprise d'un dossier déjà extrait : la proposition suit le
+    // triplet d'origine de l'extraction persistée (tg-2026-v1 en
+    // relecture après la bascule v2), sans triplet les règles
+    // figées, triplet divergent refus dur jamais reporté sur le
+    // pack courant. Extraction fraîche : son triplet est celui du
+    // pack courant tamponné à l'insertion, même résultat. Ligne
+    // d'extraction absente (appel direct) : nouveau traitement,
+    // pack courant daté.
+    let origin_row = sqlx::query(
+        "SELECT pack_id, pack_version, content_hash FROM extractions \
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(extraction_id)
+    .fetch_optional(pool)
+    .await?;
+    let evaluated = match &origin_row {
+        Some(row) => {
+            let origin = recorded_provenance(
+                row.try_get::<Option<String>, _>("pack_id")?.as_deref(),
+                row.try_get::<Option<String>, _>("pack_version")?.as_deref(),
+                row.try_get::<Option<String>, _>("content_hash")?.as_deref(),
+            );
+            build_entry_proposal_for_origin(payload, suggestion, country, resolver, origin.as_ref())
+        }
+        None => build_entry_proposal_with_resolver(payload, suggestion, country, resolver),
+    };
+    let (proposal, provenance) = match evaluated {
+        Some((ProposalOutcome::Proposed(proposal), provenance)) => (proposal, provenance),
+        // Refus métier dur et motivé (#105, ADR 001 §3) : dossier
+        // BLOCKED visible en file HITL, sans écriture fictive.
+        // Abstention seule (compte non sélectionné / suggestion
+        // absente) : résultat valide à revoir, pas un blocage
+        // dur — aucun dossier, aucune écriture fabriquée, le
+        // document reste EXTRACTED avec le motif visible dans
+        // `entry_proposal`. Une panne d'ingestion ou de
+        // résolution (None) n'est pas un refus dur non plus.
+        Some((ProposalOutcome::Refused(refusals), _)) if !refusals_are_hard_block(&refusals) => {
+            return Ok(None);
+        }
+        Some((ProposalOutcome::Refused(refusals), provenance)) => {
+            return create_blocked_case(
+                pool,
+                tenant_id,
+                document_id,
+                extraction_id,
+                payload,
+                suggestion,
+                confidence_bp,
+                &refusals,
+                provenance.as_ref(),
+                now,
+            )
+            .await
+            .map(Some);
+        }
+        _ => return Ok(None),
+    };
     let mut tx = pool.begin().await?;
     let inserted = insert_proposal_hitl_tx(
         &mut tx,
@@ -3211,7 +3278,7 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
         confidence_bp,
         now,
         &proposal,
-        &provenance,
+        provenance.as_ref(),
     )
     .await;
     match inserted {
@@ -3248,7 +3315,7 @@ fn proposal_tax_context_json(
     payload: &Value,
     country: CoreCountryCode,
     proposal: &PurchaseEntryProposal,
-    provenance: &PackProvenance,
+    provenance: Option<&PackProvenance>,
 ) -> String {
     json!({
         "country": match country { CoreCountryCode::Ci => "CI", CoreCountryCode::Tg => "TG" },
@@ -3257,9 +3324,9 @@ fn proposal_tax_context_json(
         "total_ht_xof": proposal.total_ht_xof.to_string(),
         "total_vat_xof": proposal.total_vat_xof.to_string(),
         "total_ttc_xof": proposal.total_ttc_xof.to_string(),
-        "pack_id": provenance.pack_id.clone(),
-        "pack_version": provenance.pack_version.clone(),
-        "content_hash": provenance.content_hash.clone(),
+        "pack_id": provenance.map(|p| p.pack_id.clone()),
+        "pack_version": provenance.map(|p| p.pack_version.clone()),
+        "content_hash": provenance.map(|p| p.content_hash.clone()),
         "extraction_schema_version": if is_v2_payload(payload) { "2" } else { "1" },
         "fragment_pack_id": payload["normalized"]["extraction_v2_pack_provenance"]["pack_id"],
         "fragment_pack_version": payload["normalized"]["extraction_v2_pack_provenance"]["pack_version"],
@@ -3287,7 +3354,7 @@ async fn insert_proposal_hitl_tx(
     confidence_bp: u16,
     now: &str,
     proposal: &PurchaseEntryProposal,
-    provenance: &PackProvenance,
+    provenance: Option<&PackProvenance>,
 ) -> Result<(String, String), (bool, ApiError)> {
     let entry_id = Uuid::new_v4().to_string();
     let task_id = Uuid::new_v4().to_string();
@@ -3394,9 +3461,9 @@ async fn insert_proposal_hitl_tx(
     .bind(extraction_id)
     .bind(&entry_id)
     .bind(now)
-    .bind(&provenance.pack_id)
-    .bind(&provenance.pack_version)
-    .bind(&provenance.content_hash)
+    .bind(provenance.map(|p| p.pack_id.clone()))
+    .bind(provenance.map(|p| p.pack_version.clone()))
+    .bind(provenance.map(|p| p.content_hash.clone()))
     .execute(&mut **tx)
     .await
     .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
@@ -3413,9 +3480,9 @@ async fn insert_proposal_hitl_tx(
             "extraction_id": extraction_id,
             "confidence_bp": overall_confidence,
             "total_ttc_xof": proposal.total_ttc_xof.to_string(),
-            "pack_id": provenance.pack_id.clone(),
-            "pack_version": provenance.pack_version.clone(),
-            "content_hash": provenance.content_hash.clone(),
+            "pack_id": provenance.map(|p| p.pack_id.clone()),
+            "pack_version": provenance.map(|p| p.pack_version.clone()),
+            "content_hash": provenance.map(|p| p.content_hash.clone()),
         }),
     )
     .await
@@ -5808,8 +5875,7 @@ mod tests {
     }
 
     /// #111, fixtures d'ingestion : pack réel `tg-2026-v2`
-    /// (draft, injecté dans ce seul test, jamais le pack par
-    /// défaut) résolu par provenance. Pour chaque nature — 61,
+    /// (reviewed, pack courant TG) résolu par provenance. Pour chaque nature — 61,
     /// 62, 63, autre achat, immobilisation — le compte TVA, le
     /// montant exact recalculé par le moteur (18 % de 100 000) et
     /// l'équilibre sont vérifiés sur la proposition d'ingestion.
@@ -6016,8 +6082,27 @@ mod tests {
         unknown_pack.pack_id = "tg-2099-v9".to_owned();
         let partial =
             recorded_provenance(Some("tg-2026-v1"), None, None).expect("partial provenance kept");
+        // Identifiant absent mais version ou empreinte présente :
+        // triplet partiel, pas un dossier historique sans
+        // provenance — refus explicite, aucun calcul figé.
+        let partial_no_id_version =
+            recorded_provenance(None, Some("1.0.0"), None).expect("partial provenance kept");
+        let partial_no_id_hash = recorded_provenance(
+            None,
+            None,
+            Some("sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c"),
+        )
+        .expect("partial provenance kept");
+        assert!(recorded_provenance(None, None, None).is_none());
 
-        for diverged in [diverged_version, diverged_hash, unknown_pack, partial] {
+        for diverged in [
+            diverged_version,
+            diverged_hash,
+            unknown_pack,
+            partial,
+            partial_no_id_version,
+            partial_no_id_hash,
+        ] {
             let refused = entry_proposal_json_for_pack(
                 &in_period,
                 &suggestion,
@@ -6055,8 +6140,12 @@ mod tests {
                 .expect("new proposal computed");
         assert!(matches!(outcome, ProposalOutcome::Proposed(_)));
         let provenance = provenance.expect("dated provenance");
-        assert_eq!(provenance.pack_id, "tg-2026-v1");
-        assert_eq!(provenance.pack_version, "1.0.0");
+        assert_eq!(provenance.pack_id, "tg-2026-v2");
+        assert_eq!(provenance.pack_version, "2.0.0");
+        assert_eq!(
+            provenance.content_hash,
+            "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
+        );
     }
 
     #[test]

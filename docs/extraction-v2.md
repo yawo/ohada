@@ -40,7 +40,8 @@
    refus de datation/provenance #136 préservés.
 6. Achat IA = validation humaine (ADR #105 inchangé) : proposition
    `PENDING_HITL`, zéro `POSTED` avant approbation. Le moteur reste
-   seul à calculer. `tg-2026-v2` reste draft, TG v1 en production.
+   seul à calculer. Pack courant TG : `tg-2026-v2` reviewed (sept
+   mappings TVA), `tg-2026-v1` en relecture par triplet d'origine.
 
 ## Retour à v1 (rollback)
 

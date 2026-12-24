@@ -18,7 +18,7 @@ pub use manifest::{
 pub use resolver::{
     embedded_pack_status, CountryPackResolver, PackProvenance, ResolvedCountryPack,
 };
-pub use validation::validate_country_pack_manifests;
+pub use validation::{validate_country_pack_manifests, validate_reread_registry_manifests};
 pub use vat_mappings::{
     VatAccountMapping, VatAccountMappingBook, VatMappingError, VatMappingRole, VatMappingUseRefusal,
 };
@@ -96,6 +96,8 @@ pub enum CountryPackError {
     },
     #[error("pack inconnu: {0}")]
     UnknownPackId(String),
+    #[error("pack_id ambigu, plusieurs versions au registre: {0}")]
+    AmbiguousPackId(String),
     #[error("pack {pack_id} du pays {actual}, incompatible avec le tenant {expected}")]
     PackCountryMismatch {
         pack_id: String,

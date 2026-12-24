@@ -66,11 +66,10 @@ pub struct AppState {
     /// Frontend build (`FRONTEND_DIST_DIR`) servi par le meme service :
     /// meme origine que l'API, aucun CORS. `None` = API seule.
     frontend_dist: Option<PathBuf>,
-    /// Registre de packs pays injecté (#111) ; `None` = packs
-    /// embarqués du flux courant (`ci-2026-v1` / `tg-2026-v1`, sans
-    /// mappings TVA). Le binaire de production ne l'injecte jamais :
-    /// il sert à faire passer un pack brouillon par le parcours
-    /// normal en test, sans activer ni le pack ni ses règles.
+    /// Registre de packs pays injecté (tests) ; `None` = packs
+    /// embarqués courants (`ci-2026-v1` / `tg-2026-v2` reviewed,
+    /// mappings TVA réels) plus `tg-2026-v1` en relecture seule.
+    /// Le binaire de production ne l'injecte jamais.
     country_pack_resolver: Option<Arc<core_accounting::country_pack::CountryPackResolver>>,
 }
 
@@ -163,8 +162,8 @@ impl AppState {
     }
 
     /// Injecte un registre de packs pays à la place des packs
-    /// embarqués. Réservé aux tests (#111) : `main` ne l'appelle
-    /// pas, le flux courant reste sur les packs embarqués v1.
+    /// embarqués. Réservé aux tests : `main` ne l'appelle pas, le
+    /// flux courant reste sur les packs embarqués courants.
     pub fn with_country_pack_resolver(
         mut self,
         resolver: core_accounting::country_pack::CountryPackResolver,
@@ -8943,7 +8942,9 @@ mod tests {
         .await?;
         assert_eq!(legacy, (None, None), "historique non réécrit");
 
-        // Nouvelle proposition après migration : tamponnée.
+        // Proposition reprise d'une extraction sans triplet :
+        // règles historiques figées, provenance absente conservée,
+        // jamais complétée avec le pack courant.
         sqlx::raw_sql(
             "INSERT INTO source_documents
              (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
@@ -8981,12 +8982,7 @@ mod tests {
         .bind(&outcome.entry_id)
         .fetch_one(&pool)
         .await?;
-        assert_eq!(stamped.0.as_deref(), Some("ci-2026-v1"));
-        assert_eq!(stamped.1.as_deref(), Some("1.0.0"));
-        assert!(stamped
-            .2
-            .as_deref()
-            .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() == 71));
+        assert_eq!(stamped, (None, None, None));
         let _ = std::fs::remove_file(path);
         Ok(())
     }
@@ -9383,8 +9379,9 @@ mod tests {
     // import facture TG -> extraction -> proposition -> revue (détail
     // HITL, données de l'écran de validation) -> comptabilisation
     // après validation humaine -> import relevé -> rapprochement.
-    // Aucune donnée réelle, aucun brouillon TVA, aucune activation
-    // fiscale : le pack courant reste tg-2026-v1 1.0.0 (brouillon).
+    // Aucune donnée réelle : nouveau traitement sous le pack
+    // courant tg-2026-v2 2.0.0 (reviewed, sept mappings TVA), sans
+    // certification fiscale complète. Fixtures fichiers inchangées.
     //
     // Rapprochement 1:1 (#114, suite) : une écriture de paiement
     // fictive comptabilisée (401 débit / 521 crédit) porte le
@@ -9403,7 +9400,7 @@ mod tests {
     const PILOT_TOGO_PAYMENT_ENTRY: &str =
         include_str!("../../../fixtures/pilot-togo/payment-entry.json");
     const PILOT_TOGO_PACK_HASH: &str =
-        "sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c";
+        "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249";
 
     fn pilot_pages_contain(pages: &[Vec<u8>], marker: &str) -> bool {
         pages
@@ -9529,8 +9526,8 @@ mod tests {
         assert_eq!(
             extraction_pack,
             (
-                Some("tg-2026-v1".to_owned()),
-                Some("1.0.0".to_owned()),
+                Some("tg-2026-v2".to_owned()),
+                Some("2.0.0".to_owned()),
                 Some(PILOT_TOGO_PACK_HASH.to_owned()),
             )
         );
@@ -13453,14 +13450,17 @@ rules:
         )?;
         let resolver = CountryPackResolver::from_packs(vec![pack])?;
 
-        // Le flux courant embarqué ne déclare aucun mapping TVA.
+        // Flux courant embarqué : CI v1 sans mappings, TG v2 avec
+        // les sept mappings vérifiés (aucun motif bloquant).
         let embedded = CountryPackResolver::embedded()?;
-        for country in [CountryCode::Ci, CountryCode::Tg] {
-            assert!(embedded
-                .explicit_pack(country)?
-                .vat_mapping_book()
-                .is_none());
-        }
+        assert!(embedded
+            .explicit_pack(CountryCode::Ci)?
+            .vat_mapping_book()
+            .is_none());
+        let tg = embedded.explicit_pack(CountryCode::Tg)?;
+        assert_eq!(tg.manifest().pack_id, "tg-2026-v2");
+        assert!(tg.vat_mapping_book().is_some());
+        assert!(tg.unverified_vat_mapping_reasons().is_empty());
 
         let body = r#"{"journal_code":"VE","entry_date":"2026-01-05","description":"Vente TVA pack brouillon",
             "confidence_bp":10000,
@@ -13521,95 +13521,50 @@ rules:
         Ok(())
     }
 
-    /// #111, vrai parcours facture FOURNISSEUR fictive, pack réel
-    /// `tg-2026-v2` injecté test uniquement avec sa vraie identité
-    /// (affectation explicite TG -> tg-2026-v2, aucun renommage) :
-    /// upload -> triage/extraction (providers factices locaux,
-    /// aucun appel externe) -> suggestion compte transport 611 ->
+    /// #111, vrai parcours NORMAL facture FOURNISSEUR fictive,
+    /// pack courant réel `tg-2026-v2` (reviewed) chargé par le
+    /// résolveur embarqué, sans aucune injection réservée aux
+    /// tests : upload -> triage/extraction (providers factices
+    /// locaux, aucun appel externe) -> suggestion compte ->
     /// proposition -> PENDING_HITL, zéro comptabilisation avant
     /// décision humaine, au-dessous ET au-dessus du seuil montant
-    /// du tenant (1 000 000) -> approbation -> POSTED équilibré.
-    /// Provenance réelle (pack_id/version/content_hash du manifeste
-    /// v2) vérifiée sur extraction, proposition HITL et contexte
-    /// fiscal de l'écriture.
+    /// du tenant (1 000 000) -> approbation -> POSTED équilibré,
+    /// montants calculés par le moteur seul.
+    /// Provenance réelle v2 (triplet du manifeste) vérifiée sur
+    /// extraction, proposition HITL et contexte fiscal.
     ///
-    /// Ventilation par nature (#111) : le routeur d'ingestion
-    /// résout le compte TVA via les rôles du pack — cette facture
-    /// transport (611) produit 4453, pas 4452. Le pack par défaut
-    /// reste tg-2026-v1 (sans mappings, comportement antérieur).
+    /// Ventilation par nature : transport 611 -> 4453, services
+    /// extérieurs 622 -> 4454, via les rôles du pack courant.
     #[tokio::test]
     async fn tg_v2_supplier_invoice_full_path_zero_posting_before_human_approval() -> Result<()> {
-        use core_accounting::country_pack::{
-            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
-        };
+        use core_accounting::country_pack::{CountryPackResolver, CountryPackStatus};
 
-        const TG_V2_MANIFEST: &str =
-            include_str!("../../../country-packs/tg/tg-2026-v2/manifest.yaml");
-        const TG_V2_TAX_RULES: &str =
-            include_str!("../../../country-packs/tg/tg-2026-v2/tax_rules.yaml");
-        const TG_V2_MAPPINGS: &str =
-            include_str!("../../../country-packs/tg/tg-2026-v2/vat_account_mappings.yaml");
-        let manifest = CountryPackManifest::from_yaml_with_file_contents(
-            TG_V2_MANIFEST,
-            [
-                (
-                    "country-packs/tg/tg-2026-v2/tax_rules.yaml",
-                    TG_V2_TAX_RULES.as_bytes(),
-                ),
-                (
-                    "country-packs/tg/tg-2026-v2/hitl_policies.yaml",
-                    include_bytes!("../../../country-packs/tg/tg-2026-v2/hitl_policies.yaml")
-                        as &[u8],
-                ),
-                (
-                    "country-packs/tg/tg-2026-v2/journal_codes.yaml",
-                    include_bytes!("../../../country-packs/tg/tg-2026-v2/journal_codes.yaml"),
-                ),
-                (
-                    "country-packs/tg/tg-2026-v2/vat_account_mappings.yaml",
-                    TG_V2_MAPPINGS.as_bytes(),
-                ),
-            ],
-        )?;
-        assert_eq!(manifest.pack_id, "tg-2026-v2");
-        assert_eq!(
-            manifest.status,
-            core_accounting::country_pack::CountryPackStatus::Draft
-        );
+        let embedded = CountryPackResolver::embedded()?;
+        let current = embedded.explicit_pack(CountryCode::Tg)?;
+        assert_eq!(current.manifest().pack_id, "tg-2026-v2");
+        assert_eq!(current.manifest().status, CountryPackStatus::Reviewed);
+        assert!(current.vat_mapping_book().is_some());
+        let provenance = current.provenance();
         let expected_provenance = (
-            manifest.pack_id.clone(),
-            manifest.pack_version.clone(),
-            manifest.content_hash.clone(),
+            provenance.pack_id.clone(),
+            provenance.pack_version.clone(),
+            provenance.content_hash.clone(),
         );
-        let pack = ResolvedCountryPack::with_vat_mapping_book(
-            manifest,
-            TaxRuleBook::from_yaml(TG_V2_TAX_RULES)?,
-            Some(VatAccountMappingBook::from_yaml(TG_V2_MAPPINGS)?),
-        )?;
-        // Vraie identité v2, affectation explicite injectée test
-        // uniquement ; production reste tg-2026-v1.
-        let resolver = Arc::new(
-            CountryPackResolver::from_packs(vec![pack])?
-                .with_explicit_assignment(CountryCode::Tg, "tg-2026-v2")?,
-        );
-        assert_eq!(
-            CountryPackResolver::embedded()?
-                .explicit_pack(CountryCode::Tg)?
-                .manifest()
-                .pack_id,
-            "tg-2026-v1"
-        );
+        assert_eq!(expected_provenance.1, "2.0.0");
 
-        // (HT, TVA 18 %, TTC) : sous le seuil, puis au-dessus.
-        for (ht, vat, ttc) in [
-            (100_000i64, 18_000i64, 118_000i64),
-            (1_000_000, 180_000, 1_180_000),
+        // (compte charge, compte TVA attendu, HT, TVA 18 %, TTC) :
+        // transport sous le seuil, services sous le seuil, transport
+        // au-dessus du seuil.
+        for (charge, vat_account, ht, vat, ttc) in [
+            ("611", "4453", 100_000i64, 18_000i64, 118_000i64),
+            ("622", "4454", 100_000, 18_000, 118_000),
+            ("611", "4453", 1_000_000, 180_000, 1_180_000),
         ] {
             let extraction = format!(
                 r#"{{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
-                  "supplier":{{"name":"Transporteur fictif TG","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000}},
-                  "document":{{"number":"F-TG-TRANSPORT-{ttc}","issue_date":"2026-01-05","confidence_bp":9000}},
-                  "lines":[{{"line_ref":"L1","description":"Transport fictif","amount_ht":{ht},"vat_rate_printed_pct":18,
+                  "supplier":{{"name":"Fournisseur fictif TG","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000}},
+                  "document":{{"number":"F-TG-{charge}-{ttc}","issue_date":"2026-01-05","confidence_bp":9000}},
+                  "lines":[{{"line_ref":"L1","description":"Charge fictive {charge}","amount_ht":{ht},"vat_rate_printed_pct":18,
                     "vat_amount":{vat},"amount_ttc":{ttc},"confidence_bp":9500}}],
                   "totals":{{"total_ht":{ht},"total_vat":{vat},"total_ttc":{ttc},"arithmetic_consistent":true}},
                   "e_invoice":{{"kind":"NONE","qr_code_present":false,"evidence":""}},
@@ -13622,24 +13577,16 @@ rules:
             ingestion.gemini = Arc::new(MockGemini {
                 response: extraction,
             });
-            let stage = Arc::new(
-                suggestion_stage_with_catalog(
-                    "TG",
-                    r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
-                    {"code":"611","label":"Transports sur achats","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
-                    ]}"#,
-                    "611",
-                )?
-                .with_pack_resolver(resolver.clone()),
+            let catalog = format!(
+                r#"{{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                    {{"code":"{charge}","label":"Charge fictive {charge}","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{{"page":"1"}}}}
+                    ]}}"#
             );
-            ingestion.entry_stage = stage;
-            let ingestion = ingestion.with_pack_resolver(resolver.clone());
-            let (app, pool, tokens) = test_app_with_ingestion_and_cors(
-                Some(ingestion),
-                Vec::new(),
-                Some((*resolver).clone()),
-            )
-            .await?;
+            ingestion.entry_stage =
+                Arc::new(suggestion_stage_with_catalog("TG", &catalog, charge)?);
+            // Aucune injection de résolveur : packs embarqués courants.
+            let (app, pool, tokens) =
+                test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
 
             let counters = |pool: AnyPool| async move {
                 let posted: i64 = sqlx::query_scalar(
@@ -13672,7 +13619,7 @@ rules:
                 &tokens.b,
                 "/documents",
                 "application/pdf",
-                format!("%PDF-1.4 facture transport fictive {ttc}").into_bytes(),
+                format!("%PDF-1.4 facture fictive {charge} {ttc}").into_bytes(),
             )
             .await;
             assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
@@ -13680,16 +13627,16 @@ rules:
             assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
             assert_eq!(
                 document["imputation_suggestion"]["output"]["decisions"][0]["selected_account"],
-                "611"
+                charge
             );
-            // Proposition réelle : 611 HT / 4453 TVA (ventilation
-            // par nature, rôle transport du pack) / 401 TTC,
-            // équilibrée exactement.
+            // Proposition réelle : charge HT / TVA ventilée par
+            // nature (4453 transport, 4454 services) / 401 TTC,
+            // équilibrée exactement, moteur seul.
             let proposal = &document["entry_proposal"];
             assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
-            assert_eq!(proposal["lines"][0]["account_code"], "611");
+            assert_eq!(proposal["lines"][0]["account_code"], charge);
             assert_eq!(proposal["lines"][0]["amount_xof"], ht.to_string());
-            assert_eq!(proposal["lines"][1]["account_code"], "4453");
+            assert_eq!(proposal["lines"][1]["account_code"], vat_account);
             assert_eq!(proposal["lines"][1]["amount_xof"], vat.to_string());
             assert_eq!(proposal["lines"][1]["tax_rule_id"], "TG_VAT_STANDARD");
             assert_eq!(proposal["lines"][2]["account_code"], "401");
@@ -13741,12 +13688,15 @@ rules:
             assert_eq!(status, StatusCode::OK);
             assert_eq!(detail["task"]["status"], "OPEN");
             assert_eq!(detail["entry"]["status"], "PENDING_HITL");
-            assert_eq!(detail["lines"][0]["account_code"], "611");
-            assert_eq!(detail["lines"][1]["account_code"], "4453");
+            assert_eq!(detail["lines"][0]["account_code"], charge);
+            assert_eq!(detail["lines"][1]["account_code"], vat_account);
             assert_eq!(detail["lines"][1]["debit"], vat.to_string());
             assert_eq!(detail["lines"][2]["account_code"], "401");
             assert_eq!(detail["lines"][2]["credit"], ttc.to_string());
-            assert_eq!(detail["entry_proposal"]["lines"][1]["account_code"], "4453");
+            assert_eq!(
+                detail["entry_proposal"]["lines"][1]["account_code"],
+                vat_account
+            );
 
             // Décision humaine seulement : POSTED équilibré exact.
             let (status, approved) = fetch_json_req(
@@ -13788,41 +13738,391 @@ rules:
         }
     }
 
-    fn tg_v2_resolver() -> Result<Arc<core_accounting::country_pack::CountryPackResolver>> {
-        use core_accounting::country_pack::{
-            CountryPackManifest, CountryPackResolver, ResolvedCountryPack, VatAccountMappingBook,
+    /// Bascule TG v2 : les dossiers in-flight tamponnés
+    /// tg-2026-v1 avant la bascule restent cohérents avec leur
+    /// extraction d'origine. Reprise (extrait, pas encore proposé)
+    /// et rejeu BLOCKED après correction produit produisent la
+    /// ventilation v1 (4452, sans mappings), provenance et contexte
+    /// v1 inchangés, approuvables — jamais recalculés en 4453 par
+    /// le pack courant v2. Zéro POSTED avant décision humaine.
+    #[tokio::test]
+    async fn tg_v1_inflight_resume_and_blocked_replay_keep_origin_pack() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let payload: Value = serde_json::from_str(
+            r#"{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+              "supplier":{"name":"Transporteur fictif TG","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000},
+              "document":{"number":"F-TG-V1-INFLIGHT","issue_date":"2026-01-05","confidence_bp":9000},
+              "lines":[{"line_ref":"L1","description":"Transport fictif","amount_ht":100000,"vat_rate_printed_pct":18,
+                "vat_amount":18000,"amount_ttc":118000,"confidence_bp":9500}],
+              "totals":{"total_ht":100000,"total_vat":18000,"total_ttc":118000,"arithmetic_consistent":true},
+              "e_invoice":{"kind":"NONE","qr_code_present":false,"evidence":""},
+              "tg_tax_attestation":{"status":"NOT_APPLICABLE"},
+              "mobile_money":{"is_mobile_money":false},
+              "quality":{"overall_confidence_bp":9500,"flags":[]}}"#,
+        )?;
+        let suggestion = |account: &str| {
+            json!({"output": {
+                "overall_confidence_bp": 9999,
+                "decisions": [{"line_ref": "L1", "selected_account": account,
+                               "confidence_bp": 9999, "candidate_rank": 1,
+                               "rationale": "fixture in-flight"}]
+            }})
         };
-        const MANIFEST: &str = include_str!("../../../country-packs/tg/tg-2026-v2/manifest.yaml");
-        const TAX: &str = include_str!("../../../country-packs/tg/tg-2026-v2/tax_rules.yaml");
-        const MAP: &str =
-            include_str!("../../../country-packs/tg/tg-2026-v2/vat_account_mappings.yaml");
-        let manifest = CountryPackManifest::from_yaml_with_file_contents(
-            MANIFEST,
-            [
-                ("country-packs/tg/tg-2026-v2/tax_rules.yaml", TAX.as_bytes()),
-                (
-                    "country-packs/tg/tg-2026-v2/hitl_policies.yaml",
-                    include_bytes!("../../../country-packs/tg/tg-2026-v2/hitl_policies.yaml")
-                        as &[u8],
-                ),
-                (
-                    "country-packs/tg/tg-2026-v2/journal_codes.yaml",
-                    include_bytes!("../../../country-packs/tg/tg-2026-v2/journal_codes.yaml"),
-                ),
-                (
-                    "country-packs/tg/tg-2026-v2/vat_account_mappings.yaml",
-                    MAP.as_bytes(),
-                ),
-            ],
+        // Dossiers extraits sous tg-2026-v1 (triplet d'origine).
+        for (doc, ext) in [
+            ("doc-v1-resume", "ext-v1-resume"),
+            ("doc-v1-blocked", "ext-v1-blocked"),
+        ] {
+            sqlx::query(
+                "INSERT INTO source_documents \
+                 (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, doc_type) \
+                 VALUES ($1, 'tenant-b', 'UPLOAD', '', $2, 'application/pdf', 'now', 'PURCHASE_INVOICE')",
+            )
+            .bind(doc)
+            .bind(format!("sha-{doc}"))
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO extractions \
+                 (id, tenant_id, document_id, model, schema_version, payload_json, \
+                  confidence_bp, created_at, pack_id, pack_version, content_hash) \
+                 VALUES ($1, 'tenant-b', $2, 'test', '1', $3, 9500, 'now', \
+                         'tg-2026-v1', '1.0.0', \
+                         'sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c')",
+            )
+            .bind(ext)
+            .bind(doc)
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await?;
+        }
+
+        sqlx::query(
+            "INSERT INTO document_imputation_suggestions \
+             (extraction_id, tenant_id, decision_model, embedding_model, \
+              embedding_version, prompt_version, output_json, candidates_json, created_at) \
+             VALUES ('ext-v1-resume', 'tenant-b', 'test', 'test', 'test', 'test', $1, '[]', 'now')",
+        )
+        .bind(suggestion("611")["output"].to_string())
+        .execute(&pool)
+        .await?;
+        // Reprise : proposition v1 (4452), PENDING_HITL, zéro POSTED.
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-b",
+            "doc-v1-resume",
+            "ext-v1-resume",
+            &payload,
+            &suggestion("611"),
+            core_accounting::CountryCode::Tg,
+            9500,
+            "2026-01-06T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .expect("reprise v1 proposée");
+        assert_eq!(outcome.entry_status, "PENDING_HITL");
+        let entry_id = outcome.entry_id.clone().expect("entry");
+        let task_id = outcome.hitl_task_id.clone().expect("task");
+        let vat_account: String = sqlx::query_scalar(
+            "SELECT account_code FROM journal_lines \
+             WHERE tenant_id = 'tenant-b' AND entry_id = $1 AND line_no = 2",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            vat_account, "4452",
+            "ventilation v1, pas 4453 du pack courant"
+        );
+        let marker: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT pack_id, pack_version FROM proposal_hitl_entries \
+             WHERE tenant_id = 'tenant-b' AND extraction_id = 'ext-v1-resume'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(marker, (Some("tg-2026-v1".into()), Some("1.0.0".into())));
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        assert_eq!(detail["entry_proposal"]["lines"][1]["account_code"], "4452");
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"dossier v1 validé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+
+        // BLOCKED v1 : refus dur (compte inconnu), correction
+        // produit vers 611, rejeu = proposition liée v1 (4452).
+        sqlx::query(
+            "INSERT INTO document_imputation_suggestions \
+             (extraction_id, tenant_id, decision_model, embedding_model, \
+              embedding_version, prompt_version, output_json, candidates_json, created_at) \
+             VALUES ('ext-v1-blocked', 'tenant-b', 'test', 'test', 'test', 'test', $1, '[]', 'now')",
+        )
+        .bind(suggestion("699999")["output"].to_string())
+        .execute(&pool)
+        .await?;
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-b",
+            "doc-v1-blocked",
+            "ext-v1-blocked",
+            &payload,
+            &suggestion("699999"),
+            core_accounting::CountryCode::Tg,
+            9500,
+            "2026-01-06T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))?
+        .expect("dossier BLOCKED v1");
+        assert_eq!(outcome.entry_status, "BLOCKED");
+        let case_id = outcome.blocked_case_id.clone().expect("case");
+        let (status, corrected) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{case_id}/correct-source"),
+            r#"{"line_ref":"L1","account_code":"611"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        let (status, replay) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{case_id}/replay"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["status"], "PENDING_HITL");
+        let linked_entry = replay["entry_id"]
+            .as_str()
+            .expect("linked entry")
+            .to_owned();
+        let linked_task = replay["linked_task_id"]
+            .as_str()
+            .expect("linked task")
+            .to_owned();
+        let vat_account: String = sqlx::query_scalar(
+            "SELECT account_code FROM journal_lines \
+             WHERE tenant_id = 'tenant-b' AND entry_id = $1 AND line_no = 2",
+        )
+        .bind(&linked_entry)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(vat_account, "4452", "rejeu v1, pas 4453 du pack courant");
+        let context: String =
+            sqlx::query_scalar("SELECT tax_context_json FROM journal_entries WHERE id = $1")
+                .bind(&linked_entry)
+                .fetch_one(&pool)
+                .await?;
+        let context: Value = serde_json::from_str(&context)?;
+        assert_eq!(context["pack_id"], "tg-2026-v1");
+        assert_eq!(context["pack_version"], "1.0.0");
+        // Extraction d'origine jamais réécrite.
+        let origin: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT pack_id, pack_version FROM extractions WHERE id = 'ext-v1-blocked'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(origin, (Some("tg-2026-v1".into()), Some("1.0.0".into())));
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{linked_task}/approve"),
+            r#"{"note":"rejeu v1 validé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        Ok(())
+    }
+
+    /// Triplet partiel (#141, revue) : identifiant absent mais
+    /// version ou empreinte présente = refus explicite en reprise
+    /// (dossier BLOCKED, aucune écriture) et en rejeu, jamais un
+    /// calcul sur les règles historiques figées. Contrôle : le
+    /// triplet entièrement absent garde le comportement
+    /// historique (proposition figée 4452, PENDING_HITL).
+    #[tokio::test]
+    async fn partial_pack_triplet_refused_on_resume_and_replay() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let payload: Value = serde_json::from_str(
+            r#"{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+              "supplier":{"name":"Transporteur fictif TG","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000},
+              "document":{"number":"F-TG-PARTIAL","issue_date":"2026-01-05","confidence_bp":9000},
+              "lines":[{"line_ref":"L1","description":"Transport fictif","amount_ht":100000,"vat_rate_printed_pct":18,
+                "vat_amount":18000,"amount_ttc":118000,"confidence_bp":9500}],
+              "totals":{"total_ht":100000,"total_vat":18000,"total_ttc":118000,"arithmetic_consistent":true},
+              "e_invoice":{"kind":"NONE","qr_code_present":false,"evidence":""},
+              "tg_tax_attestation":{"status":"NOT_APPLICABLE"},
+              "mobile_money":{"is_mobile_money":false},
+              "quality":{"overall_confidence_bp":9500,"flags":[]}}"#,
         )?;
-        let pack = ResolvedCountryPack::with_vat_mapping_book(
-            manifest,
-            core_accounting::tax::TaxRuleBook::from_yaml(TAX)?,
-            Some(VatAccountMappingBook::from_yaml(MAP)?),
-        )?;
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "611",
+                           "confidence_bp": 9999, "candidate_rank": 1,
+                           "rationale": "fixture triplet partiel"}]
+        }});
+        // (doc, ext, pack_id, pack_version, content_hash)
+        type PartialCase<'a> = (
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let cases: [PartialCase<'_>; 3] = [
+            (
+                "doc-partial-version",
+                "ext-partial-version",
+                None,
+                Some("1.0.0"),
+                None,
+            ),
+            (
+                "doc-partial-hash",
+                "ext-partial-hash",
+                None,
+                None,
+                Some("sha256:83146f1294351cff1fe71864817a523a6c88c2d49a4aa1fcdaa482e95c45ad4c"),
+            ),
+            ("doc-no-provenance", "ext-no-provenance", None, None, None),
+        ];
+        for (doc, ext, pack_id, pack_version, content_hash) in cases {
+            sqlx::query(
+                "INSERT INTO source_documents \
+                 (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, doc_type) \
+                 VALUES ($1, 'tenant-b', 'UPLOAD', '', $2, 'application/pdf', 'now', 'PURCHASE_INVOICE')",
+            )
+            .bind(doc)
+            .bind(format!("sha-{doc}"))
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO extractions \
+                 (id, tenant_id, document_id, model, schema_version, payload_json, \
+                  confidence_bp, created_at, pack_id, pack_version, content_hash) \
+                 VALUES ($1, 'tenant-b', $2, 'test', '1', $3, 9500, 'now', $4, $5, $6)",
+            )
+            .bind(ext)
+            .bind(doc)
+            .bind(payload.to_string())
+            .bind(pack_id)
+            .bind(pack_version)
+            .bind(content_hash)
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO document_imputation_suggestions \
+                 (extraction_id, tenant_id, decision_model, embedding_model, \
+                  embedding_version, prompt_version, output_json, candidates_json, created_at) \
+                 VALUES ($1, 'tenant-b', 'test', 'test', 'test', 'test', $2, '[]', 'now')",
+            )
+            .bind(ext)
+            .bind(suggestion["output"].to_string())
+            .execute(&pool)
+            .await?;
+        }
+        let send = |doc: &'static str, ext: &'static str| {
+            let pool = pool.clone();
+            let payload = payload.clone();
+            let suggestion = suggestion.clone();
+            async move {
+                ingestion::send_proposal_to_hitl(
+                    &pool,
+                    "tenant-b",
+                    doc,
+                    ext,
+                    &payload,
+                    &suggestion,
+                    core_accounting::CountryCode::Tg,
+                    9500,
+                    "2026-01-06T00:00:00Z",
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl failed"))
+            }
+        };
+        // Reprise partielle : BLOCKED motivé, aucune écriture/tâche.
+        for (doc, ext) in [
+            ("doc-partial-version", "ext-partial-version"),
+            ("doc-partial-hash", "ext-partial-hash"),
+        ] {
+            let outcome = send(doc, ext).await?.expect("dossier BLOCKED partiel");
+            assert_eq!(outcome.entry_status, "BLOCKED", "{doc}");
+            assert!(outcome.entry_id.is_none(), "{doc}");
+            let case_id = outcome.blocked_case_id.clone().expect("case");
+            let refusals: String = sqlx::query_scalar(
+                "SELECT refusals_json FROM proposal_blocked_cases WHERE id = $1",
+            )
+            .bind(&case_id)
+            .fetch_one(&pool)
+            .await?;
+            assert!(
+                refusals.contains("PACK_PROVENANCE_MISMATCH"),
+                "{doc}: {refusals}"
+            );
+            // Rejeu : toujours refusé, dossier BLOCKED, rien créé.
+            let (status, replay) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                &format!("/hitl/{case_id}/replay"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{replay}");
+            assert_eq!(replay["status"], "BLOCKED", "{replay}");
+            assert_eq!(replay["hard_block"], true, "{replay}");
+            assert_eq!(replay["created"], false, "{replay}");
+            assert_eq!(
+                replay["refusals"][0]["code"], "PACK_PROVENANCE_MISMATCH",
+                "{replay}"
+            );
+        }
+        let entries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = 'tenant-b' \
+                 AND document_id IN ('doc-partial-version', 'doc-partial-hash')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(entries, 0, "aucune écriture sur triplet partiel");
+        // Contrôle historique : triplet entièrement absent =
+        // règles figées, proposition 4452 PENDING_HITL.
+        let outcome = send("doc-no-provenance", "ext-no-provenance")
+            .await?
+            .expect("reprise historique proposée");
+        assert_eq!(outcome.entry_status, "PENDING_HITL");
+        let entry_id = outcome.entry_id.expect("entry");
+        let vat_account: String = sqlx::query_scalar(
+            "SELECT account_code FROM journal_lines \
+             WHERE tenant_id = 'tenant-b' AND entry_id = $1 AND line_no = 2",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(vat_account, "4452", "règles figées sans provenance");
+        Ok(())
+    }
+
+    /// Résolveur embarqué de production (courants ci-v1/tg-v2 +
+    /// relecture tg-v1), sans injection : les parcours v2/BLOCKED
+    /// ci-dessous passent par le pack courant réel.
+    fn tg_v2_resolver() -> Result<Arc<core_accounting::country_pack::CountryPackResolver>> {
         Ok(Arc::new(
-            CountryPackResolver::from_packs(vec![pack])?
-                .with_explicit_assignment(CountryCode::Tg, "tg-2026-v2")?,
+            core_accounting::country_pack::CountryPackResolver::embedded()?.clone(),
         ))
     }
 
@@ -13838,6 +14138,117 @@ rules:
             _ => unreachable!(),
         };
         serde_json::from_str(raw).unwrap()
+    }
+
+    /// #111/#141, parcours d'achat schéma 2 sans injection :
+    /// version d'extraction par défaut de production (v2 sans
+    /// sélecteur, #140), vrai résolveur embarqué (tg-2026-v2
+    /// reviewed courant, aucun `with_pack_resolver`), upload ->
+    /// extraction v2 persistée -> proposition 611/4453/401
+    /// équilibrée, triplet v2 réel, PENDING_HITL zéro POSTED ->
+    /// approbation humaine -> POSTED. Le test schéma 1 ci-dessus
+    /// est conservé.
+    #[tokio::test]
+    async fn tg_v2_schema2_purchase_path_embedded_resolver_no_injection() -> Result<()> {
+        assert_eq!(
+            crate::ingestion::ExtractionVersion::resolve(None, None)
+                .map_err(|_| anyhow::anyhow!("default extraction version"))?,
+            crate::ingestion::ExtractionVersion::V2,
+            "v2 est le défaut sans sélecteur"
+        );
+        let mut payload = v2_fixture("invoice");
+        payload["document"]["issue_date"] = json!("2026-01-05");
+        payload["document"]["due_date"] = json!("2026-02-05");
+        payload["lines"][0]["description"] = json!("Transport fictif");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_schema = Arc::new(std::sync::Mutex::new(String::new()));
+        let last_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(CapturingGemini {
+            response: payload.to_string(),
+            calls: calls.clone(),
+            last_schema: last_schema.clone(),
+            last_prompt: last_prompt.clone(),
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_catalog(
+            "TG",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"611","label":"Transports sur achats","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "611",
+        )?);
+        // Défaut de production, aucun résolveur injecté nulle part.
+        let ingestion = ingestion.with_extraction_version(
+            crate::ingestion::ExtractionVersion::resolve(None, None)
+                .map_err(|_| anyhow::anyhow!("default extraction version"))?,
+        );
+        let (app, pool, tokens) =
+            test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture transport fictive v2 sans injection".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        assert!(last_schema.lock().unwrap().contains("extraction.schema.v2"));
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
+        assert_eq!(proposal["lines"][0]["account_code"], "611");
+        assert_eq!(proposal["lines"][0]["amount_xof"], "100000");
+        assert_eq!(proposal["lines"][1]["account_code"], "4453");
+        assert_eq!(proposal["lines"][1]["amount_xof"], "18000");
+        assert_eq!(proposal["lines"][2]["account_code"], "401");
+        assert_eq!(proposal["lines"][2]["amount_xof"], "118000");
+        assert_eq!(proposal["total_debit_xof"], "118000");
+        assert_eq!(proposal["total_credit_xof"], "118000");
+        let document_id = document["id"].as_str().expect("doc").to_owned();
+        let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
+        // Extraction schéma 2 persistée, triplet v2 réel du
+        // résolveur embarqué, zéro POSTED avant décision.
+        let row: (String, String, String, String, i64, i64) = sqlx::query_as(
+            "SELECT e.schema_version, e.pack_id, e.pack_version, e.content_hash, \
+                    (SELECT COUNT(*) FROM journal_entries \
+                     WHERE tenant_id = 'tenant-b' AND document_id = $1 AND status = 'POSTED'), \
+                    (SELECT COUNT(*) FROM journal_entries \
+                     WHERE tenant_id = 'tenant-b' AND document_id = $1 AND status = 'PENDING_HITL') \
+             FROM extractions e \
+             WHERE e.tenant_id = 'tenant-b' AND e.document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row.0, "2");
+        assert_eq!(row.1, "tg-2026-v2");
+        assert_eq!(row.2, "2.0.0");
+        assert_eq!(
+            row.3,
+            "sha256:c0b54d0ea8fbd9fb9a02b33a235555088f56b9b903db3c335f9b58121d1d9249"
+        );
+        assert_eq!((row.4, row.5), (0, 1), "zéro POSTED avant décision humaine");
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["extraction_state"]["kind"], "V2");
+        assert_eq!(detail["extraction_state"]["approvable"], true);
+        assert_eq!(detail["entry"]["status"], "PENDING_HITL");
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Validation humaine schéma 2"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "réponse : {approved}");
+        assert_eq!(approved["status"], "POSTED");
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
     }
 
     /// #113, vrai parcours : entrée d'ingestion, transport simulé,
