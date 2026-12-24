@@ -37,34 +37,34 @@ pub struct TaxRuleBook {
     pub rules: Vec<TaxRule>,
     /// Provenance du pack dont ce livre est issu, posée par le
     /// résolveur Country Pack. `None` pour un livre lu hors pack
-    /// (YAML historique figé, fixture) : aucune exception
-    /// d'avertissement ne s'y applique.
+    /// (YAML historique figé, fixture) : aucune reconnaissance
+    /// AIRSI achats ne s'y applique.
     #[serde(skip)]
     pub pack_provenance: Option<crate::country_pack::PackProvenance>,
 }
 
-/// Exception temporaire approuvée le 2026-12-24 : seuls ces trois
-/// taux réduits AIRSI CI (ventes/importations), encore non vérifiés
-/// faute de liste officielle DGI, peuvent être calculés/proposés.
-/// La proposition part toujours en HITL avec l'avertissement
-/// explicite ci-dessous, aucun POSTED automatique ; toute autre
-/// règle non vérifiée reste refusée au calcul et bloquante.
-/// Retirer l'exception dès la liste officielle DGI obtenue.
-pub const UNVERIFIED_AIRSI_REDUCED_WARNING: &str =
-    "taux réduit AIRSI non vérifié, liste officielle DGI manquante ; schéma d'écriture hypothèse non validée par l'expert (retenue opérée par l'acheteur, assiette HT, fournisseur diminué au crédit du 4478 non confirmés)";
+/// Note portée dans le détail de la tâche HITL quand un taux
+/// réduit AIRSI ventes/importations est lu sur une facture
+/// fournisseur (quatrième écrit de Moussa Diago du 2026-12-24) :
+/// pas de retenue côté acheteur au régime réel sur ses achats de
+/// biens, la collecte est du côté du vendeur formel. Note non
+/// bloquante en elle-même ; la proposition reste PENDING_HITL.
+pub const AIRSI_REDUCED_PURCHASE_NOTE: &str =
+    "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel";
 
-/// Triplet exact du seul pack couvert par l'exception temporaire
-/// ci-dessus : `ci-2026-v2-1` 2.1.0 reviewed, non affecté. Les
-/// packs CI v1/v2 portent les mêmes identifiants 1,5 % / 0,2 %
-/// (et 2,5 % historique) : sans cette borne par provenance,
-/// l'exception les autoriserait aussi et changerait leurs motifs.
+/// Triplet exact du seul pack où un taux réduit imprimé est
+/// reconnu pour information dans le flux achats :
+/// `ci-2026-v2-1` 2.1.0 reviewed, non affecté. Les packs CI
+/// v1/v2 portent les mêmes identifiants 1,5 % / 0,2 % (et
+/// 2,5 % historique) : sans cette borne par provenance, la
+/// reconnaissance les couvrirait aussi.
 pub const AIRSI_REDUCED_EXCEPTION_PACK_ID: &str = "ci-2026-v2-1";
 pub const AIRSI_REDUCED_EXCEPTION_PACK_VERSION: &str = "2.1.0";
 pub const AIRSI_REDUCED_EXCEPTION_CONTENT_HASH: &str =
-    "sha256:b3d355818968daa0380d74849795c69b33cf8b17a7e3579e93a9ccbb3fb358ed";
+    "sha256:c6d45c77fa20df03ef88f9ae8aa7a37484bc2d5dd71e3c3143dd98d761d2ef71";
 
 /// Vrai uniquement pour le triplet exact du pack 2.1.0.
-pub fn is_airsi_reduced_exception_provenance(
+pub fn is_airsi_reduced_recognition_provenance(
     provenance: Option<&crate::country_pack::PackProvenance>,
 ) -> bool {
     provenance.is_some_and(|provenance| {
@@ -161,21 +161,24 @@ impl TaxRuleBook {
         self.rules.iter().find(|rule| rule.id == id)
     }
 
-    /// Exception temporaire bornée par provenance : vrai
-    /// uniquement si ce livre est celui du pack CI 2.1.0 exact
-    /// (triplet complet) ET la règle est l'un des trois taux
-    /// réduits AIRSI non vérifiés (identifiant et taux exacts).
-    /// Le même identifiant dans v1/v2/historique reste refusé.
-    pub fn is_unverified_airsi_reduced_exception(&self, rule: &TaxRule) -> bool {
-        is_airsi_reduced_exception_provenance(self.pack_provenance.as_ref())
+    /// Reconnaissance bornée par provenance, pour information
+    /// dans le seul flux achats : vrai uniquement si ce livre
+    /// est celui du pack CI 2.1.0 exact (triplet complet) ET la
+    /// règle est l'un des trois taux réduits AIRSI non vérifiés
+    /// (identifiant et taux exacts). Ne donne aucun droit de
+    /// calcul : le même identifiant dans v1/v2/historique reste
+    /// refusé, et une règle référencée sur une ligne comptable
+    /// reste bloquante.
+    pub fn is_airsi_reduced_purchase_recognition(&self, rule: &TaxRule) -> bool {
+        is_airsi_reduced_recognition_provenance(self.pack_provenance.as_ref())
             && rule.is_airsi_reduced_rate()
     }
 
-    /// Calcule une règle de ce livre : vérifiée, ou taux réduit
-    /// AIRSI de l'exception bornée par provenance ci-dessus.
-    /// Toute autre règle non vérifiée est refusée avec motif.
+    /// Calcule une règle de ce livre : vérifiée uniquement.
+    /// Toute règle non vérifiée est refusée avec motif, taux
+    /// réduits AIRSI compris (reconnaissance achats sans calcul).
     pub fn calculate_tax(&self, rule: &TaxRule, base: Xof) -> Result<Xof, TaxError> {
-        if !rule.verified && !self.is_unverified_airsi_reduced_exception(rule) {
+        if !rule.verified {
             return Err(TaxError::UnverifiedTaxRule(rule.id.clone()));
         }
         let rate_bp = rule.rate_bp.ok_or(TaxError::MissingRate)?;
@@ -274,14 +277,7 @@ impl TaxRuleBook {
                 code: HitlReasonCode::UnverifiedTaxRule,
                 severity: Severity::Blocking,
                 policy_id: Some(rule.id.clone()),
-                detail: if self.is_unverified_airsi_reduced_exception(rule) {
-                    Some(format!(
-                        "{} : {}",
-                        UNVERIFIED_AIRSI_REDUCED_WARNING, rule.id
-                    ))
-                } else {
-                    rule.verification_note.clone()
-                },
+                detail: rule.verification_note.clone(),
             })
             .collect();
         Ok(TaxResolution {
@@ -293,8 +289,9 @@ impl TaxRuleBook {
 
 impl TaxRule {
     /// Forme d'un taux réduit AIRSI CI (identifiant ET taux
-    /// exacts), sans provenance : ne suffit jamais à autoriser
-    /// un calcul, voir `TaxRuleBook::is_unverified_airsi_reduced_exception`.
+    /// exacts), sans provenance : ne suffit jamais à reconnaître
+    /// le taux dans le flux achats, voir
+    /// `TaxRuleBook::is_airsi_reduced_purchase_recognition`.
     pub fn is_airsi_reduced_rate(&self) -> bool {
         !self.verified
             && self.country == CountryCode::Ci
@@ -307,9 +304,7 @@ impl TaxRule {
             )
     }
 
-    /// Calcul hors livre : règles vérifiées uniquement. Le calcul
-    /// sous exception passe par `TaxRuleBook::calculate_tax`,
-    /// qui contrôle la provenance du pack.
+    /// Calcul hors livre : règles vérifiées uniquement.
     pub fn calculate_tax(&self, base: Xof) -> Result<Xof, TaxError> {
         if !self.verified {
             return Err(TaxError::UnverifiedTaxRule(self.id.clone()));

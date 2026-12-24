@@ -42,36 +42,38 @@ point sans être reproduite (§ 2 et § 5.1) :
   (point 7) et mapping AIRSI `4478` « Retenues AIRSI » ajouté
   vérifié (point 6 confirmé).
 - Point 3 seul ouvert : trois taux réduits AIRSI restent
-  `verified: false` ; exception temporaire approuvée le
-  2026-12-24, strictement limitée à ces trois taux et bornée
-  par provenance au triplet exact du pack 2.1.0 : le moteur
-  calcule/propose au lieu de refuser, tâche HITL avec
-  avertissement explicite « taux réduit AIRSI non vérifié, liste
-  officielle DGI manquante ; schéma d'écriture hypothèse non
-  validée par l'expert », humain approuve/rejette, aucun
-  POSTED automatique ; toute autre règle non vérifiée reste
-  bloquante, et les mêmes identifiants sous v1/v2/historique
-  restent refusés avec leur motif ordinaire. Exception à
-  retirer dès la liste officielle DGI obtenue.
-  Branchement (revue #145) : taux AIRSI réduit imprimé par ligne
+  `verified: false` uniquement faute de liste officielle des
+  produits DGI. Quatrième écrit de Moussa Diago du 2026-12-24
+  (cité sans être reproduit) : l'AIRSI ventes/importations à
+  2 %, 1,5 % et 0,2 % ne se retient pas côté acheteur au régime
+  réel sur ses achats de biens, quel que soit le statut du
+  fournisseur ; sur une vente à un acheteur hors régime réel,
+  c'est le vendeur au réel qui collecte. L'hypothèse d'écriture
+  côté acheteur de #145 (`401` diminué au crédit du `4478`) est
+  écartée. Branchement achats : taux imprimé par ligne
   (`airsi_rate_printed_pct` en v1, `airsi_rate_printed_bp` en v2
   normalisé, lu tel quel, jamais déduit d'une catégorie de
-  produit ; absent = aucune retenue, présent illisible en v2 =
-  refus motivé `AIRSI_NOT_VALIDATED`, jamais un saut silencieux ;
-  valeur extraite hors pack 2.1.0 — CI v1, Togo — refus motivé),
-  règle lue dans le pack résolu, montant recalculé par le moteur
-  sur le HT, ligne `4478` du mapping pack au crédit et
-  contrepartie fournisseur réduite d'autant. **Schéma
-  d'écriture = hypothèse non validée** : l'expert n'a confirmé ni
-  qui opère la retenue sur une facture de biens, ni l'assiette
-  HT, ni la réduction du 401 au crédit du 4478 ; question posée
-  à l'expert (exemple chiffré 100 000 FCFA demandé), en attente
-  de réponse — l'avertissement HITL le signale explicitement.
-  proposition équilibrée persistée `PENDING_HITL` avec
-  avertissement lisible dans le détail de la tâche. Compte
-  `4478` ajouté explicitement au catalogue commun
-  (`docs/catalogue-sources.md`), sans quoi la ligne persistée
-  échouerait sur la FK des comptes seedés.
+  produit) reconnu pour information, borné aux trois couples
+  règle/taux et au triplet exact du pack 2.1.0 : proposition
+  classique débit `60x`/`445x`, crédit `401` au TTC intégral,
+  aucun calcul d'AIRSI, aucune ligne `4478`,
+  `total_airsi_xof = "0"` (compatibilité API), note non
+  bloquante dans le détail de la tâche HITL « taux réduit AIRSI
+  visible : pas de retenue côté acheteur (validation expert
+  24/12), la retenue AIRSI ventes est du côté du vendeur
+  formel », proposition `PENDING_HITL` même à confiance
+  maximale, aucun `POSTED` sans action humaine. Absent = achat
+  normal sans note ; présent illisible en v2, taux non pris en
+  charge ou pack hors reconnaissance (CI v1/v2 historiques, TG)
+  = refus motivé `AIRSI_NOT_VALIDATED`, dossier bloqué, aucune
+  écriture, jamais un saut silencieux. Une règle réduite non
+  vérifiée réellement référencée sur une ligne comptable reste
+  bloquante. Compte `4478` conservé au catalogue commun et au
+  mapping vérifié (point 6), sans usage dans le flux achats.
+  Futur module ventes, documenté sans implémentation : vendeur
+  au réel → acheteur hors réel, assiette HT de la vente, débit
+  `411` du montant total, crédit `701` du net et `4478` de
+  l'AIRSI, selon le quatrième écrit Diago du 2026-12-24.
 - Aucune affectation : CI courant = `ci-2026-v1` ;
   `ci-2026-v1` et `ci-2026-v2` intacts à l'octet.
 
@@ -271,22 +273,24 @@ intacts à l'octet, YAML historiques inchangés.
   27/01/2026. Aucun nouveau blocage FNE ni calendrier encodés :
   ces détails restent documentaires, le schéma ne sait pas les
   appliquer.
-- Point 3 — **ouvert, exception temporaire** : AIRSI
-  ventes/importations, l'expert distingue 2 %, 1,5 % et 0,2 %
-  (note DGI n° 042 et CGI) ; le pack historique dit 2,5 %, 1,5 %
-  et 0,2 %. Écart corrigé dans le nouveau pack non affecté :
-  `CI_AIRSI_REDUCED_2` à 200 points de base, distinct de la
-  retenue de services de 2 %. Les trois taux réduits restent
-  `verified: false` jusqu'à la liste officielle DGI ; aucun
-  changement historique. Exception temporaire approuvée le
-  2026-12-24, strictement limitée à ces trois taux : le moteur
-  calcule/propose au lieu de refuser la règle non vérifiée, la
-  proposition part en tâche HITL avec avertissement explicite
-  « taux réduit AIRSI non vérifié, liste officielle DGI
-  manquante ; schéma d'écriture hypothèse non validée par
-  l'expert », l'humain approuve/rejette, aucun POSTED
-  automatique ; toute autre règle non vérifiée reste bloquante.
-  Exception à retirer dès la liste officielle DGI obtenue.
+- Point 3 — **ouvert** : AIRSI ventes/importations, l'expert
+  distingue 2 %, 1,5 % et 0,2 % (note DGI n° 042 et CGI) ; le
+  pack historique dit 2,5 %, 1,5 % et 0,2 %. Écart corrigé dans
+  le nouveau pack non affecté : `CI_AIRSI_REDUCED_2` à 200
+  points de base, distinct de la retenue de services de 2 %.
+  Les trois taux réduits restent `verified: false` uniquement
+  faute de liste officielle des produits DGI ; aucun changement
+  historique. Quatrième écrit de Moussa Diago du 2026-12-24 :
+  pas de retenue côté acheteur au régime réel sur ses achats de
+  biens, quel que soit le statut du fournisseur ; vendeur au
+  réel collecteur sur une vente à un acheteur hors régime réel.
+  Hypothèse d'écriture côté acheteur écartée ; taux imprimé
+  reconnu pour information dans le flux achats (note HITL non
+  bloquante, aucun calcul, `401` au TTC intégral), borné au
+  triplet exact 2.1.0. Futur module ventes documenté sans
+  implémentation : vendeur au réel → acheteur hors réel,
+  assiette HT de la vente, débit `411` du montant total, crédit
+  `701` du net et `4478` de l'AIRSI.
 - Point 4 — `CI_AIRSI_SERVICE_WITHHOLDING_2` `verified: true` :
   entreprise RNI/RSI qui paie un prestataire TEE, TCE ou
   microentreprise ; 2 % du montant brut mis en paiement,
@@ -316,9 +320,9 @@ intacts à l'octet, YAML historiques inchangés.
   (§ 5.1) ; codes et rôles inchangés, libellés et périmètres du
   nouveau pack mis à jour, aucun changement du catalogue commun.
 
-Hors les trois taux réduits de l'exception temporaire, toute
-règle non vérifiée reste bloquante ; aucun POSTED avant décision
-humaine.
+Toute règle non vérifiée référencée sur une ligne comptable
+reste bloquante, taux réduits AIRSI compris ; aucun POSTED
+avant décision humaine.
 
 ---
 
@@ -564,10 +568,13 @@ services extérieurs 62-63).
   `reviewed`, jamais `published` (trois taux réduits AIRSI encore
   `verified: false`) ; le pack CI courant reste `ci-2026-v1`, le
   pilote reste au Togo, `ci-2026-v2` reste non affecté.
-- Point 3 seul ouvert (§ 2.4) : liste officielle DGI des taux
-  réduits AIRSI ventes/importations (taux confirmés, liste
-  produits non publiée), exception temporaire de proposition
-  sous avertissement HITL à retirer dès son obtention. Points 5
+- Point 3 seul ouvert (§ 2.4) : liste officielle DGI des
+  produits aux taux réduits AIRSI ventes/importations (taux
+  confirmés, liste produits non publiée) ; quatrième écrit du
+  2026-12-24 : pas de retenue côté acheteur, reconnaissance du
+  taux imprimé pour information dans le flux achats avec note
+  HITL non bloquante, futur module ventes documenté sans
+  implémentation. Points 5
   et 6 confirmés le 2026-12-24 : retenue
   publique 5 % `verified: true` (second écrit du 2026-12-24,
   § 2.4), mapping `4478` « Retenues AIRSI » ajouté vérifié

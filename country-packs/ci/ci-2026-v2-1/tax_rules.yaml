@@ -54,7 +54,7 @@ rules:
     effective_to: null
     source_url: null
     verified: false
-    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : l'expert distingue 2 %, 1,5 % et 0,2 % pour les ventes/importations (note DGI n° 042 et CGI), contre 2,5 %, 1,5 % et 0,2 % dans le pack historique ; écart corrigé dans ce brouillon non affecté, taux réduit toujours non vérifié jusqu'à la liste officielle DGI ; exception temporaire approuvée le 2026-12-24 : calcul/proposition autorisés avec tâche HITL « taux réduit AIRSI non vérifié, liste officielle DGI manquante », aucun POSTED automatique, exception à retirer dès la liste officielle DGI obtenue."
+    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : taux réduit de 2 % distingué pour les ventes/importations (note DGI n° 042 et CGI), contre 2,5 %, 1,5 % et 0,2 % dans le pack historique ; écart corrigé dans ce pack non affecté. Quatrième écrit de Moussa Diago du 2026-12-24 (cité sans être reproduit) : l'AIRSI ventes/importations ne se retient pas côté acheteur au régime réel sur ses achats de biens, quel que soit le statut du fournisseur ; sur une vente à un acheteur hors régime réel, c'est le vendeur au réel qui collecte. L'hypothèse d'écriture côté acheteur (401 diminué au crédit du 4478) est écartée ; dans le flux achats, le taux imprimé est reconnu pour information avec note HITL non bloquante, sans calcul ni ligne 4478. Taux toujours verified: false uniquement faute de liste officielle des produits DGI."
     scope: "Ventes/importations, certains produits de grande consommation ; liste officielle DGI à confirmer. Distinct de la retenue AIRSI de services de 2 %."
   - id: CI_AIRSI_REDUCED_1_5
     country: CI
@@ -65,7 +65,7 @@ rules:
     effective_to: null
     source_url: null
     verified: false
-    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : taux réduit de 1,5 % distingué pour les ventes/importations (note DGI n° 042 et CGI), toujours non vérifié jusqu'à la liste officielle DGI ; exception temporaire approuvée le 2026-12-24 : calcul/proposition autorisés avec tâche HITL « taux réduit AIRSI non vérifié, liste officielle DGI manquante », aucun POSTED automatique, exception à retirer dès la liste officielle DGI obtenue."
+    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : taux réduit de 1,5 % distingué pour les ventes/importations (note DGI n° 042 et CGI), contre 2,5 %, 1,5 % et 0,2 % dans le pack historique ; écart corrigé dans ce pack non affecté. Quatrième écrit de Moussa Diago du 2026-12-24 (cité sans être reproduit) : l'AIRSI ventes/importations ne se retient pas côté acheteur au régime réel sur ses achats de biens, quel que soit le statut du fournisseur ; sur une vente à un acheteur hors régime réel, c'est le vendeur au réel qui collecte. L'hypothèse d'écriture côté acheteur (401 diminué au crédit du 4478) est écartée ; dans le flux achats, le taux imprimé est reconnu pour information avec note HITL non bloquante, sans calcul ni ligne 4478. Taux toujours verified: false uniquement faute de liste officielle des produits DGI."
     scope: "Ventes/importations, certains produits de grande consommation ; liste officielle DGI à confirmer."
   - id: CI_AIRSI_REDUCED_0_2
     country: CI
@@ -76,7 +76,7 @@ rules:
     effective_to: null
     source_url: null
     verified: false
-    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : taux réduit de 0,2 % distingué pour les ventes/importations (note DGI n° 042 et CGI), toujours non vérifié jusqu'à la liste officielle DGI ; exception temporaire approuvée le 2026-12-24 : calcul/proposition autorisés avec tâche HITL « taux réduit AIRSI non vérifié, liste officielle DGI manquante », aucun POSTED automatique, exception à retirer dès la liste officielle DGI obtenue."
+    verification_note: "Point 3 de la réponse signée de Moussa Diago, expert-comptable, reçue le 2026-12-24 (citée sans être reproduite) : taux réduit de 0,2 % distingué pour les ventes/importations (note DGI n° 042 et CGI), contre 2,5 %, 1,5 % et 0,2 % dans le pack historique ; écart corrigé dans ce pack non affecté. Quatrième écrit de Moussa Diago du 2026-12-24 (cité sans être reproduit) : l'AIRSI ventes/importations ne se retient pas côté acheteur au régime réel sur ses achats de biens, quel que soit le statut du fournisseur ; sur une vente à un acheteur hors régime réel, c'est le vendeur au réel qui collecte. L'hypothèse d'écriture côté acheteur (401 diminué au crédit du 4478) est écartée ; dans le flux achats, le taux imprimé est reconnu pour information avec note HITL non bloquante, sans calcul ni ligne 4478. Taux toujours verified: false uniquement faute de liste officielle des produits DGI."
     scope: "Ventes/importations, certains produits de grande consommation ; liste officielle DGI à confirmer."
   - id: CI_AIRSI_SERVICE_WITHHOLDING_2
     country: CI

@@ -3503,8 +3503,8 @@
           "total_ht_xof": { "type": "string", "nullable": true },
           "total_vat_xof": { "type": "string", "nullable": true },
           "total_ttc_xof": { "type": "string", "nullable": true },
-          "total_airsi_xof": { "type": "string", "nullable": true, "description": "Retenue AIRSI reduite calculee par le moteur sur le HT (pack CI 2.1.0), contrepartie fournisseur reduite d'autant." },
-          "hitl_warnings": { "type": "array", "items": { "type": "string" }, "description": "Avertissements bloquants portes sur la tache HITL (exception temporaire AIRSI)." },
+          "total_airsi_xof": { "type": "string", "nullable": true, "description": "Compatibilite API : toujours 0 sur les propositions d'achat, pas de retenue AIRSI cote acheteur (validation expert 24/12), fournisseur au TTC integral." },
+          "hitl_warnings": { "type": "array", "items": { "type": "string" }, "description": "Notes non bloquantes portees dans le detail de la tache HITL (taux reduit AIRSI visible, pas de retenue cote acheteur)." },
           "total_debit_xof": { "type": "string", "nullable": true },
           "total_credit_xof": { "type": "string", "nullable": true },
           "refusals": { "type": "array", "items": { "$ref": "#/components/schemas/EntryProposalRefusal" } }

@@ -6,9 +6,11 @@
 # de Moussa Diago, expert-comptable, reçue le 2026-12-24, citée par
 # point sans être reproduite. Point 3 seul ouvert : trois taux
 # réduits AIRSI ventes/importations 2/1,5/0,2 % restent
-# verified: false jusqu'à la liste officielle DGI, avec exception
-# temporaire de calcul/proposition sous tâche HITL avertissement,
-# aucun POSTED automatique.
+# verified: false uniquement faute de liste officielle DGI ;
+# quatrième écrit du 2026-12-24 : pas de retenue côté acheteur
+# au réel sur ses achats de biens, taux reconnu pour
+# information dans le flux achats avec note HITL non bloquante,
+# aucun calcul, aucun POSTED automatique.
 # NON AFFECTÉ : le pack CI courant reste ci-2026-v1, le pilote
 # reste au Togo ; ci-2026-v1 et ci-2026-v2 intacts à l'octet.
 manifest_schema_version: 1
@@ -19,7 +21,7 @@ finance_law_year: 2026
 effective_from: "2026-01-01"
 effective_to: null
 status: reviewed
-content_hash: "sha256:b3d355818968daa0380d74849795c69b33cf8b17a7e3579e93a9ccbb3fb358ed"
+content_hash: "sha256:c6d45c77fa20df03ef88f9ae8aa7a37484bc2d5dd71e3c3143dd98d761d2ef71"
 currency: XOF
 supported_regimes:
   - NORMAL
@@ -28,7 +30,7 @@ rule_files:
   tax_rules:
     path: country-packs/ci/ci-2026-v2-1/tax_rules.yaml
     schema_version: 1
-    sha256: "sha256:69aa081c396247184952a29fb528d7070120a482b6fd0140371779cb5227869d"
+    sha256: "sha256:4bc017531948ec4b56b5935bcc3a95b7a2e7d9222e0ce0b88ff0488244cd264f"
   hitl_policies:
     path: country-packs/ci/ci-2026-v2-1/hitl_policies.yaml
     schema_version: 1
@@ -50,7 +52,8 @@ expert_validation:
   sources:
     - "Point 1 de la réponse signée de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : CI_VAT_REDUCED_9, 9 % depuis le 2026-01-17, ordonnance n° 2026-03 du 2026-01-07 et communiqué DGI du 2026-01-16, périmètre restreint aux fibres de jute et de sisal, aliments du bétail et de basse-cour et leurs intrants de fabrication et emballages, intrants de fabrication des engrais et leurs conditionnements ; aucun seuil propre à l'ordonnance, assujettissement CGI."
     - "Point 2 de la réponse signée de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : CI_FNE_VAT_DEDUCTION, hors dispenses de l'art. 145 LPF, absence de FNE/RNE = perte du droit à déduction sans rétablissement automatique pour la période ; fin du papier 2025-12-01 RNI/RSI, 2025-12-11 RME, 2026-02-13 TEE en B2B/B2G ; arrêté n° 0337 du 2025-05-09 et communiqués DGI des 2025-12-18 et 2026-01-27."
-    - "Point 3 de la réponse signée de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite), ouvert : AIRSI ventes/importations 2 %, 1,5 % et 0,2 % (note DGI n° 042 et CGI) contre 2,5 %, 1,5 % et 0,2 % dans le pack historique ; écart corrigé dans ce pack non affecté, trois taux réduits verified: false jusqu'à la liste officielle DGI ; exception temporaire approuvée le 2026-12-24 : calcul/proposition autorisés pour ces trois seuls taux avec tâche HITL « taux réduit AIRSI non vérifié, liste officielle DGI manquante », aucun POSTED automatique, exception à retirer dès la liste officielle DGI obtenue."
+    - "Point 3 de la réponse signée de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite), ouvert : AIRSI ventes/importations 2 %, 1,5 % et 0,2 % (note DGI n° 042 et CGI) contre 2,5 %, 1,5 % et 0,2 % dans le pack historique ; écart corrigé dans ce pack non affecté, trois taux réduits verified: false uniquement faute de liste officielle des produits DGI."
+    - "Quatrième écrit de Moussa Diago du 2026-12-24 (cité sans être reproduit) : l'AIRSI ventes/importations à 2 %, 1,5 % et 0,2 % ne se retient pas côté acheteur au régime réel sur ses achats de biens, quel que soit le statut du fournisseur ; sur une vente à un acheteur hors régime réel, c'est le vendeur au réel qui collecte. Hypothèse d'écriture côté acheteur écartée ; taux imprimé reconnu pour information dans le flux achats avec note HITL non bloquante, sans calcul ni ligne 4478. Futur module ventes documenté sans implémentation : vendeur au réel vers acheteur hors réel, assiette HT de la vente, débit 411 du montant total, crédit 701 du net et 4478 de l'AIRSI."
     - "Point 4 de la réponse signée de Moussa Diago reçue le 2026-12-24 (citée sans être reproduite) : CI_AIRSI_SERVICE_WITHHOLDING_2, entreprise RNI/RSI payant un prestataire TEE, TCE ou microentreprise, 2 % du montant brut mis en paiement, libératoire, CGI art. 84 bis et 99 bis ; attestation individuelle, état annuel avant le 30/04, reversement en général le 15 du mois suivant avec variantes 10/15/20 selon le service ; ni HT/TTC ni échéance universelle déduits."
     - "Point 5 confirmé, second écrit de Moussa Diago du 2026-12-24 (cité sans être reproduite) : CI_AIRSI_PUBLIC_SERVICE_WITHHOLDING_5 verified: true ; payeurs État/collectivités/établissements publics/personnes morales de droit public, bénéficiaires hors régime réel TEE/TCE/RME/informel, exonération attestation régime DGI, assiette brut mis en paiement hors taxes si TVA facturée, pas de seuil, exonérations AIRSI classiques coopératives agricoles/planteurs individuels/certaines eau/électricité/gaz/produits pétroliers hors huiles/graisses, loi 90-434 du 1990-05-29, CGI AIRSI, note DGI n° 042, reversement général le 15 du mois suivant 10/15/20 selon le service."
     - "Point 6 confirmé, troisième écrit de Moussa Diago du 2026-12-24 (cité sans être reproduite) : mapping 4478 « Retenues AIRSI » ajouté verified: true ; 4471-4474 affectés, 4478 autres impôts/contributions retenus à la source, sous-compte fin futur rattaché."

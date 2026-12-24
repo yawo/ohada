@@ -15341,15 +15341,16 @@ rules:
     /// upload -> extraction -> suggestion -> proposition ->
     /// PENDING_HITL, résolveur isolé portant le pack réel
     /// ci-2026-v2-1 (affectation de test uniquement, embarqué
-    /// inchangé CI v1). Taux AIRSI réduit imprimé 2 % : montant
-    /// recalculé par le moteur sur le HT (2 000), ligne 4478 du
-    /// mapping pack au crédit, fournisseur réduit d'autant,
-    /// proposition équilibrée persistée, avertissement lisible
-    /// dans le détail HITL via l'API, zéro POSTED à confiance
-    /// maximale, POSTED seulement après approbation humaine.
+    /// inchangé CI v1). Taux AIRSI réduit imprimé 2 % reconnu
+    /// pour information (quatrième écrit Diago : pas de retenue
+    /// côté acheteur) : proposition classique 604/4452 au débit,
+    /// 401 au TTC intégral, zéro 4478, total_airsi_xof "0", note
+    /// non bloquante lisible dans le détail HITL via l'API, zéro
+    /// POSTED à confiance maximale, POSTED seulement après
+    /// approbation humaine. Reconnaissance 1,5 % et 0,2 % aussi.
     /// Même taux 1,5 % sous le pack courant CI v1 : refus motivé
     /// AIRSI_NOT_VALIDATED, dossier BLOCKED, aucune écriture —
-    /// l'exception ne fuit pas hors du triplet 2.1.0.
+    /// la reconnaissance ne fuit pas hors du triplet 2.1.0.
     #[tokio::test]
     async fn ci_airsi_reduced_real_dossier_path_isolated_pack_2_1_0() -> Result<()> {
         use core_accounting::country_pack::{
@@ -15450,30 +15451,25 @@ rules:
         let proposal = &document["entry_proposal"];
         assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
         let lines = proposal["lines"].as_array().expect("lines");
-        assert_eq!(lines.len(), 4, "proposition : {proposal}");
+        assert_eq!(lines.len(), 3, "proposition : {proposal}");
         assert_eq!(lines[0]["account_code"], "604");
         assert_eq!(lines[0]["amount_xof"], "100000");
         assert_eq!(lines[1]["account_code"], "4452");
         assert_eq!(lines[1]["amount_xof"], "18000");
-        assert_eq!(lines[2]["account_code"], "4478");
+        assert_eq!(lines[2]["account_code"], "401");
         assert_eq!(lines[2]["side"], "CREDIT");
-        assert_eq!(lines[2]["amount_xof"], "2000");
-        assert_eq!(lines[2]["role"], "WITHHOLDING");
-        assert_eq!(lines[2]["tax_rule_id"], "CI_AIRSI_REDUCED_2");
-        assert_eq!(lines[3]["account_code"], "401");
-        assert_eq!(lines[3]["amount_xof"], "116000");
-        assert_eq!(proposal["total_airsi_xof"], "2000");
+        assert_eq!(lines[2]["amount_xof"], "118000");
+        assert!(
+            lines.iter().all(|line| line["account_code"] != "4478"),
+            "zéro 4478 : {proposal}"
+        );
+        assert_eq!(proposal["total_airsi_xof"], "0");
         assert_eq!(proposal["total_debit_xof"], "118000");
         assert_eq!(proposal["total_credit_xof"], "118000");
-        assert!(
-            proposal["hitl_warnings"]
-                .as_array()
-                .is_some_and(|warnings| warnings.iter().any(|warning| warning
-                    .as_str()
-                    .is_some_and(|warning| warning.contains(
-                        "taux réduit AIRSI non vérifié, liste officielle DGI manquante"
-                    )))),
-            "avertissement proposition : {proposal}"
+        assert_eq!(
+            proposal["hitl_warnings"],
+            json!([ "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel" ]),
+            "note proposition exacte : {proposal}"
         );
         let document_id = document["id"].as_str().expect("doc").to_owned();
         let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
@@ -15496,15 +15492,11 @@ rules:
                 .as_array()
                 .is_some_and(|reasons| reasons.iter().any(|reason| {
                     reason["reason_code"] == "UNVERIFIED_TAX_RULE"
-                        && reason["severity"] == "BLOCKING"
+                        && reason["severity"] == "WARNING"
                         && reason["policy_id"] == "CI_AIRSI_REDUCED_2"
-                        && reason["detail"].as_str().is_some_and(|detail| {
-                            detail.contains(
-                                "taux réduit AIRSI non vérifié, liste officielle DGI manquante",
-                            )
-                        })
+                        && reason["detail"] == "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel"
                 })),
-            "avertissement tâche : {detail}"
+            "note tâche : {detail}"
         );
         let persisted: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT account_code, debit, credit FROM journal_lines \
@@ -15518,8 +15510,7 @@ rules:
             [
                 ("604".to_owned(), 100_000, 0),
                 ("4452".to_owned(), 18_000, 0),
-                ("4478".to_owned(), 0, 2_000),
-                ("401".to_owned(), 0, 116_000),
+                ("401".to_owned(), 0, 118_000),
             ]
         );
         // Approbation humaine seulement : POSTED équilibré.
@@ -15534,6 +15525,112 @@ rules:
         assert_eq!(status, StatusCode::OK, "réponse : {approved}");
         assert_eq!(approved["status"], "POSTED");
         std::fs::remove_dir_all(storage_dir)?;
+
+        // --- Reconnaissance 1,5 % et 0,2 % sous pack 2.1.0 isolé ---
+        for (rate, number, rule_id) in [
+            ("1.5", "F-CI-AIRSI-15", "CI_AIRSI_REDUCED_1_5"),
+            ("0.2", "F-CI-AIRSI-02", "CI_AIRSI_REDUCED_0_2"),
+        ] {
+            let storage_dir = test_storage_dir();
+            let mut ingestion = invoice_ingestion(storage_dir.clone());
+            ingestion.gemini = Arc::new(MockGemini {
+                response: extraction(rate, number),
+            });
+            ingestion.entry_stage = Arc::new(
+                suggestion_stage_with_choice("CI", catalog, "604", Some("604"), 10_000)?
+                    .with_pack_resolver(resolver.clone()),
+            );
+            let ingestion = ingestion.with_pack_resolver(resolver.clone());
+            let (app, _pool, tokens) = test_app_with_ingestion_and_cors(
+                Some(ingestion),
+                Vec::new(),
+                Some((*resolver).clone()),
+            )
+            .await?;
+            let (status, value) = upload(
+                app,
+                &tokens.a,
+                "/documents",
+                "application/pdf",
+                format!("%PDF-1.4 facture fictive CI AIRSI {rate}").into_bytes(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+            let document = &value["document"];
+            assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+            let proposal = &document["entry_proposal"];
+            assert_eq!(proposal["total_airsi_xof"], "0", "proposition : {proposal}");
+            assert!(
+                proposal["lines"].as_array().is_some_and(|lines| {
+                    lines.len() == 3
+                        && lines.iter().all(|line| line["account_code"] != "4478")
+                        && lines.iter().any(|line| {
+                            line["account_code"] == "401" && line["amount_xof"] == "118000"
+                        })
+                }),
+                "401 TTC intégral, zéro 4478 : {proposal}"
+            );
+            assert_eq!(
+                proposal["hitl_warnings"],
+                json!([ "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel" ]),
+                "note exacte {rule_id} : {proposal}"
+            );
+            std::fs::remove_dir_all(storage_dir)?;
+        }
+
+        // --- Taux présent hors liste / non convertible (v1) : refus ---
+        // 0 % lu, 2,5 % hors liste et 2,505 % non convertible en bp
+        // entier : BLOCKED AIRSI_NOT_VALIDATED, aucune écriture ; seul
+        // l'absent passe sans note.
+        for (rate, number) in [
+            ("0", "F-CI-AIRSI-0"),
+            ("2.5", "F-CI-AIRSI-25"),
+            ("2.505", "F-CI-AIRSI-2505"),
+        ] {
+            let storage_dir = test_storage_dir();
+            let mut ingestion = invoice_ingestion(storage_dir.clone());
+            ingestion.gemini = Arc::new(MockGemini {
+                response: extraction(rate, number),
+            });
+            ingestion.entry_stage = Arc::new(
+                suggestion_stage_with_choice("CI", catalog, "604", Some("604"), 10_000)?
+                    .with_pack_resolver(resolver.clone()),
+            );
+            let ingestion = ingestion.with_pack_resolver(resolver.clone());
+            let (app, pool, tokens) = test_app_with_ingestion_and_cors(
+                Some(ingestion),
+                Vec::new(),
+                Some((*resolver).clone()),
+            )
+            .await?;
+            let (status, value) = upload(
+                app,
+                &tokens.a,
+                "/documents",
+                "application/pdf",
+                format!("%PDF-1.4 facture fictive CI AIRSI {rate}").into_bytes(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+            let document = &value["document"];
+            assert_eq!(document["status"], "BLOCKED", "taux {rate} : {document}");
+            assert!(
+                document["entry_proposal"]["refusals"]
+                    .as_array()
+                    .is_some_and(|refusals| refusals
+                        .iter()
+                        .any(|refusal| refusal["code"] == "AIRSI_NOT_VALIDATED")),
+                "refus taux {rate} : {document}"
+            );
+            let entries: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1",
+            )
+            .bind(document["id"].as_str().expect("doc"))
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(entries, 0, "aucune écriture taux {rate}");
+            std::fs::remove_dir_all(storage_dir)?;
+        }
 
         // --- Même dossier 1,5 % sous CI v1 courant : refus motivé ---
         let storage_dir = test_storage_dir();
@@ -15587,10 +15684,11 @@ rules:
     /// #111, re-revue #145 : vrai flux extraction v2 (défaut) du
     /// taux AIRSI réduit. Donnée normalisée `airsi_rate_printed_bp`
     /// portée jusqu'au moteur : pack CI 2.1.0 isolé = proposition
-    /// persistée équilibrée 4478 + avertissement (liste DGI +
-    /// schéma hypothèse non validée), zéro POSTED ; présent
-    /// illisible (null + UNREADABLE) = refus motivé, absent
-    /// (null + ABSENT) = proposition sans retenue ; valeur
+    /// classique persistée équilibrée, 401 au TTC intégral, zéro
+    /// 4478, total_airsi_xof "0", note non bloquante pas de
+    /// retenue côté acheteur, zéro POSTED ; présent illisible
+    /// (null + UNREADABLE) = refus motivé, absent (null +
+    /// ABSENT) = proposition sans note ; valeur
     /// extraite hors CI 2.1.0 (Togo courant, CI v1 courant) =
     /// refus motivé AIRSI_NOT_VALIDATED, jamais silencieux.
     #[tokio::test]
@@ -15712,25 +15810,20 @@ rules:
         assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
         let proposal = &document["entry_proposal"];
         assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
-        assert_eq!(proposal["total_airsi_xof"], "2000");
+        assert_eq!(proposal["total_airsi_xof"], "0");
         assert!(
-            proposal["lines"].as_array().is_some_and(|lines| lines
-                .iter()
-                .any(|line| line["account_code"] == "4478" && line["amount_xof"] == "2000")),
-            "ligne 4478 : {proposal}"
+            proposal["lines"].as_array().is_some_and(|lines| {
+                lines.iter().all(|line| line["account_code"] != "4478")
+                    && lines
+                        .iter()
+                        .any(|line| line["account_code"] == "401" && line["amount_xof"] == "118000")
+            }),
+            "401 TTC intégral, zéro 4478 : {proposal}"
         );
-        assert!(
-            proposal["hitl_warnings"]
-                .as_array()
-                .is_some_and(|warnings| {
-                    warnings.iter().any(|warning| {
-                        warning.as_str().is_some_and(|warning| {
-                            warning.contains("liste officielle DGI manquante")
-                                && warning.contains("schéma d'écriture hypothèse non validée")
-                        })
-                    })
-                }),
-            "avertissement complet : {proposal}"
+        assert_eq!(
+            proposal["hitl_warnings"],
+            json!([ "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel" ]),
+            "note exacte : {proposal}"
         );
         // Normalisé persisté : la donnée v2 est là, triplet 2.1.0.
         let normalized: String = sqlx::query_scalar(
@@ -15759,14 +15852,45 @@ rules:
             detail["reasons"].as_array().is_some_and(|reasons| {
                 reasons.iter().any(|reason| {
                     reason["reason_code"] == "UNVERIFIED_TAX_RULE"
-                        && reason["detail"].as_str().is_some_and(|detail| {
-                            detail.contains("schéma d'écriture hypothèse non validée")
-                        })
+                        && reason["severity"] == "WARNING"
+                        && reason["policy_id"] == "CI_AIRSI_REDUCED_2"
+                        && reason["detail"] == "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel"
                 })
             }),
-            "avertissement tâche : {detail}"
+            "note tâche : {detail}"
         );
         std::fs::remove_dir_all(storage_dir)?;
+
+        // --- Taux présent hors liste (0, 250 bp) : refus, pas absent ---
+        for (rate, number) in [(0, "F-CI-AIRSI-V2-0"), (250, "F-CI-AIRSI-V2-250")] {
+            let (value, _app, pool, _tokens, storage_dir) = upload_v2(
+                payload("CI", number, json!(rate), "READ"),
+                "CI",
+                catalog,
+                Some(ci_resolver.clone()),
+                false,
+                "facture fictive CI AIRSI hors liste",
+            )
+            .await?;
+            let document = &value["document"];
+            assert_eq!(document["status"], "BLOCKED", "taux {rate} : {document}");
+            assert!(
+                document["entry_proposal"]["refusals"]
+                    .as_array()
+                    .is_some_and(|refusals| refusals
+                        .iter()
+                        .any(|refusal| refusal["code"] == "AIRSI_NOT_VALIDATED")),
+                "refus taux {rate} : {document}"
+            );
+            let entries: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM journal_entries WHERE tenant_id='tenant-a' AND document_id=$1",
+            )
+            .bind(document["id"].as_str().expect("doc"))
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(entries, 0, "aucune écriture taux {rate}");
+            std::fs::remove_dir_all(storage_dir)?;
+        }
 
         // --- Présent mais illisible : refus motivé, aucune écriture ---
         let (value, _app, pool, _tokens, storage_dir) = upload_v2(
@@ -15813,6 +15937,12 @@ rules:
         let document = &value["document"];
         assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
         assert_eq!(document["entry_proposal"]["total_airsi_xof"], "0");
+        assert!(
+            document["entry_proposal"]["hitl_warnings"]
+                .as_array()
+                .is_some_and(|warnings| warnings.is_empty()),
+            "absent sans note : {document}"
+        );
         std::fs::remove_dir_all(storage_dir)?;
 
         // --- Hors CI : Togo courant, valeur extraite = refus motivé ---

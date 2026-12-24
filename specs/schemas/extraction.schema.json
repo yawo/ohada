@@ -49,7 +49,7 @@
           "amount_ht": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
           "vat_rate_printed_pct": { "type": ["number", "null"], "description": "Taux de TVA imprimé sur la pièce, tel quel. Information, pas une décision: le taux applicable vient du moteur fiscal." },
           "vat_amount": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
-          "airsi_rate_printed_pct": { "type": ["number", "null"], "description": "Taux AIRSI réduit imprimé sur la pièce (CI), tel quel. Information, pas une décision: la règle applicable et le montant viennent du moteur fiscal et du pack résolu." },
+          "airsi_rate_printed_pct": { "type": ["number", "null"], "description": "Taux AIRSI réduit imprimé sur la pièce (CI), tel quel. Information seulement, reconnue pour information dans le flux achats quand le pack résolu la prend en charge : pas de retenue AIRSI côté acheteur, aucun montant calculé." },
           "amount_ttc": { "oneOf": [{ "$ref": "#/$defs/xof" }, { "type": "null" }] },
           "confidence_bp": { "$ref": "#/$defs/bp" }
         }

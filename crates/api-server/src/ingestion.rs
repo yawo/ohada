@@ -2144,6 +2144,8 @@ fn build_proposal_with_tax_book(
                             airsi_rate_printed_bp: line["airsi_rate_printed_bp"]
                                 .as_u64()
                                 .and_then(|value| u32::try_from(value).ok()),
+                            airsi_rate_unsupported: !line["airsi_rate_printed_bp"].is_null()
+                                && line["airsi_rate_printed_bp"].as_u64().is_none(),
                             airsi_rate_unreadable: extraction["quality"]["field_confidence"]
                                 .as_array()
                                 .is_some_and(|fields| {
@@ -2195,7 +2197,11 @@ fn build_proposal_with_tax_book(
                             vat_rate_printed_bp: printed_rate_bp(&line["vat_rate_printed_pct"]),
                             vat_amount: line["vat_amount"].as_i64(),
                             airsi_rate_printed_bp: printed_rate_bp(&line["airsi_rate_printed_pct"]),
-                            // v1 sans statut par champ : null = absent.
+                            // v1 sans statut par champ : null = absent ;
+                            // numérique présent non convertible en bp
+                            // entier = non pris en charge, pas absent.
+                            airsi_rate_unsupported: line["airsi_rate_printed_pct"].is_number()
+                                && printed_rate_bp(&line["airsi_rate_printed_pct"]).is_none(),
                             airsi_rate_unreadable: false,
                             amount_ttc: line["amount_ttc"].as_i64(),
                         })
@@ -2291,7 +2297,7 @@ fn entry_proposal_json(outcome: ProposalOutcome) -> Option<Value> {
             "total_vat_xof": proposal.total_vat_xof.to_string(),
             "total_ttc_xof": proposal.total_ttc_xof.to_string(),
             "total_airsi_xof": proposal.total_airsi_xof.to_string(),
-            "hitl_warnings": proposal.hitl_warnings,
+            "hitl_warnings": proposal.hitl_warnings.iter().map(|warning| &warning.detail).collect::<Vec<_>>(),
             "total_debit_xof": proposal.total_debit_xof.to_string(),
             "total_credit_xof": proposal.total_credit_xof.to_string(),
             "refusals": [],
@@ -3510,23 +3516,23 @@ async fn insert_proposal_hitl_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
-    // Avertissements bloquants du moteur (exception temporaire
-    // AIRSI CI 2.1.0) : motif UNVERIFIED_TAX_RULE lisible dans le
-    // détail de la tâche, décision humaine en connaissance de
-    // cause. La proposition est déjà PENDING_HITL, jamais POSTED.
+    // Notes non bloquantes du moteur (taux réduit AIRSI visible,
+    // pack CI 2.1.0 : pas de retenue côté acheteur) : motif
+    // UNVERIFIED_TAX_RULE en sévérité WARNING, lisible dans le
+    // détail de la tâche. La proposition est déjà PENDING_HITL
+    // (validation humaine obligatoire), jamais POSTED.
     for warning in &proposal.hitl_warnings {
-        let rule_id = warning.rsplit(" : ").next().unwrap_or_default();
         sqlx::query(
             "INSERT INTO hitl_reasons \
              (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
-             VALUES ($1, $2, $3, $4, 'BLOCKING', $5, $6)",
+             VALUES ($1, $2, $3, $4, 'WARNING', $5, $6)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(tenant_id)
         .bind(&task_id)
         .bind(serde_name(&HitlReasonCode::UnverifiedTaxRule))
-        .bind(rule_id)
-        .bind(serde_json::to_string(warning).unwrap_or_default())
+        .bind(&warning.policy_id)
+        .bind(serde_json::to_string(&warning.detail).unwrap_or_default())
         .execute(&mut **tx)
         .await
         .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;

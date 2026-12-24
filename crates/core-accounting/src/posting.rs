@@ -60,10 +60,10 @@ pub struct EntryPolicyContext {
     pub tax_attestation_expires_on: Option<String>,
     /// IDs returned by the applicable, date-resolved tax rules.
     pub unverified_tax_rule_ids: Vec<String>,
-    /// Provenance du pack dont les règles référencées sont issues :
-    /// borne l'avertissement AIRSI temporaire au triplet exact du
-    /// pack CI 2.1.0. `None` = motif ordinaire, jamais
-    /// l'avertissement sur simple identifiant.
+    /// Provenance du pack dont les règles référencées sont
+    /// issues, tracée pour l'audit. Une règle non vérifiée
+    /// référencée sur une ligne reste bloquante, quel que soit
+    /// le pack (reconnaissance AIRSI achats sans calcul).
     pub pack_provenance: Option<crate::country_pack::PackProvenance>,
     /// Motifs bloquants déjà résolus par l'appelant depuis le pack
     /// pays daté (ex. mappings TVA non vérifiés, #111) : ils forcent
@@ -307,27 +307,11 @@ pub fn generate_entry(
         )?);
     }
     for rule_id in &context.unverified_tax_rule_ids {
-        // Exception temporaire des trois taux réduits AIRSI CI,
-        // bornée au triplet exact du pack CI 2.1.0 : avertissement
-        // explicite sur la tâche HITL, sévérité bloquante conservée
-        // (aucun POSTED automatique, décision humaine requise).
-        // Même identifiant sous un autre pack (v1/v2/historique)
-        // ou sans provenance : motif bloquant ordinaire inchangé.
-        let detail =
-            if crate::tax::is_airsi_reduced_exception_provenance(context.pack_provenance.as_ref())
-                && matches!(
-                    rule_id.as_str(),
-                    "CI_AIRSI_REDUCED_2" | "CI_AIRSI_REDUCED_1_5" | "CI_AIRSI_REDUCED_0_2"
-                )
-            {
-                format!(
-                    "{} : {}",
-                    crate::tax::UNVERIFIED_AIRSI_REDUCED_WARNING,
-                    rule_id
-                )
-            } else {
-                rule_id.clone()
-            };
+        // Règle non vérifiée référencée sur une ligne comptable :
+        // garde-fou bloquant, taux réduits AIRSI compris. La
+        // reconnaissance du taux imprimé dans le flux achats ne
+        // référence aucune règle sur une ligne et ne calcule rien.
+        let detail = rule_id.clone();
         reasons.push(policy_book.hitl_reason(
             "UNVERIFIED_TAX_RULE",
             context.country,
