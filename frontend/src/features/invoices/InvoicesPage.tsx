@@ -50,8 +50,8 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
     )
   }
   return (
-    <div className="space-y-4">
-      <p className="text-sm text-muted-foreground">
+    <div className="hitl-review space-y-4">
+      <p className="text-sm text-[var(--review-dim)]">
         {count.isPending
           ? "Comptage des tâches ouvertes…"
           : count.isError
@@ -81,12 +81,12 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
           {tasks.data.tasks.map((task) => (
             <li
               key={task.id}
-              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3"
+              className="review-panel flex flex-wrap items-center justify-between gap-2 p-4"
             >
               <div className="min-w-0">
                 <p className="font-medium">
                   {task.description}
-                  {task.status === "BLOCKED" ? " · BLOQUÉ" : ""}
+                  {task.status === "BLOCKED" ? <span className="ml-2 rounded-full border border-[#ecd3cf] bg-[#f9e9e6] px-2 py-0.5 text-xs font-semibold text-[var(--review-red)]">Bloqué</span> : <span className="ml-2 rounded-full border border-[#e9dcbf] bg-[var(--review-amber-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--review-gold-ink)]">À valider</span>}
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {task.status === "BLOCKED"

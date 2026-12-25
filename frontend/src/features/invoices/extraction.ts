@@ -36,6 +36,7 @@ export const ExtractionLineSchema = z.object({
   quantity_text: NullableString.optional(),
   amount_ht: XofOrNull,
   vat_rate_printed_pct: z.number().nullable(),
+  airsi_rate_printed_pct: z.number().nullable().optional(),
   vat_amount: XofOrNull,
   amount_ttc: XofOrNull,
   confidence_bp: Bp,
@@ -146,6 +147,7 @@ export type ExtractionView = {
     vatAmount: number | null
     amountTtc: number | null
     vatRatePct: number | null
+    airsiRatePct: number | null
     confidenceBp: number
   }[]
   totals: {
@@ -163,6 +165,7 @@ export type ExtractionView = {
   }
   quality: { overallConfidenceBp: number; flags: string[] }
   validationFlags: { code: string; fieldPath: string; detail: string }[]
+  packProvenance: { packId: string; packVersion: string; contentHash: string } | null
 }
 
 export type ExtractionParse =
@@ -198,6 +201,7 @@ const ExtractionV2EnvelopeSchema = z.object({
             description: NullableString,
             amount_ht: XofOrNull,
             vat_rate_printed_bp: z.number().int().nullable(),
+            airsi_rate_printed_bp: z.number().int().nullable().optional(),
             vat_amount: XofOrNull,
             amount_ttc: XofOrNull,
             confidence_bp: Bp,
@@ -229,6 +233,14 @@ const ExtractionV2EnvelopeSchema = z.object({
           flags: z.array(z.string()),
         }),
       }),
+      pack_provenance: z
+        .object({
+          pack_id: z.string(),
+          pack_version: z.string(),
+          content_hash: z.string(),
+        })
+        .nullable()
+        .optional(),
       validation: z.object({
         status: z.string(),
         totals_check: z.string(),
@@ -285,6 +297,10 @@ export function parseExtraction(payload: unknown): ExtractionParse {
           amountTtc: line.amount_ttc,
           vatRatePct:
             line.vat_rate_printed_bp === null ? null : line.vat_rate_printed_bp / 100,
+          airsiRatePct:
+            line.airsi_rate_printed_bp == null
+              ? null
+              : line.airsi_rate_printed_bp / 100,
           confidenceBp: line.confidence_bp,
         })),
         totals: {
@@ -316,6 +332,13 @@ export function parseExtraction(payload: unknown): ExtractionParse {
           fieldPath: flag.field_path,
           detail: flag.detail,
         })),
+        packProvenance: normalized.pack_provenance
+          ? {
+              packId: normalized.pack_provenance.pack_id,
+              packVersion: normalized.pack_provenance.pack_version,
+              contentHash: normalized.pack_provenance.content_hash,
+            }
+          : null,
       },
     }
   }
@@ -339,6 +362,7 @@ export function parseExtraction(payload: unknown): ExtractionParse {
         vatAmount: line.vat_amount,
         amountTtc: line.amount_ttc,
         vatRatePct: line.vat_rate_printed_pct,
+        airsiRatePct: line.airsi_rate_printed_pct ?? null,
         confidenceBp: line.confidence_bp,
       })),
       totals: {
@@ -371,6 +395,7 @@ export function parseExtraction(payload: unknown): ExtractionParse {
         flags: e.quality.flags,
       },
       validationFlags: [],
+      packProvenance: null,
     },
   }
 }

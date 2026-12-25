@@ -128,3 +128,47 @@
     @apply font-sans;
     }
 }
+/* Revue comptable HITL (#151) : tokens centralisés de la maquette
+   validée — vert pin, sable, accent or, états, chiffres tabulaires. */
+.hitl-review {
+  --review-pine: #123a33;
+  --review-pine-dark: #142f2a;
+  --review-ink: #251f21;
+  --review-dim: #585254;
+  --review-soft: #6e6562;
+  --review-rule: #eae5e1;
+  --review-ground: #f4efec;
+  --review-sand: #f6f2ef;
+  --review-gold: #e0bd75;
+  --review-gold-ink: #674b24;
+  --review-red: #903b36;
+  --review-red-bg: #fbefed;
+  --review-green-bg: #edf5f1;
+  --review-green-ink: #254d42;
+  --review-amber-bg: #fff3d9;
+  --review-panel: #ffffff;
+  --review-serif: Georgia, "Times New Roman", serif;
+  background: var(--review-ground);
+  color: var(--review-ink);
+  border-radius: 1rem;
+  padding: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+@media (min-width: 640px) { .hitl-review { padding: 1.5rem; } }
+.hitl-review .review-title { font-family: var(--review-serif); font-weight: 400; letter-spacing: -0.03em; }
+.hitl-review .review-panel {
+  background: var(--review-panel);
+  border: 1px solid #e5ddd6;
+  border-radius: 13px;
+  box-shadow: 0 1px 2px rgb(77 53 51 / 0.04);
+  min-width: 0;
+}
+.hitl-review .review-amount { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.hitl-review button:focus-visible, .hitl-review a:focus-visible,
+.hitl-review input:focus-visible, .hitl-review select:focus-visible,
+.hitl-review summary:focus-visible {
+  outline: 2px solid #368e77; outline-offset: 3px;
+}
+.hitl-review .review-primary { background: var(--review-pine); color: #fff; }
+.hitl-review .review-primary:hover:not(:disabled) { background: var(--review-pine-dark); }
+.hitl-review .review-primary:disabled { background: #ece8e5; color: #776b65; }

@@ -51,7 +51,7 @@ function Field({
   )
 }
 
-function DocumentViewer({
+export function DocumentViewer({
   tenantId,
   documentId,
   mimeType,
@@ -106,7 +106,7 @@ function DocumentViewer({
       <img
         src={objectUrl}
         alt="Pièce comptable"
-        className="max-h-[24rem] w-full rounded-md border object-contain sm:max-h-[32rem]"
+        className="max-h-[34rem] w-full bg-white object-contain shadow-sm"
       />
     )
   }
@@ -115,7 +115,7 @@ function DocumentViewer({
       <embed
         src={objectUrl}
         type="application/pdf"
-        className="h-[24rem] w-full rounded-md border sm:h-[32rem]"
+        className="h-[28rem] w-full bg-white shadow-sm sm:h-[34rem]"
       />
     )
   }
