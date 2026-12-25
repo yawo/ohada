@@ -6,10 +6,15 @@
 // visible. La carte « Connexion API » vit dans SettingsPage.
 //
 // Races : la session (jeton/URL) et le tenant sont capturés au départ
-// du PATCH ; une réponse arrivée après changement de session/tenant
-// ou démontage (retour de route) est ignorée — elle ne remplit ni le
-// formulaire, ni la confirmation, ni les données visibles. Une saisie
-// plus récente pendant l'attente n'est jamais écrasée par la réponse.
+// du PATCH. Après changement de session, la réponse est ignorée en
+// entier. Dans la même session, la mise à jour du cache est séparée
+// de la confirmation locale : même si l'éditeur a été démonté
+// (aller-retour de route pendant un PATCH différé), le cache reçoit
+// la réponse (lecture en vol annulée pour qu'un GET périmé ne
+// l'écrase pas), et la relecture aligne la référence « enregistrée »
+// et les champs non modifiés sans écraser un nouveau brouillon ni
+// réafficher l'ancien message de succès. Une saisie plus récente
+// pendant l'attente n'est jamais écrasée par la réponse.
 
 import { useEffect, useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
@@ -367,6 +372,37 @@ function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: 
   const [attempted, setAttempted] = useState(false)
   const [pending, setPending] = useState(false)
   const [status, setStatus] = useState<SaveStatus>(null)
+  // Dernières valeurs serveur déjà intégrées au formulaire : une
+  // relecture (GET ultérieur, réponse PATCH reçue après remontage)
+  // qui les change resynchronise la référence enregistrée.
+  const settingsKey = JSON.stringify(canonicalValues(settings))
+  const [seenSettingsKey, setSeenSettingsKey] = useState(settingsKey)
+  // Réponse de notre propre PATCH : quand le cache la propage en
+  // prop, ce n'est pas une relecture externe — ne pas effacer la
+  // confirmation locale ni refusionner le brouillon (déjà fait).
+  const [ownPatchKey, setOwnPatchKey] = useState<string | null>(null)
+  if (settingsKey !== seenSettingsKey) {
+    setSeenSettingsKey(settingsKey)
+    if (settingsKey === ownPatchKey) {
+      setConfirmed(settings)
+    } else {
+      const previousCanonical = canonicalValues(confirmed)
+      const nextCanonical = canonicalValues(settings)
+      setConfirmed(settings)
+      // Champs non modifiés (égaux à l'ancienne référence) : adoptent la
+      // relecture. Brouillon en cours : conservé tel quel.
+      setDraft((current) => {
+        const merged = { ...current }
+        for (const field of FIELD_ORDER) {
+          if (normalizeGroupedInteger(current[field]) === previousCanonical[field])
+            merged[field] = formatGroupedInteger(nextCanonical[field])
+        }
+        return merged
+      })
+      // Une relecture n'est pas un nouvel enregistrement local.
+      if (status?.kind === "saved" || status?.kind === "saved-dirty") setStatus(null)
+    }
+  }
   const pendingRef = useRef(false)
   const mountedRef = useRef(true)
   const draftRef = useRef(draft)
@@ -445,12 +481,26 @@ function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: 
           body,
         }),
       )
-      if (!stillCurrent() || next.tenant_id !== submittedTenant) return
-      setConfirmed(next)
+      // Garde stricte de session : après changement de jeton/URL, la
+      // réponse ancienne ne touche ni cache ni formulaire.
+      if (getSessionVersion() !== sessionVersion || next.tenant_id !== submittedTenant)
+        return
+      // Annuler une lecture en vol partie avant le PATCH : son
+      // résultat périmé ne doit pas écraser la réponse dans le cache.
+      await queryClient.cancelQueries({
+        queryKey: tenantSettingsKey(submittedTenant, sessionVersion),
+      })
+      if (getSessionVersion() !== sessionVersion) return
+      // Cache d'abord, même éditeur démonté (aller-retour de route) :
+      // la relecture alignera la nouvelle instance.
+      setOwnPatchKey(JSON.stringify(canonicalValues(next)))
       queryClient.setQueryData(tenantSettingsKey(submittedTenant, sessionVersion), next)
       void queryClient.invalidateQueries({
         queryKey: ["tenant", submittedTenant, "reconciliation"],
       })
+      // Confirmation locale seulement si cet éditeur est toujours là.
+      if (!stillCurrent()) return
+      setConfirmed(next)
       const nextCanonical = canonicalValues(next)
       const currentDraft = draftRef.current
       const stillDirty = FIELD_ORDER.some(

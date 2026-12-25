@@ -339,6 +339,51 @@ test("changement de session pendant PATCH, même tenant autre origine : réponse
   expect(screen.getByText("admin-b")).toBeTruthy()
 })
 
+test("PATCH différé, aller-retour de route : relecture alignée, reprise de saisie conservée", async () => {
+  let release = () => {}
+  const hold = new Promise<void>((resolve) => { release = resolve })
+  const { client, settingsFor } = mockApi({ holdPatch: hold })
+  expect(await screen.findByText("tg-2026-v2-1")).toBeTruthy()
+  fireEvent.change(daysInput(), { target: { value: "5" } })
+  await userEvent.click(saveButton())
+  expect(saveButton().disabled).toBe(true)
+
+  // Quitter puis revenir pendant que le PATCH est en vol : le GET du
+  // remontage lit encore 3 j côté serveur.
+  await userEvent.click(screen.getByRole("link", { name: "Accueil" }))
+  await userEvent.click(screen.getByRole("link", { name: "Réglages" }))
+  await waitFor(() => expect(daysInput().value).toBe("3"))
+  // Reprise de saisie sur la nouvelle instance avant la réponse.
+  fireEvent.change(daysInput(), { target: { value: "7" } })
+  expect(screen.getByText("Valeur enregistrée : 3 jours")).toBeTruthy()
+
+  release()
+  // La référence enregistrée suit le serveur (5 j), le brouillon 7 est
+  // conservé, et l'ancien succès ne réapparaît pas.
+  expect(await screen.findByText("Valeur enregistrée : 5 jours")).toBeTruthy()
+  expect(daysInput().value).toBe("7")
+  expect(screen.getByText("1 modification non enregistrée")).toBeTruthy()
+  expect(screen.queryByText(/Réglages enregistrés/)).toBeNull()
+  await userEvent.click(screen.getByRole("button", { name: "Annuler" }))
+  expect(daysInput().value).toBe("5")
+
+  // Relecture ultérieure (autre changement serveur) : les champs non
+  // modifiés adoptent la nouvelle référence, le brouillon en cours est
+  // conservé avec sa valeur enregistrée à jour, sans message de succès.
+  fireEvent.change(amountInput(), { target: { value: "3 000 000" } })
+  Object.assign(settingsFor(ORIGIN_A), {
+    reconciliation_date_window_days: 9,
+    hitl_amount_threshold_xof: "2000000",
+  })
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: tenantSettingsKey("demo-lome") })
+  })
+  await waitFor(() => expect(daysInput().value).toBe("9"))
+  expect(amountInput().value).toBe("3 000 000")
+  expect(screen.getByText("Valeur enregistrée : 2 000 000 XOF")).toBeTruthy()
+  expect(screen.queryByText(/Réglages enregistrés/)).toBeNull()
+})
+
 test("invalidation rapprochement du seul tenant concerné", async () => {
   const { client } = mockApi({ prefillReconciliation: true })
   expect(await screen.findByText("tg-2026-v2-1")).toBeTruthy()

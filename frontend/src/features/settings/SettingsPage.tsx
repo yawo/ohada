@@ -88,25 +88,49 @@ function ConnectionStatus() {
   )
 }
 
+// Confirmation locale « configuration enregistrée », portée par la
+// version de session qu'elle a produite : changer jeton/URL remonte
+// tout l'écran (SessionRoot) avant même la fin du clic, donc la
+// confirmation est publiée dans ce petit store externe et la
+// nouvelle instance la reçoit par notification, sans hériter de
+// l'ancienne identité (acteur/droits viennent du nouveau /me).
+// Toute édition ou effacement la retire.
+let savedConfigSessionVersion: number | null = null
+const savedConfigListeners = new Set<() => void>()
+function setSavedConfigSessionVersion(version: number | null) {
+  savedConfigSessionVersion = version
+  for (const listener of savedConfigListeners) listener()
+}
+function subscribeSavedConfig(listener: () => void): () => void {
+  savedConfigListeners.add(listener)
+  return () => {
+    savedConfigListeners.delete(listener)
+  }
+}
+
 function ConnectionCard() {
   const queryClient = useQueryClient()
   const sessionVersion = useSyncExternalStore(subscribeToSession, getSessionVersion)
   const [token, setTokenInput] = useState(() => getToken() ?? "")
   const [baseUrl, setBaseUrlInput] = useState(() => getBaseUrl())
-  const [saved, setSaved] = useState(false)
+  const saved = useSyncExternalStore(
+    subscribeSavedConfig,
+    () => savedConfigSessionVersion === getSessionVersion(),
+  )
   // Version produite par notre propre enregistrement/effacement : la
   // resynchronisation des champs ne doit pas effacer son message.
   const ownVersionRef = useRef<number | null>(null)
-  const firstSyncRef = useRef(true)
+  const syncedVersionRef = useRef(sessionVersion)
 
   useEffect(() => {
-    if (firstSyncRef.current) {
-      firstSyncRef.current = false
-      return
-    }
+    // Même version (montage, double effet StrictMode) : rien à
+    // resynchroniser, et surtout ne pas effacer la confirmation
+    // publiée pour cette session.
+    if (syncedVersionRef.current === sessionVersion) return
+    syncedVersionRef.current = sessionVersion
     setTokenInput(getToken() ?? "")
     setBaseUrlInput(getBaseUrl())
-    if (ownVersionRef.current !== sessionVersion) setSaved(false)
+    if (ownVersionRef.current !== sessionVersion) setSavedConfigSessionVersion(null)
   }, [sessionVersion])
 
   function saveAndVerify() {
@@ -114,7 +138,7 @@ function ConnectionCard() {
     setApiConfig(token.trim() || null, baseUrl.trim())
     const after = getSessionVersion()
     ownVersionRef.current = after
-    setSaved(true)
+    setSavedConfigSessionVersion(after)
     if (after === before) {
       // Valeurs inchangées : revérifier GET /me quand même.
       void queryClient.invalidateQueries({ queryKey: ["api", "me"] })
@@ -123,10 +147,10 @@ function ConnectionCard() {
   }
 
   function eraseToken() {
+    setSavedConfigSessionVersion(null)
     clearToken()
     ownVersionRef.current = getSessionVersion()
     setTokenInput("")
-    setSaved(false)
   }
 
   return (
@@ -162,7 +186,7 @@ function ConnectionCard() {
             value={token}
             onChange={(event) => {
               setTokenInput(event.target.value)
-              setSaved(false)
+              setSavedConfigSessionVersion(null)
             }}
           />
           <p id="api-token-help" className="mt-1.5 text-xs text-[var(--review-dim)]">
@@ -184,7 +208,7 @@ function ConnectionCard() {
             placeholder="Même origine (par défaut)"
             onChange={(event) => {
               setBaseUrlInput(event.target.value)
-              setSaved(false)
+              setSavedConfigSessionVersion(null)
             }}
           />
           <p id="api-base-url-help" className="mt-1.5 text-xs text-[var(--review-dim)]">

@@ -72,6 +72,9 @@ async function mockApi(page: Page, options: MockOptions = {}) {
     } as Record<string, unknown>,
     patches: [] as Array<Record<string, unknown>>,
     meCalls: 0,
+    // Portes /me par jeton : réponse différée (et statut) pour prouver
+    // l'état « en attente » après changement de configuration.
+    meGates: new Map<string, { promise: Promise<void>; status?: number }>(),
   }
   await page.addInitScript((baseUrl) => {
     localStorage.setItem(
@@ -86,8 +89,16 @@ async function mockApi(page: Page, options: MockOptions = {}) {
       route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) })
     if (pathname === "/me") {
       state.meCalls++
+      const token = (route.request().headers()["authorization"] ?? "").replace("Bearer ", "")
+      const gate = state.meGates.get(token)
+      if (gate) await gate.promise
+      if (gate?.status) return json({ error: "refusé" }, gate.status)
       if (options.meStatus) return json({ error: "refusé" }, options.meStatus)
-      return json({ tenant_id: "demo-lome", actor: "admin-demo", scopes: ["read", "hitl", "admin"] })
+      return json({
+        tenant_id: "demo-lome",
+        actor: token === "ohada_nouveau" ? "admin-nouveau" : "admin-demo",
+        scopes: ["read", "hitl", "admin"],
+      })
     }
     if (pathname === "/tenants/demo-lome/settings" && route.request().method() === "GET")
       return json({ ...state.settings })
@@ -273,4 +284,48 @@ test("URL vide : même origine, enregistrer et vérifier relance /me", async ({ 
   await page.getByRole("button", { name: "Enregistrer et vérifier" }).click()
   await expect(page.getByText("Configuration enregistrée dans ce navigateur.")).toBeVisible()
   await expect.poll(() => state.meCalls).toBeGreaterThan(meBefore)
+})
+
+test("changement jeton puis URL : confirmation locale conservée, /me distingué", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1008 })
+  const state = await mockApi(page)
+  await page.goto(`${FRONTEND}/settings`)
+  await expect(page.getByText("API connectée")).toBeVisible()
+  await expect(page.getByText("admin-demo")).toBeVisible()
+
+  // Nouveau jeton, /me différé : SessionRoot remonte tout l'écran,
+  // la confirmation locale doit passer à la nouvelle instance sans
+  // l'ancienne identité, pendant que la vérification est en attente.
+  let releaseMe = () => {}
+  state.meGates.set("ohada_nouveau", {
+    promise: new Promise<void>((resolve) => { releaseMe = resolve }),
+  })
+  await page.getByLabel("Jeton API du tenant").fill("ohada_nouveau")
+  await page.getByRole("button", { name: "Enregistrer et vérifier" }).click()
+  await expect(page.getByText("Configuration enregistrée dans ce navigateur.")).toBeVisible()
+  await expect(page.getByText("Vérification de la connexion…")).toBeVisible()
+  await expect(page.getByText("admin-demo")).toHaveCount(0)
+  await expect(page.getByText("API connectée")).toHaveCount(0)
+  releaseMe()
+  await expect(page.getByText("API connectée")).toBeVisible()
+  await expect(page.getByText("admin-nouveau")).toBeVisible()
+  await expect(page.getByText("Configuration enregistrée dans ce navigateur.")).toBeVisible()
+
+  // Nouvelle URL (même origine) + jeton invalide, /me 401 différé :
+  // même confirmation locale, identité précédente retirée, puis 401.
+  let release401 = () => {}
+  state.meGates.set("ohada_invalide", {
+    promise: new Promise<void>((resolve) => { release401 = resolve }),
+    status: 401,
+  })
+  await page.getByLabel("Jeton API du tenant").fill("ohada_invalide")
+  await page.getByLabel("URL de l'API").fill(FRONTEND)
+  await page.getByRole("button", { name: "Enregistrer et vérifier" }).click()
+  await expect(page.getByText("Configuration enregistrée dans ce navigateur.")).toBeVisible()
+  await expect(page.getByText("Vérification de la connexion…")).toBeVisible()
+  await expect(page.getByText("admin-nouveau")).toHaveCount(0)
+  release401()
+  await expect(page.getByText("Jeton invalide (401)")).toBeVisible()
+  await expect(page.getByText("Configuration enregistrée dans ce navigateur.")).toBeVisible()
+  await expect(page.getByText("API connectée")).toHaveCount(0)
 })
