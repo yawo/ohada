@@ -173,9 +173,26 @@ test("pilote Togo : revue interface, validation humaine avant POSTED", async () 
                   resolved_by: null,
                   resolved_at: null,
                   resolution_note: null,
+                  summary: {
+                    supplier_name: "Fournisseur Pilote Fictif",
+                    invoice_reference: "PILOTE-114",
+                    invoice_date: "2026-01-05",
+                    total_ttc_xof: "118000",
+                    country: "TG",
+                    primary_reason: {
+                      code: "HUMAN_VALIDATION_REQUIRED",
+                      label: "Validation humaine requise",
+                      message: "Proposition IA à valider par un humain.",
+                    },
+                    expert_note: null,
+                  },
                 },
               ]
             : [],
+        counts:
+          entryStatus === "PENDING_HITL"
+            ? { open: 1, blocked: 0, total: 1 }
+            : { open: 0, blocked: 0, total: 0 },
       })
     }
     if (path === `/hitl/${TASK_ID}`) {

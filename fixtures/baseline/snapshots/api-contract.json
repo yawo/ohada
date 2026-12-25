@@ -275,6 +275,11 @@
   },
   "hitl_list_ci": {
     "body": {
+      "counts": {
+        "blocked": 0,
+        "open": 1,
+        "total": 1
+      },
       "tasks": [
         {
           "confidence_bp": 7000,
@@ -283,7 +288,20 @@
           "entry_date": "2026-01-06",
           "entry_id": "entry-hitl-ci-<suffix>",
           "id": "task-hitl-ci-<suffix>",
-          "status": "OPEN"
+          "status": "OPEN",
+          "summary": {
+            "country": "CI",
+            "expert_note": null,
+            "invoice_date": null,
+            "invoice_reference": null,
+            "primary_reason": {
+              "code": "LOW_CONFIDENCE",
+              "label": "Confiance insuffisante",
+              "message": "Confiance insuffisante."
+            },
+            "supplier_name": null,
+            "total_ttc_xof": null
+          }
         }
       ]
     },
@@ -291,6 +309,11 @@
   },
   "hitl_list_tg": {
     "body": {
+      "counts": {
+        "blocked": 0,
+        "open": 1,
+        "total": 1
+      },
       "tasks": [
         {
           "confidence_bp": 7000,
@@ -299,7 +322,20 @@
           "entry_date": "2026-01-06",
           "entry_id": "entry-hitl-tg-<suffix>",
           "id": "task-hitl-tg-<suffix>",
-          "status": "OPEN"
+          "status": "OPEN",
+          "summary": {
+            "country": "TG",
+            "expert_note": null,
+            "invoice_date": null,
+            "invoice_reference": null,
+            "primary_reason": {
+              "code": "SUPPLIER_UNKNOWN_NO_TAX_ID",
+              "label": "Fournisseur sans identifiant fiscal",
+              "message": "Fournisseur sans identifiant fiscal."
+            },
+            "supplier_name": null,
+            "total_ttc_xof": null
+          }
         }
       ]
     },

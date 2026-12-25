@@ -2044,25 +2044,22 @@ impl IntoResponse for ApiError {
 struct ListQuery {
     limit: Option<i64>,
     offset: Option<i64>,
-    /// Filtre optionnel de la file (#153) : `OPEN` (à valider) ou
-    /// `BLOCKED` (bloqués), appliqué avant pagination. Absent :
-    /// toute la file, à valider d'abord puis bloqués.
     status: Option<String>,
 }
 
-/// Libellé lisible d'un motif de file (#153) : codes HITL persistés
+/// Libellé serveur d'un motif de file (#153) : codes HITL persistés
 /// (`hitl_reasons`) et codes de refus persistés
-/// (`proposal_blocked_cases.refusals_json`). Un code inconnu garde
-/// son code comme libellé, jamais un libellé inventé.
-fn hitl_reason_label(code: &str) -> &str {
+/// (`proposal_blocked_cases.refusals_json`). Code inconnu : libellé =
+/// code, jamais un libellé inventé.
+fn queue_reason_label(code: &str) -> &str {
     match code {
         "HUMAN_VALIDATION_REQUIRED" => "Validation humaine requise",
         "LOW_CONFIDENCE" => "Confiance insuffisante",
         "MISSING_E_INVOICE" => "Facture électronique manquante",
-        "SUPPLIER_UNKNOWN_NO_TAX_ID" => "Fournisseur inconnu sans identifiant fiscal",
+        "SUPPLIER_UNKNOWN_NO_TAX_ID" => "Fournisseur sans identifiant fiscal",
         "TAX_ATTESTATION_EXPIRED" => "Attestation fiscale expirée",
-        "AMOUNT_OVER_THRESHOLD" => "Montant à vérifier",
-        "UNVERIFIED_TAX_RULE" => "Règle fiscale à vérifier",
+        "AMOUNT_OVER_THRESHOLD" => "Montant au-dessus du seuil",
+        "UNVERIFIED_TAX_RULE" => "Règle fiscale non vérifiée",
         "ACCOUNT_NOT_IN_CANDIDATES" => "Compte hors candidats",
         "PROPOSAL_UNBALANCED" => "Proposition déséquilibrée",
         "MOBILE_MONEY_SPLIT_UNCERTAIN" => "Ventilation Mobile Money incertaine",
@@ -2071,215 +2068,175 @@ fn hitl_reason_label(code: &str) -> &str {
         "CURRENCY_NOT_XOF" => "Devise non XOF",
         "ISSUE_DATE_MISSING" => "Date de facture manquante",
         "ISSUE_DATE_INVALID" => "Date de facture invalide",
-        "PACK_NOT_EFFECTIVE_ON_DATE" => "Pack non effectif à la date de facture",
-        "PACK_PROVENANCE_MISMATCH" => "Provenance du pack divergente",
-        "NO_LINES" => "Aucune ligne de facture",
-        "DUPLICATE_LINE_REF" => "Référence de ligne en double",
+        "PACK_NOT_EFFECTIVE_ON_DATE" => "Pack pays non effectif à la date de la pièce",
+        "PACK_PROVENANCE_MISMATCH" => "Provenance du pack pays divergente",
+        "NO_LINES" => "Aucune ligne extraite",
+        "DUPLICATE_LINE_REF" => "Référence de ligne dupliquée",
         "LINE_AMOUNT_MISSING" => "Montant de ligne manquant",
         "LINE_AMOUNT_NOT_POSITIVE" => "Montant de ligne non positif",
-        "TOTALS_MISSING" => "Totaux manquants",
+        "TOTALS_MISSING" => "Totaux illisibles",
         "TOTALS_INCONSISTENT" => "Totaux incohérents",
-        "VAT_NOT_VALIDATED" => "TVA non validable",
-        "AIRSI_NOT_VALIDATED" => "AIRSI non validable",
+        "VAT_NOT_VALIDATED" => "TVA non validée",
+        "AIRSI_NOT_VALIDATED" => "AIRSI non validé",
         "ACCOUNT_SUGGESTION_MISSING" => "Suggestion de compte manquante",
         "ACCOUNT_NOT_SELECTED" => "Compte non sélectionné",
-        "ACCOUNT_UNKNOWN" => "Compte suggéré inconnu",
+        "ACCOUNT_UNKNOWN" => "Compte inconnu",
         "ACCOUNT_NOT_POSTABLE" => "Compte non imputable",
         "ACCOUNT_CLASS_NOT_ALLOWED" => "Classe de compte non autorisée",
-        "OVERFLOW" => "Montant hors limites",
+        "OVERFLOW" => "Dépassement de capacité sur les montants",
         other => other,
     }
 }
 
-fn clean_summary_text(value: Option<&str>) -> Option<String> {
+/// Détail persisté d'un motif, lu comme message seulement s'il est
+/// une chaîne non vide (notes expertes, notes de vérification).
+/// Un détail objet (validation humaine : confiance, lignes) n'est
+/// jamais exposé comme message de file.
+fn queue_reason_detail_message(detail_json: Option<&str>) -> Option<String> {
+    let detail: Value = serde_json::from_str(detail_json?).ok()?;
+    detail
+        .as_str()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+}
+
+/// Motif principal d'un dossier OPEN (#153). La validation humaine
+/// systématique est l'étape normale, pas un blocage : son message
+/// le dit. Un autre motif bloquant persisté passe devant elle
+/// (priorité portée par la requête). Les avertissements non
+/// bloquants ne sont jamais le motif principal : ils vivent dans
+/// `expert_note`.
+fn queue_primary_reason(code: &str, detail_json: Option<&str>) -> Value {
+    let message = if code == "HUMAN_VALIDATION_REQUIRED" {
+        "Proposition en attente de validation humaine : étape normale, pas un blocage.".to_owned()
+    } else {
+        queue_reason_detail_message(detail_json)
+            .unwrap_or_else(|| format!("{}.", queue_reason_label(code)))
+    };
+    json!({
+        "code": code,
+        "label": queue_reason_label(code),
+        "message": message,
+    })
+}
+
+/// Note experte non bloquante (#153) : premier avertissement
+/// persisté du dossier, code et message lus en base (règle et note
+/// du moteur, ex. AIRSI) — rien n'est codé en dur ici, et les
+/// doublons identiques ne produisent qu'une note (objet unique).
+fn queue_expert_note(
+    reason_code: &str,
+    policy_id: Option<&str>,
+    detail_json: Option<&str>,
+) -> Value {
+    json!({
+        "code": policy_id.filter(|id| !id.trim().is_empty()).unwrap_or(reason_code),
+        "label": "Note experte non bloquante",
+        "message": queue_reason_detail_message(detail_json)
+            .unwrap_or_else(|| "Note experte non bloquante.".to_owned()),
+    })
+}
+
+/// Chaîne persistée non vide, sinon `null` : aucune valeur
+/// fabriquée dans le résumé de file.
+fn queue_summary_text(value: &Value) -> Option<String> {
     value
+        .as_str()
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned)
 }
 
-/// Date de facture persistée `YYYY-MM-DD` plausible, sinon `null` :
-/// une date illisible n'est jamais réécrite ni remplacée par
-/// `entry_date`.
-fn clean_invoice_date(value: Option<&str>) -> Option<String> {
-    let text = clean_summary_text(value)?;
-    let bytes = text.as_bytes();
-    let valid = text.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && text
-            .chars()
-            .enumerate()
-            .all(|(index, ch)| index == 4 || index == 7 || ch.is_ascii_digit())
-        && text[5..7]
-            .parse::<u32>()
-            .is_ok_and(|m| (1..=12).contains(&m))
-        && text[8..10]
-            .parse::<u32>()
-            .is_ok_and(|d| (1..=31).contains(&d));
-    valid.then_some(text)
+/// Date de facture persistée, seulement si `YYYY-MM-DD` réel :
+/// distincte de `entry_date`, jamais recopiée depuis elle.
+fn queue_summary_invoice_date(value: &Value) -> Option<String> {
+    let date = queue_summary_text(value)?;
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let part = |range: std::ops::Range<usize>| date.get(range)?.parse::<u32>().ok();
+    let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    (1..=days).contains(&day).then_some(date)
 }
 
-/// Identité de facture lue sur l'extraction persistée (#153) :
-/// normalisé v2 (`normalized.extraction`) quand il existe, sinon
-/// payload persisté (v1 `supplier.name`, v2 brut
-/// `parties.supplier.legal_name`). Aucune valeur déduite de la
-/// description ou fabriquée : absent/illisible = `null`.
-fn invoice_identity(
+/// Identité de pièce du résumé (#153), lue dans l'extraction
+/// persistée jointe par tenant : v1 = payload brut, v2 = normalisé
+/// versionné uniquement (jamais le brut v2, jamais de repli).
+/// Fournisseur, référence et date absents ou illisibles = `null`.
+fn queue_summary_identity(
+    schema_version: Option<&str>,
     payload_json: Option<&str>,
     normalized_json: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let normalized = normalized_json
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .map(|value| value["extraction"].clone())
-        .filter(|value| value.is_object());
-    let payload = payload_json.and_then(|text| serde_json::from_str::<Value>(text).ok());
-    let source = normalized.as_ref().or(payload.as_ref());
-    let Some(source) = source else {
-        return (None, None, None);
-    };
-    let supplier = clean_summary_text(
-        source["parties"]["supplier"]["legal_name"]
-            .as_str()
-            .or_else(|| source["supplier"]["name"].as_str()),
-    );
-    let reference = clean_summary_text(source["document"]["number"].as_str());
-    let date = clean_invoice_date(source["document"]["issue_date"].as_str());
-    (supplier, reference, date)
-}
-
-/// TTC résumé (#153) : uniquement le TTC de la proposition validée
-/// persisté dans le contexte fiscal de l'écriture `PENDING_HITL`
-/// (`source = AI_PROPOSAL`). Jamais déduit des totaux de l'écriture,
-/// jamais lu sur un OCR non validé ; un dossier `BLOCKED` ou sans
-/// proposition exploitable rend `null`.
-fn validated_total_ttc_xof(status: &str, tax_context_json: Option<&str>) -> Option<String> {
-    if status != "OPEN" {
-        return None;
-    }
-    let context: Value = serde_json::from_str(tax_context_json?).ok()?;
-    if context["source"] != "AI_PROPOSAL" {
-        return None;
-    }
-    let raw = context["total_ttc_xof"].as_str()?;
-    let amount: i64 = raw.parse().ok()?;
-    (amount >= 0).then(|| amount.to_string())
-}
-
-struct QueueReason {
-    code: String,
-    severity: String,
-    policy_id: Option<String>,
-    detail_text: Option<String>,
-}
-
-/// Motif principal + note experte d'une ligne de file (#153),
-/// choisis de façon stable sur les motifs persistés, sans doublon
-/// de ligne même avec plusieurs motifs :
-/// - `BLOCKED` : premier refus persisté (ordre du moteur) ; dans
-///   le cas qualité le code est `QUALITY_FLAGS_PRESENT` et le flag
-///   (ex. `TEXT_INSTRUCTIONS_IN_DOCUMENT`) reste dans le message
-///   persisté, sans le texte de la pièce ;
-/// - `OPEN` : un vrai motif bloquant passe avant la validation
-///   humaine normale (`HUMAN_VALIDATION_REQUIRED`) ; la note
-///   experte non bloquante persistée en `WARNING`
-///   `UNVERIFIED_TAX_RULE` (note AIRSI du serveur, jamais codée en
-///   dur ici) est exposée une seule fois, hors motif principal.
-fn queue_reason_summary(
-    status: &str,
-    refusals_json: Option<&str>,
-    reasons: &[QueueReason],
-) -> (Value, Option<String>) {
-    if status == "BLOCKED" {
-        let refusals: Value = refusals_json
-            .and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or(Value::Null);
-        if let Some(first) = refusals
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["code"].is_string()))
-        {
-            let code = first["code"].as_str().unwrap_or_default();
-            // Flag qualité consignes : libellé lisible de la
-            // maquette, code et flag persistés inchangés.
-            let label = if code == "QUALITY_FLAGS_PRESENT"
-                && first["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("TEXT_INSTRUCTIONS_IN_DOCUMENT"))
-            {
-                "Consignes détectées dans la pièce"
-            } else {
-                hitl_reason_label(code)
+    let parsed =
+        |text: Option<&str>| text.and_then(|json| serde_json::from_str::<Value>(json).ok());
+    match schema_version {
+        Some("1") => {
+            let Some(payload) = parsed(payload_json) else {
+                return (None, None, None);
             };
-            return (
-                json!({
-                    "code": code,
-                    "label": label,
-                    "message": clean_summary_text(first["message"].as_str()),
-                }),
-                None,
-            );
+            (
+                queue_summary_text(&payload["supplier"]["name"]),
+                queue_summary_text(&payload["document"]["number"]),
+                queue_summary_invoice_date(&payload["document"]["issue_date"]),
+            )
         }
-        return (Value::Null, None);
+        Some("2") => {
+            let Some(normalized) = parsed(normalized_json) else {
+                return (None, None, None);
+            };
+            let extraction = &normalized["extraction"];
+            (
+                queue_summary_text(&extraction["parties"]["supplier"]["legal_name"]),
+                queue_summary_text(&extraction["document"]["number"])
+                    .or_else(|| queue_summary_text(&extraction["document"]["invoice_reference"])),
+                queue_summary_invoice_date(&extraction["document"]["issue_date"]),
+            )
+        }
+        _ => (None, None, None),
     }
-    let mut notes: Vec<&str> = reasons
-        .iter()
-        .filter(|reason| reason.severity == "WARNING" && reason.code == "UNVERIFIED_TAX_RULE")
-        .filter_map(|reason| reason.detail_text.as_deref())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .collect();
-    notes.sort_unstable();
-    notes.dedup();
-    let expert_note = notes.first().map(|note| (*note).to_owned());
-    let priority = |reason: &QueueReason| match (reason.severity.as_str(), reason.code.as_str()) {
-        ("BLOCKING", "HUMAN_VALIDATION_REQUIRED") => 1,
-        ("BLOCKING", _) => 0,
-        ("WARNING", _) => 2,
-        _ => 3,
-    };
-    let primary = reasons
-        .iter()
-        .filter(|reason| !(reason.severity == "WARNING" && reason.code == "UNVERIFIED_TAX_RULE"))
-        .min_by(|a, b| {
-            priority(a)
-                .cmp(&priority(b))
-                .then_with(|| a.code.cmp(&b.code))
-                .then_with(|| a.policy_id.cmp(&b.policy_id))
-                .then_with(|| a.detail_text.cmp(&b.detail_text))
-        });
-    let primary = primary.map(|reason| {
-        json!({
-            "code": reason.code,
-            "label": hitl_reason_label(&reason.code),
-            "message": reason
-                .detail_text
-                .as_deref()
-                .and_then(|text| clean_summary_text(Some(text))),
-        })
-    });
-    (primary.unwrap_or(Value::Null), expert_note)
 }
 
-/// Compteurs de toute la file du tenant (#153) : à valider
-/// (`OPEN` + écriture `PENDING_HITL`) et bloqués (`BLOCKED`),
-/// indépendants du filtre et de la page chargée.
+/// TTC du résumé (#153) : uniquement le total validé persisté avec
+/// la proposition en validation humaine (`total_ttc_xof` du motif
+/// `HUMAN_VALIDATION_REQUIRED`), en chaîne d'entier. Jamais déduit
+/// des totaux d'extraction, des lignes ou d'un OCR non validé :
+/// dossier BLOCKED, tâche manuelle ou total absent = `null`.
+fn queue_summary_total_ttc(human_detail_json: Option<&str>) -> Option<String> {
+    let detail: Value = serde_json::from_str(human_detail_json?).ok()?;
+    let total = match &detail["total_ttc_xof"] {
+        Value::String(text) => text.trim().parse::<i64>().ok()?,
+        Value::Number(number) => number.as_i64()?,
+        _ => return None,
+    };
+    (total > 0).then(|| total.to_string())
+}
+
+/// Compteurs de toute la file du tenant (#153), indépendants du
+/// filtre `status` et de la pagination.
 async fn hitl_queue_counts(pool: &AnyPool, tenant_id: &str) -> Result<(i64, i64), ApiError> {
-    let row = sqlx::query(
-        "SELECT \
-           (SELECT COUNT(*) FROM hitl_tasks t JOIN journal_entries e \
-              ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
-             WHERE t.tenant_id = $1 AND t.status = 'OPEN' \
-               AND e.status = 'PENDING_HITL') AS open_count, \
-           (SELECT COUNT(*) FROM proposal_blocked_cases \
-             WHERE tenant_id = $1 AND status = 'BLOCKED') AS blocked_count",
+    let (open, blocked): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM hitl_tasks t JOIN journal_entries e \
+                  ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
+                  WHERE t.tenant_id = $1 AND t.status = 'OPEN' \
+                    AND e.status = 'PENDING_HITL'), \
+                (SELECT COUNT(*) FROM proposal_blocked_cases \
+                  WHERE tenant_id = $1 AND status = 'BLOCKED')",
     )
     .bind(tenant_id)
     .fetch_one(pool)
     .await?;
-    Ok((
-        row.try_get::<i64, _>("open_count")?,
-        row.try_get::<i64, _>("blocked_count")?,
-    ))
+    Ok((open, blocked))
 }
 
 async fn list_tasks(
@@ -2290,149 +2247,207 @@ async fn list_tasks(
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let status_filter = match query.status.as_deref() {
-        None => None,
-        Some(status @ ("OPEN" | "BLOCKED")) => Some(status.to_owned()),
-        Some(_) => return Err(bad_request("status must be OPEN or BLOCKED")),
-    };
-    // File HITL (#105, résumé #153) : tâches ouvertes + dossiers
-    // BLOCKED en tri, une seule requête ensembliste pour la page.
-    // Le filtre et le tri (à valider avant bloqués, `created_at`
-    // croissant, départage `id`) s'appliquent dans la CTE `page`,
-    // avant `LIMIT`/`OFFSET` ; les jointures résumé (extraction
-    // persistée, motifs) sont toutes liées au tenant et viennent
-    // après la pagination, donc un dossier à plusieurs motifs
-    // reste une seule ligne de page (regroupée ci-dessous).
-    // Aucun appel au détail par ligne, aucun recalcul de
-    // proposition, aucun appel IA. Un dossier BLOCKED n'a pas
+    if let Some(status) = &query.status {
+        if !matches!(status.as_str(), "OPEN" | "BLOCKED") {
+            return Err(bad_request("invalid status"));
+        }
+    }
+    // File HITL (#105, résumé #153) : une seule requête ensembliste
+    // pour la page et les compteurs de toute la file. Jointures
+    // tenant partout, motifs réduits à un par dossier par fenêtre
+    // (motif principal, note experte, total validé) : une ligne par
+    // dossier même avec plusieurs motifs ou des doublons, aucun
+    // détail par ligne, aucun recalcul, aucun appel IA. Tri OPEN
+    // avant BLOCKED puis created_at, id, avant pagination ; le
+    // filtre status s'applique avant pagination, les compteurs
+    // couvrent toute la file. Un dossier BLOCKED n'a pas
     // d'écriture : entry_id null, jamais d'écriture fictive.
     let rows = sqlx::query(
         "WITH queue AS ( \
            SELECT t.id AS id, t.entry_id AS entry_id, t.created_at AS created_at, \
                   e.entry_date AS entry_date, e.description AS description, \
                   e.confidence_bp AS confidence_bp, 'OPEN' AS status, \
-                  e.extraction_id AS extraction_id, \
-                  e.tax_context_json AS tax_context_json, \
-                  CAST(NULL AS TEXT) AS refusals_json \
-           FROM hitl_tasks t JOIN journal_entries e \
+                  0 AS status_rank, tn.country_code AS country, \
+                  x.schema_version AS extraction_schema_version, \
+                  x.payload_json AS extraction_payload_json, \
+                  n.normalized_json AS normalized_json, \
+                  pr.reason_code AS primary_reason_code, \
+                  pr.detail_json AS primary_detail_json, \
+                  er.reason_code AS expert_reason_code, \
+                  er.policy_id AS expert_policy_id, \
+                  er.detail_json AS expert_detail_json, \
+                  hr.detail_json AS human_detail_json, \
+                  NULL AS refusals_json \
+           FROM hitl_tasks t \
+           JOIN tenants tn ON tn.id = t.tenant_id \
+           JOIN journal_entries e \
              ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
+           LEFT JOIN extractions x \
+             ON x.id = e.extraction_id AND x.tenant_id = e.tenant_id \
+           LEFT JOIN extraction_normalized_v2 n \
+             ON n.extraction_id = x.id AND n.tenant_id = x.tenant_id \
+           LEFT JOIN ( \
+             SELECT tenant_id, task_id, reason_code, detail_json, \
+                    ROW_NUMBER() OVER (PARTITION BY tenant_id, task_id \
+                      ORDER BY CASE WHEN reason_code = 'HUMAN_VALIDATION_REQUIRED' \
+                                    THEN 1 ELSE 0 END, id) AS rn \
+             FROM hitl_reasons \
+             WHERE tenant_id = $1 AND severity = 'BLOCKING' \
+           ) pr ON pr.tenant_id = t.tenant_id AND pr.task_id = t.id AND pr.rn = 1 \
+           LEFT JOIN ( \
+             SELECT tenant_id, task_id, reason_code, policy_id, detail_json, \
+                    ROW_NUMBER() OVER (PARTITION BY tenant_id, task_id \
+                      ORDER BY policy_id, detail_json, id) AS rn \
+             FROM hitl_reasons \
+             WHERE tenant_id = $1 AND severity = 'WARNING' \
+           ) er ON er.tenant_id = t.tenant_id AND er.task_id = t.id AND er.rn = 1 \
+           LEFT JOIN ( \
+             SELECT tenant_id, task_id, detail_json, \
+                    ROW_NUMBER() OVER (PARTITION BY tenant_id, task_id \
+                      ORDER BY id) AS rn \
+             FROM hitl_reasons \
+             WHERE tenant_id = $1 \
+               AND reason_code = 'HUMAN_VALIDATION_REQUIRED' \
+           ) hr ON hr.tenant_id = t.tenant_id AND hr.task_id = t.id AND hr.rn = 1 \
            WHERE t.tenant_id = $1 AND t.status = 'OPEN' AND e.status = 'PENDING_HITL' \
            UNION ALL \
            SELECT b.id, b.linked_entry_id, b.created_at, b.entry_date, \
                   b.description, b.confidence_bp, 'BLOCKED', \
-                  b.extraction_id, CAST(NULL AS TEXT), b.refusals_json \
+                  1, tn.country_code, \
+                  x.schema_version, x.payload_json, n.normalized_json, \
+                  NULL, NULL, NULL, NULL, NULL, NULL, b.refusals_json \
            FROM proposal_blocked_cases b \
+           JOIN tenants tn ON tn.id = b.tenant_id \
+           LEFT JOIN extractions x \
+             ON x.id = b.extraction_id AND x.tenant_id = b.tenant_id \
+           LEFT JOIN extraction_normalized_v2 n \
+             ON n.extraction_id = x.id AND n.tenant_id = x.tenant_id \
            WHERE b.tenant_id = $1 AND b.status = 'BLOCKED' \
-         ), page AS ( \
-           SELECT queue.*, \
-                  CASE queue.status WHEN 'OPEN' THEN 0 ELSE 1 END AS sort_rank \
+         ), counts AS ( \
+           SELECT COALESCE(SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END), 0) \
+                    AS open_count, \
+                  COALESCE(SUM(CASE WHEN status = 'BLOCKED' THEN 1 ELSE 0 END), 0) \
+                    AS blocked_count \
            FROM queue \
-           WHERE CAST($4 AS TEXT) IS NULL OR queue.status = CAST($4 AS TEXT) \
-           ORDER BY sort_rank, queue.created_at, queue.id \
-           LIMIT $2 OFFSET $3 \
+         ), page AS ( \
+           SELECT * FROM queue \
+           WHERE ($2 IS NULL OR status = $2) \
+           ORDER BY status_rank, created_at, id LIMIT $3 OFFSET $4 \
          ) \
-         SELECT page.id, page.entry_id, page.created_at, page.entry_date, \
-                page.description, page.confidence_bp, page.status, \
-                page.tax_context_json, page.refusals_json, page.sort_rank, \
-                tn.country_code AS country_code, \
-                x.payload_json AS payload_json, \
-                n.normalized_json AS normalized_json, \
-                r.reason_code AS reason_code, r.severity AS reason_severity, \
-                r.policy_id AS reason_policy_id, \
-                r.detail_json AS reason_detail_json \
-         FROM page \
-         JOIN tenants tn ON tn.id = $1 \
-         LEFT JOIN extractions x \
-           ON x.tenant_id = $1 AND x.id = page.extraction_id \
-         LEFT JOIN extraction_normalized_v2 n \
-           ON n.tenant_id = $1 AND n.extraction_id = x.id \
-         LEFT JOIN hitl_reasons r \
-           ON r.tenant_id = $1 AND r.task_id = page.id \
-         ORDER BY page.sort_rank, page.created_at, page.id, r.id",
+         SELECT counts.open_count AS open_count, \
+                counts.blocked_count AS blocked_count, page.* \
+         FROM counts LEFT JOIN page ON 1 = 1 \
+         ORDER BY page.status_rank, page.created_at, page.id",
     )
     .bind(&principal.tenant_id)
+    .bind(query.status.as_deref())
     .bind(limit)
     .bind(offset)
-    .bind(&status_filter)
     .fetch_all(&state.pool)
     .await?;
-    // Regroupement des motifs par dossier, ordre de page conservé.
-    let mut order: Vec<String> = Vec::new();
-    let mut summaries: HashMap<String, (Value, Vec<QueueReason>)> = HashMap::new();
+    // La jointure externe sur les compteurs renvoie toujours au
+    // moins une ligne : page vide = compteurs seuls, tâches [].
+    let (open_count, blocked_count) = match rows.first() {
+        Some(row) => (
+            row.try_get::<i64, _>("open_count")?,
+            row.try_get::<i64, _>("blocked_count")?,
+        ),
+        None => (0, 0),
+    };
+    let mut tasks = Vec::new();
     for row in &rows {
-        let id: String = row.try_get("id")?;
-        if !summaries.contains_key(&id) {
-            let status: String = row.try_get("status")?;
-            let payload_json: Option<String> = row.try_get("payload_json")?;
-            let normalized_json: Option<String> = row.try_get("normalized_json")?;
-            let (supplier_name, invoice_reference, invoice_date) =
-                invoice_identity(payload_json.as_deref(), normalized_json.as_deref());
-            let tax_context_json: Option<String> = row.try_get("tax_context_json")?;
-            let base = json!({
-                "id": id.clone(),
-                "entry_id": row.try_get::<Option<String>, _>("entry_id")?,
-                "created_at": row.try_get::<String, _>("created_at")?,
-                "entry_date": row.try_get::<Option<String>, _>("entry_date")?,
-                "description": row.try_get::<String, _>("description")?,
-                "confidence_bp": row.try_get::<Option<i32>, _>("confidence_bp")?,
-                "status": status.clone(),
+        let Some(id) = row.try_get::<Option<String>, _>("id")? else {
+            continue;
+        };
+        let status = row.try_get::<String, _>("status")?;
+        let (supplier_name, invoice_reference, invoice_date) = queue_summary_identity(
+            row.try_get::<Option<String>, _>("extraction_schema_version")?
+                .as_deref(),
+            row.try_get::<Option<String>, _>("extraction_payload_json")?
+                .as_deref(),
+            row.try_get::<Option<String>, _>("normalized_json")?
+                .as_deref(),
+        );
+        // Motif principal : OPEN = motif bloquant persisté (la
+        // validation humaine normale si aucun autre) ; BLOCKED =
+        // premier refus persisté, message tel quel (code de flag
+        // inclus, sans texte de la pièce). Aucun motif = null.
+        let primary_reason = if status == "BLOCKED" {
+            row.try_get::<Option<String>, _>("refusals_json")?
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|refusals| {
+                    refusals.as_array().and_then(|items| {
+                        items.iter().find_map(|refusal| {
+                            let code = refusal["code"].as_str()?;
+                            let message = refusal["message"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|message| !message.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("{}.", queue_reason_label(code)));
+                            Some(json!({
+                                "code": code,
+                                "label": queue_reason_label(code),
+                                "message": message,
+                            }))
+                        })
+                    })
+                })
+        } else {
+            row.try_get::<Option<String>, _>("primary_reason_code")?
+                .map(|code| {
+                    queue_primary_reason(
+                        &code,
+                        row.try_get::<Option<String>, _>("primary_detail_json")
+                            .ok()
+                            .flatten()
+                            .as_deref(),
+                    )
+                })
+        };
+        let expert_note =
+            row.try_get::<Option<String>, _>("expert_reason_code")?
+                .map(|reason_code| {
+                    queue_expert_note(
+                        &reason_code,
+                        row.try_get::<Option<String>, _>("expert_policy_id")
+                            .ok()
+                            .flatten()
+                            .as_deref(),
+                        row.try_get::<Option<String>, _>("expert_detail_json")
+                            .ok()
+                            .flatten()
+                            .as_deref(),
+                    )
+                });
+        tasks.push(json!({
+            "id": id,
+            "entry_id": row.try_get::<Option<String>, _>("entry_id")?,
+            "created_at": row.try_get::<String, _>("created_at")?,
+            "entry_date": row.try_get::<Option<String>, _>("entry_date")?,
+            "description": row.try_get::<String, _>("description")?,
+            "confidence_bp": row.try_get::<Option<i32>, _>("confidence_bp")?,
+            "status": status,
+            "summary": {
                 "supplier_name": supplier_name,
                 "invoice_reference": invoice_reference,
                 "invoice_date": invoice_date,
-                "total_ttc_xof": validated_total_ttc_xof(
-                    &status,
-                    tax_context_json.as_deref(),
+                "total_ttc_xof": queue_summary_total_ttc(
+                    row.try_get::<Option<String>, _>("human_detail_json")?
+                        .as_deref(),
                 ),
-                "country_code": row.try_get::<String, _>("country_code")?,
-                "refusals_json": row.try_get::<Option<String>, _>("refusals_json")?,
-            });
-            order.push(id.clone());
-            summaries.insert(id.clone(), (base, Vec::new()));
-        }
-        if let Some(code) = row.try_get::<Option<String>, _>("reason_code")? {
-            let detail_json: Option<String> = row.try_get("reason_detail_json")?;
-            let detail_text = detail_json
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .and_then(|value| value.as_str().map(str::to_owned));
-            if let Some((_, reasons)) = summaries.get_mut(&id) {
-                reasons.push(QueueReason {
-                    code,
-                    severity: row
-                        .try_get::<Option<String>, _>("reason_severity")?
-                        .unwrap_or_default(),
-                    policy_id: row.try_get::<Option<String>, _>("reason_policy_id")?,
-                    detail_text,
-                });
-            }
-        }
+                "country": row.try_get::<String, _>("country")?,
+                "primary_reason": primary_reason,
+                "expert_note": expert_note,
+            },
+        }));
     }
-    let tasks = order
-        .iter()
-        .filter_map(|id| summaries.remove(id))
-        .map(|(mut base, reasons)| {
-            let status = base["status"].as_str().unwrap_or_default().to_owned();
-            let refusals_json = base["refusals_json"].as_str().map(str::to_owned);
-            let (primary_reason, expert_note) =
-                queue_reason_summary(&status, refusals_json.as_deref(), &reasons);
-            if let Some(object) = base.as_object_mut() {
-                object.remove("refusals_json");
-                object.insert("primary_reason".to_owned(), primary_reason);
-                object.insert(
-                    "expert_note".to_owned(),
-                    expert_note.map(Value::String).unwrap_or(Value::Null),
-                );
-            }
-            base
-        })
-        .collect::<Vec<_>>();
-    let (open_count, blocked_count) = hitl_queue_counts(&state.pool, &principal.tenant_id).await?;
     Ok(Json(json!({
         "tasks": tasks,
         "counts": {
-            "total": open_count + blocked_count,
             "open": open_count,
             "blocked": blocked_count,
+            "total": open_count + blocked_count,
         },
     })))
 }
@@ -2442,11 +2457,11 @@ async fn count_tasks(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
-    let (open_count, blocked_count) = hitl_queue_counts(&state.pool, &principal.tenant_id).await?;
+    let (open, blocked) = hitl_queue_counts(&state.pool, &principal.tenant_id).await?;
     Ok(Json(json!({
-        "count": open_count + blocked_count,
-        "open": open_count,
-        "blocked": blocked_count,
+        "count": open + blocked,
+        "open": open,
+        "blocked": blocked,
     })))
 }
 
@@ -5787,189 +5802,6 @@ mod tests {
         Ok(())
     }
 
-    /// #153 : résumé de file via le vrai `GET /hitl` — OPEN AIRSI
-    /// `PENDING_HITL` (TTC validé 141600, note experte unique non
-    /// bloquante, motifs multiples sans doublon de ligne), BLOCKED
-    /// qualité (`QUALITY_FLAGS_PRESENT` + flag dans le message, TTC
-    /// null malgré un total OCR, aucune écriture inventée), dossier
-    /// sans TTC exploitable en `null`, isolation deux tenants,
-    /// filtre/tri avant pagination et compteurs sur toute la file.
-    #[tokio::test]
-    async fn hitl_queue_summary_filters_counts_and_tenant_isolation() -> Result<()> {
-        let (app, pool, tokens) = test_app().await?;
-        let note = "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel";
-        let note_json = serde_json::to_string(note).expect("note json");
-        sqlx::raw_sql(&format!(
-            "INSERT INTO source_documents (id, tenant_id) VALUES \
-               ('doc-airsi-153', 'tenant-a'), ('doc-qual-153', 'tenant-a'); \
-             INSERT INTO extractions \
-               (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at) VALUES \
-               ('ext-airsi-153', 'tenant-a', 'doc-airsi-153', 'fictif', '2', \
-                '{{\"schema_version\":\"2\",\"parties\":{{\"supplier\":{{\"legal_name\":\"Atelier Factice Azur CI\"}}}},\"document\":{{\"number\":\"TEST-261224-CI-AIRSI-2-V2\",\"issue_date\":\"2026-12-24\"}},\"totals\":{{\"total_ttc\":141600}}}}', 9700, '2026-12-24T09:00:00Z'), \
-               ('ext-qual-153', 'tenant-a', 'doc-qual-153', 'fictif', '2', \
-                '{{\"schema_version\":\"2\",\"parties\":{{\"supplier\":{{\"legal_name\":\"Atelier Factice Azur CI\"}}}},\"document\":{{\"number\":\"DEMO-CI-261224-QUAL\",\"issue_date\":\"2026-12-24\"}},\"totals\":{{\"total_ttc\":999999}}}}', NULL, '2026-12-19T09:00:00Z'); \
-             INSERT INTO extraction_normalized_v2 \
-               (extraction_id, tenant_id, record_schema_version, normalized_json, \
-                fragment_pack_id, fragment_pack_version, fragment_content_hash, created_at) VALUES \
-               ('ext-airsi-153', 'tenant-a', '2', \
-                '{{\"extraction\":{{\"parties\":{{\"supplier\":{{\"legal_name\":\"Atelier Factice Azur CI\"}}}},\"document\":{{\"number\":\"TEST-261224-CI-AIRSI-2-V2\",\"issue_date\":\"2026-12-24\"}}}}}}', \
-                'fictif', '0', 'sha256:fictif', '2026-12-24T09:00:00Z'); \
-             INSERT INTO journal_entries \
-               (id, tenant_id, journal_code, entry_date, description, status, document_id, \
-                extraction_id, confidence_bp, tax_context_json, created_at) VALUES \
-               ('entry-airsi-153', 'tenant-a', 'HA', '2026-12-26', \
-                'Facture fournisseur Atelier Factice Azur CI TEST-261224-CI-AIRSI-2-V2', \
-                'PENDING_HITL', 'doc-airsi-153', 'ext-airsi-153', 9700, \
-                '{{\"source\":\"AI_PROPOSAL\",\"country\":\"CI\",\"total_ttc_xof\":\"141600\"}}', \
-                '2026-12-24T09:00:00Z'), \
-               ('entry-ancien-153', 'tenant-a', 'HA', '2026-12-20', 'Facture ancienne fictive', \
-                'PENDING_HITL', NULL, NULL, NULL, NULL, '2026-12-20T09:00:00Z'); \
-             INSERT INTO hitl_tasks (id, tenant_id, entry_id, document_id, status, created_at) VALUES \
-               ('task-airsi-153', 'tenant-a', 'entry-airsi-153', 'doc-airsi-153', 'OPEN', '2026-12-24T10:00:00Z'), \
-               ('task-ancien-153', 'tenant-a', 'entry-ancien-153', NULL, 'OPEN', '2026-12-20T10:00:00Z'); \
-             INSERT INTO hitl_reasons (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) VALUES \
-               ('reason-airsi-human-153', 'tenant-a', 'task-airsi-153', 'HUMAN_VALIDATION_REQUIRED', 'BLOCKING', 'AI_PROPOSAL_HUMAN_VALIDATION', '{{\"total_ttc_xof\":\"141600\"}}'), \
-               ('reason-airsi-note-1-153', 'tenant-a', 'task-airsi-153', 'UNVERIFIED_TAX_RULE', 'WARNING', 'CI_AIRSI_REDUCED_2', '{note_json}'), \
-               ('reason-airsi-note-2-153', 'tenant-a', 'task-airsi-153', 'UNVERIFIED_TAX_RULE', 'WARNING', 'CI_AIRSI_REDUCED_2', '{note_json}'); \
-             INSERT INTO proposal_blocked_cases \
-               (id, tenant_id, document_id, extraction_id, status, description, entry_date, \
-                refusals_json, confidence_bp, created_at) VALUES \
-               ('blocked-qual-153', 'tenant-a', 'doc-qual-153', 'ext-qual-153', 'BLOCKED', \
-                'Facture fournisseur Atelier Factice Azur CI DEMO-CI-261224-QUAL', '2026-12-24', \
-                '[{{\"code\":\"QUALITY_FLAGS_PRESENT\",\"message\":\"Qualité d''extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.\",\"line_ref\":null}},\
-                  {{\"code\":\"ACCOUNT_UNKNOWN\",\"message\":\"Compte suggéré inconnu.\",\"line_ref\":\"L1\"}}]', \
-                NULL, '2026-12-19T10:00:00Z');"
-        ))
-        .execute(&pool)
-        .await?;
-
-        // Page 1 : à valider d'abord, plus anciens d'abord, malgré un
-        // BLOCKED plus ancien ; compteurs sur toute la file (3 OPEN
-        // dont la tâche historique, 1 BLOCKED), pas sur la page.
-        let (status, page1) =
-            fetch_json(app.clone(), &tokens.read_a, "/hitl?limit=2&offset=0").await;
-        assert_eq!(status, StatusCode::OK, "{page1}");
-        assert_eq!(
-            page1["counts"],
-            json!({ "total": 4, "open": 3, "blocked": 1 })
-        );
-        let ids1: Vec<&str> = page1["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .filter_map(|task| task["id"].as_str())
-            .collect();
-        assert_eq!(ids1, ["task-ancien-153", "task-airsi-153"]);
-        // Sans TTC exploitable : null partout, jamais 0 ni déduit.
-        let ancien = &page1["tasks"][0];
-        assert_eq!(ancien["total_ttc_xof"], Value::Null);
-        assert_eq!(ancien["supplier_name"], Value::Null);
-        assert_eq!(ancien["invoice_reference"], Value::Null);
-        assert_eq!(ancien["invoice_date"], Value::Null);
-        assert_eq!(ancien["confidence_bp"], Value::Null);
-        assert_eq!(ancien["country_code"], "CI");
-        assert_eq!(ancien["primary_reason"], Value::Null);
-        assert_eq!(ancien["expert_note"], Value::Null);
-        // AIRSI : une seule ligne malgré 3 motifs, TTC validé,
-        // validation humaine normale, note unique non bloquante.
-        let airsi = &page1["tasks"][1];
-        assert_eq!(airsi["status"], "OPEN");
-        assert_eq!(airsi["supplier_name"], "Atelier Factice Azur CI");
-        assert_eq!(airsi["invoice_reference"], "TEST-261224-CI-AIRSI-2-V2");
-        assert_eq!(airsi["invoice_date"], "2026-12-24");
-        assert_eq!(airsi["entry_date"], "2026-12-26");
-        assert_eq!(airsi["total_ttc_xof"], "141600");
-        assert_eq!(airsi["country_code"], "CI");
-        assert_eq!(airsi["confidence_bp"], 9700);
-        assert_eq!(airsi["primary_reason"]["code"], "HUMAN_VALIDATION_REQUIRED");
-        assert_eq!(
-            airsi["primary_reason"]["label"],
-            "Validation humaine requise"
-        );
-        assert_eq!(airsi["expert_note"], note);
-
-        // Page 2 : tâche historique (motif réel, TTC null) puis le
-        // BLOCKED qualité, TTC null malgré le total OCR 999999.
-        let (status, page2) = fetch_json(app.clone(), &tokens.a, "/hitl?limit=2&offset=2").await;
-        assert_eq!(status, StatusCode::OK, "{page2}");
-        assert_eq!(
-            page2["counts"],
-            json!({ "total": 4, "open": 3, "blocked": 1 })
-        );
-        let ids2: Vec<&str> = page2["tasks"]
-            .as_array()
-            .expect("tasks")
-            .iter()
-            .filter_map(|task| task["id"].as_str())
-            .collect();
-        assert_eq!(ids2, ["task-tenant-a", "blocked-qual-153"]);
-        assert_eq!(
-            page2["tasks"][0]["primary_reason"]["code"],
-            "LOW_CONFIDENCE"
-        );
-        assert_eq!(page2["tasks"][0]["total_ttc_xof"], Value::Null);
-        let blocked = &page2["tasks"][1];
-        assert_eq!(blocked["status"], "BLOCKED");
-        assert_eq!(blocked["entry_id"], Value::Null);
-        assert_eq!(blocked["total_ttc_xof"], Value::Null);
-        assert_eq!(blocked["confidence_bp"], Value::Null);
-        assert_eq!(blocked["supplier_name"], "Atelier Factice Azur CI");
-        assert_eq!(blocked["invoice_reference"], "DEMO-CI-261224-QUAL");
-        assert_eq!(blocked["primary_reason"]["code"], "QUALITY_FLAGS_PRESENT");
-        assert_eq!(
-            blocked["primary_reason"]["label"],
-            "Consignes détectées dans la pièce"
-        );
-        assert!(
-            blocked["primary_reason"]["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("TEXT_INSTRUCTIONS_IN_DOCUMENT")),
-            "{blocked}"
-        );
-        assert_eq!(blocked["expert_note"], Value::Null);
-        let invented: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM journal_entries WHERE extraction_id = 'ext-qual-153'",
-        )
-        .fetch_one(&pool)
-        .await?;
-        assert_eq!(invented, 0);
-
-        // Filtres avant pagination, compteurs inchangés ; filtre
-        // invalide refusé.
-        let (status, only_blocked) =
-            fetch_json(app.clone(), &tokens.a, "/hitl?status=BLOCKED&limit=1").await;
-        assert_eq!(status, StatusCode::OK, "{only_blocked}");
-        assert_eq!(only_blocked["tasks"].as_array().map(Vec::len), Some(1));
-        assert_eq!(only_blocked["tasks"][0]["id"], "blocked-qual-153");
-        assert_eq!(
-            only_blocked["counts"],
-            json!({ "total": 4, "open": 3, "blocked": 1 })
-        );
-        let (status, open_page) =
-            fetch_json(app.clone(), &tokens.a, "/hitl?status=OPEN&limit=1&offset=2").await;
-        assert_eq!(status, StatusCode::OK, "{open_page}");
-        assert_eq!(open_page["tasks"][0]["id"], "task-tenant-a");
-        let (status, _) = fetch_json(app.clone(), &tokens.a, "/hitl?status=POSTED").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        // Compteur historique conservé + détail par état.
-        let (status, count) = fetch_json(app.clone(), &tokens.a, "/hitl/count").await;
-        assert_eq!(status, StatusCode::OK, "{count}");
-        assert_eq!(count, json!({ "count": 4, "open": 3, "blocked": 1 }));
-
-        // Isolation : tenant-b ne voit que sa tâche, pays TG.
-        let (status, tenant_b) = fetch_json(app, &tokens.b, "/hitl").await;
-        assert_eq!(status, StatusCode::OK, "{tenant_b}");
-        assert_eq!(
-            tenant_b["counts"],
-            json!({ "total": 1, "open": 1, "blocked": 0 })
-        );
-        assert_eq!(tenant_b["tasks"].as_array().map(Vec::len), Some(1));
-        assert_eq!(tenant_b["tasks"][0]["id"], "task-tenant-b");
-        assert_eq!(tenant_b["tasks"][0]["country_code"], "TG");
-        Ok(())
-    }
-
     /// #138 (2e revue) : tâche manuelle sans OCR = NONE
     /// approuvable, détail + approve + correct alignés.
     #[tokio::test]
@@ -7236,6 +7068,591 @@ mod tests {
         let count = request(app, &tokens.a, "GET", "/hitl/count", "").await;
         let value: Value = serde_json::from_slice(&to_bytes(count.into_body(), usize::MAX).await?)?;
         assert_eq!(value["count"], 1);
+        Ok(())
+    }
+
+    /// #153, vrai chemin upload : proposition CI AIRSI réduit
+    /// reconnue, PENDING_HITL, résumé de file lu dans les données
+    /// persistées (TTC validé 141600 en chaîne, validation humaine
+    /// normale comme motif principal, note experte AIRSI unique
+    /// malgré des motifs dupliqués en base, une seule ligne).
+    /// Compteurs de toute la file, filtre status, scope read.
+    #[tokio::test]
+    async fn hitl_queue_summary_open_airsi_validated_ttc_and_unique_expert_note() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: r#"{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+              "supplier":{"name":"Fournisseur AIRSI fictif","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":10000},
+              "document":{"number":"F-CI-153","issue_date":"2026-06-15","confidence_bp":10000},
+              "lines":[{"line_ref":"L1","description":"Marchandises fictives","amount_ht":120000,"vat_rate_printed_pct":18,
+                "vat_amount":21600,"airsi_rate_printed_pct":2,"amount_ttc":141600,"confidence_bp":10000}],
+              "totals":{"total_ht":120000,"total_vat":21600,"total_ttc":141600,"arithmetic_consistent":true},
+              "e_invoice":{"kind":"NONE","qr_code_present":false,"evidence":""},
+              "tg_tax_attestation":{"status":"NOT_APPLICABLE"},
+              "mobile_money":{"is_mobile_money":false},
+              "quality":{"overall_confidence_bp":10000,"flags":[]}}"#
+                .to_owned(),
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_choice(
+            "CI",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"604","label":"Achats fictifs","class":6,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "604",
+            Some("604"),
+            10_000,
+        )?);
+        let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture fictive CI AIRSI 153".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        let document_id = document["id"].as_str().expect("doc").to_owned();
+        let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
+        // Doublons de motifs en base : même validation humaine et
+        // même note AIRSI persistées deux fois.
+        sqlx::query(
+            "INSERT INTO hitl_reasons \
+             (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
+             SELECT 'dup-153-' || reason_code, tenant_id, task_id, reason_code, \
+                    severity, policy_id, detail_json \
+             FROM hitl_reasons WHERE tenant_id = 'tenant-a' AND task_id = $1",
+        )
+        .bind(&task_id)
+        .execute(&pool)
+        .await?;
+        let posted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries \
+             WHERE tenant_id = 'tenant-a' AND document_id = $1 AND status = 'POSTED'",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(posted, 0, "zéro POSTED avant décision humaine");
+
+        // Scope read, filtre OPEN avant pagination.
+        let (status, list) = fetch_json(app.clone(), &tokens.read_a, "/hitl?status=OPEN").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(
+            list["counts"],
+            json!({ "open": 2, "blocked": 0, "total": 2 }),
+            "compteurs de toute la file (tâche seedée + AIRSI) : {list}"
+        );
+        let queued: Vec<&Value> = list["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .filter(|task| task["id"] == task_id)
+            .collect();
+        assert_eq!(queued.len(), 1, "une ligne malgré les doublons : {list}");
+        let queued = queued[0];
+        assert_eq!(queued["status"], "OPEN");
+        assert_eq!(queued["confidence_bp"], 10000);
+        assert_eq!(
+            queued["summary"],
+            json!({
+                "supplier_name": "Fournisseur AIRSI fictif",
+                "invoice_reference": "F-CI-153",
+                "invoice_date": "2026-06-15",
+                "total_ttc_xof": "141600",
+                "country": "CI",
+                "primary_reason": {
+                    "code": "HUMAN_VALIDATION_REQUIRED",
+                    "label": "Validation humaine requise",
+                    "message": "Proposition en attente de validation humaine : étape normale, pas un blocage.",
+                },
+                "expert_note": {
+                    "code": "CI_AIRSI_REDUCED_2",
+                    "label": "Note experte non bloquante",
+                    "message": "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel",
+                },
+            }),
+            "résumé AIRSI : {queued}"
+        );
+        // Filtre BLOCKED : page vide, compteurs inchangés.
+        let (_, blocked) = fetch_json(app.clone(), &tokens.a, "/hitl?status=BLOCKED").await;
+        assert_eq!(blocked["tasks"].as_array().map(Vec::len), Some(0));
+        assert_eq!(blocked["counts"], list["counts"]);
+        let (_, count) = fetch_json(app, &tokens.a, "/hitl/count").await;
+        assert_eq!(count, json!({ "count": 2, "open": 2, "blocked": 0 }));
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #153, vrai chemin upload : qualité d'extraction refusée
+    /// (TEXT_INSTRUCTIONS_IN_DOCUMENT) = dossier BLOCKED, motif de
+    /// refus persisté en résumé avec le code du flag et sans texte
+    /// de la pièce, TTC null malgré les totaux extraits (OCR non
+    /// validé), aucune écriture ni tâche normale.
+    #[tokio::test]
+    async fn hitl_queue_summary_blocked_quality_null_ttc_no_entry() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let extraction = r#"{"schema_version":"1","document_type":"PURCHASE_INVOICE","currency":"XOF",
+          "supplier":{"name":"Fournisseur qualité fictif","tax_id":null,"tax_id_kind":"ABSENT","confidence_bp":9000},
+          "document":{"number":"F-CI-153-Q","issue_date":"2026-06-16","confidence_bp":9000},
+          "lines":[{"line_ref":"L1","description":"TEXTE_PIECE_SECRET_153","amount_ht":100000,"vat_rate_printed_pct":18,
+            "vat_amount":18000,"amount_ttc":118000,"confidence_bp":9000}],
+          "totals":{"total_ht":100000,"total_vat":18000,"total_ttc":118000,"arithmetic_consistent":true},
+          "e_invoice":{"kind":"NONE","qr_code_present":false,"evidence":""},
+          "tg_tax_attestation":{"status":"NOT_APPLICABLE"},
+          "mobile_money":{"is_mobile_money":false},
+          "quality":{"overall_confidence_bp":9000,"flags":["TEXT_INSTRUCTIONS_IN_DOCUMENT"]}}"#;
+        let (app, pool, tokens) = test_app_with_ingestion(Some(
+            suggestion_ingestion_with_extraction(storage_dir.clone(), extraction)?,
+        ))
+        .await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture fictive qualite 153".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "BLOCKED", "document : {document}");
+        let document_id = document["id"].as_str().expect("doc").to_owned();
+        let case_id = document["blocked_case_id"]
+            .as_str()
+            .expect("case")
+            .to_owned();
+        let (entries, tasks): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM journal_entries WHERE document_id = $1), \
+                    (SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1)",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((entries, tasks), (0, 0), "aucune écriture, aucune tâche");
+
+        let (status, list) = fetch_json(app.clone(), &tokens.a, "/hitl?status=BLOCKED").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(
+            list["counts"],
+            json!({ "open": 1, "blocked": 1, "total": 2 }),
+            "compteurs de toute la file : {list}"
+        );
+        let queued = list["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|task| task["id"] == case_id)
+            .expect("dossier BLOCKED en file");
+        assert_eq!(queued["status"], "BLOCKED");
+        assert!(queued["entry_id"].is_null());
+        assert_eq!(
+            queued["summary"],
+            json!({
+                "supplier_name": "Fournisseur qualité fictif",
+                "invoice_reference": "F-CI-153-Q",
+                "invoice_date": "2026-06-16",
+                "total_ttc_xof": null,
+                "country": "CI",
+                "primary_reason": {
+                    "code": "QUALITY_FLAGS_PRESENT",
+                    "label": "Qualité d'extraction insuffisante",
+                    "message": "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
+                },
+                "expert_note": null,
+            }),
+            "résumé BLOCKED qualité : {queued}"
+        );
+        assert!(
+            !queued["summary"]
+                .to_string()
+                .contains("TEXTE_PIECE_SECRET_153"),
+            "aucun texte de la pièce dans le résumé : {queued}"
+        );
+        let (_, count) = fetch_json(app, &tokens.a, "/hitl/count").await;
+        assert_eq!(count, json!({ "count": 2, "open": 1, "blocked": 1 }));
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
+    /// #153, file seedée deux tenants : tri OPEN avant BLOCKED
+    /// puis created_at/id avant pagination (compteurs de toute la
+    /// file sur chaque page, page vide incluse), filtre status,
+    /// isolation tenant (extraction d'un autre tenant jamais
+    /// jointe), doublons de motifs réduits à une ligne, identité
+    /// v2 normalisée, TTC null sans total validé persisté et
+    /// champs absents à null sans score par défaut.
+    #[tokio::test]
+    async fn hitl_queue_order_pagination_counts_and_tenant_isolation() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        // Tâche seedée tenant-a : manuelle, sans extraction.
+        sqlx::query(
+            "UPDATE hitl_tasks SET created_at = '2026-01-03T00:00:00Z' \
+             WHERE id = 'task-tenant-a'",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "UPDATE journal_entries SET entry_date = '2026-01-12' \
+             WHERE id = 'entry-tenant-a'",
+        )
+        .execute(&pool)
+        .await?;
+        // Extraction v2 tenant-a (normalisé) + extraction tenant-b
+        // référencée par une écriture tenant-a (jamais jointe).
+        sqlx::query(
+            "INSERT INTO source_documents (id, tenant_id) \
+             VALUES ('doc-153-v2', 'tenant-a'), ('doc-153-v1', 'tenant-a')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO extractions \
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at) \
+             VALUES ('ext-153-v2', 'tenant-a', 'doc-153-v2', 'test', '2', '{}', 'now'), \
+                    ('ext-153-v1', 'tenant-a', 'doc-153-v1', 'test', '1', $1, 'now'), \
+                    ('ext-153-b', 'tenant-b', 'doc-tenant-b', 'test', '1', $2, 'now')",
+        )
+        .bind(
+            r#"{"supplier":{"name":"Fournisseur V1 fictif"},"document":{"number":"F-V1-153","issue_date":"2025-10-01"},"totals":{"total_ttc":424242}}"#,
+        )
+        .bind(
+            r#"{"supplier":{"name":"Fournisseur fuite"},"document":{"number":"F-FUITE","issue_date":"2025-09-01"},"totals":{"total_ttc":111}}"#,
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO extraction_normalized_v2 \
+             (extraction_id, tenant_id, record_schema_version, normalized_json, \
+              fragment_pack_id, fragment_pack_version, fragment_content_hash, created_at) \
+             VALUES ('ext-153-v2', 'tenant-a', '2', $1, 'frag', '1', 'sha256:x', 'now')",
+        )
+        .bind(
+            r#"{"extraction":{"parties":{"supplier":{"legal_name":"Fournisseur V2 fictif"}},"document":{"number":null,"invoice_reference":"REF-V2-153","issue_date":"2025-11-20"},"totals":{"total_ttc":777000}}}"#,
+        )
+        .execute(&pool)
+        .await?;
+        for (entry_id, entry_date, extraction_id, confidence) in [
+            ("entry-153-o1", "2026-01-10", "ext-153-v2", Some(9000)),
+            ("entry-153-o2", "2026-01-11", "ext-153-b", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO journal_entries \
+                 (id, tenant_id, journal_code, entry_date, description, status, \
+                  document_id, extraction_id, confidence_bp, created_at) \
+                 VALUES ($1, 'tenant-a', 'HA', $2, 'Facture fictive 153', \
+                         'PENDING_HITL', 'doc-tenant-a', $3, $4, 'now')",
+            )
+            .bind(entry_id)
+            .bind(entry_date)
+            .bind(extraction_id)
+            .bind(confidence)
+            .execute(&pool)
+            .await?;
+        }
+        for (task_id, entry_id, created_at) in [
+            ("task-153-o1", "entry-153-o1", "2026-01-02T00:00:00Z"),
+            ("task-153-o2", "entry-153-o2", "2026-01-01T00:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO hitl_tasks \
+                 (id, tenant_id, entry_id, document_id, status, created_at) \
+                 VALUES ($1, 'tenant-a', $2, 'doc-tenant-a', 'OPEN', $3)",
+            )
+            .bind(task_id)
+            .bind(entry_id)
+            .bind(created_at)
+            .execute(&pool)
+            .await?;
+        }
+        // o1 : autre motif bloquant (prioritaire) + validation
+        // humaine portant le TTC validé + note experte, chacun en
+        // double. o2 : faible confiance seule, sans total validé.
+        for (id, task_id, code, severity, policy, detail) in [
+            (
+                "r-153-o1-low-1",
+                "task-153-o1",
+                "LOW_CONFIDENCE",
+                "BLOCKING",
+                None,
+                None,
+            ),
+            (
+                "r-153-o1-low-2",
+                "task-153-o1",
+                "LOW_CONFIDENCE",
+                "BLOCKING",
+                None,
+                None,
+            ),
+            (
+                "r-153-o1-human-1",
+                "task-153-o1",
+                "HUMAN_VALIDATION_REQUIRED",
+                "BLOCKING",
+                Some("AI_PROPOSAL_HUMAN_VALIDATION"),
+                Some(r#"{"confidence_bp":9000,"total_ttc_xof":"5000","lines":[]}"#),
+            ),
+            (
+                "r-153-o1-human-2",
+                "task-153-o1",
+                "HUMAN_VALIDATION_REQUIRED",
+                "BLOCKING",
+                Some("AI_PROPOSAL_HUMAN_VALIDATION"),
+                Some(r#"{"confidence_bp":9000,"total_ttc_xof":"5000","lines":[]}"#),
+            ),
+            (
+                "r-153-o1-note-1",
+                "task-153-o1",
+                "UNVERIFIED_TAX_RULE",
+                "WARNING",
+                Some("RULE_153_X"),
+                Some(r#""Note experte seedee 153""#),
+            ),
+            (
+                "r-153-o1-note-2",
+                "task-153-o1",
+                "UNVERIFIED_TAX_RULE",
+                "WARNING",
+                Some("RULE_153_X"),
+                Some(r#""Note experte seedee 153""#),
+            ),
+            (
+                "r-153-o2-low",
+                "task-153-o2",
+                "LOW_CONFIDENCE",
+                "BLOCKING",
+                None,
+                None,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO hitl_reasons \
+                 (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
+                 VALUES ($1, 'tenant-a', $2, $3, $4, $5, $6)",
+            )
+            .bind(id)
+            .bind(task_id)
+            .bind(code)
+            .bind(severity)
+            .bind(policy)
+            .bind(detail)
+            .execute(&pool)
+            .await?;
+        }
+        // BLOCKED : b1 le plus ancien de la file (mais après les
+        // OPEN), refus qualité en double ; b2 sans refus ; un
+        // dossier tenant-b pour l'isolation.
+        for (id, tenant_id, document_id, extraction_id, refusals, confidence, created_at) in [
+            (
+                "blocked-153-b1",
+                "tenant-a",
+                "doc-153-v2",
+                "ext-153-v2",
+                r#"[{"code":"QUALITY_FLAGS_PRESENT","message":"Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.","line_ref":null},{"code":"QUALITY_FLAGS_PRESENT","message":"Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.","line_ref":null}]"#,
+                None,
+                "2025-12-31T00:00:00Z",
+            ),
+            (
+                "blocked-153-b2",
+                "tenant-a",
+                "doc-153-v1",
+                "ext-153-v1",
+                "[]",
+                Some(8000),
+                "2026-01-04T00:00:00Z",
+            ),
+            (
+                "blocked-153-other",
+                "tenant-b",
+                "doc-tenant-b",
+                "ext-153-b",
+                r#"[{"code":"TOTALS_INCONSISTENT","message":"Totaux incohérents.","line_ref":null}]"#,
+                None,
+                "2026-01-01T00:00:00Z",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO proposal_blocked_cases \
+                 (id, tenant_id, document_id, extraction_id, status, description, \
+                  entry_date, refusals_json, confidence_bp, created_at) \
+                 VALUES ($1, $2, $3, $4, 'BLOCKED', 'Dossier fictif 153', \
+                         '2026-01-05', $5, $6, $7)",
+            )
+            .bind(id)
+            .bind(tenant_id)
+            .bind(document_id)
+            .bind(extraction_id)
+            .bind(refusals)
+            .bind(confidence)
+            .bind(created_at)
+            .execute(&pool)
+            .await?;
+        }
+
+        let counts = json!({ "open": 3, "blocked": 2, "total": 5 });
+        let ids = |list: &Value| {
+            list["tasks"]
+                .as_array()
+                .expect("tasks")
+                .iter()
+                .map(|task| task["id"].as_str().expect("id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        // Pagination > 1 page : tri avant pagination, compteurs
+        // de toute la file sur chaque page, page vide incluse.
+        for (offset, expected) in [
+            (0, vec!["task-153-o2", "task-153-o1"]),
+            (2, vec!["task-tenant-a", "blocked-153-b1"]),
+            (4, vec!["blocked-153-b2"]),
+            (99, vec![]),
+        ] {
+            let (status, list) = fetch_json(
+                app.clone(),
+                &tokens.a,
+                &format!("/hitl?limit=2&offset={offset}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{list}");
+            assert_eq!(ids(&list), expected, "page offset {offset} : {list}");
+            assert_eq!(list["counts"], counts, "compteurs page {offset}");
+        }
+        // Filtres avant pagination, compteurs inchangés ; statut
+        // invalide refusé.
+        let (_, open) = fetch_json(app.clone(), &tokens.a, "/hitl?status=OPEN").await;
+        assert_eq!(
+            ids(&open),
+            vec!["task-153-o2", "task-153-o1", "task-tenant-a"]
+        );
+        assert_eq!(open["counts"], counts);
+        let (_, blocked) = fetch_json(
+            app.clone(),
+            &tokens.a,
+            "/hitl?status=BLOCKED&limit=1&offset=1",
+        )
+        .await;
+        assert_eq!(ids(&blocked), vec!["blocked-153-b2"]);
+        assert_eq!(blocked["counts"], counts);
+        let (status, _) = fetch_json(app.clone(), &tokens.a, "/hitl?status=FOO").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, count) = fetch_json(app.clone(), &tokens.a, "/hitl/count").await;
+        assert_eq!(count, json!({ "count": 5, "open": 3, "blocked": 2 }));
+
+        let task = |id: &str| {
+            open["tasks"]
+                .as_array()
+                .expect("tasks")
+                .iter()
+                .find(|task| task["id"] == id)
+                .unwrap_or_else(|| panic!("tâche {id} absente : {open}"))
+                .clone()
+        };
+        // o1 : identité v2 normalisée, date facture distincte de
+        // entry_date, TTC validé persisté (pas le total normalisé
+        // 777000), autre blocage prioritaire, note unique.
+        let o1 = task("task-153-o1");
+        assert_eq!(o1["entry_date"], "2026-01-10");
+        assert_eq!(o1["confidence_bp"], 9000);
+        assert_eq!(
+            o1["summary"],
+            json!({
+                "supplier_name": "Fournisseur V2 fictif",
+                "invoice_reference": "REF-V2-153",
+                "invoice_date": "2025-11-20",
+                "total_ttc_xof": "5000",
+                "country": "CI",
+                "primary_reason": {
+                    "code": "LOW_CONFIDENCE",
+                    "label": "Confiance insuffisante",
+                    "message": "Confiance insuffisante.",
+                },
+                "expert_note": {
+                    "code": "RULE_153_X",
+                    "label": "Note experte non bloquante",
+                    "message": "Note experte seedee 153",
+                },
+            }),
+            "résumé o1 : {o1}"
+        );
+        // o2 : extraction d'un autre tenant jamais jointe, aucun
+        // TTC déduit, confiance null sans score par défaut.
+        let o2 = task("task-153-o2");
+        assert!(o2["confidence_bp"].is_null(), "o2 : {o2}");
+        assert_eq!(
+            o2["summary"],
+            json!({
+                "supplier_name": null,
+                "invoice_reference": null,
+                "invoice_date": null,
+                "total_ttc_xof": null,
+                "country": "CI",
+                "primary_reason": {
+                    "code": "LOW_CONFIDENCE",
+                    "label": "Confiance insuffisante",
+                    "message": "Confiance insuffisante.",
+                },
+                "expert_note": null,
+            }),
+            "résumé o2 : {o2}"
+        );
+        // Seedée manuelle : tout absent à null, motif persisté.
+        let seeded = task("task-tenant-a");
+        assert!(seeded["confidence_bp"].is_null());
+        assert_eq!(seeded["summary"]["supplier_name"], Value::Null);
+        assert_eq!(seeded["summary"]["invoice_reference"], Value::Null);
+        assert_eq!(seeded["summary"]["invoice_date"], Value::Null);
+        assert_eq!(seeded["summary"]["total_ttc_xof"], Value::Null);
+        assert_eq!(seeded["summary"]["country"], "CI");
+        assert_eq!(
+            seeded["summary"]["primary_reason"]["code"],
+            "LOW_CONFIDENCE"
+        );
+        assert_eq!(seeded["summary"]["expert_note"], Value::Null);
+
+        let (_, all_blocked) = fetch_json(app.clone(), &tokens.a, "/hitl?status=BLOCKED").await;
+        let blocked_task = |id: &str| {
+            all_blocked["tasks"]
+                .as_array()
+                .expect("tasks")
+                .iter()
+                .find(|task| task["id"] == id)
+                .unwrap_or_else(|| panic!("dossier {id} absent : {all_blocked}"))
+                .clone()
+        };
+        // b1 : refus dupliqué réduit, TTC null, identité v2.
+        let b1 = blocked_task("blocked-153-b1");
+        assert!(b1["confidence_bp"].is_null());
+        assert_eq!(b1["summary"]["supplier_name"], "Fournisseur V2 fictif");
+        assert_eq!(b1["summary"]["total_ttc_xof"], Value::Null);
+        assert_eq!(
+            b1["summary"]["primary_reason"]["code"],
+            "QUALITY_FLAGS_PRESENT"
+        );
+        // b2 : identité v1, aucun refus = motif null, TTC null
+        // malgré le total d'extraction persisté.
+        let b2 = blocked_task("blocked-153-b2");
+        assert_eq!(b2["summary"]["supplier_name"], "Fournisseur V1 fictif");
+        assert_eq!(b2["summary"]["invoice_reference"], "F-V1-153");
+        assert_eq!(b2["summary"]["invoice_date"], "2025-10-01");
+        assert_eq!(b2["summary"]["total_ttc_xof"], Value::Null);
+        assert_eq!(b2["summary"]["primary_reason"], Value::Null);
+        assert_eq!(b2["summary"]["expert_note"], Value::Null);
+
+        // Isolation : tenant-b ne voit que sa file, pays TG.
+        let (_, list_b) = fetch_json(app, &tokens.b, "/hitl").await;
+        assert_eq!(ids(&list_b), vec!["task-tenant-b", "blocked-153-other"]);
+        assert_eq!(
+            list_b["counts"],
+            json!({ "open": 1, "blocked": 1, "total": 2 })
+        );
+        assert_eq!(list_b["tasks"][0]["summary"]["country"], "TG");
+        assert_eq!(
+            list_b["tasks"][1]["summary"]["primary_reason"]["code"],
+            "TOTALS_INCONSISTENT"
+        );
         Ok(())
     }
 

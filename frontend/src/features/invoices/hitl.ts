@@ -17,9 +17,6 @@ import { formatXof, parseXof, serializeXof } from "../../lib/money.ts"
 import { XofSchema } from "../../api/schemas.ts"
 
 export type TaskSummary = components["schemas"]["TaskSummary"]
-export type TaskCounts = components["schemas"]["TaskCounts"]
-export type TaskPrimaryReason = components["schemas"]["TaskPrimaryReason"]
-export type HitlQueueStatus = TaskSummary["status"]
 export type TaskDetail = components["schemas"]["TaskDetail"]
 export type TaskInfo = components["schemas"]["TaskInfo"]
 export type JournalLineView = components["schemas"]["JournalLineView"]
@@ -35,6 +32,168 @@ export type SourceCorrectionResponse =
 export type AuditEntry = components["schemas"]["AuditEntry"]
 export type TaskAuditResponse = components["schemas"]["TaskAuditResponse"]
 export type EntryProposal = components["schemas"]["EntryProposal"]
+
+/**
+ * Contrat file de revue (#153) : GET /hitl enrichit chaque tâche d'un
+ * résumé d'identité et renvoie les compteurs globaux ; le filtre
+ * `status` vaut OPEN ou BLOCKED. Le backend trie OPEN puis BLOCKED,
+ * les plus anciens d'abord dans chaque groupe — la file préserve cet
+ * ordre, elle ne retrie jamais. Types générés depuis OpenAPI.
+ */
+export type HitlQueueStatus = "OPEN" | "BLOCKED"
+
+export type HitlQueueReason = components["schemas"]["HitlQueueReason"]
+export type HitlQueueSummary = components["schemas"]["HitlTaskQueueSummary"]
+export type HitlQueueTask = TaskSummary
+export type HitlQueueCounts = components["schemas"]["HitlQueueCounts"]
+
+export type HitlQueueResponse = {
+  tasks: HitlQueueTask[]
+  counts: HitlQueueCounts
+}
+
+const EMPTY_SUMMARY: HitlQueueSummary = {
+  supplier_name: null,
+  invoice_reference: null,
+  invoice_date: null,
+  total_ttc_xof: null,
+  country: "",
+  primary_reason: null,
+  expert_note: null,
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object"
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function asNullableString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null
+}
+
+function normalizeQueueReason(value: unknown): HitlQueueReason | null {
+  const reason = asRecord(value)
+  const code = asNullableString(reason.code)
+  const label = asNullableString(reason.label)
+  const message = asNullableString(reason.message)
+  if (code === null && label === null && message === null) return null
+  return { code: code ?? "", label: label ?? code ?? "", message: message ?? "" }
+}
+
+function normalizeQueueSummary(value: unknown): HitlQueueSummary {
+  const summary = asRecord(value)
+  return {
+    supplier_name: asNullableString(summary.supplier_name),
+    invoice_reference: asNullableString(summary.invoice_reference),
+    invoice_date: asNullableString(summary.invoice_date),
+    // Chaîne XOF entière uniquement : tout le reste vaut « absent »,
+    // jamais un 0 inventé.
+    total_ttc_xof:
+      typeof summary.total_ttc_xof === "string" &&
+      /^-?[0-9]+$/.test(summary.total_ttc_xof)
+        ? summary.total_ttc_xof
+        : null,
+    country: asNullableString(summary.country) ?? "",
+    primary_reason: normalizeQueueReason(summary.primary_reason),
+    expert_note: normalizeQueueReason(summary.expert_note),
+  }
+}
+
+/**
+ * Normalise la réponse GET /hitl du contrat #153. Défensif pendant
+ * l'intégration : résumé ou compteurs absents (ancien backend)
+ * deviennent des absences explicites / des compteurs dérivés des
+ * tâches reçues, jamais des valeurs inventées.
+ */
+export function normalizeHitlQueue(value: unknown): HitlQueueResponse {
+  const body = asRecord(value)
+  const rawTasks = Array.isArray(body.tasks) ? body.tasks : []
+  const tasks = rawTasks.map((raw) => {
+    const task = asRecord(raw)
+    return {
+      ...(task as unknown as TaskSummary),
+      summary:
+        task.summary === undefined
+          ? { ...EMPTY_SUMMARY }
+          : normalizeQueueSummary(task.summary),
+    }
+  })
+  const rawCounts = asRecord(body.counts)
+  const count = (candidate: unknown, fallback: number) =>
+    typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0
+      ? Math.trunc(candidate)
+      : fallback
+  const open = count(
+    rawCounts.open,
+    tasks.filter((task) => task.status === "OPEN").length,
+  )
+  const blocked = count(
+    rawCounts.blocked,
+    tasks.filter((task) => task.status === "BLOCKED").length,
+  )
+  return {
+    tasks,
+    counts: { open, blocked, total: count(rawCounts.total, open + blocked) },
+  }
+}
+
+/** Groupes de l'onglet Tous, ordre backend préservé (anciens d'abord). */
+export function groupQueueTasks(tasks: HitlQueueTask[]): {
+  open: HitlQueueTask[]
+  blocked: HitlQueueTask[]
+} {
+  return {
+    open: tasks.filter((task) => task.status === "OPEN"),
+    blocked: tasks.filter((task) => task.status === "BLOCKED"),
+  }
+}
+
+/**
+ * Libellé TTC de la file : montant XOF groupé en espaces insécables,
+ * « Non validé » pour un bloqué sans TTC, « Non disponible » sinon.
+ * Un montant absent ne s'affiche jamais 0.
+ */
+export function queueTtcLabel(task: HitlQueueTask): string {
+  const total = task.summary.total_ttc_xof
+  if (total === null) {
+    return task.status === "BLOCKED" ? "Non validé" : "Non disponible"
+  }
+  return formatXof(total).replace(/ /g, "\u00a0")
+}
+
+export type QueueReasonTone = "red" | "green" | "neutral"
+
+/**
+ * Teinte d'un motif de file : qualité d'extraction en rouge, AIRSI en
+ * vert (note experte non bloquante), blocage en rouge, le reste
+ * neutre — une validation humaine requise n'est pas une alerte.
+ */
+export function queueReasonTone(
+  reason: HitlQueueReason,
+  status: HitlQueueStatus,
+  kind: "primary" | "expert",
+): QueueReasonTone {
+  if (kind === "expert") return "green"
+  if (reason.code.includes("AIRSI")) return "green"
+  if (reason.code.startsWith("QUALITY")) return "red"
+  return status === "BLOCKED" ? "red" : "neutral"
+}
+
+/** Date de facture YYYY-MM-DD -> « 24 déc. 2026 » ; absent/illisible -> null. */
+export function formatInvoiceDate(value: string | null): string | null {
+  if (value === null) return null
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!match) return null
+  const date = new Date(Date.UTC(+match[1]!, +match[2]! - 1, +match[3]!))
+  if (Number.isNaN(date.getTime())) return null
+  return new Intl.DateTimeFormat("fr-FR", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(date)
+}
 
 /** Seuil de confiance du tenant par défaut (FRONTEND.md 5.C : 8500 bp). */
 export const DEFAULT_CONFIDENCE_THRESHOLD_BP = 8500
@@ -54,59 +213,24 @@ export function loadHitlCount(
   return callApi(client.GET("/hitl/count", { signal }))
 }
 
-export type HitlQueueOptions = {
-  /** Filtre serveur (#153), appliqué avant pagination. */
-  status?: HitlQueueStatus
-  limit?: number
-  offset?: number
-}
-
 /**
- * GET /hitl : file du tenant (paginée, 50 par défaut), résumé par
- * ligne et compteurs sur toute la file (#153). Tri serveur : à
- * valider avant bloqués, plus anciens d'abord dans chaque groupe.
+ * GET /hitl (#153) : file de revue du tenant — tâches OPEN puis
+ * BLOCKED, anciens d'abord, résumé d'identité et compteurs globaux.
+ * `status` restreint à un groupe (onglets À valider / Bloqués) ; les
+ * compteurs restent globaux.
  */
-export function loadHitlTasks(
+export async function loadHitlTasks(
   signal?: AbortSignal,
   client: ApiClient = api(),
-  options: HitlQueueOptions = {},
-) {
-  const query: { status?: HitlQueueStatus; limit?: number; offset?: number } = {}
-  if (options.status !== undefined) query.status = options.status
-  if (options.limit !== undefined) query.limit = options.limit
-  if (options.offset !== undefined) query.offset = options.offset
-  return callApi(
+  status?: HitlQueueStatus,
+): Promise<HitlQueueResponse> {
+  const data = await callApi(
     client.GET("/hitl", {
-      params: Object.keys(query).length > 0 ? { query } : undefined,
       signal,
+      ...(status === undefined ? {} : { params: { query: { status } } }),
     }),
   )
-}
-
-/**
- * TTC XOF entier de la file (#153) : groupes de milliers séparés
- * par des espaces insécables, sans suffixe (l'en-tête porte
- * « TTC · XOF »). Jamais appelé sur une donnée absente.
- */
-export function formatQueueXof(totalTtcXof: string): string {
-  return formatXof(totalTtcXof).replace(/ XOF$/, "").replace(/ /g, "\u00a0")
-}
-
-/** Date de facture `YYYY-MM-DD` -> « 24 déc. 2026 » (UTC, sans décalage). */
-export function formatInvoiceDate(invoiceDate: string): string {
-  const parsed = new Date(`${invoiceDate}T00:00:00Z`)
-  if (Number.isNaN(parsed.getTime())) return invoiceDate
-  return new Intl.DateTimeFormat("fr-FR", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-    timeZone: "UTC",
-  }).format(parsed)
-}
-
-/** Nom lisible du pays du tenant pour le marqueur de file (#153). */
-export function countryLabel(countryCode: TaskSummary["country_code"]): string {
-  return { CI: "Côte d’Ivoire", TG: "Togo", SN: "Sénégal" }[countryCode]
+  return normalizeHitlQueue(data)
 }
 
 /** GET /hitl/{task_id} : tâche + écriture + extraction + imputation. */

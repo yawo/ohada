@@ -358,6 +358,38 @@ async fn pg_smoke_reconciliation_money_paths() -> Result<()> {
     assert!(value["tasks"]
         .as_array()
         .is_some_and(|tasks| tasks.iter().any(|task| task["id"] == prop_task.as_str())));
+    // #153 sur PostgreSQL : requête ensembliste de file (CTE,
+    // fenêtres, compteurs) et résumé sans TTC déduit — le motif
+    // humain seedé ici ne porte pas de total validé, donc null.
+    assert_eq!(
+        value["counts"],
+        serde_json::json!({ "open": 2, "blocked": 0, "total": 2 }),
+        "compteurs file PG : {value}"
+    );
+    let prop_queued = value["tasks"]
+        .as_array()
+        .and_then(|tasks| tasks.iter().find(|task| task["id"] == prop_task.as_str()))
+        .expect("proposition en file PG");
+    assert_eq!(
+        prop_queued["summary"]["primary_reason"]["code"],
+        "HUMAN_VALIDATION_REQUIRED"
+    );
+    assert_eq!(prop_queued["summary"]["country"], "CI");
+    assert!(prop_queued["summary"]["total_ttc_xof"].is_null());
+    assert!(prop_queued["summary"]["expert_note"].is_null());
+    let (status, value) = request(app.clone(), &token, "GET", "/hitl/count", "").await?;
+    assert_eq!(status, StatusCode::OK, "GET /hitl/count : {value}");
+    assert_eq!(
+        value,
+        serde_json::json!({ "count": 2, "open": 2, "blocked": 0 })
+    );
+    let (status, value) = request(app.clone(), &token, "GET", "/hitl?status=BLOCKED", "").await?;
+    assert_eq!(status, StatusCode::OK, "GET /hitl?status=BLOCKED : {value}");
+    assert_eq!(value["tasks"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        value["counts"],
+        serde_json::json!({ "open": 2, "blocked": 0, "total": 2 })
+    );
     // Isolation tenant sur PostgreSQL : lecture et validation
     // (approve/correct/reject) depuis un autre tenant refusees, la
     // tache reste OPEN pour son proprietaire.
