@@ -86,7 +86,7 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
               <div className="min-w-0">
                 <p className="font-medium">
                   {task.description}
-                  {task.status === "BLOCKED" ? <span className="ml-2 rounded-full border border-[#ecd3cf] bg-[#f9e9e6] px-2 py-0.5 text-xs font-semibold text-[var(--review-red)]">Bloqué</span> : <span className="ml-2 rounded-full border border-[#e9dcbf] bg-[var(--review-amber-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--review-gold-ink)]">À valider</span>}
+                  {task.status === "BLOCKED" ? <span className="ml-2 rounded-full border border-[var(--review-tone-35)] bg-[var(--review-tone-36)] px-2 py-0.5 text-xs font-semibold text-[var(--review-red)]">Bloqué</span> : <span className="ml-2 rounded-full border border-[var(--review-tone-19)] bg-[var(--review-amber-bg)] px-2 py-0.5 text-xs font-semibold text-[var(--review-gold-ink)]">À valider</span>}
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {task.status === "BLOCKED"

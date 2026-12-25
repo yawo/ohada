@@ -404,13 +404,24 @@ export function HitlDetail({
   const statusCode = isBlocked
     ? "BLOCKED"
     : (data.entry?.status ?? data.task.status)
+  const expertNotes = [...new Set(proposal?.hitl_warnings ?? [])]
+  const expertNoteSet = new Set(expertNotes.map((note) => note.trim()))
+  // Format réel backend : HUMAN_VALIDATION_REQUIRED arrive en
+  // BLOCKING sur un dossier approuvable, et la note AIRSI est à la
+  // fois hitl_warnings et motif UNVERIFIED_TAX_RULE WARNING.
+  // Validation humaine affichée une fois, neutre (en-tête décision) ;
+  // note experte seulement dans son bandeau vert. Les autres
+  // avertissements restent visibles.
   const blockingReasons = data.reasons.filter(
-    (reason) => reason.severity === "BLOCKING",
+    (reason) =>
+      reason.severity === "BLOCKING" &&
+      (isBlocked || reason.reason_code !== "HUMAN_VALIDATION_REQUIRED"),
   )
-  const warningReasons = data.reasons.filter(
-    (reason) => reason.severity !== "BLOCKING",
-  )
-  const expertNotes = proposal?.hitl_warnings ?? []
+  const warningReasons = data.reasons.filter((reason) => {
+    if (reason.severity === "BLOCKING") return false
+    const message = reasonMessage(reason)?.trim()
+    return !(message && expertNoteSet.has(message))
+  })
   const facts = extractionView
     ? [
         {
@@ -486,10 +497,10 @@ export function HitlDetail({
             className={cn(
               "inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-semibold",
               isBlocked
-                ? "border-[#ecd3cf] bg-[#f9e9e6] text-[var(--review-red)]"
+                ? "border-[var(--review-tone-21)] bg-[var(--review-tone-34)] text-[var(--review-red)]"
                 : isPosted
-                  ? "border-[#dceae3] bg-[var(--review-green-bg)] text-[var(--review-green-ink)]"
-                  : "border-[#e9dcbf] bg-[var(--review-amber-bg)] text-[var(--review-gold-ink)]",
+                  ? "border-[var(--review-tone-14)] bg-[var(--review-green-bg)] text-[var(--review-green-ink)]"
+                  : "border-[var(--review-tone-18)] bg-[var(--review-amber-bg)] text-[var(--review-gold-ink)]",
             )}
           >
             {isBlocked ? (
@@ -505,11 +516,11 @@ export function HitlDetail({
         </div>
       </div>
 
-      <div className="grid items-stretch gap-5 lg:grid-cols-[minmax(0,0.865fr)_minmax(0,1fr)]">
-        <section className="review-panel flex min-w-0 flex-col overflow-hidden" aria-labelledby="source-title">
+      <div className="flex flex-col items-stretch gap-5 lg:grid lg:grid-cols-[minmax(0,0.865fr)_minmax(0,1fr)]">
+        <section className="review-panel order-2 flex min-w-0 flex-col overflow-hidden lg:order-none" aria-labelledby="source-title">
           <header className="flex min-h-[71px] items-center justify-between gap-3 border-b border-[var(--review-rule)] px-5 py-3">
             <div className="flex items-center gap-3">
-              <span className="grid size-9 place-items-center rounded-lg border border-[#e5ede7] bg-[#f0f5f0] text-[#28574b]">
+              <span className="grid size-9 place-items-center rounded-lg border border-[var(--review-tone-17)] bg-[var(--review-tone-26)] text-[var(--review-tone-3)]">
                 <FileText className="size-5" aria-hidden />
               </span>
               <div>
@@ -520,7 +531,7 @@ export function HitlDetail({
               </div>
             </div>
           </header>
-          <div className="flex flex-1 items-center justify-center bg-[radial-gradient(ellipse_at_45%_33%,#f0ece8,#e9e3dd)] p-3">
+          <div className="flex flex-1 items-center justify-center bg-[radial-gradient(ellipse_at_45%_33%,var(--review-tone-24),var(--review-tone-19))] p-3">
             {extractionState.kind === "NONE" ? (
               <p className="max-w-sm text-center text-sm text-[var(--review-dim)]">
                 Tâche manuelle sans OCR : aucune extraction attendue,
@@ -544,10 +555,10 @@ export function HitlDetail({
           </div>
         </section>
 
-        <section className="review-panel flex min-w-0 flex-col overflow-hidden" aria-labelledby="review-title">
+        <section className="review-panel order-1 flex min-w-0 flex-col overflow-hidden lg:order-none" aria-labelledby="review-title">
           <header className="flex min-h-[71px] items-center border-b border-[var(--review-rule)] px-5 py-3">
             <div className="flex items-center gap-3">
-              <span className="grid size-9 place-items-center rounded-lg border border-[#e5ede7] bg-[#f0f5f0] text-[#28574b]">
+              <span className="grid size-9 place-items-center rounded-lg border border-[var(--review-tone-17)] bg-[var(--review-tone-26)] text-[var(--review-tone-3)]">
                 <PenLine className="size-5" aria-hidden />
               </span>
               <div>
@@ -562,10 +573,10 @@ export function HitlDetail({
               </div>
             </div>
           </header>
-          <div className="flex flex-1 flex-col gap-4 px-[18px] pt-4">
+          <div className="flex flex-1 flex-col gap-4 px-3 pt-4 sm:px-[18px]">
             {expertNotes.map((note) => (
-              <div key={note} className="flex gap-3 rounded-lg border border-[#dceae3] border-l-[3px] border-l-[#579981] bg-[var(--review-green-bg)] p-3 text-[var(--review-green-ink)]">
-                <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[#dfede6] text-[#28624e]">
+              <div key={note} className="flex gap-3 rounded-lg border border-[var(--review-tone-14)] border-l-[3px] border-l-[var(--review-tone-6)] bg-[var(--review-green-bg)] p-3 text-[var(--review-green-ink)]">
+                <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--review-tone-15)] text-[var(--review-tone-4)]">
                   <Info className="size-4" aria-hidden />
                 </span>
                 <div className="min-w-0">
@@ -579,18 +590,24 @@ export function HitlDetail({
             ))}
             {(isBlocked || blockingReasons.length > 0) &&
               blockingReasons.map((reason, index) => (
-                <div key={`${reason.reason_code}-${index}`} role="alert" className="flex gap-3 rounded-lg border border-[#eedad7] border-l-[3px] border-l-[#b8675c] bg-[var(--review-red-bg)] p-3 text-[#692f2d]">
-                  <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[#f6e2dd] text-[var(--review-red)]">
+                <div key={`${reason.reason_code}-${index}`} role="alert" className="flex gap-3 rounded-lg border border-[var(--review-tone-22)] border-l-[3px] border-l-[var(--review-tone-12)] bg-[var(--review-red-bg)] p-3 text-[var(--review-tone-8)]">
+                  <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--review-tone-31)] text-[var(--review-red)]">
                     <TriangleAlert className="size-4" aria-hidden />
                   </span>
                   <div className="min-w-0">
                     <h4 className="font-semibold">
-                      {isBlocked ? "Qualité d’extraction insuffisante" : "Motif de revue bloquant"}
+                      {reason.reason_code === "QUALITY_FLAGS_PRESENT"
+                        ? "Qualité d’extraction insuffisante"
+                        : reason.reason_code.startsWith("ACCOUNT_")
+                          ? "Compte à corriger"
+                          : isBlocked
+                            ? "Motif de blocage"
+                            : "Motif de revue bloquant"}
                     </h4>
                     {reasonMessage(reason) && (
                       <p className="mt-1 text-sm leading-relaxed">{reasonMessage(reason)}</p>
                     )}
-                    <p className="mt-2 inline-block rounded bg-[#f6e2dd] px-1.5 py-1 font-mono text-[11px] text-[#774541]">
+                    <p className="mt-2 inline-block rounded bg-[var(--review-tone-31)] px-1.5 py-1 font-mono text-[11px] text-[var(--review-tone-9)]">
                       {reason.reason_code}
                     </p>
                     {reason.policy_id && (
@@ -600,7 +617,7 @@ export function HitlDetail({
                 </div>
               ))}
             {warningReasons.map((reason, index) => (
-              <div key={`${reason.reason_code}-${index}`} className="rounded-lg border border-[#e9dcbf] bg-[var(--review-amber-bg)] p-3 text-sm text-[var(--review-gold-ink)]">
+              <div key={`${reason.reason_code}-${index}`} className="rounded-lg border border-[var(--review-tone-18)] bg-[var(--review-amber-bg)] p-3 text-sm text-[var(--review-gold-ink)]">
                 <p className="font-semibold">{reason.reason_code} · Avertissement</p>
                 {reasonMessage(reason) && <p className="mt-1">{reasonMessage(reason)}</p>}
               </div>
@@ -609,7 +626,7 @@ export function HitlDetail({
               <p className="text-sm text-[var(--review-dim)]">Aucun motif enregistré.</p>
             )}
             {!extractionState.approvable && extractionState.kind !== "NONE" && (
-              <p role="alert" className="rounded-lg border border-[#eedad7] bg-[var(--review-red-bg)] p-3 text-sm text-[#692f2d]">
+              <p role="alert" className="rounded-lg border border-[var(--review-tone-22)] bg-[var(--review-red-bg)] p-3 text-sm text-[var(--review-tone-8)]">
                 Extraction invalide : {extractionState.error}
               </p>
             )}
@@ -629,7 +646,7 @@ export function HitlDetail({
                     Extraction {extractionView?.version === "2" ? "V2" : "V1"}
                   </span>
                 </div>
-                <dl className={cn("mt-2 grid grid-cols-2 overflow-hidden rounded-lg border border-[var(--review-rule)] bg-[#fbf9f7]", facts.length > 3 ? "sm:grid-cols-4" : "sm:grid-cols-3")}>
+                <dl className={cn("mt-2 grid grid-cols-2 overflow-hidden rounded-lg border border-[var(--review-rule)] bg-[var(--review-tone-36)]", facts.length > 3 ? "sm:grid-cols-4" : "sm:grid-cols-3")}>
                   {facts.map((fact) => (
                     <div key={fact.label} className="min-w-0 border-[var(--review-rule)] p-3 odd:border-r sm:border-r sm:last:border-r-0">
                       <dt className="truncate text-xs text-[var(--review-dim)]">{fact.label}</dt>
@@ -648,30 +665,39 @@ export function HitlDetail({
                   {proposal && !isOpen && !isBlocked ? "Écriture issue de la proposition" : "Écriture proposée"}
                 </h4>
                 {data.entry !== null && linesSummary.balanced && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-[#eaf4ec] px-2.5 py-1 text-xs font-semibold text-[#1f5b46]">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[var(--review-tone-20)] px-2.5 py-1 text-xs font-semibold text-[var(--review-tone-1)]">
                     <Check className="size-3.5" aria-hidden />
                     {isPosted ? "Comptabilisée" : "Équilibrée"}
                   </span>
                 )}
               </div>
               {proposal?.status === "REFUSED" && (
-                <div className="mb-3 space-y-1 rounded-lg border border-dashed border-[#d8cbc1] bg-[#fbf8f6] p-4 text-sm">
+                <div className="mb-3 space-y-1 rounded-lg border border-dashed border-[var(--review-tone-13)] bg-[var(--review-tone-35)] p-4 text-sm">
                   <p className="flex items-center gap-2 font-semibold">
                     <Lock className="size-4" aria-hidden /> Aucune écriture générée
                   </p>
-                  {proposal.refusals.map((refusal, index) => (
-                    <p key={`${refusal.code}-${index}`} className="text-[var(--review-dim)]">
-                      {refusal.line_ref ? `${refusal.line_ref} : ` : ""}{refusal.message}
-                      <span className="ml-2 font-mono text-[11px]">{refusal.code}</span>
-                    </p>
-                  ))}
+                  {proposal.refusals
+                    .filter(
+                      (refusal) =>
+                        !data.reasons.some(
+                          (reason) =>
+                            reason.reason_code === refusal.code &&
+                            reasonMessage(reason) === refusal.message,
+                        ),
+                    )
+                    .map((refusal, index) => (
+                      <p key={`${refusal.code}-${index}`} className="text-[var(--review-dim)]">
+                        {refusal.line_ref ? `${refusal.line_ref} : ` : ""}{refusal.message}
+                        <span className="ml-2 font-mono text-[11px]">{refusal.code}</span>
+                      </p>
+                    ))}
                 </div>
               )}
               {data.entry === null ? (
                 <>
                   {proposal?.status !== "REFUSED" && (
-                    <div className="flex items-center gap-3 rounded-lg border border-dashed border-[#d8cbc1] bg-[#fbf8f6] p-4">
-                      <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-[#f1eae5] text-[#7b6257]">
+                    <div className="flex items-center gap-3 rounded-lg border border-dashed border-[var(--review-tone-13)] bg-[var(--review-tone-35)] p-4">
+                      <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-[var(--review-tone-27)] text-[var(--review-tone-10)]">
                         <Lock className="size-5" aria-hidden />
                       </span>
                       <div>
@@ -692,50 +718,52 @@ export function HitlDetail({
               ) : (
                 <>
                   <div className="overflow-x-auto rounded-lg border border-[var(--review-rule)]">
-                    <table className="w-full table-fixed text-[13px] sm:text-sm">
-                      <colgroup><col className="w-14 sm:w-20" /><col /><col className="w-[4.75rem] sm:w-28" /><col className="w-[4.75rem] sm:w-28" /></colgroup>
+                    <table className="w-full table-fixed text-[11px] sm:text-sm">
+                      <colgroup><col className="w-10 sm:w-20" /><col /><col className="w-[3.65rem] sm:w-28" /><col className="w-[3.65rem] sm:w-28" /></colgroup>
                       <thead>
-                        <tr className="bg-[#f7f4f1] text-left text-xs text-[var(--review-dim)]">
-                          <th className="px-3 py-2 font-semibold">Compte</th>
-                          <th className="px-3 py-2 font-semibold">Libellé</th>
-                          <th className="px-3 py-2 text-right font-semibold">Débit <small>XOF</small></th>
-                          <th className="px-3 py-2 text-right font-semibold">Crédit <small>XOF</small></th>
+                        <tr className="bg-[var(--review-tone-32)] text-left text-xs text-[var(--review-dim)]">
+                          <th className="px-1.5 py-2 font-semibold sm:px-3"><span className="sm:hidden">Cpte</span><span className="hidden sm:inline">Compte</span></th>
+                          <th className="px-1.5 py-2 font-semibold sm:px-3">Libellé</th>
+                          <th className="px-1.5 py-2 text-right font-semibold sm:px-3">Débit <small>XOF</small></th>
+                          <th className="px-1.5 py-2 text-right font-semibold sm:px-3">Crédit <small>XOF</small></th>
                         </tr>
                       </thead>
                       <tbody>
                         {data.lines.map((line) => {
                           const badge = proposalBadgeForLine(proposal, line)
                           return (
-                            <tr key={line.line_no} className="border-t border-[#efeae6] align-top">
-                              <td className="px-3 py-2.5">
-                                <span className="rounded bg-[#f0ece9] px-1.5 py-1 font-mono text-xs font-semibold text-[#514741]">{line.account_code}</span>
+                            <tr key={line.line_no} className="border-t border-[var(--review-tone-23)] align-top">
+                              <td className="px-1.5 py-2.5 sm:px-3">
+                                <span className="rounded bg-[var(--review-tone-25)] px-1 py-1 font-mono text-[10px] sm:px-1.5 sm:text-xs font-semibold text-[var(--review-tone-5)]">{line.account_code}</span>
                               </td>
-                              <td className="min-w-0 px-3 py-2.5">
+                              <td className="min-w-0 px-1.5 py-2.5 sm:px-3">
                                 <span className="flex flex-wrap items-center gap-2">
                                   <span className="break-words">{line.label ?? line.line_role}</span>
                                   {badge && (
-                                    <ConfidenceBadge confidenceBp={badge.confidenceBp} rank={badge.candidateRank} thresholdBp={thresholdBp} confirmed={isPosted} />
+                                    <span className="hidden sm:inline-flex">
+                                      <ConfidenceBadge confidenceBp={badge.confidenceBp} rank={badge.candidateRank} thresholdBp={thresholdBp} confirmed={isPosted} />
+                                    </span>
                                   )}
                                 </span>
-                                <span className="block text-xs text-[var(--review-soft)]">{line.line_role}</span>
+                                <span className="block break-all text-[10px] text-[var(--review-soft)] sm:text-xs">{line.line_role}</span>
                               </td>
-                              <td className="review-amount px-3 py-2.5 font-semibold">
-                                {line.debit === "0" ? <span className="font-normal text-[#9a8c86]">–</span> : formatReviewAmount(line.debit)}
+                              <td className="review-amount px-2 py-2.5 font-semibold sm:px-3">
+                                {line.debit === "0" ? <span className="font-normal text-[var(--review-tone-11)]">–</span> : formatReviewAmount(line.debit)}
                               </td>
-                              <td className="review-amount px-3 py-2.5 font-semibold">
-                                {line.credit === "0" ? <span className="font-normal text-[#9a8c86]">–</span> : formatReviewAmount(line.credit)}
+                              <td className="review-amount px-2 py-2.5 font-semibold sm:px-3">
+                                {line.credit === "0" ? <span className="font-normal text-[var(--review-tone-11)]">–</span> : formatReviewAmount(line.credit)}
                               </td>
                             </tr>
                           )
                         })}
                       </tbody>
                       <tfoot>
-                        <tr className="border-t border-[#e2ebe1] bg-[#f5f8f4] font-semibold text-[#23483b]">
-                          <th className="px-3 py-2.5 text-left" colSpan={2}>
+                        <tr className="border-t border-[var(--review-tone-16)] bg-[var(--review-tone-30)] font-semibold text-[var(--review-tone-2)]">
+                          <th className="px-2 py-2.5 text-left sm:px-3" colSpan={2}>
                             Totaux{linesSummary.balanced ? "" : " · déséquilibrée"}
                           </th>
-                          <td className="review-amount px-3 py-2.5">{formatReviewAmount(linesSummary.totalDebit)}</td>
-                          <td className="review-amount px-3 py-2.5">{formatReviewAmount(linesSummary.totalCredit)}</td>
+                          <td className="review-amount px-1.5 py-2.5 sm:px-3">{formatReviewAmount(linesSummary.totalDebit)}</td>
+                          <td className="review-amount px-1.5 py-2.5 sm:px-3">{formatReviewAmount(linesSummary.totalCredit)}</td>
                         </tr>
                       </tfoot>
                     </table>
@@ -759,7 +787,7 @@ export function HitlDetail({
                 <span>
                   Pack fiscal{isBlocked ? " · extraction" : ""}{" "}
                   <strong className="text-[var(--review-dim)]">{provenance.packId}</strong>{" "}
-                  <span className="rounded bg-[#f2efec] px-1.5 py-1 font-mono text-[11px]">{provenance.packVersion}</span>
+                  <span className="rounded bg-[var(--review-tone-28)] px-1.5 py-1 font-mono text-[11px]">{provenance.packVersion}</span>
                 </span>
                 <details className="relative">
                   <summary className="cursor-pointer font-medium">Empreinte SHA-256</summary>
@@ -810,7 +838,7 @@ export function HitlDetail({
             </label>
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--review-rule)] pt-3">
               <div className="flex items-center gap-3">
-                <span className="grid size-8 place-items-center rounded-full bg-[#f8e9e5] text-[var(--review-red)]"><Lock className="size-4" aria-hidden /></span>
+                <span className="grid size-8 place-items-center rounded-full bg-[var(--review-tone-33)] text-[var(--review-red)]"><Lock className="size-4" aria-hidden /></span>
                 <div>
                   <p className="text-sm font-semibold">Approbation indisponible</p>
                   <p className="text-[13px] text-[var(--review-dim)]">Le blocage ne peut pas être levé par une approbation.</p>
@@ -837,7 +865,7 @@ export function HitlDetail({
             </label>
             <div className="flex flex-wrap items-center justify-between gap-3 lg:flex-nowrap">
               <div className="flex max-w-xl items-center gap-3">
-                <span className="grid size-8 place-items-center rounded-full bg-[#f3efec] text-[#675953]"><Lock className="size-4" aria-hidden /></span>
+                <span className="grid size-8 place-items-center rounded-full bg-[var(--review-tone-29)] text-[var(--review-tone-7)]"><Lock className="size-4" aria-hidden /></span>
                 <div>
                   <p className="text-sm font-semibold">{isPosted ? "Comptabilisée" : "Non comptabilisée"}</p>
                   <p className="text-[13px] text-[var(--review-dim)]">
@@ -868,7 +896,7 @@ export function HitlDetail({
         <summary className="cursor-pointer font-semibold">Détail OCR et suggestions IA</summary>
         <div className="mt-4 space-y-4">
           {data.task.document_id && document.data ? (
-            <OcrReview tenantId={tenantId} documentId={data.task.document_id} mimeType={document.data.document.mime_type} extraction={extractionView} thresholdBp={thresholdBp} />
+            <OcrReview tenantId={tenantId} documentId={data.task.document_id} mimeType={document.data.document.mime_type} extraction={extractionView} thresholdBp={thresholdBp} showDocument={false} />
           ) : (
             <p className="text-sm text-[var(--review-dim)]">Aucune pièce détaillée disponible.</p>
           )}

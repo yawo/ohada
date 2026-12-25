@@ -343,7 +343,8 @@ test.each([{ label: "v1", extraction: EXTRACTION }, { label: "v2", extraction: E
     }),
   ).toBeTruthy()
   expect(screen.getByText(/PENDING_HITL/)).toBeTruthy()
-  expect(screen.getByText(/HUMAN_VALIDATION_REQUIRED/)).toBeTruthy()
+  expect(screen.getByText("Validation humaine obligatoire")).toBeTruthy()
+  expect(screen.queryByText(/HUMAN_VALIDATION_REQUIRED/)).toBeNull()
   expect(
     screen.getAllByText("Fournisseur Fictif Pilote Togo").length,
   ).toBeGreaterThan(0)

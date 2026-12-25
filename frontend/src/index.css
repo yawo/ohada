@@ -147,6 +147,42 @@
   --review-green-ink: #254d42;
   --review-amber-bg: #fff3d9;
   --review-panel: #ffffff;
+  --review-tone-1: #1f5b46;
+  --review-tone-2: #23483b;
+  --review-tone-3: #28574b;
+  --review-tone-4: #28624e;
+  --review-tone-5: #514741;
+  --review-tone-6: #579981;
+  --review-tone-7: #675953;
+  --review-tone-8: #692f2d;
+  --review-tone-9: #774541;
+  --review-tone-10: #7b6257;
+  --review-tone-11: #9a8c86;
+  --review-tone-12: #b8675c;
+  --review-tone-13: #d8cbc1;
+  --review-tone-14: #dceae3;
+  --review-tone-15: #dfede6;
+  --review-tone-16: #e2ebe1;
+  --review-tone-17: #e5ede7;
+  --review-tone-18: #e9dcbf;
+  --review-tone-19: #e9e3dd;
+  --review-tone-20: #eaf4ec;
+  --review-tone-21: #ecd3cf;
+  --review-tone-22: #eedad7;
+  --review-tone-23: #efeae6;
+  --review-tone-24: #f0ece8;
+  --review-tone-25: #f0ece9;
+  --review-tone-26: #f0f5f0;
+  --review-tone-27: #f1eae5;
+  --review-tone-28: #f2efec;
+  --review-tone-29: #f3efec;
+  --review-tone-30: #f5f8f4;
+  --review-tone-31: #f6e2dd;
+  --review-tone-32: #f7f4f1;
+  --review-tone-33: #f8e9e5;
+  --review-tone-34: #f9e9e6;
+  --review-tone-35: #fbf8f6;
+  --review-tone-36: #fbf9f7;
   --review-serif: Georgia, "Times New Roman", serif;
   background: var(--review-ground);
   color: var(--review-ink);
@@ -158,7 +194,7 @@
 .hitl-review .review-title { font-family: var(--review-serif); font-weight: 400; letter-spacing: -0.03em; }
 .hitl-review .review-panel {
   background: var(--review-panel);
-  border: 1px solid #e5ddd6;
+  border: 1px solid var(--review-rule);
   border-radius: 13px;
   box-shadow: 0 1px 2px rgb(77 53 51 / 0.04);
   min-width: 0;
@@ -167,8 +203,8 @@
 .hitl-review button:focus-visible, .hitl-review a:focus-visible,
 .hitl-review input:focus-visible, .hitl-review select:focus-visible,
 .hitl-review summary:focus-visible {
-  outline: 2px solid #368e77; outline-offset: 3px;
+  outline: 2px solid var(--review-pine); outline-offset: 3px;
 }
-.hitl-review .review-primary { background: var(--review-pine); color: #fff; }
+.hitl-review .review-primary { background: var(--review-pine); color: var(--review-panel); }
 .hitl-review .review-primary:hover:not(:disabled) { background: var(--review-pine-dark); }
-.hitl-review .review-primary:disabled { background: #ece8e5; color: #776b65; }
+.hitl-review .review-primary:disabled { background: var(--review-sand); color: var(--review-soft); }

@@ -232,15 +232,16 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
   // 2. Revue HITL dans l'interface, clic « Approuver ».
   await page.getByRole("link", { name: "Ouvrir la file HITL" }).click()
   await page.getByRole("button", { name: "Revoir" }).click()
-  await expect(page.getByText("statut PENDING_HITL")).toBeVisible()
-  await expect(page.getByText(/HUMAN_VALIDATION_REQUIRED/)).toBeVisible()
+  await expect(page.getByText("À valider")).toBeVisible()
+  await expect(page.getByText("PENDING_HITL")).toBeVisible()
+  await expect(page.getByText("Validation humaine obligatoire")).toBeVisible()
   await expect(page.getByText("Écriture comptabilisée")).toHaveCount(0)
   const approve = page.getByRole("button", { name: "Approuver", exact: true })
   await expect(approve).toBeEnabled()
   await approve.click()
 
   // Même écriture comptabilisée, audit lié à la même tâche.
-  await expect(page.getByText("statut POSTED")).toBeVisible()
+  await expect(page.getByText("Comptabilisée").first()).toBeVisible()
   await expect(
     page.getByText(`écriture ${invoiceEntryId} → POSTED`),
   ).toBeVisible()
