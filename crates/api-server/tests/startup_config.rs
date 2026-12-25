@@ -107,18 +107,16 @@ fn google_auth_invalid_config_refused_before_database() {
         vec![("OHADA_GOOGLE_AUTH_ENABLED", "true")],
         vec![
             ("OHADA_GOOGLE_AUTH_ENABLED", "true"),
-            ("GOOGLE_OIDC_ISSUER", "https://accounts.google.com"),
             ("GOOGLE_OIDC_CLIENT_ID", "client-test"),
             ("GOOGLE_OIDC_CLIENT_SECRET", "secret-test"),
             ("OHADA_PUBLIC_ORIGIN", "http://app.example.test"),
         ],
         vec![
             ("OHADA_GOOGLE_AUTH_ENABLED", "true"),
-            ("GOOGLE_OIDC_ISSUER", "https://accounts.google.com"),
             ("GOOGLE_OIDC_CLIENT_ID", "client-test"),
             ("GOOGLE_OIDC_CLIENT_SECRET", "secret-test"),
             ("OHADA_PUBLIC_ORIGIN", "https://app.example.test"),
-            ("OHADA_BROWSER_SESSION_TTL_SECONDS", "60"),
+            ("OHADA_SESSION_TTL_SECONDS", "60"),
         ],
     ] {
         let output = run(&envs);
@@ -143,7 +141,6 @@ fn google_auth_disabled_or_valid_passes_config_control() {
         ],
         vec![
             ("OHADA_GOOGLE_AUTH_ENABLED", "true"),
-            ("GOOGLE_OIDC_ISSUER", "https://accounts.google.com"),
             ("GOOGLE_OIDC_CLIENT_ID", "client-test"),
             ("GOOGLE_OIDC_CLIENT_SECRET", "secret-test"),
             ("OHADA_PUBLIC_ORIGIN", "https://app.example.test"),

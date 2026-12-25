@@ -33,6 +33,10 @@ async fn main() -> Result<()> {
     // avant toute opération DB, indépendamment des clés provider.
     api_server::ingestion::ExtractionVersion::validate_startup_env()
         .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
+    // Connexion Google (#163) : désactivée par défaut, configuration
+    // incomplète/invalide = démarrage bloqué avant toute opération DB.
+    let google_auth = api_server::google_auth::google_auth_from_env()
+        .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     // #112 : flag SN fermé par défaut, valeur illisible = démarrage bloqué.
     let sn_enabled = match env::var("OHADA_SN_ENABLED") {
         Ok(value) => parse_sn_enabled(Some(&value))?,
@@ -62,9 +66,6 @@ async fn main() -> Result<()> {
     // le démarrage plutôt que de servir un ledger inutilisable.
     let seeded = seed_accounts(&pool).await?;
     eprintln!("seeded {seeded} accounts from embedded SYSCOHADA catalog");
-    // Connexion Google (#163) : désactivée par défaut, configuration
-    // incomplète = démarrage bloqué, jamais de repli silencieux.
-    let google_auth = api_server::google_auth::google_auth_from_env()?;
     let mut state = AppState::new(pool, token_hash_key)?.with_sn_enabled(sn_enabled);
     if let Some(google_auth) = google_auth {
         eprintln!("google sign-in enabled (form_post, preauthorized identities only)");
