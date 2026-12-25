@@ -1976,3 +1976,180 @@ async fn pg_smoke_blocked_proposal_triage_and_replay() -> Result<()> {
     assert_eq!(counts, (1, 1, 0));
     Ok(())
 }
+
+/// #163 : session navigateur sur PostgreSQL réel — identité
+/// préautorisée, connexion simulée à la frontière OIDC, /me,
+/// CSRF, interdiction d'administration, déconnexion partagée
+/// entre deux instances (même base).
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_browser_session() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let tenant = format!("tenant-auth-{suffix}");
+    let issuer = "https://issuer.example.test";
+    let origin = "https://app.example.test";
+    let state = api_server::test_support::with_fake_google_auth(
+        AppState::new(pool.clone(), vec![9u8; 32])?,
+        issuer,
+        &format!("sub-{suffix}"),
+        "alice@example.test",
+        origin,
+    );
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "admin".to_owned(),
+            token: format!("token-{suffix}"),
+            scopes: vec![ApiScope::Admin],
+            country_code: Some(core_accounting::CountryCode::Ci),
+        }])
+        .await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    sqlx::query(
+        "INSERT INTO browser_identities \
+         (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+          disabled_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'alice', NULL, 'read,settings', NULL, $5, $5)",
+    )
+    .bind(format!("id-{suffix}"))
+    .bind(issuer)
+    .bind(format!("sub-{suffix}"))
+    .bind(&tenant)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let app = router(state.clone());
+    let app2 = router(state);
+
+    async fn raw(
+        app: Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Result<(StatusCode, axum::http::HeaderMap, String)> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::from(body.to_owned()))?)
+            .await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        Ok((
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    }
+
+    let (status, headers, _) = raw(app.clone(), "GET", "/auth/google/start", &[], "").await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("location")
+        .to_owned();
+    let state_param = location
+        .split("state=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("state")
+        .to_owned();
+    let tx_cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|cookie| {
+            let pair = cookie.split(';').next()?.trim();
+            pair.starts_with("__Secure-ohada_oidc_tx=")
+                .then(|| pair.to_owned())
+        })
+        .expect("tx cookie");
+    let (status, headers, _) = raw(
+        app.clone(),
+        "POST",
+        "/auth/google/callback",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &tx_cookie),
+        ],
+        &format!("code=good&state={state_param}"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    let session = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|cookie| {
+            let pair = cookie.split(';').next()?.trim();
+            pair.starts_with("__Host-ohada_session=")
+                .then(|| pair.to_owned())
+        })
+        .expect("session cookie");
+    // /me sur la seconde instance : session partagée en base PG.
+    let (status, _, body) = raw(app2.clone(), "GET", "/me", &[("cookie", &session)], "").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let me: Value = serde_json::from_str(&body)?;
+    assert_eq!(me["tenant_id"], tenant);
+    assert_eq!(me["auth_method"], "browser_session");
+    let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+    // Administration interdite, CSRF exigé, déconnexion révoque partout.
+    let (status, _, _) = raw(
+        app.clone(),
+        "POST",
+        "/auth/rotate",
+        &[
+            ("cookie", &session),
+            ("origin", origin),
+            ("x-ohada-csrf", &csrf),
+        ],
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = raw(
+        app.clone(),
+        "POST",
+        "/auth/logout",
+        &[("cookie", &session), ("origin", origin)],
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = raw(
+        app.clone(),
+        "POST",
+        "/auth/logout",
+        &[
+            ("cookie", &session),
+            ("origin", origin),
+            ("x-ohada-csrf", &csrf),
+        ],
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = raw(app2, "GET", "/me", &[("cookie", &session)], "").await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    Ok(())
+}

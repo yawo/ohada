@@ -187,8 +187,8 @@ function StateMessage({ state, subject }: { state: SettingsState; subject: strin
   if (state.phase === "no-connection")
     return (
       <p role="status" className="text-sm text-[var(--review-dim)]">
-        Aucune connexion API : enregistrez un jeton dans la carte « Connexion
-        API » pour afficher {subject}.
+        Aucune connexion : connectez-vous avec Google ou enregistrez un
+        jeton manuel pour afficher {subject}.
       </p>
     )
   if (state.phase === "me-loading" || state.phase === "loading")
@@ -200,8 +200,8 @@ function StateMessage({ state, subject }: { state: SettingsState; subject: strin
   if (state.phase === "me-error")
     return (
       <p role="alert" className="text-sm text-[var(--review-red)]">
-        Connexion API non vérifiée : {subject} indisponible. Vérifiez le jeton
-        dans la carte « Connexion API ».
+        Connexion non vérifiée : {subject} indisponible. Reconnectez-vous
+        ou vérifiez le jeton manuel.
       </p>
     )
   return (
@@ -356,8 +356,8 @@ function ReadOnlyValues({ settings }: { settings: Settings }) {
       </dl>
       <HitlReminder />
       <p className="text-[13px] text-[var(--review-dim)]">
-        Lecture seule : seul un jeton avec le droit admin peut modifier ces
-        paramètres.
+        Lecture seule : seul le droit settings (ou un jeton admin) peut
+        modifier ces paramètres.
       </p>
     </div>
   )
@@ -753,7 +753,7 @@ function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: 
 
 export function TenantSettingsCard() {
   const state = useSettingsState()
-  const isAdmin = state.tenant.scopes.includes("admin")
+  const canEdit = state.tenant.scopes.includes("admin") || state.tenant.scopes.includes("settings")
   return (
     <section aria-labelledby="tenant-settings-heading" className={cn(cardClass, "flex flex-col")}>
       <CardHeader
@@ -763,13 +763,13 @@ export function TenantSettingsCard() {
         subtitle="Réglages appliqués à l'ensemble du tenant"
         chip={
           state.data ? (
-            <NeutralChip>{isAdmin ? "Admin" : "Lecture seule"}</NeutralChip>
+            <NeutralChip>{canEdit ? "Modification autorisée" : "Lecture seule"}</NeutralChip>
           ) : undefined
         }
       />
       <div className="flex flex-1 flex-col px-5 py-5 sm:px-6">
         {state.data && state.tenant.tenantId !== null ? (
-          isAdmin ? (
+          canEdit ? (
             <SettingsEditor
               key={`${state.tenant.tenantId}:${getSessionVersion()}`}
               settings={state.data}

@@ -1,4 +1,5 @@
-import { NavLink, Route, Routes, useLocation } from "react-router-dom"
+import { useState, type ReactNode } from "react"
+import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import { Landmark } from "lucide-react"
 import LedgerPage from "@/features/ledger/LedgerPage"
@@ -7,6 +8,8 @@ import InvoicesPage from "@/features/invoices/InvoicesPage"
 import SettingsPage from "@/features/settings/SettingsPage"
 import UploadPage from "@/features/upload/UploadPage"
 import DashboardPage from "@/features/dashboard/DashboardPage"
+import ConnexionPage from "@/features/auth/ConnexionPage"
+import { logoutBrowserSession } from "@/api/client"
 import { activeCountryCode, countryName } from "@/features/dashboard/dashboard"
 import { loadTenantSettings, tenantSettingsKey } from "@/features/settings/settingsQuery"
 import { useTenant } from "@/api/tenant"
@@ -64,7 +67,106 @@ function HomeCountryIndicator({ alwaysVisible = false }: { alwaysVisible?: boole
   )
 }
 
+/**
+ * Compte courant (#163) : tenant confirmé par /me et déconnexion
+ * en mode navigateur. En mode manuel, le jeton se gère dans
+ * Réglages. Aucune identité affichée avant /me.
+ */
+function AccountControl({ pine = false }: { pine?: boolean }) {
+  const tenant = useTenant()
+  const navigate = useNavigate()
+  const [loggingOut, setLoggingOut] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  if (tenant.tenantId === null) {
+    return (
+      <Link
+        to="/connexion"
+        className={cn(
+          "shrink-0 rounded-lg px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]",
+          pine ? "text-[#f8f5ef] hover:bg-[#31554a]" : "hover:bg-accent",
+        )}
+      >
+        Se connecter
+      </Link>
+    )
+  }
+  async function logout() {
+    setLoggingOut(true)
+    setError(null)
+    try {
+      await logoutBrowserSession()
+      navigate("/connexion?etat=deconnecte", { replace: true })
+    } catch {
+      setError("Déconnexion impossible, session toujours active.")
+      setLoggingOut(false)
+    }
+  }
+  return (
+    <span className="flex shrink-0 flex-wrap items-center gap-2 text-[13px]">
+      <span aria-label={`Espace ${tenant.tenantId}`} className={pine ? "text-[#edf3ef]" : undefined}>
+        {tenant.tenantId}
+      </span>
+      {tenant.authMode === "browser" ? (
+        <button
+          type="button"
+          onClick={() => void logout()}
+          disabled={loggingOut}
+          className={cn(
+            "rounded-lg px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823] disabled:opacity-50",
+            pine ? "text-[#f8f5ef] hover:bg-[#31554a]" : "hover:bg-accent",
+          )}
+        >
+          {loggingOut ? "Déconnexion…" : "Se déconnecter"}
+        </button>
+      ) : null}
+      {error ? <span role="alert">{error}</span> : null}
+    </span>
+  )
+}
+
+/**
+ * Garde des écrans métier (#163) : chargement sans ancien tenant,
+ * 401 vers /connexion, 403 sans boucle Google, réseau avec reprise.
+ * Réglages reste accessible pour le jeton manuel.
+ */
+function Protected({ children }: { children: ReactNode }) {
+  const tenant = useTenant()
+  if (tenant.tenantId !== null) return <>{children}</>
+  if (tenant.isLoading) {
+    return <p role="status" aria-live="polite">Vérification de la session…</p>
+  }
+  if (tenant.error?.kind === "forbidden") {
+    return (
+      <div role="alert" className="mx-auto max-w-md rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
+        <p className="font-bold">Accès refusé</p>
+        <p className="mt-0.5 text-muted-foreground">
+          Votre identité est reconnue mais sans droit sur cet espace.
+          Demandez à l'opérateur de vérifier l'association tenant/droits.
+        </p>
+      </div>
+    )
+  }
+  if (tenant.error?.kind === "network") {
+    return (
+      <div role="alert" className="mx-auto max-w-md rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
+        <p className="font-bold">Service injoignable</p>
+        <p className="mt-0.5 text-muted-foreground">{tenant.error.message}</p>
+        <button
+          type="button"
+          onClick={tenant.refetch}
+          className="mt-3 rounded-lg border border-[#cbbfae] bg-white px-4 py-2.5 text-sm font-bold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]"
+        >
+          Réessayer
+        </button>
+      </div>
+    )
+  }
+  return <Navigate to="/connexion" replace />
+}
+
 function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean }) {
+  const tenant = useTenant()
+  const authenticated = tenant.tenantId !== null
   return (
     <header className="border-b-2 border-[#d9b677] bg-[#123a33] text-[#f8f5ef]">
       <div className="mx-auto flex min-h-[69px] w-full max-w-[1280px] flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2 sm:px-6">
@@ -74,6 +176,7 @@ function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean
           </span>
           Ohada
         </span>
+        {authenticated ? (
         <nav
           aria-label="Navigation principale"
           className="order-last flex w-full flex-wrap items-center gap-1 lg:order-none lg:w-auto"
@@ -94,22 +197,28 @@ function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean
             </NavLink>
           ))}
         </nav>
-        <HomeCountryIndicator alwaysVisible={alwaysShowCountry} />
+        ) : null}
+        {authenticated ? <HomeCountryIndicator alwaysVisible={alwaysShowCountry} /> : null}
+        <AccountControl pine />
         {/* Copilot accessible à toute largeur, Grand livre compris :
             l'en-tête se replie (flex-wrap) sans le masquer < 1024 px. */}
-        <CopilotDrawer className="shrink-0 whitespace-nowrap border-[#7e9a8f] bg-transparent text-[#f8f5ef] disabled:opacity-100" />
+        {authenticated ? (
+          <CopilotDrawer className="shrink-0 whitespace-nowrap border-[#7e9a8f] bg-transparent text-[#f8f5ef] disabled:opacity-100" />
+        ) : null}
       </div>
     </header>
   )
 }
 
 export default function App() {
+  const tenant = useTenant()
+  const authenticated = tenant.tenantId !== null
   const location = useLocation()
   const isHome = location.pathname === "/"
   const isLedger = location.pathname === "/ledger"
   const isReconciliation = location.pathname === "/reconciliation"
   const isSettings = location.pathname === "/settings"
-  const pineHeader = isHome || isLedger || isReconciliation || isSettings
+  const pineHeader = isHome || isLedger || isReconciliation || isSettings || location.pathname === "/connexion"
   return (
     <div
       className={cn(
@@ -123,6 +232,7 @@ export default function App() {
         <header className="border-b">
           <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
             <span className="font-semibold">Ohada</span>
+            {authenticated ? (
             <nav aria-label="Navigation principale" className="order-last flex w-full flex-wrap items-center gap-1 sm:order-none sm:w-auto sm:flex-1">
               {navItems.map((item) => (
                 <NavLink
@@ -140,7 +250,9 @@ export default function App() {
                 </NavLink>
               ))}
             </nav>
-            <CopilotDrawer />
+            ) : null}
+            <AccountControl />
+            {authenticated ? <CopilotDrawer /> : null}
           </div>
         </header>
       )}
@@ -151,12 +263,14 @@ export default function App() {
         )}
       >
         <Routes>
-          <Route path="/" element={<DashboardPage />} />
-          <Route path="/ledger" element={<LedgerPage />} />
-          <Route path="/reconciliation" element={<ReconciliationPage />} />
-          <Route path="/invoices" element={<InvoicesPage />} />
-          <Route path="/upload" element={<UploadPage />} />
+          <Route path="/connexion" element={<ConnexionPage />} />
+          <Route path="/" element={<Protected><DashboardPage /></Protected>} />
+          <Route path="/ledger" element={<Protected><LedgerPage /></Protected>} />
+          <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />
+          <Route path="/invoices" element={<Protected><InvoicesPage /></Protected>} />
+          <Route path="/upload" element={<Protected><UploadPage /></Protected>} />
           <Route path="/settings" element={<SettingsPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
     </div>

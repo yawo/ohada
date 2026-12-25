@@ -1,13 +1,15 @@
 // Revue OCR côte à côte, valeurs-seules (issue #63, FRONTEND.md 5.C).
 //
 // À gauche le document (GET /documents/{id}/file, proxy same-origin,
-// jeton porteur), à droite les champs extraits du schéma v1. Aucun
+// session navigateur ou jeton manuel selon le mode, #163), à droite
+// les champs extraits du schéma v1. Aucun
 // overlay de bounding boxes et aucune coordonnée simulée : le schéma
 // v1 ne porte aucune position (décision #42, reporté au schéma v2).
 // Les champs sous le seuil du tenant (défaut 8500 bp) sont en ambre.
 
-import { useEffect, useState } from "react"
-import { getToken } from "@/api/config"
+import { useEffect, useState, useSyncExternalStore } from "react"
+import { getSessionVersion, subscribeToSession } from "@/api/config"
+import { authFetchInit } from "@/api/client"
 import { documentFileUrl, formatConfidenceBp, isBelowThreshold } from "@/features/invoices/hitl"
 import type { ExtractionView } from "@/features/invoices/extraction"
 import { formatXof } from "@/lib/money"
@@ -60,16 +62,16 @@ export function DocumentViewer({
   documentId: string
   mimeType: string
 }) {
+  const sessionVersion = useSyncExternalStore(subscribeToSession, getSessionVersion)
   const [objectUrl, setObjectUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
     const controller = new AbortController()
     let cancelled = false
     let url: string | null = null
-    const token = getToken()
     fetch(documentFileUrl(tenantId, documentId), {
       signal: controller.signal,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      ...authFetchInit(),
     })
       .then(async (response) => {
         if (!response.ok) {
@@ -92,7 +94,7 @@ export function DocumentViewer({
       controller.abort()
       if (url) URL.revokeObjectURL(url)
     }
-  }, [tenantId, documentId])
+  }, [tenantId, documentId, sessionVersion])
   if (error) {
     return (
       <p role="alert" className="text-sm text-destructive">

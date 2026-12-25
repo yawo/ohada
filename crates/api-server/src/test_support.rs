@@ -180,3 +180,86 @@ pub fn pilot_togo_ingestion(storage_dir: PathBuf) -> anyhow::Result<Ingestion> {
         extraction_version: crate::ingestion::ExtractionVersion::V1,
     })
 }
+
+/// Fournisseur OIDC fictif (#163) pour le rejeu PostgreSQL : même
+/// frontière que Google, identité fictive, PKCE vérifié. Le binaire
+/// de production ne contient pas ce module.
+struct FakeOidcProvider {
+    issuer: String,
+    subject: String,
+    email: String,
+    challenge: std::sync::Mutex<Option<String>>,
+}
+
+impl crate::auth::OidcProvider for FakeOidcProvider {
+    fn authorization_url<'a>(
+        &'a self,
+        state: &'a str,
+        nonce: &'a str,
+        pkce_verifier: &'a str,
+    ) -> crate::auth::BoxFuture<'a, Result<String, crate::auth::OidcError>> {
+        Box::pin(async move {
+            let challenge = openidconnect::PkceCodeChallenge::from_code_verifier_sha256(
+                &openidconnect::PkceCodeVerifier::new(pkce_verifier.to_owned()),
+            );
+            *self.challenge.lock().expect("lock") = Some(challenge.as_str().to_owned());
+            Ok(format!(
+                "{}/authorize?response_type=code&scope=openid%20email\
+                 &response_mode=form_post&state={state}&nonce={nonce}\
+                 &code_challenge={}&code_challenge_method=S256",
+                self.issuer,
+                challenge.as_str()
+            ))
+        })
+    }
+
+    fn exchange_code<'a>(
+        &'a self,
+        code: &'a str,
+        pkce_verifier: &'a str,
+        _nonce: &'a str,
+    ) -> crate::auth::BoxFuture<'a, Result<crate::auth::VerifiedIdentity, crate::auth::OidcError>>
+    {
+        Box::pin(async move {
+            let challenge = openidconnect::PkceCodeChallenge::from_code_verifier_sha256(
+                &openidconnect::PkceCodeVerifier::new(pkce_verifier.to_owned()),
+            );
+            if code != "good"
+                || self.challenge.lock().expect("lock").as_deref() != Some(challenge.as_str())
+            {
+                return Err(crate::auth::OidcError);
+            }
+            Ok(crate::auth::VerifiedIdentity {
+                issuer: self.issuer.clone(),
+                subject: self.subject.clone(),
+                email: self.email.clone(),
+            })
+        })
+    }
+}
+
+/// État avec connexion Google simulée (#163, tests uniquement).
+pub fn with_fake_google_auth(
+    state: crate::AppState,
+    issuer: &str,
+    subject: &str,
+    email: &str,
+    public_origin: &str,
+) -> crate::AppState {
+    let config = crate::auth::GoogleAuthConfig {
+        issuer: issuer.to_owned(),
+        client_id: "client-test".to_owned(),
+        client_secret: "secret-test".to_owned(),
+        public_origin: public_origin.to_owned(),
+        session_ttl_seconds: 14_400,
+    };
+    state.with_browser_auth(crate::auth::BrowserAuth::with_provider(
+        config,
+        Arc::new(FakeOidcProvider {
+            issuer: issuer.to_owned(),
+            subject: subject.to_owned(),
+            email: email.to_owned(),
+            challenge: std::sync::Mutex::new(None),
+        }),
+    ))
+}
