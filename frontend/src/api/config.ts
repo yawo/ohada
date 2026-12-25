@@ -76,6 +76,7 @@ let sessionVersion = 0
 const listeners = new Set<() => void>()
 let csrfToken: string | null = null
 let authenticated = false
+let expiryTimer: ReturnType<typeof setTimeout> | undefined
 
 export function getSessionVersion(): number {
   return sessionVersion
@@ -89,8 +90,45 @@ export function subscribeToSession(listener: () => void): () => void {
 function rotateSession(): void {
   csrfToken = null
   authenticated = false
+  if (expiryTimer !== undefined) clearTimeout(expiryTimer)
+  expiryTimer = undefined
   sessionVersion++
   for (const listener of listeners) listener()
+}
+
+/** Vrai si `version` est toujours la génération de session courante. */
+export function isCurrentSession(version: number): boolean {
+  return version === sessionVersion
+}
+
+/**
+ * Expiration absolue (session_expires_at de /me, epoch secondes) :
+ * à l'échéance, rotation même onglet ouvert sans requête ni
+ * rechargement — identité, caches et aperçus de l'ancien espace
+ * sont vidés par le remontage SessionRoot. Bornée à la génération
+ * qui l'a programmée : une réponse périmée ne programme rien.
+ */
+export function scheduleSessionExpiry(
+  expiresAtEpochSeconds: number | null | undefined,
+  version: number,
+): void {
+  if (!isCurrentSession(version)) return
+  if (expiryTimer !== undefined) clearTimeout(expiryTimer)
+  expiryTimer = undefined
+  if (expiresAtEpochSeconds === null || expiresAtEpochSeconds === undefined) return
+  const delayMs = expiresAtEpochSeconds * 1000 - Date.now()
+  if (delayMs <= 0) {
+    rotateAuthSession("expiree")
+    return
+  }
+  // setTimeout déborde au-delà de ~24,8 jours ; le TTL serveur est
+  // borné à 24 h, mais on reprogramme par tranches par prudence.
+  const chunk = Math.min(delayMs, 2_147_483_647)
+  expiryTimer = setTimeout(() => {
+    if (!isCurrentSession(version)) return
+    if (chunk < delayMs) scheduleSessionExpiry(expiresAtEpochSeconds, version)
+    else rotateAuthSession("expiree")
+  }, chunk)
 }
 
 /**
@@ -227,7 +265,7 @@ export function activateBrowserMode(): void {
 export function getBaseUrl(): string {
   if (getAuthMode() === "browser") {
     // Même origine explicite : le cookie de session ne part que là.
-    return typeof window !== "undefined" ? window.location.origin : ""
+    return typeof window !== "undefined" ? window.location.origin : DEFAULT_API_BASE_URL
   }
   return readConfig().baseUrl ?? defaultBaseUrl()
 }
@@ -245,7 +283,8 @@ export function getCsrfToken(): string | null {
   return csrfToken
 }
 
-export function setCsrfToken(token: string | null): void {
+export function setCsrfToken(token: string | null, version?: number): void {
+  if (version !== undefined && !isCurrentSession(version)) return
   csrfToken = token
 }
 
@@ -254,6 +293,7 @@ export function isAuthenticated(): boolean {
   return authenticated
 }
 
-export function setAuthenticated(value: boolean): void {
+export function setAuthenticated(value: boolean, version?: number): void {
+  if (version !== undefined && !isCurrentSession(version)) return
   authenticated = value
 }

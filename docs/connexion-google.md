@@ -14,6 +14,10 @@ opérateur ci-dessous et un feu vert explicite.
   Échange du code côté Rust (`openidconnect`) : signature et clés,
   émetteur, destinataire, expiration et nonce vérifiés. Pas
   d'accès aux API Google, pas de jeton de rafraîchissement.
+  Découverte/JWKS en cache borné (1 h) ; un échec de vérification
+  (rotation de clé Google) déclenche au plus une redécouverte
+  forcée par minute puis une revérification complète, sans
+  redémarrage ni assouplissement.
 - Identité préautorisée pour exactement un tenant, indexée par
   `(issuer, sub)`. Le courriel vérifié ne sert qu'à l'enrôlement et
   à l'affichage ; jamais d'autorisation par courriel ou domaine.
@@ -29,6 +33,11 @@ opérateur ci-dessous et un feu vert explicite.
 - Modes mutuellement exclusifs : un en-tête `Authorization` fait
   décider le Bearer seul ; en mode manuel le navigateur n'envoie
   pas le cookie de session.
+- Réponses API privées en `Cache-Control: private, no-store`
+  (`/me`, données tenant, pièces, erreurs) ; à
+  `session_expires_at`, l'onglet ouvert vide identité, caches et
+  aperçus sans attendre une requête. Les réponses d'une ancienne
+  génération de session (bascule, déconnexion) sont ignorées.
 - Une session navigateur ne peut jamais appeler `POST /tenants`
   ni `POST /auth/rotate`. Droits de départ : `read`, plus `hitl`
   et/ou `settings` seulement si explicitement attribués (le droit

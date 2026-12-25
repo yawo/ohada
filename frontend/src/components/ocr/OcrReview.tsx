@@ -8,7 +8,7 @@
 // Les champs sous le seuil du tenant (défaut 8500 bp) sont en ambre.
 
 import { useEffect, useState, useSyncExternalStore } from "react"
-import { getSessionVersion, subscribeToSession } from "@/api/config"
+import { getAuthMode, getSessionVersion, isAuthenticated, isCurrentSession, rotateAuthSession, subscribeToSession } from "@/api/config"
 import { authFetchInit } from "@/api/client"
 import { documentFileUrl, formatConfidenceBp, isBelowThreshold } from "@/features/invoices/hitl"
 import type { ExtractionView } from "@/features/invoices/extraction"
@@ -74,12 +74,20 @@ export function DocumentViewer({
       ...authFetchInit(),
     })
       .then(async (response) => {
+        // Réponse d'une génération périmée : aucun aperçu, aucun
+        // effet 401 sur la session courante.
+        if (cancelled || !isCurrentSession(sessionVersion)) return
+        if (response.status === 401 && getAuthMode() === "browser" && isAuthenticated()) {
+          rotateAuthSession("expiree")
+          return
+        }
         if (!response.ok) {
           throw new Error(`Fichier indisponible (${response.status})`)
         }
         const blob = await response.blob()
+        if (cancelled || !isCurrentSession(sessionVersion)) return
         url = URL.createObjectURL(blob)
-        if (!cancelled) setObjectUrl(url)
+        if (!cancelled && isCurrentSession(sessionVersion)) setObjectUrl(url)
         else URL.revokeObjectURL(url)
       })
       .catch((fetchError: unknown) => {

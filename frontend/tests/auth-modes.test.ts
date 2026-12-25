@@ -17,7 +17,7 @@ test("mode navigateur : aucun Bearer, cookie inclus, CSRF sur écriture", () => 
   activateBrowserMode()
   assert.equal(getAuthMode(), "browser")
   assert.equal(getToken(), null)
-  assert.equal(getBaseUrl(), "") // hors navigateur (Node)
+  assert.equal(getBaseUrl(), "http://127.0.0.1:3000") // hors navigateur (Node) : défaut local
   setCsrfToken("csrf-test")
   const init = authFetchInit()
   assert.equal(init.credentials, "include")

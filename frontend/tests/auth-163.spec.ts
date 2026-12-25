@@ -36,13 +36,16 @@ let dbPath: string
 let APP = ""
 let ISSUER = ""
 
-const { publicKey, privateKey } = generateKeyPairSync("rsa", {
-  modulusLength: 2048,
-})
-const jwk = (publicKey as KeyObject).export({ format: "jwk" }) as Record<
-  string,
-  string
->
+// Clé du fournisseur fictif, rotatable en cours de test (#165) :
+// le serveur doit redécouvrir le JWKS sans redémarrage.
+let currentKid = "cle-fictive-163"
+let currentKeyPair = generateKeyPairSync("rsa", { modulusLength: 2048 })
+let discoveryCount = 0
+function currentJwk(): Record<string, string> {
+  return (currentKeyPair.publicKey as KeyObject).export({
+    format: "jwk",
+  }) as Record<string, string>
+}
 
 type Pending = { nonce: string; challenge: string; redirectUri: string }
 const pending = new Map<string, Pending>()
@@ -54,7 +57,7 @@ function base64url(input: Buffer | string): string {
 function signIdToken(subject: string, nonce: string): string {
   const now = Math.floor(Date.now() / 1000)
   const header = base64url(
-    JSON.stringify({ alg: "RS256", kid: "cle-fictive-163", typ: "JWT" }),
+    JSON.stringify({ alg: "RS256", kid: currentKid, typ: "JWT" }),
   )
   const payload = base64url(
     JSON.stringify({
@@ -70,7 +73,7 @@ function signIdToken(subject: string, nonce: string): string {
   )
   const signer = createSign("RSA-SHA256")
   signer.update(`${header}.${payload}`)
-  const signature = signer.sign(privateKey).toString("base64url")
+  const signature = signer.sign(currentKeyPair.privateKey).toString("base64url")
   return `${header}.${payload}.${signature}`
 }
 
@@ -116,7 +119,7 @@ async function waitFor(url: string, label: string): Promise<void> {
 test.beforeAll(async () => {
   const apiPort = await freePort()
   const oidcPort = await freePort()
-  APP = `http://127.0.0.1:${apiPort}`
+  APP = `http://localhost:${apiPort}`
   ISSUER = `http://127.0.0.1:${oidcPort}`
   workDir = mkdtempSync(path.join(tmpdir(), "ohada-auth163-"))
   dbPath = path.join(workDir, "auth.db")
@@ -128,6 +131,7 @@ test.beforeAll(async () => {
       response.end(JSON.stringify(value))
     }
     if (url.pathname === "/.well-known/openid-configuration") {
+      discoveryCount++
       json({
         issuer: ISSUER,
         authorization_endpoint: `${ISSUER}/authorize`,
@@ -145,7 +149,7 @@ test.beforeAll(async () => {
       return
     }
     if (url.pathname === "/jwks") {
-      json({ keys: [{ ...jwk, kid: "cle-fictive-163", use: "sig", alg: "RS256" }] })
+      json({ keys: [{ ...currentJwk(), kid: currentKid, use: "sig", alg: "RS256" }] })
       return
     }
     if (url.pathname === "/authorize") {
@@ -294,8 +298,18 @@ test("connexion, rafraîchissement, second onglet, déconnexion", async ({
   page,
   context,
 }) => {
+  // Deux sites distincts : app sur localhost, fournisseur sur
+  // 127.0.0.1 — pas seulement deux ports du même hôte. Le retour
+  // form_post est donc intersite ; le cookie de session reste Lax.
+  expect(new URL(APP).hostname).toBe("localhost")
+  expect(new URL(ISSUER).hostname).toBe("127.0.0.1")
   await login(page)
   expect(page.url()).toBe(`${APP}/`)
+  const meCacheControl = await page.evaluate(async () => {
+    const response = await fetch("/me", { credentials: "include" })
+    return response.headers.get("cache-control")
+  })
+  expect(meCacheControl).toBe("private, no-store")
   const cookies = await context.cookies(APP)
   const session = cookies.find((cookie) => cookie.name === "__Host-ohada_session")
   expect(session?.httpOnly).toBe(true)
@@ -388,3 +402,47 @@ for (const width of [1440, 390, 320]) {
     expect(overflow).toBe(false)
   })
 }
+
+test("rotation de clé fournisseur : redécouverte bornée sans redémarrage", async ({
+  page,
+}) => {
+  await login(page)
+  await page.getByRole("button", { name: "Se déconnecter" }).click()
+  await expect(
+    page.getByRole("heading", { name: "Connexion à OHADA" }),
+  ).toBeVisible()
+  const discoveriesBefore = discoveryCount
+  // Rotation : nouvelle paire, nouveau kid, JWKS mis à jour.
+  currentKeyPair = generateKeyPairSync("rsa", { modulusLength: 2048 })
+  currentKid = "cle-fictive-163-rotation"
+  await login(page)
+  // Une seule redécouverte forcée a suffi.
+  expect(discoveryCount).toBe(discoveriesBefore + 1)
+  await page.getByRole("button", { name: "Se déconnecter" }).click()
+  await expect(
+    page.getByRole("heading", { name: "Connexion à OHADA" }),
+  ).toBeVisible()
+  await login(page)
+  // Cache frais : aucune redécouverte supplémentaire.
+  expect(discoveryCount).toBe(discoveriesBefore + 1)
+})
+
+test("expiration onglet ouvert : ancien espace vidé sans rechargement", async ({
+  page,
+}) => {
+  const expiresAt = Math.floor(Date.now() / 1000) + 4
+  await page.route(`${APP}/me`, async (route) => {
+    const response = await route.fetch()
+    const body = (await response.json()) as Record<string, unknown>
+    body.session_expires_at = expiresAt
+    await route.fulfill({ response, json: body })
+  })
+  await login(page)
+  await expect(page.getByText(TENANT).first()).toBeVisible()
+  // Aucun reload, aucune requête déclenchée par le test : le
+  // minuteur session_expires_at vide l'identité à l'échéance.
+  await expect(
+    page.getByRole("heading", { name: "Connexion à OHADA" }),
+  ).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText(TENANT)).toHaveCount(0)
+})

@@ -48,8 +48,13 @@ use openidconnect::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
-use tokio::sync::OnceCell;
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub(crate) const SESSION_COOKIE: &str = "__Host-ohada_session";
@@ -215,10 +220,24 @@ type OidcClient = CoreClient<
     EndpointMaybeSet,
 >;
 
+/// Bornes du renouvellement des clés du fournisseur : le JWKS
+/// découvert n'est jamais gardé indéfiniment (TTL), et un échec de
+/// vérification (rotation de clé) déclenche au plus une
+/// redécouverte forcée par intervalle — un jeton forgé ne peut pas
+/// transformer chaque tentative en appel de découverte.
+const PROVIDER_METADATA_TTL: Duration = Duration::from_secs(3600);
+const PROVIDER_FORCED_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+struct CachedOidcClient {
+    client: Arc<OidcClient>,
+    fetched_at: Instant,
+}
+
 struct GoogleOidcProvider {
     config: GoogleAuthConfig,
     http: reqwest::Client,
-    client: OnceCell<OidcClient>,
+    cached: Mutex<Option<CachedOidcClient>>,
+    last_forced_refresh: Mutex<Option<Instant>>,
 }
 
 impl GoogleOidcProvider {
@@ -233,28 +252,64 @@ impl GoogleOidcProvider {
         Ok(Self {
             config,
             http,
-            client: OnceCell::new(),
+            cached: Mutex::new(None),
+            last_forced_refresh: Mutex::new(None),
         })
     }
 
-    async fn client(&self) -> Result<&OidcClient, OidcError> {
-        self.client
-            .get_or_try_init(|| async {
-                let issuer = IssuerUrl::new(self.config.issuer.clone()).map_err(|_| OidcError)?;
-                let metadata = CoreProviderMetadata::discover_async(issuer, &self.http)
-                    .await
-                    .map_err(|_| OidcError)?;
-                validate_provider_metadata(&metadata, &self.config.issuer)?;
-                let redirect =
-                    RedirectUrl::new(self.config.redirect_uri()).map_err(|_| OidcError)?;
-                Ok(CoreClient::from_provider_metadata(
-                    metadata,
-                    ClientId::new(self.config.client_id.clone()),
-                    Some(ClientSecret::new(self.config.client_secret.clone())),
-                )
-                .set_redirect_uri(redirect))
-            })
+    async fn discover(&self) -> Result<Arc<OidcClient>, OidcError> {
+        let issuer = IssuerUrl::new(self.config.issuer.clone()).map_err(|_| OidcError)?;
+        let metadata = CoreProviderMetadata::discover_async(issuer, &self.http)
             .await
+            .map_err(|_| OidcError)?;
+        validate_provider_metadata(&metadata, &self.config.issuer)?;
+        let redirect = RedirectUrl::new(self.config.redirect_uri()).map_err(|_| OidcError)?;
+        Ok(Arc::new(
+            CoreClient::from_provider_metadata(
+                metadata,
+                ClientId::new(self.config.client_id.clone()),
+                Some(ClientSecret::new(self.config.client_secret.clone())),
+            )
+            .set_redirect_uri(redirect),
+        ))
+    }
+
+    /// Client courant : cache borné par TTL, redécouverte à
+    /// l'échéance (échec fermé, jamais de JWKS périmé prolongé).
+    /// Le verrou sérialise les redécouvertes concurrentes.
+    async fn client(&self) -> Result<Arc<OidcClient>, OidcError> {
+        let mut cached = self.cached.lock().await;
+        if let Some(entry) = cached.as_ref() {
+            if entry.fetched_at.elapsed() < PROVIDER_METADATA_TTL {
+                return Ok(Arc::clone(&entry.client));
+            }
+        }
+        let client = self.discover().await?;
+        *cached = Some(CachedOidcClient {
+            client: Arc::clone(&client),
+            fetched_at: Instant::now(),
+        });
+        Ok(client)
+    }
+
+    /// Redécouverte forcée après échec de vérification (rotation
+    /// de clé probable), bornée à une par intervalle. `None` si la
+    /// borne est atteinte : l'échec initial reste le verdict.
+    async fn refresh_client(&self) -> Option<Arc<OidcClient>> {
+        {
+            let mut last = self.last_forced_refresh.lock().await;
+            if last.is_some_and(|at| at.elapsed() < PROVIDER_FORCED_REFRESH_MIN_INTERVAL) {
+                return None;
+            }
+            *last = Some(Instant::now());
+        }
+        let client = self.discover().await.ok()?;
+        let mut cached = self.cached.lock().await;
+        *cached = Some(CachedOidcClient {
+            client: Arc::clone(&client),
+            fetched_at: Instant::now(),
+        });
+        Some(client)
     }
 }
 
@@ -363,7 +418,19 @@ impl OidcProvider for GoogleOidcProvider {
                 return Err(OidcError);
             }
             let id_token = token_response.extra_fields().id_token().ok_or(OidcError)?;
-            verified_identity_from_id_token(client, id_token, nonce)
+            match verified_identity_from_id_token(&client, id_token, nonce) {
+                Ok(identity) => Ok(identity),
+                Err(error) => {
+                    // Rotation de clé possible : une redécouverte
+                    // bornée, puis revérification complète du même
+                    // jeton (signature/émetteur/audience/expiration/
+                    // nonce) — jamais d'assouplissement.
+                    match self.refresh_client().await {
+                        Some(fresh) => verified_identity_from_id_token(&fresh, id_token, nonce),
+                        None => Err(error),
+                    }
+                }
+            }
         })
     }
 }
@@ -510,7 +577,10 @@ fn redirect_response(location: &str, cookies: &[String]) -> Response {
     if let Ok(value) = HeaderValue::from_str(location) {
         headers.insert(header::LOCATION, value);
     }
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -529,9 +599,10 @@ fn redirect_response(location: &str, cookies: &[String]) -> Response {
 
 fn no_store_json(value: Value) -> Response {
     let mut response = Json(value).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     response
 }
 
@@ -1371,7 +1442,7 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
             headers
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
-            Some("no-store")
+            Some("private, no-store")
         );
         let cookies = set_cookies(&headers);
         let session = cookie_pair(&cookies, SESSION_COOKIE).expect("session cookie");
@@ -1392,9 +1463,15 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         let test = test_app("read").await;
         let session = login(&test.app, "good").await;
         // /me sur une seconde instance (session partagée en base).
-        let (status, _, body) =
+        let (status, headers, body) =
             request(test.app2.clone(), "GET", "/me", &[("cookie", &session)], "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("private, no-store")
+        );
         let me: Value = serde_json::from_str(&body).expect("me json");
         assert_eq!(me["tenant_id"], "tenant-a");
         assert_eq!(me["actor"], "alice");

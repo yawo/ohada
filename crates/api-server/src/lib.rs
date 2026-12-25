@@ -2017,6 +2017,19 @@ async fn csrf_guard(
     Ok(next.run(request).await)
 }
 
+/// Réponses API privées (#163) : jamais persistées par le
+/// navigateur ni un intermédiaire — `/me`, données tenant et
+/// pièces incluses, erreurs comprises. Le fallback frontend
+/// (assets hashés, index) garde sa politique propre.
+async fn private_no_store(request: Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
 pub fn router(state: AppState) -> Router {
     let cors_origins = state.cors_origins.clone();
     let frontend_dist = state.frontend_dist.clone();
@@ -2095,7 +2108,8 @@ pub fn router(state: AppState) -> Router {
             post(allocate_statement_line).get(list_statement_line_allocations),
         )
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, csrf_guard));
+        .layer(axum::middleware::from_fn_with_state(state, csrf_guard))
+        .layer(axum::middleware::from_fn(private_no_store));
     // Frontend meme origine : tout GET hors prefixes API sert dist/
     // (assets) ou index.html (routes SPA). Les routes API ci-dessus
     // restent prioritaires, le fallback ne les masque jamais.
@@ -19251,6 +19265,14 @@ rules:
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("private, no-store"),
+            "pièce privée jamais persistée par le navigateur"
+        );
         assert_eq!(
             response
                 .headers()

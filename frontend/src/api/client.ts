@@ -20,6 +20,8 @@ import {
   getSessionVersion,
   getToken,
   isAuthenticated,
+  isCurrentSession,
+  scheduleSessionExpiry,
   rotateAuthSession,
   setAuthenticated,
   setCsrfToken,
@@ -95,12 +97,19 @@ export function createApiClient(
           const csrf = getCsrfToken()
           if (csrf) request.headers.set("X-OHADA-CSRF", csrf)
         }
-        return new Request(request, { credentials: "include" })
+        return new Request(request, { credentials: "include", cache: "no-store" })
       }
       if (token) request.headers.set("Authorization", `Bearer ${token}`)
-      return new Request(request, { credentials: "omit" })
+      return new Request(request, { credentials: "omit", cache: "no-store" })
     },
     onResponse({ response }) {
+      // Réponse d'une génération périmée (bascule de mode,
+      // déconnexion, expiration pendant l'appel) : aucun effet —
+      // ni donnée, ni CSRF, ni 401 — ne doit toucher la session
+      // courante. Elle est rejetée comme une session changée.
+      if (!isCurrentSession(version)) {
+        throw new ApiError("unauthorized", "La session API a changé", 401)
+      }
       // Expiration/révocation en cours de session : invalider
       // identité et caches une seule fois, les autres onglets
       // suivent par le ping d'époque. Le /me initial non
@@ -123,6 +132,7 @@ export function authFetchInit(method = "GET"): RequestInit {
     const csrf = getCsrfToken()
     return {
       credentials: "include",
+      cache: "no-store",
       headers:
         UNSAFE_METHODS.has(method) && csrf
           ? { "X-OHADA-CSRF": csrf }
@@ -132,6 +142,7 @@ export function authFetchInit(method = "GET"): RequestInit {
   const token = getToken()
   return {
     credentials: "omit",
+    cache: "no-store",
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   }
 }
@@ -193,10 +204,17 @@ export async function callApi<Data, ErrorBody extends { error?: string }>(
 
 /** GET /me : acteur, tenant et droits résolus côté serveur. */
 export async function fetchMe(fetchImpl?: (input: Request) => Promise<Response>) {
+  const version = getSessionVersion()
   const client = fetchImpl !== undefined ? createApiClient(fetchImpl) : api()
   const me = await callApi(client.GET("/me", {}))
-  setCsrfToken(me.csrf_token ?? null)
-  setAuthenticated(true)
+  // Effets bornés à la génération d'émission : un /me retardé
+  // après bascule/déconnexion ne réinstalle ni CSRF ni identité.
+  if (!isCurrentSession(version)) {
+    throw new ApiError("unauthorized", "La session API a changé", 401)
+  }
+  setCsrfToken(me.csrf_token ?? null, version)
+  setAuthenticated(true, version)
+  scheduleSessionExpiry(me.session_expires_at, version)
   return me
 }
 
@@ -212,12 +230,14 @@ export async function fetchSessionConfig(): Promise<{ google_enabled: boolean }>
  * échec réseau remonte sans prétendre que la session est fermée.
  */
 export async function logoutBrowserSession(): Promise<void> {
+  const version = getSessionVersion()
   const csrf = getCsrfToken()
   let response: Response
   try {
     response = await fetch(`${getBaseUrl()}/auth/logout`, {
       method: "POST",
       credentials: "include",
+      cache: "no-store",
       headers: csrf ? { "X-OHADA-CSRF": csrf } : {},
     })
   } catch (error) {
@@ -229,5 +249,7 @@ export async function logoutBrowserSession(): Promise<void> {
   if (!response.ok && response.status !== 401) {
     throw toApiError(response.status, undefined)
   }
-  rotateAuthSession()
+  // Réponse tardive après bascule/reconnexion : ne pas fermer la
+  // nouvelle génération.
+  if (isCurrentSession(version)) rotateAuthSession()
 }
