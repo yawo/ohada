@@ -248,11 +248,14 @@ test("détail HITL réel : proposition et suggestion exposées, file vide distin
   const client = createApiClient(async (request) => {
     const path = new URL(request.url).pathname
     seen.push(`${request.method} ${path}`)
-    if (path === "/hitl") return Response.json({ tasks: [] })
+    if (path === "/hitl") return Response.json({ tasks: [], counts: { open: 0, blocked: 0, total: 0 } })
     if (path === "/hitl/task-93") return Response.json(detail)
     return new Response(JSON.stringify({ error: "not found" }), { status: 404 })
   })
-  assert.deepEqual(await loadHitlTasks(undefined, client), { tasks: [] })
+  assert.deepEqual(await loadHitlTasks(undefined, client), {
+    tasks: [],
+    counts: { open: 0, blocked: 0, total: 0 },
+  })
   const loaded = await loadHitlTask("task-93", undefined, client)
   assert.equal(loaded.entry_proposal?.total_ttc_xof, "1180")
   assert.equal(parseImputationSuggestion(loaded.imputation_suggestion).ok, true)

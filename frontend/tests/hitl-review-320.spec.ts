@@ -109,15 +109,35 @@ async function mockApi(page: Page, blocked: boolean) {
       return json({ tenant_id: "t", actor: "admin", scopes: ["admin"] })
     if (pathname === "/tenants/t/settings")
       return json({ hitl_confidence_threshold_bp: 8500 })
-    if (pathname === "/hitl/count") return json({ count: 1 })
     if (pathname === "/hitl")
       return json({
         tasks: [{
-          id: "t1", description: "Facture TEST-GROS",
+          id: "t1", entry_id: blocked ? null : "e1",
+          description: "Facture TEST-GROS",
           status: blocked ? "BLOCKED" : "OPEN",
           entry_date: "2026-12-24", created_at: "2026-12-24T10:00:00Z",
           confidence_bp: 9999,
+          summary: {
+            supplier_name: "Atelier Factice Azur CI",
+            invoice_reference: "TEST-GROS", invoice_date: "2026-12-24",
+            total_ttc_xof: blocked ? null : "145679011", country: "CI",
+            primary_reason: blocked
+              ? {
+                  code: "QUALITY_FLAGS_PRESENT",
+                  label: "Qualité d’extraction insuffisante",
+                  message: "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
+                }
+              : {
+                  code: "HUMAN_VALIDATION_REQUIRED",
+                  label: "Validation humaine requise",
+                  message: "Proposition IA à valider par un humain.",
+                },
+            expert_note: null,
+          },
         }],
+        counts: blocked
+          ? { open: 0, blocked: 1, total: 1 }
+          : { open: 1, blocked: 0, total: 1 },
       })
     if (pathname === "/hitl/t1")
       return json({

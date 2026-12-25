@@ -173,7 +173,7 @@ export interface paths {
         };
         /**
          * Taches HITL ouvertes et dossiers BLOCKED
-         * @description Exige le scope read. Liste paginee des taches ouvertes et des dossiers BLOCKED en tri du tenant (#105, entry_id null, jamais approuvables).
+         * @description Exige le scope read. Liste paginee des taches ouvertes et des dossiers BLOCKED en tri du tenant (#105, entry_id null, jamais approuvables), triees OPEN avant BLOCKED puis created_at, id, filtre status applique avant pagination. Chaque tache porte un summary (#153) lu dans les donnees persistees du tenant : fournisseur, reference et date de facture (distincte de entry_date) depuis l'extraction persistee, total_ttc_xof uniquement depuis le total valide persiste avec la proposition en validation humaine (null sinon, jamais deduit des totaux d'extraction ni d'un OCR non valide, donc null en BLOCKED), pays du tenant, motif principal code+libelle+message (validation humaine normale distinguee d'un blocage ; BLOCKED : premier refus persiste) et note experte non bloquante unique lue en base. counts couvre toute la file du tenant, independamment du filtre et de la pagination.
          */
         get: operations["listTasks"];
         put?: never;
@@ -193,7 +193,7 @@ export interface paths {
         };
         /**
          * Nombre de taches HITL ouvertes et dossiers BLOCKED
-         * @description Exige le scope read. Point de comptage pour le polling.
+         * @description Exige le scope read. Point de comptage pour le polling : count (total, inchange) plus open et blocked de toute la file du tenant (#153).
          */
         get: operations["countTasks"];
         put?: never;
@@ -772,6 +772,47 @@ export interface components {
             token: string;
             token_scopes: ("read" | "hitl" | "admin")[];
         };
+        /** @description Motif de file (#153) : code persiste, libelle serveur, message affiche. Pour expert_note, code et message sont lus en base (regle et note persistees), jamais codes en dur dans la liste. */
+        HitlQueueReason: {
+            /** @description Code persiste : raison HITL, refus BLOCKED, ou identifiant de regle de la note experte */
+            code: string;
+            /** @description Libelle serveur du motif */
+            label: string;
+            /** @description Message affiche ; validation humaine normale distinguee d'un blocage, refus BLOCKED tel que persiste sans texte de la piece */
+            message: string;
+        };
+        /** @description Resume de file (#153), lu dans les donnees persistees du tenant, sans recalcul : valeurs absentes ou illisibles a null, aucune reference ni aucun score fabrique. */
+        HitlTaskQueueSummary: {
+            /** @description Fournisseur de l'extraction persistee (v1 : supplier.name ; v2 : normalise parties.supplier.legal_name), null si absent */
+            supplier_name: string | null;
+            /** @description Reference de facture persistee (document.number, v2 a defaut invoice_reference), null si absente, jamais fabriquee */
+            invoice_reference: string | null;
+            /**
+             * Format: date
+             * @description Date de facture persistee YYYY-MM-DD, distincte de entry_date, null si absente ou invalide
+             */
+            invoice_date: string | null;
+            /** @description TTC XOF en chaine d'entier, uniquement le total valide persiste avec la proposition en validation humaine ; null sinon (BLOCKED, manuel, absent), jamais deduit des totaux d'extraction ni d'un OCR non valide */
+            total_ttc_xof: string | null;
+            /** @description Pays du tenant (country_code en base) */
+            country: string;
+            /** @description Motif principal unique : autre motif bloquant persiste, sinon validation humaine normale ; BLOCKED : premier refus persiste ; null sans motif */
+            primary_reason: components["schemas"]["HitlQueueReason"] | null;
+            /** @description Note experte non bloquante unique (premier avertissement persiste, doublons reduits), null si aucune */
+            expert_note: components["schemas"]["HitlQueueReason"] | null;
+        };
+        /** @description Compteurs de toute la file du tenant (#153), independants du filtre status et de la pagination. */
+        HitlQueueCounts: {
+            /** Format: int64 */
+            open: number;
+            /** Format: int64 */
+            blocked: number;
+            /**
+             * Format: int64
+             * @description open + blocked
+             */
+            total: number;
+        };
         TaskSummary: {
             /** @description Identifiant TEXT (UUID) */
             id: string;
@@ -785,20 +826,29 @@ export interface components {
              */
             entry_date: string | null;
             description: string;
-            /** @description Confiance en points de base */
+            /** @description Confiance en points de base, null si absente (aucun score par defaut) */
             confidence_bp: number | null;
             /**
              * @description OPEN : tache en validation ; BLOCKED : dossier en tri, jamais approuvable (#105)
              * @enum {string}
              */
             status: "OPEN" | "BLOCKED";
+            summary: components["schemas"]["HitlTaskQueueSummary"];
         };
         TaskListResponse: {
             tasks: components["schemas"]["TaskSummary"][];
+            counts: components["schemas"]["HitlQueueCounts"];
         };
         CountResponse: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Total de la file (open + blocked), champ historique conserve
+             */
             count: number;
+            /** Format: int64 */
+            open: number;
+            /** Format: int64 */
+            blocked: number;
         };
         JournalLineView: {
             line_no: number;
@@ -1727,6 +1777,8 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
+                /** @description Filtre de file applique avant pagination ; absent = OPEN et BLOCKED. Toute autre valeur = 400. */
+                status?: "OPEN" | "BLOCKED";
             };
             header?: never;
             path?: never;
@@ -1734,7 +1786,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Page de taches */
+            /** @description Page de taches et compteurs de toute la file */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1743,6 +1795,7 @@ export interface operations {
                     "application/json": components["schemas"]["TaskListResponse"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
         };

@@ -324,8 +324,22 @@ test("parcours HITL : upload -> OPEN -> approve/correct/reject, audit visible", 
             description: "Achat test",
             confidence_bp: 8100,
             status: "OPEN",
+            summary: {
+              supplier_name: "Fournisseur Fictif",
+              invoice_reference: "TEST-1",
+              invoice_date: "2026-12-10",
+              total_ttc_xof: "118000",
+              country: "TG",
+              primary_reason: {
+                code: "LOW_CONFIDENCE",
+                label: "Confiance faible",
+                message: "Confiance sous le seuil du tenant.",
+              },
+              expert_note: null,
+            },
           },
         ],
+        counts: { open: 1, blocked: 0, total: 1 },
       })
     }
     if (request.method === "GET" && path === "/hitl/task-1") {
