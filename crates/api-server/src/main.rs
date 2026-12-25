@@ -1,21 +1,14 @@
 use anyhow::{Context, Result};
 use api_server::{
-    connect_database, parse_cors_origins, parse_sn_enabled, parse_tenant_credentials,
-    resolve_bind_address, router, run_migrations, seed_accounts, AppState,
+    connect_database, parse_cors_origins, parse_google_auth_config, parse_sn_enabled,
+    parse_tenant_credentials, resolve_bind_address, router, run_migrations, seed_accounts,
+    AppState,
 };
 use std::env;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    // Enrôlement administré Google (#163), opérateur uniquement :
-    // api-server google-identity enroll --subject <sub> --tenant <id>
-    //   --actor <acteur> --scopes read[,hitl] [--email-hint <courriel>]
-    // api-server google-identity disable --subject <sub>
-    // Le sub est confirmé hors navigateur ; aucun lien côté navigateur.
-    if args.first().is_some_and(|arg| arg == "google-identity") {
-        return google_identity_cli(&args[1..]).await;
-    }
     if !args.is_empty() {
         anyhow::ensure!(
             args.len() == 2 && args[0] == "--build-vertex-catalog",
@@ -33,11 +26,17 @@ async fn main() -> Result<()> {
     // avant toute opération DB, indépendamment des clés provider.
     api_server::ingestion::ExtractionVersion::validate_startup_env()
         .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
-    // Connexion Google (#163) : désactivée par défaut, configuration
-    // incomplète/invalide = démarrage bloqué avant toute opération DB.
-    let google_auth = api_server::google_auth::google_auth_from_env()
-        .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     // #112 : flag SN fermé par défaut, valeur illisible = démarrage bloqué.
+    // #163 : connexion Google désactivée par défaut ; flag ouvert
+    // avec configuration incomplète/invalide = démarrage bloqué,
+    // avant toute opération DB. Le secret vient de l'environnement
+    // (Secret Manager en préprod), jamais du dépôt ni des logs.
+    let google_auth = parse_google_auth_config(|name| match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => Some(String::new()),
+    })
+    .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     let sn_enabled = match env::var("OHADA_SN_ENABLED") {
         Ok(value) => parse_sn_enabled(Some(&value))?,
         Err(env::VarError::NotPresent) => parse_sn_enabled(None)?,
@@ -66,11 +65,9 @@ async fn main() -> Result<()> {
     // le démarrage plutôt que de servir un ledger inutilisable.
     let seeded = seed_accounts(&pool).await?;
     eprintln!("seeded {seeded} accounts from embedded SYSCOHADA catalog");
-    let mut state = AppState::new(pool, token_hash_key)?.with_sn_enabled(sn_enabled);
-    if let Some(google_auth) = google_auth {
-        eprintln!("google sign-in enabled (form_post, preauthorized identities only)");
-        state = state.with_google_auth(google_auth);
-    }
+    let mut state = AppState::new(pool, token_hash_key)?
+        .with_sn_enabled(sn_enabled)
+        .with_google_auth(google_auth)?;
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
     }
@@ -140,48 +137,4 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, router(state)).await?;
     Ok(())
-}
-
-fn cli_flag(args: &[std::ffi::OsString], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|pair| pair[0] == name)
-        .map(|pair| pair[1].to_string_lossy().into_owned())
-}
-
-async fn google_identity_cli(args: &[std::ffi::OsString]) -> Result<()> {
-    let action = args
-        .first()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let database_url = env::var("DATABASE_URL")
-        .context("DATABASE_URL must be set (sqlite:... or postgres://...)")?;
-    api_server::run_migrations(&database_url).await?;
-    let pool = api_server::connect_database(&database_url).await?;
-    let subject = cli_flag(args, "--subject")
-        .context("usage: google-identity enroll|disable --subject <sub> ...")?;
-    match action.as_str() {
-        "enroll" => {
-            let tenant = cli_flag(args, "--tenant").context("--tenant is required")?;
-            let actor = cli_flag(args, "--actor").context("--actor is required")?;
-            let scopes = cli_flag(args, "--scopes").unwrap_or_else(|| "read".to_owned());
-            let email_hint = cli_flag(args, "--email-hint");
-            api_server::google_auth::enroll_identity(
-                &pool,
-                &subject,
-                &tenant,
-                &actor,
-                &scopes,
-                email_hint.as_deref(),
-            )
-            .await?;
-            println!("identity enrolled for tenant {tenant} actor {actor} scopes {scopes}");
-            Ok(())
-        }
-        "disable" => {
-            let revoked = api_server::google_auth::disable_identity(&pool, &subject).await?;
-            println!("identity disabled, {revoked} session(s) revoked");
-            Ok(())
-        }
-        _ => anyhow::bail!("usage: google-identity enroll|disable --subject <sub> ..."),
-    }
 }

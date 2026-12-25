@@ -12,12 +12,10 @@ import { useQueryClient } from "@tanstack/react-query"
 import { Check, Lock, PlugZap, TriangleAlert } from "lucide-react"
 import {
   clearToken,
-  getAuthMode,
   getBaseUrl,
   getSessionVersion,
   getToken,
   setApiConfig,
-  setAuthMode,
   subscribeToSession,
 } from "@/api/config"
 import { useTenant } from "@/api/tenant"
@@ -30,45 +28,43 @@ const inputClassName =
 function ConnectionStatus() {
   const tenant = useTenant()
 
-  if (tenant.authMode === "google") {
-    if (tenant.isLoading) {
-      return (
-        <div role="status" aria-live="polite" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
-          <p className="font-bold">Vérification de la session…</p>
-        </div>
-      )
-    }
-    if (tenant.tenantId !== null) {
-      return (
-        <div role="status" className="rounded-lg bg-[var(--review-green-bg)] px-4 py-3.5 text-sm">
-          <p className="flex items-center gap-2 font-bold text-[var(--review-green-ink)]">
-            <Check className="size-4 flex-none" aria-hidden />
-            Connecté avec Google
-          </p>
-          <p className="mt-0.5 text-[13px] text-[var(--review-dim)]">
-            Espace : <strong className="text-[var(--review-ink)]">{tenant.tenantId}</strong>
-            {tenant.email !== null ? <> · {tenant.email}</> : null}
-            {" · Droits : "}
-            <strong className="text-[var(--review-ink)]">
-              {tenant.scopes.length > 0 ? tenant.scopes.join(", ") : "aucun"}
-            </strong>
-          </p>
-        </div>
-      )
-    }
+  if (tenant.authMode === "browser" && tenant.tenantId !== null) {
     return (
-      <div role="alert" className="rounded-lg bg-[var(--review-red-bg)] px-4 py-3.5 text-sm">
-        <p className="flex items-center gap-2 font-bold text-[var(--review-red)]">
-          <TriangleAlert className="size-4 flex-none" aria-hidden />
-          Session Google expirée ou absente
+      <div role="status" className="rounded-lg bg-[var(--review-green-bg)] px-4 py-3.5 text-sm">
+        <p className="flex items-center gap-2 font-bold text-[var(--review-green-ink)]">
+          <Check className="size-4 flex-none" aria-hidden />
+          Session navigateur connectée
         </p>
         <p className="mt-0.5 text-[13px] text-[var(--review-dim)]">
-          Reconnectez-vous depuis l'écran de connexion.
+          Espace : <strong className="text-[var(--review-ink)]">{tenant.tenantId}</strong>
+          {" · Acteur : "}
+          <strong className="text-[var(--review-ink)]">{tenant.actor ?? "Indisponible"}</strong>
+          {" · Droits : "}
+          <strong className="text-[var(--review-ink)]">
+            {tenant.scopes.length > 0 ? tenant.scopes.join(", ") : "aucun"}
+          </strong>
         </p>
       </div>
     )
   }
-
+  if (tenant.authMode === "browser" && tenant.isLoading) {
+    return (
+      <div role="status" aria-live="polite" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
+        <p className="font-bold">Vérification de la session…</p>
+      </div>
+    )
+  }
+  if (tenant.authMode === "browser") {
+    return (
+      <div role="status" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
+        <p className="font-bold">Aucune session navigateur</p>
+        <p className="mt-0.5 text-[13px] text-[var(--review-dim)]">
+          Connectez-vous avec Google depuis la page de connexion, ou
+          enregistrez un jeton manuel ci-dessous.
+        </p>
+      </div>
+    )
+  }
   if (!tenant.isConfigured) {
     return (
       <div role="status" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
@@ -84,7 +80,7 @@ function ConnectionStatus() {
       <div role="status" aria-live="polite" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
         <p className="font-bold">Vérification de la connexion…</p>
         <p className="mt-0.5 text-[13px] text-[var(--review-dim)]">
-          Appel à l'API avec le jeton enregistré dans ce navigateur.
+          Appel à l'API avec le jeton manuel enregistré dans ce navigateur.
         </p>
       </div>
     )
@@ -214,30 +210,6 @@ function ConnectionCard() {
       </div>
       <div className="space-y-4 px-5 py-5 sm:px-6">
         <ConnectionStatus />
-        {getAuthMode() === "google" ? (
-          <div className="space-y-3">
-            <p className="text-[13px] leading-relaxed text-[var(--review-dim)]">
-              Session navigateur par cookie, même origine. Aucun jeton
-              n'est stocké dans ce navigateur dans ce mode.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <a
-                href="/connexion"
-                className="rounded-lg border border-[#cbbfae] bg-white px-4 py-2.5 text-sm font-bold text-[var(--review-ink)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]"
-              >
-                Écran de connexion
-              </a>
-              <button
-                type="button"
-                onClick={() => setAuthMode("manual")}
-                className="rounded-lg px-3 py-2.5 text-sm font-semibold text-[var(--review-dim)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]"
-              >
-                Utiliser le jeton API manuel
-              </button>
-            </div>
-          </div>
-        ) : (
-          <>
         <div className="min-w-0">
           <label htmlFor="api-token" className="text-[13px] font-bold">
             Jeton API du tenant
@@ -302,15 +274,6 @@ function ConnectionCard() {
             Configuration enregistrée dans ce navigateur.
           </p>
         ) : null}
-        <button
-          type="button"
-          onClick={() => setAuthMode("google")}
-          className="rounded-lg px-1 py-1 text-sm font-semibold text-[var(--review-dim)] underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]"
-        >
-          Passer à la connexion Google (efface le jeton de ce navigateur)
-        </button>
-          </>
-        )}
       </div>
     </section>
   )

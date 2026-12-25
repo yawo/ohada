@@ -12,6 +12,154 @@
     }
   ],
   "paths": {
+    "/auth/session-config": {
+      "get": {
+        "operationId": "getSessionConfig",
+        "summary": "Connexion Google activee ou non",
+        "description": "Public, sans cache. Indique seulement si le bouton Google doit etre propose ; aucune donnee sensible. Desactive par defaut (OHADA_GOOGLE_AUTH_ENABLED).",
+        "responses": {
+          "200": {
+            "description": "Configuration de session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "google_enabled"
+                  ],
+                  "properties": {
+                    "google_enabled": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/google/start": {
+      "get": {
+        "operationId": "startGoogleLogin",
+        "summary": "Demarrer la connexion Google (OIDC serveur)",
+        "description": "Cree une transaction state/nonce/PKCE S256 a usage unique liee au navigateur (cookie temporaire SameSite=None reserve au retour form_post intersite) et redirige 303 vers Google, scope openid email uniquement, response_mode=form_post. Aucun retour vers une URL arbitraire : le succes ouvre l'accueil. Google desactive : redirection vers /connexion?etat=indisponible.",
+        "responses": {
+          "303": {
+            "description": "Redirection vers Google ou vers /connexion si desactive",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Fournisseur d'identite injoignable"
+          }
+        }
+      }
+    },
+    "/auth/google/callback": {
+      "post": {
+        "operationId": "googleLoginCallback",
+        "summary": "Retour Google form_post",
+        "description": "POST intersite de Google (code, state ou error). Verifie le cookie de transaction, consomme la transaction une seule fois, echange le code cote serveur via openidconnect (signature, emetteur, destinataire, expiration, nonce, PKCE), exige une identite preautorisee active indexee par (issuer, sub), puis emet une session navigateur neuve et redirige 303 vers une URL propre sans cache ni referrer. Annulation, compte non autorise et erreurs redirigent vers /connexion avec un etat borne. Aucun jeton Google n'est renvoye au navigateur.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string"
+                  },
+                  "error": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "303": {
+            "description": "Redirection vers l'accueil ou /connexion?etat=...",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "operationId": "logoutBrowserSession",
+        "summary": "Deconnexion de la session navigateur",
+        "description": "Revoque la session en base et efface le cookie. Sous cookie valide, exige Origin exact et en-tete X-OHADA-CSRF. Sans cookie, idempotent.",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige sous session navigateur valide, valeur renvoyee par GET /me"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session revoquee",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "logged_out"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/openapi.json": {
       "get": {
         "operationId": "openapiSpec",
@@ -31,106 +179,11 @@
         }
       }
     },
-      "/auth/config": {
-        "get": {
-          "operationId": "getAuthConfig",
-          "summary": "Moyens de connexion activés",
-          "description": "Public. Indique si la connexion Google est activée. Aucun secret ni identifiant client.",
-          "responses": {
-            "200": {
-              "description": "Configuration de connexion",
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "type": "object",
-                    "required": [
-                      "google_enabled"
-                    ],
-                    "properties": {
-                      "google_enabled": {
-                        "type": "boolean"
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
-      "/auth/google/start": {
-        "get": {
-          "operationId": "googleStart",
-          "summary": "Démarrer la connexion Google",
-          "description": "Transaction OIDC à usage unique (state, nonce, PKCE S256), redirection Google en response_mode=form_post, scope openid email. Désactivée par défaut.",
-          "responses": {
-            "303": {
-              "description": "Redirection vers Google ou /connexion"
-            }
-          }
-        }
-      },
-      "/auth/google/callback": {
-        "post": {
-          "operationId": "googleCallback",
-          "summary": "Retour Google form_post",
-          "description": "Liaison navigateur vérifiée, transaction consommée une fois, code échangé côté serveur, ID token vérifié, association (issuer, sub) préautorisée exigée, session opaque émise, redirection propre. Aucun jeton Google renvoyé ni journalisé.",
-          "requestBody": {
-            "required": true,
-            "content": {
-              "application/x-www-form-urlencoded": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string"
-                    },
-                    "state": {
-                      "type": "string"
-                    },
-                    "error": {
-                      "type": "string"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "responses": {
-            "303": {
-              "description": "Redirection vers l'accueil ou /connexion?erreur=…"
-            }
-          }
-        }
-      },
-      "/auth/logout": {
-        "post": {
-          "operationId": "logout",
-          "summary": "Déconnexion de la session navigateur",
-          "description": "Invalide la session en base sur toutes les instances et efface le cookie. Origin exact + X-Ohada-CSRF exigés. Refusé en mode Bearer.",
-          "security": [
-            {
-              "cookieAuth": []
-            }
-          ],
-          "responses": {
-            "204": {
-              "description": "Session invalidée"
-            },
-            "401": {
-              "$ref": "#/components/responses/Unauthorized"
-            },
-            "403": {
-              "$ref": "#/components/responses/Forbidden"
-            }
-          }
-        }
-      },
     "/auth/rotate": {
       "post": {
         "operationId": "rotateToken",
         "summary": "Rotation des jetons du tenant",
-        "description": "Exige le scope admin. Revoque immediatement tous les jetons actifs du tenant et renvoie le nouveau jeton une seule fois.",
+        "description": "Exige le scope admin en Bearer uniquement : une session navigateur ne peut jamais appeler cette route (#163). Revoque immediatement tous les jetons actifs du tenant et renvoie le nouveau jeton une seule fois.",
         "security": [
           {
             "bearerAuth": []
@@ -164,6 +217,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -175,6 +231,15 @@
               "type": "string"
             },
             "description": "Compte financier du tenant, requis pour les releves (upload binaire uniquement ; en multipart, champ de formulaire)"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -277,6 +342,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -315,6 +383,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -329,6 +400,15 @@
               "type": "string"
             },
             "description": "Compte financier du tenant, pour un releve dont il n'a pas ete persiste a l'upload"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "responses": {
@@ -370,8 +450,8 @@
     "/me": {
       "get": {
         "operationId": "getMe",
-        "summary": "Acteur courant et tenant(s) du jeton ou de la session",
-        "description": "Exige un jeton Bearer valide ou une session navigateur Google valide (n'importe quel scope). Renvoie l'acteur, le tenant et le mode résolus côté serveur.",
+        "summary": "Acteur courant et tenant resolus cote serveur",
+        "description": "Exige un jeton valide ou une session navigateur valide (scope read). Renvoie acteur, tenant, scopes, mode d'authentification et, en session navigateur, le jeton CSRF et l'expiration absolue.",
         "security": [
           {
             "bearerAuth": []
@@ -404,7 +484,7 @@
       "post": {
         "operationId": "createTenant",
         "summary": "Creation de tenant avec seed des journaux et parametres HITL",
-        "description": "Exige le scope admin. Cree le tenant (country_code CI, TG ou SN (#112 : SN accepte seulement flag OHADA_SN_ENABLED ouvert et pack affecte sn-2026-v1-2 published, aucun repli)), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).",
+        "description": "Exige le scope admin en Bearer uniquement : une session navigateur ne peut jamais appeler cette route (#163). Cree le tenant (country_code CI, TG ou SN (#112 : SN accepte seulement flag OHADA_SN_ENABLED ouvert et pack affecte sn-2026-v1-2 published, aucun repli)), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).",
         "security": [
           {
             "bearerAuth": []
@@ -454,11 +534,23 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/EntryId"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "responses": {
@@ -495,6 +587,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -564,6 +659,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "responses": {
@@ -594,6 +692,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -632,6 +733,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -670,11 +774,23 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/TaskId"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -721,11 +837,23 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/TaskId"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -775,11 +903,23 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/TaskId"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -829,11 +969,23 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/TaskId"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "responses": {
@@ -870,11 +1022,23 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/TaskId"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -924,6 +1088,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1011,6 +1178,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1063,6 +1233,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1083,6 +1256,15 @@
               "type": "string"
             },
             "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -1129,6 +1311,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1149,6 +1334,15 @@
               "type": "string"
             },
             "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -1195,6 +1389,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1215,6 +1412,15 @@
               "type": "string"
             },
             "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -1264,6 +1470,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1315,6 +1524,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1335,6 +1547,15 @@
               "type": "string"
             },
             "description": "Identifiant TEXT (UUID) de la ligne de releve"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -1384,6 +1605,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1490,6 +1714,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "requestBody": {
@@ -1522,7 +1749,18 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
+          }
+        ]
       }
     },
     "/tenants/{tenant_id}/journal-entries/{entry_id}": {
@@ -1533,6 +1771,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "responses": {
@@ -1566,6 +1807,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "responses": {
@@ -1596,6 +1840,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "responses": {
@@ -1626,6 +1873,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1712,6 +1962,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
@@ -1744,15 +1997,27 @@
       "patch": {
         "operationId": "patchTenantSettings",
         "summary": "Mise a jour des reglages du tenant",
-        "description": "Exige le scope admin. Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE).",
+        "description": "Exige le scope settings (admin Bearer inclus). Une session navigateur n'y accede que si le droit settings lui a ete explicitement attribue (#163). Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE).",
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "parameters": [
           {
             "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
           }
         ],
         "requestBody": {
@@ -1799,6 +2064,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "responses": {
@@ -1829,6 +2097,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "responses": {
@@ -1859,6 +2130,9 @@
         "security": [
           {
             "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
           }
         ],
         "responses": {
@@ -1943,7 +2217,7 @@
         "type": "apiKey",
         "in": "cookie",
         "name": "__Host-ohada_session",
-        "description": "Session navigateur Google (#163), même origine uniquement. Scopes read et hitl seulement, jamais admin. Écritures : Origin exact + en-tête X-Ohada-CSRF. Mutuellement exclusif avec bearerAuth."
+        "description": "Session navigateur OHADA (#163) apres connexion Google OIDC serveur. Meme origine uniquement, cookie Secure HttpOnly SameSite=Lax, expiration absolue courte, revocable. Les ecritures sous cookie exigent l'en-tete X-OHADA-CSRF propre a la session et un Origin exact. Modes mutuellement exclusifs : un en-tete Authorization present fait decider le Bearer seul."
       }
     },
     "parameters": {
@@ -2165,11 +2439,17 @@
             ]
           },
           "country_pack_id": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "accounting_regime": {
             "type": "string",
-            "enum": ["SMT", "NORMAL"]
+            "enum": [
+              "SMT",
+              "NORMAL"
+            ]
           },
           "hitl_amount_threshold_xof": {
             "$ref": "#/components/schemas/XofAmount",
@@ -2215,19 +2495,31 @@
             ]
           },
           "country_pack_id": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "accounting_regime": {
             "type": "string",
-            "enum": ["SMT", "NORMAL"]
+            "enum": [
+              "SMT",
+              "NORMAL"
+            ]
           },
           "country_pack_effective_from": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date"
           },
           "expert_confirmation_status": {
             "type": "string",
-            "enum": ["PENDING", "CONFIRMED"]
+            "enum": [
+              "PENDING",
+              "CONFIRMED"
+            ]
           },
           "hitl_amount_threshold_xof": {
             "$ref": "#/components/schemas/XofAmount"
@@ -2756,12 +3048,29 @@
       },
       "ExtractionState": {
         "type": "object",
-        "required": ["kind", "approvable", "error"],
+        "required": [
+          "kind",
+          "approvable",
+          "error"
+        ],
         "description": "État d'extraction décidé par le backend (#138) : NONE manuel sans OCR approuvable, V1, V2 complet approuvable, sinon erreur explicite et approbation/correction bloquées (409), rejet libre",
         "properties": {
-          "kind": { "type": "string", "enum": ["NONE", "V1", "V2", "INVALID"] },
-          "approvable": { "type": "boolean" },
-          "error": { "type": "string", "nullable": true }
+          "kind": {
+            "type": "string",
+            "enum": [
+              "NONE",
+              "V1",
+              "V2",
+              "INVALID"
+            ]
+          },
+          "approvable": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string",
+            "nullable": true
+          }
         }
       },
       "TaskDetail": {
@@ -3677,25 +3986,75 @@
             "type": "object",
             "nullable": true,
             "description": "Suggestion d'imputation pour la dernière extraction. Ne crée ni écriture ni tâche HITL.",
-            "required": ["decision_model", "embedding_model", "embedding_version", "prompt_version", "output", "candidates_by_line", "created_at"],
+            "required": [
+              "decision_model",
+              "embedding_model",
+              "embedding_version",
+              "prompt_version",
+              "output",
+              "candidates_by_line",
+              "created_at"
+            ],
             "properties": {
-              "decision_model": { "type": "string" },
-              "embedding_model": { "type": "string" },
-              "embedding_version": { "type": "string" },
-              "prompt_version": { "type": "string" },
-              "output": { "type": "object", "description": "Sortie validée selon imputation.schema.json." },
-              "candidates_by_line": { "type": "array", "items": {
-                "type": "object", "required": ["line_ref", "candidates"], "properties": {
-                  "line_ref": { "type": "string" },
-                  "candidates": { "type": "array", "items": {
-                    "type": "object", "required": ["code", "label", "score_bp"], "properties": {
-                      "code": { "type": "string" }, "label": { "type": "string" },
-                      "score_bp": { "type": "integer", "minimum": 0, "maximum": 10000 }
+              "decision_model": {
+                "type": "string"
+              },
+              "embedding_model": {
+                "type": "string"
+              },
+              "embedding_version": {
+                "type": "string"
+              },
+              "prompt_version": {
+                "type": "string"
+              },
+              "output": {
+                "type": "object",
+                "description": "Sortie validée selon imputation.schema.json."
+              },
+              "candidates_by_line": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "line_ref",
+                    "candidates"
+                  ],
+                  "properties": {
+                    "line_ref": {
+                      "type": "string"
+                    },
+                    "candidates": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "code",
+                          "label",
+                          "score_bp"
+                        ],
+                        "properties": {
+                          "code": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "score_bp": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 10000
+                          }
+                        }
+                      }
                     }
-                  } }
+                  }
                 }
-              } },
-              "created_at": { "type": "string", "format": "date-time" }
+              },
+              "created_at": {
+                "type": "string",
+                "format": "date-time"
+              }
             }
           },
           "entry_proposal": {
@@ -3718,15 +4077,31 @@
       },
       "IngestionStep": {
         "type": "object",
-        "required": ["step", "status", "attempt", "updated_at"],
+        "required": [
+          "step",
+          "status",
+          "attempt",
+          "updated_at"
+        ],
         "properties": {
           "step": {
             "type": "string",
-            "enum": ["TRIAGE", "EXTRACTION", "STATEMENT_LINES", "ENTRY"]
+            "enum": [
+              "TRIAGE",
+              "EXTRACTION",
+              "STATEMENT_LINES",
+              "ENTRY"
+            ]
           },
           "status": {
             "type": "string",
-            "enum": ["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "SKIPPED"]
+            "enum": [
+              "PENDING",
+              "RUNNING",
+              "SUCCEEDED",
+              "FAILED",
+              "SKIPPED"
+            ]
           },
           "attempt": {
             "type": "integer",
@@ -3757,44 +4132,167 @@
       },
       "EntryProposal": {
         "type": "object",
-        "required": ["status", "lines", "refusals"],
+        "required": [
+          "status",
+          "lines",
+          "refusals"
+        ],
         "description": "PROPOSED : lignes d'achat HT, TVA récupérable si applicable, contrepartie fournisseur 401, débit = crédit. REFUSED : motifs affichables, aucune écriture créée. Montants XOF en chaînes.",
         "properties": {
-          "status": { "type": "string", "enum": ["PROPOSED", "REFUSED"] },
-          "lines": { "type": "array", "items": { "$ref": "#/components/schemas/EntryProposalLine" } },
-          "total_ht_xof": { "type": "string", "nullable": true },
-          "total_vat_xof": { "type": "string", "nullable": true },
-          "total_ttc_xof": { "type": "string", "nullable": true },
-          "total_airsi_xof": { "type": "string", "nullable": true, "description": "Compatibilite API : toujours 0 sur les propositions d'achat, pas de retenue AIRSI cote acheteur (validation expert 24/12), fournisseur au TTC integral." },
-          "hitl_warnings": { "type": "array", "items": { "type": "string" }, "description": "Notes non bloquantes portees dans le detail de la tache HITL (taux reduit AIRSI visible, pas de retenue cote acheteur)." },
-          "total_debit_xof": { "type": "string", "nullable": true },
-          "total_credit_xof": { "type": "string", "nullable": true },
-          "refusals": { "type": "array", "items": { "$ref": "#/components/schemas/EntryProposalRefusal" } }
+          "status": {
+            "type": "string",
+            "enum": [
+              "PROPOSED",
+              "REFUSED"
+            ]
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EntryProposalLine"
+            }
+          },
+          "total_ht_xof": {
+            "type": "string",
+            "nullable": true
+          },
+          "total_vat_xof": {
+            "type": "string",
+            "nullable": true
+          },
+          "total_ttc_xof": {
+            "type": "string",
+            "nullable": true
+          },
+          "total_airsi_xof": {
+            "type": "string",
+            "nullable": true,
+            "description": "Compatibilite API : toujours 0 sur les propositions d'achat, pas de retenue AIRSI cote acheteur (validation expert 24/12), fournisseur au TTC integral."
+          },
+          "hitl_warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Notes non bloquantes portees dans le detail de la tache HITL (taux reduit AIRSI visible, pas de retenue cote acheteur)."
+          },
+          "total_debit_xof": {
+            "type": "string",
+            "nullable": true
+          },
+          "total_credit_xof": {
+            "type": "string",
+            "nullable": true
+          },
+          "refusals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EntryProposalRefusal"
+            }
+          }
         }
       },
       "EntryProposalLine": {
         "type": "object",
-        "required": ["line_no", "account_code", "side", "amount_xof", "role"],
+        "required": [
+          "line_no",
+          "account_code",
+          "side",
+          "amount_xof",
+          "role"
+        ],
         "properties": {
-          "line_no": { "type": "integer" },
-          "line_ref": { "type": "string", "nullable": true, "description": "Référence de la ligne extraite, pour les lignes d'achat suggérées." },
-          "account_code": { "type": "string" },
-          "side": { "type": "string", "enum": ["DEBIT", "CREDIT"] },
-          "amount_xof": { "type": "string" },
-          "role": { "type": "string", "enum": ["PRINCIPAL", "VAT_INPUT", "VAT_OUTPUT", "WITHHOLDING", "MOBILE_MONEY_FEE", "THIRD_PARTY", "OTHER"] },
-          "label": { "type": "string", "nullable": true },
-          "tax_rule_id": { "type": "string", "nullable": true },
-          "confidence_bp": { "type": "integer", "nullable": true, "description": "Confiance du modèle sur le compte suggéré, lignes d'achat uniquement." },
-          "candidate_rank": { "type": "integer", "nullable": true }
+          "line_no": {
+            "type": "integer"
+          },
+          "line_ref": {
+            "type": "string",
+            "nullable": true,
+            "description": "Référence de la ligne extraite, pour les lignes d'achat suggérées."
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "DEBIT",
+              "CREDIT"
+            ]
+          },
+          "amount_xof": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "PRINCIPAL",
+              "VAT_INPUT",
+              "VAT_OUTPUT",
+              "WITHHOLDING",
+              "MOBILE_MONEY_FEE",
+              "THIRD_PARTY",
+              "OTHER"
+            ]
+          },
+          "label": {
+            "type": "string",
+            "nullable": true
+          },
+          "tax_rule_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "confidence_bp": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Confiance du modèle sur le compte suggéré, lignes d'achat uniquement."
+          },
+          "candidate_rank": {
+            "type": "integer",
+            "nullable": true
+          }
         }
       },
       "EntryProposalRefusal": {
         "type": "object",
-        "required": ["code", "message"],
+        "required": [
+          "code",
+          "message"
+        ],
         "properties": {
-          "code": { "type": "string", "enum": ["CURRENCY_NOT_XOF", "QUALITY_FLAGS_PRESENT", "ISSUE_DATE_MISSING", "ISSUE_DATE_INVALID", "PACK_NOT_EFFECTIVE_ON_DATE", "PACK_PROVENANCE_MISMATCH", "NO_LINES", "DUPLICATE_LINE_REF", "LINE_AMOUNT_MISSING", "LINE_AMOUNT_NOT_POSITIVE", "TOTALS_MISSING", "TOTALS_INCONSISTENT", "VAT_NOT_VALIDATED", "AIRSI_NOT_VALIDATED", "ACCOUNT_SUGGESTION_MISSING", "ACCOUNT_NOT_SELECTED", "ACCOUNT_UNKNOWN", "ACCOUNT_NOT_POSTABLE", "ACCOUNT_CLASS_NOT_ALLOWED", "OVERFLOW"] },
-          "message": { "type": "string" },
-          "line_ref": { "type": "string", "nullable": true }
+          "code": {
+            "type": "string",
+            "enum": [
+              "CURRENCY_NOT_XOF",
+              "QUALITY_FLAGS_PRESENT",
+              "ISSUE_DATE_MISSING",
+              "ISSUE_DATE_INVALID",
+              "PACK_NOT_EFFECTIVE_ON_DATE",
+              "PACK_PROVENANCE_MISMATCH",
+              "NO_LINES",
+              "DUPLICATE_LINE_REF",
+              "LINE_AMOUNT_MISSING",
+              "LINE_AMOUNT_NOT_POSITIVE",
+              "TOTALS_MISSING",
+              "TOTALS_INCONSISTENT",
+              "VAT_NOT_VALIDATED",
+              "AIRSI_NOT_VALIDATED",
+              "ACCOUNT_SUGGESTION_MISSING",
+              "ACCOUNT_NOT_SELECTED",
+              "ACCOUNT_UNKNOWN",
+              "ACCOUNT_NOT_POSTABLE",
+              "ACCOUNT_CLASS_NOT_ALLOWED",
+              "OVERFLOW"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "line_ref": {
+            "type": "string",
+            "nullable": true
+          }
         }
       },
       "DocumentResponse": {
@@ -3815,18 +4313,18 @@
           "tenant_id",
           "tenants",
           "scopes",
-          "auth_mode",
-          "email",
-          "csrf_token"
+          "auth_method",
+          "csrf_token",
+          "session_expires_at"
         ],
         "properties": {
           "actor": {
             "type": "string",
-            "description": "Acteur porte par le jeton"
+            "description": "Acteur resolu (jeton ou identite navigateur preautorisee)"
           },
           "tenant_id": {
             "type": "string",
-            "description": "Tenant resolu depuis le jeton"
+            "description": "Tenant resolu cote serveur, jamais choisi par le navigateur"
           },
           "tenants": {
             "type": "array",
@@ -3842,22 +4340,33 @@
               "enum": [
                 "read",
                 "hitl",
+                "settings",
                 "admin"
               ]
             }
           },
-          "auth_mode": {
+          "auth_method": {
             "type": "string",
-            "enum": ["bearer", "google_session"],
-            "description": "Mode d'authentification effectif"
-          },
-          "email": {
-            "type": ["string", "null"],
-            "description": "Courriel vérifié affiché en session Google, sinon null. Jamais une clé d'autorisation."
+            "enum": [
+              "bearer",
+              "browser_session"
+            ],
+            "description": "Mode d'authentification effectif de cette requete"
           },
           "csrf_token": {
-            "type": ["string", "null"],
-            "description": "Jeton CSRF propre à la session navigateur, sinon null."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Jeton CSRF propre a la session navigateur (en-tete X-OHADA-CSRF sur les ecritures), null en mode Bearer. Ne jamais stocker dans localStorage."
+          },
+          "session_expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Expiration absolue de la session navigateur (secondes Unix), null en mode Bearer"
           }
         }
       },
@@ -3887,19 +4396,31 @@
             ]
           },
           "country_pack_id": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "accounting_regime": {
             "type": "string",
-            "enum": ["SMT", "NORMAL"]
+            "enum": [
+              "SMT",
+              "NORMAL"
+            ]
           },
           "country_pack_effective_from": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date"
           },
           "expert_confirmation_status": {
             "type": "string",
-            "enum": ["PENDING", "CONFIRMED"]
+            "enum": [
+              "PENDING",
+              "CONFIRMED"
+            ]
           },
           "hitl_amount_threshold_xof": {
             "$ref": "#/components/schemas/XofAmount"
@@ -4480,19 +5001,31 @@
             ]
           },
           "country_pack_id": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "accounting_regime": {
             "type": "string",
-            "enum": ["SMT", "NORMAL"]
+            "enum": [
+              "SMT",
+              "NORMAL"
+            ]
           },
           "country_pack_effective_from": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date"
           },
           "expert_confirmation_status": {
             "type": "string",
-            "enum": ["PENDING", "CONFIRMED"]
+            "enum": [
+              "PENDING",
+              "CONFIRMED"
+            ]
           },
           "kind": {
             "type": "string",
@@ -4556,19 +5089,31 @@
             ]
           },
           "country_pack_id": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "accounting_regime": {
             "type": "string",
-            "enum": ["SMT", "NORMAL"]
+            "enum": [
+              "SMT",
+              "NORMAL"
+            ]
           },
           "country_pack_effective_from": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date"
           },
           "expert_confirmation_status": {
             "type": "string",
-            "enum": ["PENDING", "CONFIRMED"]
+            "enum": [
+              "PENDING",
+              "CONFIRMED"
+            ]
           },
           "tax_rules": {
             "type": "array",

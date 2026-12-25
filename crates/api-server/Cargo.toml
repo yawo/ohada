@@ -15,22 +15,18 @@ anyhow = "=1.0.95"
 axum = { version = "=0.7.9", features = ["multipart"] }
 core-accounting = { path = "../core-accounting" }
 hmac = "=0.12.1"
+openidconnect = "=4.0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "=0.8.6", default-features = false, features = ["any", "runtime-tokio-rustls", "sqlite", "postgres"] }
 tokio = { version = "=1.43.0", features = ["fs", "macros", "net", "rt-multi-thread", "sync"] }
 tower = "=0.5.2"
 tower-http = { version = "=0.6.11", features = ["cors", "fs"] }
+url = "2"
 uuid = { version = "=1.12.1", features = ["v4"] }
-# Bibliothèque OIDC maintenue (#163), sans son client HTTP intégré :
-# le transport est le reqwest déjà présent dans le workspace.
-openidconnect = { version = "=4.0.1", default-features = false }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 sha2 = "=0.10.9"
 
 [dev-dependencies]
 api-server = { path = ".", features = ["test-support"] }
-chrono = { version = "=0.4.46", default-features = false }
-hmac = "=0.12.1"
-sha2 = "=0.10.9"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tower = { version = "=0.5.2", features = ["util"] }

@@ -1,13 +1,15 @@
 // Client API type (issue #62) : openapi-fetch genere a partir de
-// specs/openapi.json (27 chemins). Aucun type API ecrit a la main ici :
-// les types viennent de ./schema.d.ts, les miroirs zod de ./schemas.ts.
+// specs/openapi.json. Aucun type API ecrit a la main ici : les types
+// viennent de ./schema.d.ts, les miroirs zod de ./schemas.ts.
 //
-// Auth (#163) : deux modes mutuellement exclusifs, capturés à la
-// création du client. Google : cookie de session même-origine
-// (credentials same-origin), en-tête CSRF sur les écritures, jamais
-// de Bearer. Manuel : Bearer (issue #35), cookie jamais envoyé
-// (credentials omit). Le tenant vient de GET /me (voir ./tenant.ts).
-// Une 401/403 remonte en ApiError, jamais en page blanche.
+// Auth (#163), modes mutuellement exclusifs :
+// - navigateur : cookie de session même origine (credentials
+//   "include"), aucun Bearer, en-tête CSRF sur les écritures ;
+// - manuel : Bearer injecté, credentials "omit" pour ne jamais
+//   envoyer le cookie de session.
+// Mode, URL et jeton sont capturés à la création du client. Toutes
+// les requêtes sont tenant-scopees : le tenant vient de GET /me
+// (voir ./tenant.ts). Une 401/403 remonte en ApiError typée.
 
 import createClient from "openapi-fetch"
 import type { paths } from "./schema.d.ts"
@@ -15,9 +17,11 @@ import {
   getAuthMode,
   getBaseUrl,
   getCsrfToken,
-  getSameOriginBaseUrl,
   getSessionVersion,
   getToken,
+  isAuthenticated,
+  rotateAuthSession,
+  setAuthenticated,
   setCsrfToken,
 } from "./config.ts"
 
@@ -52,7 +56,7 @@ export function toApiError(
   if (status === 401) {
     return new ApiError(
       "unauthorized",
-      "Jeton absent, invalide, limite ou verrouille",
+      "Session ou jeton absent, invalide, expiré ou verrouillé",
       401,
     )
   }
@@ -68,42 +72,68 @@ export type ApiClient = ReturnType<typeof createClient<paths>>
  * Client typé. Le fetch sous-jacent est injectable (tests) ; par defaut
  * celui du navigateur. URL et jeton appartiennent à la même session.
  */
+const UNSAFE_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"])
+
 export function createApiClient(
   fetchImpl?: (input: Request) => Promise<Response>,
 ): ApiClient {
   const mode = getAuthMode()
-  const token = mode === "manual" ? getToken() : null
+  const token = getToken()
   const version = getSessionVersion()
-  const baseFetch =
-    fetchImpl ?? ((input: Request) => globalThis.fetch(input))
   const client = createClient<paths>({
-    // Session cookie : même origine uniquement, jamais l'URL manuelle.
-    baseUrl: mode === "google" ? getSameOriginBaseUrl() : getBaseUrl(),
-    fetch: (input: Request) =>
-      baseFetch(
-        new Request(input, {
-          credentials: mode === "google" ? "same-origin" : "omit",
-        }),
-      ),
+    baseUrl: getBaseUrl(),
+    ...(fetchImpl !== undefined ? { fetch: fetchImpl } : {}),
   })
   client.use({
     onRequest({ request }) {
       if (version !== getSessionVersion()) {
         throw new ApiError("unauthorized", "La session API a changé", 401)
       }
-      if (mode === "manual") {
-        if (token) request.headers.set("Authorization", `Bearer ${token}`)
-      } else {
+      if (mode === "browser") {
         request.headers.delete("Authorization")
-        if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+        if (UNSAFE_METHODS.has(request.method)) {
           const csrf = getCsrfToken()
-          if (csrf) request.headers.set("X-Ohada-CSRF", csrf)
+          if (csrf) request.headers.set("X-OHADA-CSRF", csrf)
         }
+        return new Request(request, { credentials: "include" })
       }
-      return request
+      if (token) request.headers.set("Authorization", `Bearer ${token}`)
+      return new Request(request, { credentials: "omit" })
+    },
+    onResponse({ response }) {
+      // Expiration/révocation en cours de session : invalider
+      // identité et caches une seule fois, les autres onglets
+      // suivent par le ping d'époque. Le /me initial non
+      // authentifié (authenticated=false) ne boucle pas.
+      if (response.status === 401 && mode === "browser" && isAuthenticated()) {
+        rotateAuthSession("expiree")
+      }
+      return response
     },
   })
   return client
+}
+
+/**
+ * Initialisation d'authentification pour un fetch direct hors
+ * client typé (visualiseur de pièces) : mêmes règles de mode.
+ */
+export function authFetchInit(method = "GET"): RequestInit {
+  if (getAuthMode() === "browser") {
+    const csrf = getCsrfToken()
+    return {
+      credentials: "include",
+      headers:
+        UNSAFE_METHODS.has(method) && csrf
+          ? { "X-OHADA-CSRF": csrf }
+          : {},
+    }
+  }
+  const token = getToken()
+  return {
+    credentials: "omit",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  }
 }
 
 let singleton: ApiClient | undefined
@@ -161,34 +191,43 @@ export async function callApi<Data, ErrorBody extends { error?: string }>(
   return result.data
 }
 
-/**
- * GET /me : acteur + tenant résolus depuis le Bearer ou la session
- * Google. En mode session, le jeton CSRF reçu reste en mémoire vive.
- */
+/** GET /me : acteur, tenant et droits résolus côté serveur. */
 export async function fetchMe(fetchImpl?: (input: Request) => Promise<Response>) {
   const client = fetchImpl !== undefined ? createApiClient(fetchImpl) : api()
   const me = await callApi(client.GET("/me", {}))
-  if (getAuthMode() === "google") {
-    setCsrfToken(me.csrf_token ?? null)
-  }
+  setCsrfToken(me.csrf_token ?? null)
+  setAuthenticated(true)
   return me
 }
 
-/** GET /auth/config : la connexion Google est-elle activée côté API ? */
-export async function fetchAuthConfig(
-  fetchImpl?: (input: Request) => Promise<Response>,
-): Promise<{ google_enabled: boolean }> {
-  const client = fetchImpl !== undefined ? createApiClient(fetchImpl) : api()
-  return callApi(client.GET("/auth/config", {}))
+/** GET /auth/session-config : bouton Google proposé ou non. */
+export async function fetchSessionConfig(): Promise<{ google_enabled: boolean }> {
+  const client = api()
+  return callApi(client.GET("/auth/session-config", {}))
 }
 
-/** POST /auth/logout : invalide la session navigateur côté serveur. */
-export async function logoutSession(
-  fetchImpl?: (input: Request) => Promise<Response>,
-): Promise<void> {
-  const client = fetchImpl !== undefined ? createApiClient(fetchImpl) : api()
-  const result = await client.POST("/auth/logout", {})
-  if (!result.response.ok) {
-    throw toApiError(result.response.status, result.error)
+/**
+ * POST /auth/logout : révocation serveur puis invalidation locale
+ * et inter-onglets. Une 401 (déjà expirée) vaut déconnexion ; un
+ * échec réseau remonte sans prétendre que la session est fermée.
+ */
+export async function logoutBrowserSession(): Promise<void> {
+  const csrf = getCsrfToken()
+  let response: Response
+  try {
+    response = await fetch(`${getBaseUrl()}/auth/logout`, {
+      method: "POST",
+      credentials: "include",
+      headers: csrf ? { "X-OHADA-CSRF": csrf } : {},
+    })
+  } catch (error) {
+    throw new ApiError(
+      "network",
+      error instanceof Error ? error.message : "Erreur reseau",
+    )
   }
+  if (!response.ok && response.status !== 401) {
+    throw toApiError(response.status, undefined)
+  }
+  rotateAuthSession()
 }

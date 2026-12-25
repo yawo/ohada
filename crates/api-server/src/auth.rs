@@ -1,0 +1,1669 @@
+//! Connexion Google en préprod (#163) : OIDC Web serveur
+//! (`authorization_code` + PKCE S256, retour `form_post`) et sessions
+//! navigateur opaques révocables en base.
+//!
+//! Invariants :
+//! - Google confirme l'identité, OHADA décide seul du tenant et des
+//!   droits : identité préautorisée par `(issuer, sub)`, exactement
+//!   un tenant, refus par défaut, aucune auto-inscription, aucune
+//!   autorisation par courriel/domaine.
+//! - Aucun jeton Google ni secret client ne quitte le serveur ; pas
+//!   d'accès aux API Google, pas de jeton de rafraîchissement demandé.
+//! - Session cookie `__Host-…` `Secure; HttpOnly; SameSite=Lax`,
+//!   identifiant opaque aléatoire stocké haché (HMAC), expiration
+//!   absolue courte, révocation en base à la déconnexion.
+//! - Modes mutuellement exclusifs : un en-tête `Authorization`
+//!   présent fait décider le Bearer seul (le cookie n'authentifie
+//!   jamais en repli) ; sans Bearer, le cookie de session décide et
+//!   les écritures exigent `Origin` exact + en-tête CSRF propre à la
+//!   session (voir le middleware dans `lib.rs`).
+//! - Une session navigateur ne peut jamais appeler `POST /tenants`
+//!   ni `POST /auth/rotate` : scopes bornés en base (`read`,
+//!   `hitl`, `settings` explicites) et garde d'authentification
+//!   Bearer-admin sur ces deux routes.
+//! - Désactivé par défaut (`OHADA_GOOGLE_AUTH_ENABLED`) : sans le
+//!   flag, aucun démarrage OIDC et le cookie de session
+//!   n'authentifie pas (rollback), le Bearer reste inchangé.
+
+use crate::{
+    audit_auth_event, audit_browser_event, decode_scopes, hash_token, unix_timestamp, ApiError,
+    ApiScope, AppState, AuthKind, TenantPrincipal,
+};
+use anyhow::{bail, Context, Result};
+use axum::{
+    extract::{Form, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use openidconnect::core::{
+    CoreAuthenticationFlow, CoreClient, CoreClientAuthMethod, CoreGrantType,
+    CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreResponseMode, CoreResponseType,
+};
+use openidconnect::{
+    reqwest, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet,
+    EndpointNotSet, EndpointSet, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge,
+    PkceCodeVerifier, RedirectUrl, Scope,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::Row;
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+pub(crate) const SESSION_COOKIE: &str = "__Host-ohada_session";
+pub(crate) const TRANSACTION_COOKIE: &str = "__Secure-ohada_oidc_tx";
+pub(crate) const CSRF_HEADER: &str = "x-ohada-csrf";
+const TRANSACTION_TTL_SECONDS: i64 = 600;
+const DEFAULT_SESSION_TTL_SECONDS: i64 = 4 * 60 * 60;
+
+/// Configuration Google OIDC, fixée par l'environnement serveur.
+/// Le secret n'est jamais journalisé ni exposé (pas de `Debug`).
+#[derive(Clone)]
+pub struct GoogleAuthConfig {
+    pub(crate) issuer: String,
+    pub(crate) client_id: String,
+    pub(crate) client_secret: String,
+    pub(crate) public_origin: String,
+    pub(crate) session_ttl_seconds: i64,
+}
+
+impl GoogleAuthConfig {
+    pub(crate) fn redirect_uri(&self) -> String {
+        format!("{}/auth/google/callback", self.public_origin)
+    }
+    pub(crate) fn public_origin(&self) -> &str {
+        &self.public_origin
+    }
+}
+
+fn parse_bool_flag(name: &str, value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("false") | Some("0") => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some(_) => bail!("{name} invalid value"),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Origine publique exacte : `https://hôte[:port]`, `http` réservé
+/// aux hôtes loopback (tests/dev même origine). Aucun chemin, aucune
+/// query, aucun userinfo : c'est la valeur comparée à `Origin` et la
+/// base de l'URI de retour Google enregistrée.
+fn parse_public_origin(value: &str) -> Result<String> {
+    let url = url::Url::parse(value).context("OHADA_PUBLIC_ORIGIN invalid URL")?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("OHADA_PUBLIC_ORIGIN must have a host"))?;
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && is_loopback_host(host));
+    if !scheme_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        bail!("OHADA_PUBLIC_ORIGIN must be an exact https origin (http only on loopback)");
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// Autorité OIDC fixée par configuration : `https` (loopback `http`
+/// pour le fournisseur simulé des tests), sans query/fragment/userinfo.
+fn parse_issuer(value: &str) -> Result<String> {
+    let url = url::Url::parse(value).context("GOOGLE_OIDC_ISSUER invalid URL")?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("GOOGLE_OIDC_ISSUER must have a host"))?;
+    let scheme_ok = url.scheme() == "https" || (url.scheme() == "http" && is_loopback_host(host));
+    if !scheme_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("GOOGLE_OIDC_ISSUER must be an https issuer URL (http only on loopback)");
+    }
+    Ok(value.trim_end_matches('/').to_owned())
+}
+
+fn required(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<String> {
+    let value = get(name).ok_or_else(|| anyhow::anyhow!("{name} must be set"))?;
+    if value.trim().is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("{name} must be a non-empty value without whitespace");
+    }
+    Ok(value)
+}
+
+/// Lit la configuration Google depuis l'environnement. Désactivée
+/// par défaut : flag fermé = `Ok(None)`, les autres variables sont
+/// ignorées (rollback sans toucher aux secrets). Flag ouvert =
+/// configuration complète et valide exigée, sinon démarrage bloqué.
+pub fn parse_google_auth_config(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<GoogleAuthConfig>> {
+    if !parse_bool_flag(
+        "OHADA_GOOGLE_AUTH_ENABLED",
+        get("OHADA_GOOGLE_AUTH_ENABLED").as_deref(),
+    )? {
+        return Ok(None);
+    }
+    let session_ttl_seconds = match get("OHADA_BROWSER_SESSION_TTL_SECONDS") {
+        None => DEFAULT_SESSION_TTL_SECONDS,
+        Some(raw) => {
+            let ttl: i64 = raw
+                .parse()
+                .context("OHADA_BROWSER_SESSION_TTL_SECONDS must be an integer")?;
+            if !(300..=86_400).contains(&ttl) {
+                bail!("OHADA_BROWSER_SESSION_TTL_SECONDS must be between 300 and 86400");
+            }
+            ttl
+        }
+    };
+    Ok(Some(GoogleAuthConfig {
+        issuer: parse_issuer(&required(&get, "GOOGLE_OIDC_ISSUER")?)?,
+        client_id: required(&get, "GOOGLE_OIDC_CLIENT_ID")?,
+        client_secret: required(&get, "GOOGLE_OIDC_CLIENT_SECRET")?,
+        public_origin: parse_public_origin(&required(&get, "OHADA_PUBLIC_ORIGIN")?)?,
+        session_ttl_seconds,
+    }))
+}
+
+/// Identité vérifiée par le fournisseur OIDC. Le courriel vérifié ne
+/// sert qu'à l'enrôlement/affichage ; l'autorisation se fait sur
+/// `(issuer, subject)`.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedIdentity {
+    pub issuer: String,
+    pub subject: String,
+    pub email: String,
+}
+
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Frontière fournisseur OIDC : production = découverte + échange
+/// via la bibliothèque `openidconnect` ; tests = fournisseur simulé
+/// qui rejoue les mêmes refus sans appel distant.
+pub(crate) trait OidcProvider: Send + Sync {
+    fn authorization_url<'a>(
+        &'a self,
+        state: &'a str,
+        nonce: &'a str,
+        pkce_verifier: &'a str,
+    ) -> BoxFuture<'a, Result<String, OidcError>>;
+    fn exchange_code<'a>(
+        &'a self,
+        code: &'a str,
+        pkce_verifier: &'a str,
+        nonce: &'a str,
+    ) -> BoxFuture<'a, Result<VerifiedIdentity, OidcError>>;
+}
+
+#[derive(Debug)]
+pub(crate) struct OidcError;
+
+type OidcClient = CoreClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
+>;
+
+struct GoogleOidcProvider {
+    config: GoogleAuthConfig,
+    http: reqwest::Client,
+    client: OnceCell<OidcClient>,
+}
+
+impl GoogleOidcProvider {
+    fn new(config: GoogleAuthConfig) -> Result<Self> {
+        // Redirections interdites : découverte et échange ne doivent
+        // jamais suivre un renvoi vers une autre autorité.
+        let http = reqwest::ClientBuilder::new()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .context("OIDC HTTP client")?;
+        Ok(Self {
+            config,
+            http,
+            client: OnceCell::new(),
+        })
+    }
+
+    async fn client(&self) -> Result<&OidcClient, OidcError> {
+        self.client
+            .get_or_try_init(|| async {
+                let issuer = IssuerUrl::new(self.config.issuer.clone()).map_err(|_| OidcError)?;
+                let metadata = CoreProviderMetadata::discover_async(issuer, &self.http)
+                    .await
+                    .map_err(|_| OidcError)?;
+                validate_provider_metadata(&metadata, &self.config.issuer)?;
+                let redirect =
+                    RedirectUrl::new(self.config.redirect_uri()).map_err(|_| OidcError)?;
+                Ok(CoreClient::from_provider_metadata(
+                    metadata,
+                    ClientId::new(self.config.client_id.clone()),
+                    Some(ClientSecret::new(self.config.client_secret.clone())),
+                )
+                .set_redirect_uri(redirect))
+            })
+            .await
+    }
+}
+
+/// Refuse une découverte non conforme avant tout usage : émetteur
+/// exact, `form_post` annoncé, code + PKCE, scopes `openid email`,
+/// signature RS256, authentification client par secret. Les
+/// endpoints doivent être `https` (loopback `http` en test).
+fn validate_provider_metadata(
+    metadata: &CoreProviderMetadata,
+    expected_issuer: &str,
+) -> Result<(), OidcError> {
+    if metadata.issuer().as_str().trim_end_matches('/') != expected_issuer {
+        return Err(OidcError);
+    }
+    let form_post = metadata
+        .response_modes_supported()
+        .is_some_and(|modes| modes.contains(&CoreResponseMode::FormPost));
+    let code_grant = metadata.grant_types_supported().map_or(true, |grants| {
+        grants.contains(&CoreGrantType::AuthorizationCode)
+    });
+    let code_response = metadata
+        .response_types_supported()
+        .iter()
+        .any(|types| types.len() == 1 && types.contains(&CoreResponseType::Code));
+    let scopes_ok = metadata.scopes_supported().map_or(true, |scopes| {
+        scopes.iter().any(|s| s.as_str() == "openid")
+            && scopes.iter().any(|s| s.as_str() == "email")
+    });
+    let rs256 = metadata
+        .id_token_signing_alg_values_supported()
+        .contains(&CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256);
+    let client_auth_ok = metadata
+        .token_endpoint_auth_methods_supported()
+        .map_or(true, |methods| {
+            methods.contains(&CoreClientAuthMethod::ClientSecretBasic)
+        });
+    if !form_post || !code_grant || !code_response || !scopes_ok || !rs256 || !client_auth_ok {
+        return Err(OidcError);
+    }
+    for endpoint in [
+        Some(metadata.authorization_endpoint().as_str()),
+        metadata.token_endpoint().map(|url| url.as_str()),
+        Some(metadata.jwks_uri().as_str()),
+    ] {
+        let Some(endpoint) = endpoint else {
+            return Err(OidcError);
+        };
+        let url = url::Url::parse(endpoint).map_err(|_| OidcError)?;
+        let host = url.host_str().ok_or(OidcError)?;
+        let scheme_ok =
+            url.scheme() == "https" || (url.scheme() == "http" && is_loopback_host(host));
+        if !scheme_ok || !url.username().is_empty() || url.password().is_some() {
+            return Err(OidcError);
+        }
+    }
+    Ok(())
+}
+
+impl OidcProvider for GoogleOidcProvider {
+    fn authorization_url<'a>(
+        &'a self,
+        state: &'a str,
+        nonce: &'a str,
+        pkce_verifier: &'a str,
+    ) -> BoxFuture<'a, Result<String, OidcError>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            let state = state.to_owned();
+            let nonce = nonce.to_owned();
+            let challenge = PkceCodeChallenge::from_code_verifier_sha256(&PkceCodeVerifier::new(
+                pkce_verifier.to_owned(),
+            ));
+            let (url, _, _) = client
+                .authorize_url(
+                    CoreAuthenticationFlow::AuthorizationCode,
+                    move || CsrfToken::new(state),
+                    move || Nonce::new(nonce),
+                )
+                .add_scope(Scope::new("email".to_owned()))
+                .add_extra_param("response_mode", "form_post")
+                .set_pkce_challenge(challenge)
+                .url();
+            Ok(url.to_string())
+        })
+    }
+
+    fn exchange_code<'a>(
+        &'a self,
+        code: &'a str,
+        pkce_verifier: &'a str,
+        nonce: &'a str,
+    ) -> BoxFuture<'a, Result<VerifiedIdentity, OidcError>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            let token_response = client
+                .exchange_code(AuthorizationCode::new(code.to_owned()))
+                .map_err(|_| OidcError)?
+                .set_pkce_verifier(PkceCodeVerifier::new(pkce_verifier.to_owned()))
+                .request_async(&self.http)
+                .await
+                .map_err(|_| OidcError)?;
+            // Aucun jeton de rafraîchissement demandé ; s'il en
+            // arrive un, la réponse est non conforme, on refuse
+            // plutôt que le stocker. Le jeton d'accès est jeté.
+            if token_response.refresh_token().is_some() {
+                return Err(OidcError);
+            }
+            let id_token = token_response.extra_fields().id_token().ok_or(OidcError)?;
+            verified_identity_from_id_token(client, id_token, nonce)
+        })
+    }
+}
+
+/// Vérification complète de l'ID token par la bibliothèque
+/// (signature/clés, émetteur, destinataire, expiration, nonce),
+/// puis courriel vérifié exigé. Aucun jeton ne ressort d'ici.
+fn verified_identity_from_id_token(
+    client: &OidcClient,
+    id_token: &openidconnect::core::CoreIdToken,
+    nonce: &str,
+) -> Result<VerifiedIdentity, OidcError> {
+    let claims = id_token
+        .claims(&client.id_token_verifier(), &Nonce::new(nonce.to_owned()))
+        .map_err(|_| OidcError)?;
+    let email = claims.email().ok_or(OidcError)?.as_str().to_owned();
+    if claims.email_verified() != Some(true) || email.is_empty() {
+        return Err(OidcError);
+    }
+    let subject = claims.subject().as_str().to_owned();
+    if subject.is_empty() {
+        return Err(OidcError);
+    }
+    Ok(VerifiedIdentity {
+        issuer: claims.issuer().as_str().trim_end_matches('/').to_owned(),
+        subject,
+        email,
+    })
+}
+
+/// État d'authentification navigateur porté par `AppState` :
+/// `config: None` = Google désactivé (défaut, rollback).
+#[derive(Clone)]
+pub(crate) struct BrowserAuth {
+    config: Option<GoogleAuthConfig>,
+    provider: Option<Arc<dyn OidcProvider>>,
+}
+
+impl BrowserAuth {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            config: None,
+            provider: None,
+        }
+    }
+
+    pub(crate) fn google(config: GoogleAuthConfig) -> Result<Self> {
+        let provider = GoogleOidcProvider::new(config.clone())?;
+        Ok(Self {
+            config: Some(config),
+            provider: Some(Arc::new(provider)),
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_provider(config: GoogleAuthConfig, provider: Arc<dyn OidcProvider>) -> Self {
+        Self {
+            config: Some(config),
+            provider: Some(provider),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.config.is_some() && self.provider.is_some()
+    }
+
+    pub(crate) fn public_origin(&self) -> Option<&str> {
+        self.config.as_ref().map(|config| config.public_origin())
+    }
+}
+
+fn random_secret() -> String {
+    // 2 UUID v4 : 244 bits d'entropie, format cookie-safe.
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+pub(crate) fn hash_secret(key: &[u8], label: &str, value: &str) -> Result<String, ApiError> {
+    hash_token(key, &format!("{label}:{value}")).map_err(|_| ApiError::internal())
+}
+
+fn csrf_token_for(key: &[u8], session_id: &str) -> Result<String, ApiError> {
+    hash_secret(key, "browser-csrf", session_id)
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let header = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in header.split(';') {
+        let part = part.trim();
+        if let Some((key, value)) = part.split_once('=') {
+            if key.trim() == name {
+                let value = value.trim().trim_matches('"');
+                if !value.is_empty() {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn session_cookie(session_id: &str, max_age: i64) -> String {
+    format!(
+        "{SESSION_COOKIE}={session_id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+    )
+}
+
+fn clear_session_cookie() -> String {
+    format!("{SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+fn transaction_cookie(transaction_id: &str, max_age: i64) -> String {
+    // `SameSite=None` réservé à ce cookie temporaire : le retour
+    // Google `form_post` est un POST intersite, un cookie Lax n'y
+    // serait pas envoyé. Le cookie de session reste Lax.
+    format!(
+        "{TRANSACTION_COOKIE}={transaction_id}; Path=/auth/google/callback; Secure; HttpOnly; SameSite=None; Max-Age={max_age}"
+    )
+}
+
+fn clear_transaction_cookie() -> String {
+    format!(
+        "{TRANSACTION_COOKIE}=; Path=/auth/google/callback; Secure; HttpOnly; SameSite=None; Max-Age=0"
+    )
+}
+
+/// Réponse de redirection sans cache, sans tiers, sans referrer :
+/// le callback ne doit laisser ni code ni état dans un cache ou un
+/// en-tête `Referer`.
+fn redirect_response(location: &str, cookies: &[String]) -> Response {
+    let mut response = (StatusCode::SEE_OTHER, "").into_response();
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(location) {
+        headers.insert(header::LOCATION, value);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    for cookie in cookies {
+        if let Ok(value) = HeaderValue::from_str(cookie) {
+            headers.append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+fn no_store_json(value: Value) -> Response {
+    let mut response = Json(value).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET /auth/session-config` : le frontend sait si le bouton
+/// Google doit être proposé. Aucune donnée sensible.
+pub(crate) async fn session_config(State(state): State<AppState>) -> Response {
+    no_store_json(json!({ "google_enabled": state.browser_auth.enabled() }))
+}
+
+/// `GET /auth/google/start` : crée la transaction (state, nonce,
+/// PKCE, cookie navigateur) et redirige vers Google. Aucun retour
+/// vers une URL arbitraire : le succès ouvre toujours l'accueil.
+pub(crate) async fn google_start(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let auth = &state.browser_auth;
+    let Some(provider) = &auth.provider else {
+        return Ok(redirect_response(
+            "/connexion?etat=indisponible",
+            &[clear_transaction_cookie()],
+        ));
+    };
+    let csrf_state = CsrfToken::new_random().secret().clone();
+    let nonce = Nonce::new_random().secret().clone();
+    let (_, verifier) = PkceCodeChallenge::new_random_sha256();
+    let pkce_verifier = verifier.secret().clone();
+    let authorization_url = provider
+        .authorization_url(&csrf_state, &nonce, &pkce_verifier)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "identity provider unavailable"))?;
+    let transaction_id = random_secret();
+    let now = unix_timestamp()?;
+    // Purge opportuniste des transactions expirées.
+    sqlx::query("DELETE FROM oidc_transactions WHERE expires_at <= $1")
+        .bind(now)
+        .execute(&state.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO oidc_transactions \
+         (id_hash, state_hash, nonce, pkce_verifier, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(hash_secret(
+        &state.token_hash_key,
+        "oidc-tx",
+        &transaction_id,
+    )?)
+    .bind(hash_secret(
+        &state.token_hash_key,
+        "oidc-state",
+        &csrf_state,
+    )?)
+    .bind(&nonce)
+    .bind(&pkce_verifier)
+    .bind(now)
+    .bind(now + TRANSACTION_TTL_SECONDS)
+    .execute(&state.pool)
+    .await?;
+    Ok(redirect_response(
+        &authorization_url,
+        &[transaction_cookie(&transaction_id, TRANSACTION_TTL_SECONDS)],
+    ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GoogleCallbackForm {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+/// `POST /auth/google/callback` (`form_post`) : lie le retour au
+/// navigateur (cookie de transaction), consomme la transaction une
+/// seule fois, échange le code côté serveur, exige une identité
+/// préautorisée active, puis émet une session neuve.
+pub(crate) async fn google_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<GoogleCallbackForm>,
+) -> Result<Response, ApiError> {
+    let failure = |etat: &str| {
+        redirect_response(
+            &format!("/connexion?etat={etat}"),
+            &[clear_transaction_cookie()],
+        )
+    };
+    let auth = &state.browser_auth;
+    let (Some(config), Some(provider)) = (&auth.config, &auth.provider) else {
+        return Ok(failure("indisponible"));
+    };
+    // Lien au navigateur : sans le cookie de transaction, on ne
+    // consomme rien (un state volé ne doit ni ouvrir ni brûler la
+    // transaction d'un autre navigateur).
+    let Some(transaction_id) = cookie_value(&headers, TRANSACTION_COOKIE) else {
+        return Ok(failure("erreur"));
+    };
+    let id_hash = hash_secret(&state.token_hash_key, "oidc-tx", &transaction_id)?;
+    let row = sqlx::query(
+        "SELECT state_hash, nonce, pkce_verifier, expires_at \
+         FROM oidc_transactions WHERE id_hash = $1",
+    )
+    .bind(&id_hash)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(failure("erreur"));
+    };
+    let now = unix_timestamp()?;
+    let expires_at: i64 = row.try_get("expires_at")?;
+    let expected_state_hash: String = row.try_get("state_hash")?;
+    let presented_state = form.state.clone().unwrap_or_default();
+    let presented_state_hash = hash_secret(&state.token_hash_key, "oidc-state", &presented_state)?;
+    // Consommation atomique à usage unique, quel que soit le
+    // résultat : rejeu et double soumission trouvent la ligne gone.
+    let consumed = sqlx::query("DELETE FROM oidc_transactions WHERE id_hash = $1")
+        .bind(&id_hash)
+        .execute(&state.pool)
+        .await?;
+    if consumed.rows_affected() != 1
+        || expires_at <= now
+        || !constant_time_eq(&expected_state_hash, &presented_state_hash)
+    {
+        return Ok(failure("erreur"));
+    }
+    if let Some(error) = form.error.as_deref() {
+        return Ok(failure(if error == "access_denied" {
+            "annulee"
+        } else {
+            "erreur"
+        }));
+    }
+    let Some(code) = form.code.filter(|code| !code.is_empty()) else {
+        return Ok(failure("erreur"));
+    };
+    let nonce: String = row.try_get("nonce")?;
+    let pkce_verifier: String = row.try_get("pkce_verifier")?;
+    let identity = match provider.exchange_code(&code, &pkce_verifier, &nonce).await {
+        Ok(identity) => identity,
+        Err(_) => return Ok(failure("erreur")),
+    };
+    if identity.issuer != config.issuer {
+        return Ok(failure("erreur"));
+    }
+    // Préautorisation : exactement une association active pour
+    // (issuer, sub). Inconnue, désactivée ou ambiguë = refus.
+    let rows = sqlx::query(
+        "SELECT id, tenant_id, actor_id, scopes, disabled_at \
+         FROM browser_identities WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(&identity.issuer)
+    .bind(&identity.subject)
+    .fetch_all(&state.pool)
+    .await?;
+    if rows.len() != 1 {
+        audit_browser_event(
+            &state.pool,
+            None,
+            "anonymous",
+            "BROWSER_LOGIN_DENIED",
+            &hash_secret(&state.token_hash_key, "oidc-subject", &identity.subject)?,
+            "identity_not_authorized",
+        )
+        .await?;
+        return Ok(failure("non-autorise"));
+    }
+    let row = &rows[0];
+    let disabled_at: Option<i64> = row.try_get("disabled_at")?;
+    if disabled_at.is_some() {
+        audit_browser_event(
+            &state.pool,
+            None,
+            "anonymous",
+            "BROWSER_LOGIN_DENIED",
+            &hash_secret(&state.token_hash_key, "oidc-subject", &identity.subject)?,
+            "identity_disabled",
+        )
+        .await?;
+        return Ok(failure("non-autorise"));
+    }
+    let identity_id: String = row.try_get("id")?;
+    let tenant_id: String = row.try_get("tenant_id")?;
+    let actor_id: String = row.try_get("actor_id")?;
+    // Courriel vérifié : affichage/enrôlement seulement, mis à jour
+    // sans jamais devenir une clé d'autorisation.
+    sqlx::query("UPDATE browser_identities SET display_email = $1, updated_at = $2 WHERE id = $3")
+        .bind(&identity.email)
+        .bind(now)
+        .bind(&identity_id)
+        .execute(&state.pool)
+        .await?;
+    // Session neuve à chaque connexion ; les anciennes sessions de
+    // la même identité sont révoquées (renouvellement d'identifiant).
+    let session_id = random_secret();
+    let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        "UPDATE browser_sessions SET revoked_at = $1 \
+         WHERE identity_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(now)
+    .bind(&identity_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO browser_sessions \
+         (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at) \
+         VALUES ($1, $2, $3, $4, NULL, $3)",
+    )
+    .bind(&session_hash)
+    .bind(&identity_id)
+    .bind(now)
+    .bind(now + config.session_ttl_seconds)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    audit_browser_event(
+        &state.pool,
+        Some(&tenant_id),
+        &actor_id,
+        "BROWSER_LOGIN",
+        &session_hash,
+        "google_oidc",
+    )
+    .await?;
+    Ok(redirect_response(
+        "/",
+        &[
+            clear_transaction_cookie(),
+            session_cookie(&session_id, config.session_ttl_seconds),
+        ],
+    ))
+}
+
+/// Authentification par cookie de session (sans Bearer). Renvoie
+/// `None` si aucun cookie, une erreur si le cookie est présent mais
+/// invalide/expiré/révoqué ou Google désactivé : jamais de repli
+/// silencieux vers une autre identité.
+pub(crate) async fn authenticate_browser_session(
+    headers: &HeaderMap,
+    state: &AppState,
+    required_scope: ApiScope,
+) -> Result<Option<TenantPrincipal>, ApiError> {
+    let Some(session_id) = cookie_value(headers, SESSION_COOKIE) else {
+        return Ok(None);
+    };
+    if !state.browser_auth.enabled() {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
+    let now = unix_timestamp()?;
+    let row = sqlx::query(
+        "SELECT s.expires_at, s.revoked_at, i.id AS identity_id, i.tenant_id, \
+                i.actor_id, i.scopes, i.disabled_at \
+         FROM browser_sessions s \
+         JOIN browser_identities i ON i.id = s.identity_id \
+         WHERE s.id_hash = $1",
+    )
+    .bind(&session_hash)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(row) = row else {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let expires_at: i64 = row.try_get("expires_at")?;
+    let revoked_at: Option<i64> = row.try_get("revoked_at")?;
+    let disabled_at: Option<i64> = row.try_get("disabled_at")?;
+    if revoked_at.is_some() || disabled_at.is_some() || expires_at <= now {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    let tenant_id: String = row.try_get("tenant_id")?;
+    let actor_id: String = row.try_get("actor_id")?;
+    let scope_value: String = row.try_get("scopes")?;
+    let scopes = decode_scopes(&scope_value).ok_or_else(ApiError::internal)?;
+    // Défense en profondeur : même si la base contenait un scope
+    // admin pour une identité navigateur, il ne serait jamais honoré.
+    if scopes.contains(&ApiScope::Admin) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    crate::enforce_rate_limit(state, &session_hash, &tenant_id, &actor_id).await?;
+    sqlx::query("UPDATE browser_sessions SET last_seen_at = $1 WHERE id_hash = $2")
+        .bind(now)
+        .bind(&session_hash)
+        .execute(&state.pool)
+        .await?;
+    if !scopes.contains(&required_scope) {
+        audit_auth_event(
+            &state.pool,
+            Some(&tenant_id),
+            &actor_id,
+            "AUTH_SCOPE_DENIED",
+            &session_hash,
+            required_scope.as_str(),
+        )
+        .await?;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    Ok(Some(TenantPrincipal {
+        tenant_id,
+        actor_id,
+        token_id: session_hash,
+        scopes,
+        auth_kind: AuthKind::BrowserSession,
+        csrf_token: Some(csrf_token_for(&state.token_hash_key, &session_id)?),
+        session_expires_at: Some(expires_at),
+    }))
+}
+
+/// `POST /auth/logout` : révoque la session en base et efface le
+/// cookie. Protégé CSRF par le middleware (Origin + en-tête) quand
+/// un cookie de session est présent ; sans cookie, idempotent.
+pub(crate) async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
+        let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
+        let now = unix_timestamp()?;
+        let row = sqlx::query(
+            "SELECT i.tenant_id, i.actor_id FROM browser_sessions s \
+             JOIN browser_identities i ON i.id = s.identity_id \
+             WHERE s.id_hash = $1 AND s.revoked_at IS NULL",
+        )
+        .bind(&session_hash)
+        .fetch_optional(&state.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = $1 \
+             WHERE id_hash = $2 AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(&session_hash)
+        .execute(&state.pool)
+        .await?;
+        if let Some(row) = row {
+            let tenant_id: String = row.try_get("tenant_id")?;
+            let actor_id: String = row.try_get("actor_id")?;
+            audit_browser_event(
+                &state.pool,
+                Some(&tenant_id),
+                &actor_id,
+                "BROWSER_LOGOUT",
+                &session_hash,
+                "logout",
+            )
+            .await?;
+        }
+    }
+    let mut response = no_store_json(json!({ "status": "logged_out" }));
+    if let Ok(value) = HeaderValue::from_str(&clear_session_cookie()) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    Ok(response)
+}
+
+/// Garde CSRF des écritures sous cookie : appelée par le middleware
+/// pour toute méthode non sûre portant un cookie de session sans
+/// Bearer. `Origin` exact (origine publique configurée) et en-tête
+/// CSRF propre à la session exigés ; échec fermé.
+pub(crate) fn verify_csrf(
+    headers: &HeaderMap,
+    state: &AppState,
+    session_id: &str,
+) -> Result<(), ApiError> {
+    let Some(expected_origin) = state.browser_auth.public_origin() else {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf check failed"));
+    };
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if origin != expected_origin {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf check failed"));
+    }
+    let presented = headers
+        .get(CSRF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let expected = csrf_token_for(&state.token_hash_key, session_id)?;
+    if presented.is_empty() || !constant_time_eq(&expected, presented) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf check failed"));
+    }
+    Ok(())
+}
+
+/// Session présentée encore valable (Google activé, non révoquée,
+/// non expirée, identité active) : décide si la garde CSRF s'applique
+/// ou si la requête doit aller jusqu'à `authenticate` pour un 401.
+pub(crate) async fn session_is_valid(state: &AppState, session_id: &str) -> Result<bool, ApiError> {
+    if !state.browser_auth.enabled() {
+        return Ok(false);
+    }
+    let session_hash = hash_secret(&state.token_hash_key, "browser-session", session_id)?;
+    let now = unix_timestamp()?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM browser_sessions s \
+         JOIN browser_identities i ON i.id = s.identity_id \
+         WHERE s.id_hash = $1 AND s.revoked_at IS NULL \
+           AND s.expires_at > $2 AND i.disabled_at IS NULL",
+    )
+    .bind(&session_hash)
+    .bind(now)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(count == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{connect_database, router, run_migrations, ApiScope, TenantCredential};
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    const ISSUER: &str = "https://issuer.example.test";
+    const ORIGIN: &str = "https://app.example.test";
+
+    fn config() -> GoogleAuthConfig {
+        GoogleAuthConfig {
+            issuer: ISSUER.to_owned(),
+            client_id: "client-test".to_owned(),
+            client_secret: "secret-test".to_owned(),
+            public_origin: ORIGIN.to_owned(),
+            session_ttl_seconds: 14_400,
+        }
+    }
+
+    #[test]
+    fn config_disabled_by_default_and_strict_when_enabled() {
+        let empty = |_: &str| None;
+        assert!(parse_google_auth_config(empty).expect("disabled").is_none());
+        let bad_flag = |name: &str| (name == "OHADA_GOOGLE_AUTH_ENABLED").then(|| "oui".to_owned());
+        assert!(parse_google_auth_config(bad_flag).is_err());
+        let incomplete =
+            |name: &str| (name == "OHADA_GOOGLE_AUTH_ENABLED").then(|| "true".to_owned());
+        assert!(parse_google_auth_config(incomplete).is_err());
+        let full = |name: &str| match name {
+            "OHADA_GOOGLE_AUTH_ENABLED" => Some("true".to_owned()),
+            "GOOGLE_OIDC_ISSUER" => Some("https://accounts.google.com".to_owned()),
+            "GOOGLE_OIDC_CLIENT_ID" => Some("client".to_owned()),
+            "GOOGLE_OIDC_CLIENT_SECRET" => Some("secret".to_owned()),
+            "OHADA_PUBLIC_ORIGIN" => Some("https://app.example.test/".to_owned()),
+            _ => None,
+        };
+        let parsed = parse_google_auth_config(full)
+            .expect("valid")
+            .expect("enabled");
+        assert_eq!(parsed.public_origin(), "https://app.example.test");
+        assert_eq!(
+            parsed.redirect_uri(),
+            "https://app.example.test/auth/google/callback"
+        );
+        assert_eq!(parsed.session_ttl_seconds, 14_400);
+        // Origine non exacte / http public refusés.
+        for origin in [
+            "http://app.example.test",
+            "https://app.example.test/chemin",
+            "https://user@app.example.test",
+            "https://app.example.test?x=1",
+        ] {
+            let get = |name: &str| match name {
+                "OHADA_GOOGLE_AUTH_ENABLED" => Some("true".to_owned()),
+                "GOOGLE_OIDC_ISSUER" => Some(ISSUER.to_owned()),
+                "GOOGLE_OIDC_CLIENT_ID" => Some("client".to_owned()),
+                "GOOGLE_OIDC_CLIENT_SECRET" => Some("secret".to_owned()),
+                "OHADA_PUBLIC_ORIGIN" => Some(origin.to_owned()),
+                _ => None,
+            };
+            assert!(parse_google_auth_config(get).is_err(), "{origin}");
+        }
+    }
+
+    // --- Vérification ID token par la bibliothèque (signature RS256) ---
+
+    // Clé RSA fictive générée pour ce test, aucun usage réel.
+    const TEST_RSA_PEM: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+MIIEowIBAAKCAQEAtdHlb/2w+HmprATXwWEq+sIu4hsDroNCv9/LPVW1E6JyIYWr
+y4dCv4evCLWzwgJnv/DXayXc4/LD2vqkqQm3kaAD9LomdQTJIVs9nR+nUetHemq/
+z/kuIQuPIeOxE6V468Z30N1T8/umh7H3VTdnMOYXC0amUvYWz2yukU/+O5b7myg0
+4ZKhjIFcxEJOgJmBaAAKpf6raj7jZdyGwtw1HbP7KI7zRNo9lmGpGa7Jorh/5JGc
+1XkMpJ3StDRG1Zqpnz7IyIIDH7T08rMLufQvZOGzbg4UEyrnJfZZysWpEheJhwhp
+d5dZYkKNHXQ0RKTXgU5+edf0r3HV/vLMkmZEswIDAQABAoIBADHIPqHjPElMRoCq
+8sgn6rSt5lhSPTfTCLuwct1gUiwGFmnHR7p6VnRKmkowNf+w2Odc8h6MR2bCWY3j
+gqIl3vUocuzW6yCvJsLTUJNsz0tGuFN0VwCCoXa6y33j8eAHNoyX0saFUy9Cf943
+hBj5CnABD94ugevFJYm1oDZ5SIrX3UI4BcA7/vybNjiNbIc5ijeFTeOCJh9gKofP
+DhyRrLw9cBaOQ5zzyYRTewUcsc0BNVAuHJHesiYdWf7Dz0bwvK3+fCdl1PzRSNAq
+Q2GQfGGQQ1Nqq+DKldVdPSlHiCUal59dDBfWsEDj6ryA4aviD/b8G1KaRnOT4BXM
+MR1pl4ECgYEA8LAOFlkgsp3Cjhw/CF5t3YOlEiWVe0rPH8hVRCkfHtYVvih7Aoeq
+n6qZdvt9k1T+2z3dGrEKZMYL0kb2XsI21HrBBeMx+HcozXX9PYwJ2Cfy01xgN1hT
+i2ByJkXZteg/mXsxpEqF79HDbJDMA3whdjFvwrEslYomD5yzyC2HAJsCgYEAwWMY
+Le/wSh28mTA8RJVbq2je1MQ0jKmtBrnPiTJzkR3QglYLHwfzmtZ7ZMjTLqHpi8Ab
+neB6Av4xNybaaR7qzNQ18OvnbvGAxlbjaG6wDFZuv5pTIvx9U8hwpgP/rK1mTtzd
+HMKoEQDboxyG48osA3rXDb/qW6NhLf4XM0edkckCgYBGwktx8IP3Xv/qjY1OZYyB
+Ggm2ewwmMgkQe/HtVvWKOEAuJnJ7fO0BgcMaQrdZUByY0eglx7SZicvB5xDZLNm3
+v9rtYyy2sjlxpeVsabYfMSdnUfoLa1EsYY9Nhy2JGB1SfvBKL4qOxalhSnRf9edU
+exYzM6k60WF9J4GHMTNGTwKBgQC1Aim5paHF3buPrwRaNWqOMCSSBewh1Rds+jJ0
++lINfFiUBjF2pByxyxvII+j29voAopm21kudzYsHUkiQqC2h9udeT5BZ2ZZtDxrf
+vurtQWF72dkDIE22RCCcY5XGbK8cFcKojtJ8x87NB4CCadN0lmAAMKgNigkF4ZSZ
+nOixcQKBgAMx76Pn7kPYGr09XuFCyfkFalB/anVOr3MbuRpQXSyAbpKuqDojESrY
+pCOnijnqleUPX+zwiIVh6w0e7R7IJOqFUzIJXjTlWcF0ufSaBsrXjRJPonYon0k2
+gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
+-----END RSA PRIVATE KEY-----
+"#;
+
+    fn signed_client_and_token(
+        issuer: &str,
+        audience: &str,
+        expires_in_seconds: i64,
+        nonce: &str,
+        email_verified: bool,
+    ) -> (OidcClient, openidconnect::core::CoreIdToken) {
+        use openidconnect::core::{
+            CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet, CoreRsaPrivateSigningKey,
+            CoreSubjectIdentifierType,
+        };
+        use openidconnect::{
+            Audience, AuthUrl, EmptyAdditionalClaims, EndUserEmail, JsonWebKeyId, JsonWebKeySetUrl,
+            PrivateSigningKey, ResponseTypes, StandardClaims, SubjectIdentifier,
+        };
+        let signing_key = CoreRsaPrivateSigningKey::from_pem(
+            TEST_RSA_PEM,
+            Some(JsonWebKeyId::new("test-key".to_owned())),
+        )
+        .expect("test key");
+        let metadata = CoreProviderMetadata::new(
+            IssuerUrl::new(ISSUER.to_owned()).expect("issuer"),
+            AuthUrl::new(format!("{ISSUER}/authorize")).expect("auth url"),
+            JsonWebKeySetUrl::new(format!("{ISSUER}/jwks")).expect("jwks url"),
+            vec![ResponseTypes::new(vec![CoreResponseType::Code])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+            openidconnect::EmptyAdditionalProviderMetadata {},
+        );
+        let metadata = metadata.set_jwks(CoreJsonWebKeySet::new(vec![
+            signing_key.as_verification_key()
+        ]));
+        let client = CoreClient::from_provider_metadata(
+            metadata,
+            ClientId::new("client-test".to_owned()),
+            Some(ClientSecret::new("secret-test".to_owned())),
+        );
+        let now = chrono::Utc::now();
+        let claims = CoreIdTokenClaims::new(
+            IssuerUrl::new(issuer.to_owned()).expect("claim issuer"),
+            vec![Audience::new(audience.to_owned())],
+            now + chrono::Duration::seconds(expires_in_seconds),
+            now,
+            StandardClaims::new(SubjectIdentifier::new("sub-1".to_owned()))
+                .set_email(Some(EndUserEmail::new("alice@example.test".to_owned())))
+                .set_email_verified(Some(email_verified)),
+            EmptyAdditionalClaims {},
+        )
+        .set_nonce(Some(Nonce::new(nonce.to_owned())));
+        let token = CoreIdToken::new(
+            claims,
+            &signing_key,
+            CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+            None,
+            None,
+        )
+        .expect("sign");
+        (client, token)
+    }
+
+    #[test]
+    fn id_token_verification_accepts_valid_and_refuses_nonconforming() {
+        let (client, token) = signed_client_and_token(ISSUER, "client-test", 300, "n-1", true);
+        let identity =
+            verified_identity_from_id_token(&client, &token, "n-1").expect("valid token");
+        assert_eq!(identity.subject, "sub-1");
+        assert_eq!(identity.email, "alice@example.test");
+        // Nonce invalide.
+        assert!(verified_identity_from_id_token(&client, &token, "autre").is_err());
+        // Signature altérée.
+        let mut raw = token.to_string();
+        let last = raw.pop().expect("token");
+        raw.push(if last == 'A' { 'B' } else { 'A' });
+        let tampered: openidconnect::core::CoreIdToken =
+            serde_json::from_value(serde_json::Value::String(raw)).expect("parse token");
+        assert!(verified_identity_from_id_token(&client, &tampered, "n-1").is_err());
+        // Émetteur, destinataire, expiration, courriel non vérifié.
+        for (issuer, audience, expiry, verified) in [
+            ("https://autre.example.test", "client-test", 300, true),
+            (ISSUER, "autre-client", 300, true),
+            (ISSUER, "client-test", -60, true),
+            (ISSUER, "client-test", 300, false),
+        ] {
+            let (client, token) =
+                signed_client_and_token(issuer, audience, expiry, "n-1", verified);
+            assert!(
+                verified_identity_from_id_token(&client, &token, "n-1").is_err(),
+                "{issuer} {audience} {expiry} {verified}"
+            );
+        }
+    }
+
+    // --- Parcours complet avec fournisseur simulé ---
+
+    struct FakeProvider {
+        challenge: Mutex<Option<String>>,
+    }
+
+    impl OidcProvider for FakeProvider {
+        fn authorization_url<'a>(
+            &'a self,
+            state: &'a str,
+            nonce: &'a str,
+            pkce_verifier: &'a str,
+        ) -> BoxFuture<'a, Result<String, OidcError>> {
+            Box::pin(async move {
+                let challenge = PkceCodeChallenge::from_code_verifier_sha256(
+                    &PkceCodeVerifier::new(pkce_verifier.to_owned()),
+                );
+                *self.challenge.lock().expect("lock") = Some(challenge.as_str().to_owned());
+                Ok(format!(
+                    "{ISSUER}/authorize?response_type=code&scope=openid%20email\
+                     &response_mode=form_post&state={state}&nonce={nonce}\
+                     &code_challenge={}&code_challenge_method=S256",
+                    challenge.as_str()
+                ))
+            })
+        }
+
+        fn exchange_code<'a>(
+            &'a self,
+            code: &'a str,
+            pkce_verifier: &'a str,
+            _nonce: &'a str,
+        ) -> BoxFuture<'a, Result<VerifiedIdentity, OidcError>> {
+            Box::pin(async move {
+                let challenge = PkceCodeChallenge::from_code_verifier_sha256(
+                    &PkceCodeVerifier::new(pkce_verifier.to_owned()),
+                );
+                if self.challenge.lock().expect("lock").as_deref() != Some(challenge.as_str()) {
+                    return Err(OidcError);
+                }
+                let (subject, email) = match code {
+                    "good" => ("sub-1", "alice@example.test"),
+                    "changed-email" => ("sub-1", "alice-nouvelle@example.test"),
+                    "other-sub" => ("sub-2", "alice@example.test"),
+                    "unknown" => ("sub-inconnu", "inconnu@example.test"),
+                    "disabled" => ("sub-disabled", "desactive@example.test"),
+                    _ => return Err(OidcError),
+                };
+                Ok(VerifiedIdentity {
+                    issuer: ISSUER.to_owned(),
+                    subject: subject.to_owned(),
+                    email: email.to_owned(),
+                })
+            })
+        }
+    }
+
+    struct TestApp {
+        app: axum::Router,
+        app2: axum::Router,
+        pool: sqlx::AnyPool,
+        db_path: std::path::PathBuf,
+    }
+
+    async fn test_app(scopes: &str) -> TestApp {
+        let db_path =
+            std::env::temp_dir().join(format!("ohada-auth163-{}.db", Uuid::new_v4().simple()));
+        let url = format!("sqlite:{}", db_path.display());
+        run_migrations(&url).await.expect("migrations");
+        let pool = connect_database(&url).await.expect("pool");
+        let state = AppState::new(pool.clone(), vec![7u8; 32])
+            .expect("state")
+            .with_browser_auth(BrowserAuth::with_provider(
+                config(),
+                Arc::new(FakeProvider {
+                    challenge: Mutex::new(None),
+                }),
+            ));
+        state
+            .bootstrap_tokens(vec![
+                TenantCredential {
+                    tenant_id: "tenant-a".to_owned(),
+                    actor_id: "admin-a".to_owned(),
+                    token: "token-admin-a".to_owned(),
+                    scopes: vec![ApiScope::Admin],
+                    country_code: Some(core_accounting::CountryCode::Ci),
+                },
+                TenantCredential {
+                    tenant_id: "tenant-b".to_owned(),
+                    actor_id: "admin-b".to_owned(),
+                    token: "token-admin-b".to_owned(),
+                    scopes: vec![ApiScope::Admin],
+                    country_code: Some(core_accounting::CountryCode::Tg),
+                },
+            ])
+            .await
+            .expect("bootstrap");
+        let now = unix_timestamp().expect("now");
+        for (id, subject, tenant, actor, identity_scopes, disabled) in [
+            ("id-1", "sub-1", "tenant-a", "alice", scopes, None),
+            (
+                "id-disabled",
+                "sub-disabled",
+                "tenant-a",
+                "desactive",
+                "read",
+                Some(now),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO browser_identities \
+                 (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+                  disabled_at, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, $8, $8)",
+            )
+            .bind(id)
+            .bind(ISSUER)
+            .bind(subject)
+            .bind(tenant)
+            .bind(actor)
+            .bind(identity_scopes)
+            .bind(disabled)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("identity");
+        }
+        TestApp {
+            app: router(state.clone()),
+            app2: router(state),
+            pool,
+            db_path,
+        }
+    }
+
+    async fn request(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::from(body.to_owned())).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    fn set_cookies(headers: &HeaderMap) -> Vec<String> {
+        headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_owned))
+            .collect()
+    }
+
+    fn cookie_pair(cookies: &[String], name: &str) -> Option<String> {
+        cookies.iter().find_map(|cookie| {
+            let pair = cookie.split(';').next()?.trim();
+            pair.starts_with(&format!("{name}="))
+                .then(|| pair.to_owned())
+        })
+    }
+
+    async fn start(app: &axum::Router) -> (String, String) {
+        let (status, headers, _) = request(app.clone(), "GET", "/auth/google/start", &[], "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let location = headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("location")
+            .to_owned();
+        assert!(location.contains("response_mode=form_post"), "{location}");
+        assert!(
+            location.contains("code_challenge_method=S256"),
+            "{location}"
+        );
+        assert!(location.contains("scope=openid%20email"), "{location}");
+        let state = location
+            .split("state=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .expect("state")
+            .to_owned();
+        let cookies = set_cookies(&headers);
+        let tx = cookie_pair(&cookies, TRANSACTION_COOKIE).expect("tx cookie");
+        assert!(
+            cookies.iter().any(|c| c.contains("SameSite=None")
+                && c.contains("HttpOnly")
+                && c.contains("Secure")),
+            "{cookies:?}"
+        );
+        (state, tx)
+    }
+
+    async fn callback(
+        app: &axum::Router,
+        tx_cookie: Option<&str>,
+        form: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let headers: Vec<(&str, &str)> = match tx_cookie {
+            Some(cookie) => vec![
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("cookie", cookie),
+            ],
+            None => vec![("content-type", "application/x-www-form-urlencoded")],
+        };
+        request(app.clone(), "POST", "/auth/google/callback", &headers, form).await
+    }
+
+    async fn login(app: &axum::Router, code: &str) -> String {
+        let (state, tx) = start(app).await;
+        let (status, headers, _) =
+            callback(app, Some(&tx), &format!("code={code}&state={state}")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let cookies = set_cookies(&headers);
+        let session = cookie_pair(&cookies, SESSION_COOKIE).expect("session cookie");
+        assert!(
+            cookies.iter().any(|c| c.starts_with(SESSION_COOKIE)
+                && c.contains("__Host-")
+                && c.contains("Path=/;")
+                && c.contains("Secure")
+                && c.contains("HttpOnly")
+                && c.contains("SameSite=Lax")),
+            "{cookies:?}"
+        );
+        session
+    }
+
+    #[tokio::test]
+    async fn google_login_session_scopes_csrf_and_logout() {
+        let test = test_app("read").await;
+        let session = login(&test.app, "good").await;
+        // /me sur une seconde instance (session partagée en base).
+        let (status, _, body) =
+            request(test.app2.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me json");
+        assert_eq!(me["tenant_id"], "tenant-a");
+        assert_eq!(me["actor"], "alice");
+        assert_eq!(me["auth_method"], "browser_session");
+        assert_eq!(me["scopes"], json!(["read"]));
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        // Hors tenant et routes d'administration interdites en session.
+        for (method, uri, body) in [
+            ("GET", "/tenants/tenant-b/settings", ""),
+            (
+                "POST",
+                "/tenants",
+                r#"{"id":"tenant-c","name":"C","country_code":"CI"}"#,
+            ),
+            ("POST", "/auth/rotate", ""),
+            ("PATCH", "/tenants/tenant-a/settings", "{}"),
+        ] {
+            let (status, _, _) = request(
+                test.app.clone(),
+                method,
+                uri,
+                &[
+                    ("cookie", &session),
+                    ("origin", ORIGIN),
+                    ("x-ohada-csrf", &csrf),
+                    ("content-type", "application/json"),
+                ],
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        // CSRF : écriture sans en-tête ou mauvaise origine refusée,
+        // avec les deux acceptée jusqu'au handler (400 métier ici :
+        // aucun champ de réglage, mais scope settings absent = 403,
+        // donc on prouve sur logout plus bas et sur un POST hitl
+        // inconnu qui répond 404/403 selon le scope).
+        let (status, _, _) = request(
+            test.app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("cookie", &session), ("origin", ORIGIN)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "logout sans CSRF");
+        let (status, _, _) = request(
+            test.app.clone(),
+            "POST",
+            "/auth/logout",
+            &[
+                ("cookie", &session),
+                ("origin", "https://evil.example.test"),
+                ("x-ohada-csrf", &csrf),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "logout mauvaise origine");
+        // Bearer présent : le cookie n'authentifie jamais en repli.
+        let (status, _, _) = request(
+            test.app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &session), ("authorization", "Bearer invalide")],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Bearer valide inchangé, même avec un cookie présent.
+        let (status, _, body) = request(
+            test.app.clone(),
+            "GET",
+            "/me",
+            &[
+                ("cookie", &session),
+                ("authorization", "Bearer token-admin-b"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me bearer");
+        assert_eq!(me["tenant_id"], "tenant-b");
+        assert_eq!(me["auth_method"], "bearer");
+        assert!(me["csrf_token"].is_null());
+        // Déconnexion CSRF valide : révocation en base, /me ensuite 401
+        // sur les deux instances.
+        let (status, headers, _) = request(
+            test.app.clone(),
+            "POST",
+            "/auth/logout",
+            &[
+                ("cookie", &session),
+                ("origin", ORIGIN),
+                ("x-ohada-csrf", &csrf),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(set_cookies(&headers)
+            .iter()
+            .any(|c| c.starts_with(SESSION_COOKIE) && c.contains("Max-Age=0")));
+        for app in [&test.app, &test.app2] {
+            let (status, _, _) =
+                request(app.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn callback_refusals_replay_and_identity_rules() {
+        let test = test_app("read,hitl,settings").await;
+        // Annulation.
+        let (state, tx) = start(&test.app).await;
+        let (_, headers, _) = callback(
+            &test.app,
+            Some(&tx),
+            &format!("error=access_denied&state={state}"),
+        )
+        .await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/connexion?etat=annulee")
+        );
+        // Rejeu de la même transaction : refusé.
+        let (_, headers, _) =
+            callback(&test.app, Some(&tx), &format!("code=good&state={state}")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/connexion?etat=erreur")
+        );
+        // Mauvais navigateur : sans cookie, rien n'est consommé ;
+        // le bon navigateur peut encore terminer.
+        let (state, tx) = start(&test.app).await;
+        let (_, headers, _) = callback(&test.app, None, &format!("code=good&state={state}")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/connexion?etat=erreur")
+        );
+        let (_, headers, _) =
+            callback(&test.app, Some(&tx), &format!("code=good&state={state}")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        // State invalide.
+        let (_state, tx) = start(&test.app).await;
+        let (_, headers, _) = callback(&test.app, Some(&tx), "code=good&state=forgé").await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/connexion?etat=erreur")
+        );
+        // Inconnu, désactivé, même courriel autre sub : non autorisé.
+        for code in ["unknown", "disabled", "other-sub"] {
+            let (state, tx) = start(&test.app).await;
+            let (_, headers, _) =
+                callback(&test.app, Some(&tx), &format!("code={code}&state={state}")).await;
+            assert_eq!(
+                headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+                Some("/connexion?etat=non-autorise"),
+                "{code}"
+            );
+            assert!(cookie_pair(&set_cookies(&headers), SESSION_COOKIE)
+                .map_or(true, |pair| pair.ends_with('=')));
+        }
+        // Courriel modifié, même sub : accepté, affichage mis à jour.
+        let session = login(&test.app, "changed-email").await;
+        let email: Option<String> =
+            sqlx::query_scalar("SELECT display_email FROM browser_identities WHERE id = 'id-1'")
+                .fetch_one(&test.pool)
+                .await
+                .expect("email");
+        assert_eq!(email.as_deref(), Some("alice-nouvelle@example.test"));
+        // Scopes explicites hitl+settings : réglages modifiables,
+        // administration toujours interdite.
+        let (_, _, body) =
+            request(test.app.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["scopes"], json!(["read", "hitl", "settings"]));
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        let (status, _, body) = request(
+            test.app.clone(),
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            &[
+                ("cookie", &session),
+                ("origin", ORIGIN),
+                ("x-ohada-csrf", &csrf),
+                ("content-type", "application/json"),
+            ],
+            r#"{"reconciliation_date_window_days":5}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Multipart sous cookie sans CSRF : refusé avant le handler.
+        let (status, _, _) = request(
+            test.app.clone(),
+            "POST",
+            "/documents",
+            &[
+                ("cookie", &session),
+                ("origin", ORIGIN),
+                ("content-type", "multipart/form-data; boundary=x"),
+            ],
+            "--x--",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn session_expiry_revocation_and_disabled_flag() {
+        let test = test_app("read").await;
+        let session = login(&test.app, "good").await;
+        // Expiration absolue.
+        sqlx::query("UPDATE browser_sessions SET expires_at = 1")
+            .execute(&test.pool)
+            .await
+            .expect("expire");
+        let (status, _, _) =
+            request(test.app.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Nouvelle connexion, puis désactivation de l'identité.
+        let session = login(&test.app, "good").await;
+        sqlx::query("UPDATE browser_identities SET disabled_at = 1 WHERE id = 'id-1'")
+            .execute(&test.pool)
+            .await
+            .expect("disable");
+        let (status, _, _) =
+            request(test.app.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Flag désactivé (rollback) : session refusée, Bearer intact,
+        // démarrage Google indisponible.
+        let disabled_state = AppState::new(test.pool.clone(), vec![7u8; 32])
+            .expect("state")
+            .with_browser_auth(BrowserAuth::disabled());
+        let app = router(disabled_state);
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("authorization", "Bearer token-admin-a")],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, headers, _) = request(app.clone(), "GET", "/auth/google/start", &[], "").await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/connexion?etat=indisponible")
+        );
+        let (status, _, body) = request(app, "GET", "/auth/session-config", &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("\"google_enabled\":false"), "{body}");
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[test]
+    fn cookie_parsing_is_exact() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("autre=1; __Host-ohada_session=abc; x=2"),
+        );
+        assert_eq!(
+            cookie_value(&headers, SESSION_COOKIE).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(cookie_value(&headers, TRANSACTION_COOKIE), None);
+        let _unused: HashMap<String, String> = HashMap::new();
+    }
+}

@@ -1,128 +1,147 @@
-# Connexion Google en préproduction (#163)
+# Connexion Google en préprod (#163)
 
 Google confirme l'identité, OHADA décide seul du tenant et des droits.
-Aucune auto-inscription, aucune autorisation par domaine ou suffixe
-d'adresse, aucun lien de compte côté navigateur. Le jeton API Bearer
-reste disponible pour les scripts et le dépannage, inchangé.
+Aucune auto-inscription, aucun jeton Google dans le navigateur, le
+jeton API manuel reste disponible pour les scripts et le dépannage.
+**Désactivé par défaut** : rien ne se met en service sans les étapes
+opérateur ci-dessous et un feu vert explicite.
 
 ## Principe
 
-- Flux OIDC Web serveur `authorization_code` avec PKCE S256, `state`
-  et `nonce` aléatoires à usage unique (10 minutes), liés au
-  navigateur par un cookie de transaction temporaire distinct du
-  cookie de session.
-- Retour Google en `form_post` uniquement. Si la découverte Google
-  n'annonce pas `form_post`, la connexion refuse de démarrer plutôt
-  que d'exposer le code en query string.
-- Scope `openid email` uniquement. Aucun jeton Google ni secret
-  client dans le JavaScript, `localStorage`, les logs ou les réponses
-  applicatives. Aucun accès aux API Google, aucun jeton de
-  rafraîchissement.
-- L'identité est indexée par `(issuer Google, sub)`. Le courriel
-  vérifié sert à l'enrôlement contrôlé ou à l'affichage, jamais de
-  clé d'autorisation permanente : même courriel avec un autre `sub`
-  = refus ; courriel modifié avec le même `sub` = même tenant.
-- Chaque identité préautorisée est associée à exactement un tenant.
-  Refus par défaut : identité inconnue, désactivée ou ambiguë.
-- Scopes définis côté API depuis l'association : `read`, plus `hitl`
-  seulement si explicitement attribué. Jamais `admin` en session
-  navigateur. Une session ne peut jamais appeler `POST /tenants` ni
-  `POST /auth/rotate`, même si une future association donnait un
-  droit de réglages (autorisation à isoler et approuver avant
-  activation si le test préprod l'exige).
-- Session OHADA opaque, aléatoire, révocable, stockée hachée en base
-  (SQLite et PostgreSQL, partagée entre instances Cloud Run).
-  Cookie hôte seul `__Host-ohada_session`, `Path=/`, `Secure`,
-  `HttpOnly`, `SameSite=Lax`, durée absolue courte configurable
-  (4 h par défaut), identifiant renouvelé à chaque connexion,
-  invalidé en base à la déconnexion, à la désactivation de
-  l'association et à l'expiration. Les droits en vigueur sont relus
-  à chaque requête.
-- Session cookie même-origine uniquement. Toutes les écritures sous
-  cookie (multipart et déconnexion compris) exigent l'`Origin` exact
-  configuré et l'en-tête `X-Ohada-CSRF` propre à la session. Pas de
-  CORS avec credentials.
-- Modes navigateur et manuel mutuellement exclusifs : pas de Bearer
-  en mode session, pas de cookie authentifiant en repli une requête
-  Bearer, pas de cookie envoyé en mode manuel.
+- Flux OIDC Web serveur `authorization_code` + PKCE S256,
+  `state`/`nonce` aléatoires à usage unique liés au navigateur,
+  retour Google `form_post`, scope `openid email` uniquement.
+  Échange du code côté Rust (`openidconnect`) : signature et clés,
+  émetteur, destinataire, expiration et nonce vérifiés. Pas
+  d'accès aux API Google, pas de jeton de rafraîchissement.
+- Identité préautorisée pour exactement un tenant, indexée par
+  `(issuer, sub)`. Le courriel vérifié ne sert qu'à l'enrôlement et
+  à l'affichage ; jamais d'autorisation par courriel ou domaine.
+- Session OHADA opaque, aléatoire, stockée hachée en base (SQLite
+  et PostgreSQL, partagée entre instances), cookie
+  `__Host-ohada_session` `Path=/; Secure; HttpOnly; SameSite=Lax`,
+  expiration absolue 4 h par défaut, nouvel identifiant à chaque
+  connexion, révocation en base à la déconnexion.
+- Écritures sous cookie protégées CSRF : `Origin` exact +
+  en-tête `X-OHADA-CSRF` propre à la session (reçu de `GET /me`,
+  mémoire vive uniquement), formulaires multipart et déconnexion
+  compris. Pas de CORS avec credentials : même origine uniquement.
+- Modes mutuellement exclusifs : un en-tête `Authorization` fait
+  décider le Bearer seul ; en mode manuel le navigateur n'envoie
+  pas le cookie de session.
+- Une session navigateur ne peut jamais appeler `POST /tenants`
+  ni `POST /auth/rotate`. Droits de départ : `read`, plus `hitl`
+  et/ou `settings` seulement si explicitement attribués (le droit
+  de modifier les réglages est isolé du provisionnement et doit
+  être approuvé avant activation).
 
-## Activation (opérateur autorisé, hors de cette PR)
+## Configuration serveur
 
-Aucune ressource Cloud n'est créée ni modifiée par le code. Étapes
-opérateur, dans l'ordre :
+| Variable | Rôle |
+|---|---|
+| `OHADA_GOOGLE_AUTH_ENABLED` | `true`/`1` pour activer ; absent/`false`/`0` = désactivé (défaut). Autre valeur = démarrage bloqué. |
+| `GOOGLE_OIDC_ISSUER` | Autorité, ex. `https://accounts.google.com`. |
+| `GOOGLE_OIDC_CLIENT_ID` | Client OAuth Web dédié à la préprod (côté serveur). |
+| `GOOGLE_OIDC_CLIENT_SECRET` | Secret via Secret Manager, hors GitHub, jamais journalisé. |
+| `OHADA_PUBLIC_ORIGIN` | Origine HTTPS exacte de préprod, ex. `https://…run.app`. L'URI de retour est `<origine>/auth/google/callback`. |
+| `OHADA_BROWSER_SESSION_TTL_SECONDS` | Optionnel, 300 à 86400, défaut 14400 (4 h). |
 
-1. Confirmer l'origine HTTPS de préproduction à retenir et le mode
-   d'audience Google Auth Platform (par exemple External en test
-   pour des comptes hors organisation, si disponible).
-2. Créer un client OAuth Web dédié à la préproduction, avec l'URI de
-   retour exacte : `https://<origine-preprod>/auth/google/callback`.
-3. Vérifier l'autorisation de configurer le projet et établir la
-   liste comptes / tenants / scopes par canal privé. Aucun
-   identifiant, secret, adresse ou donnée de dossier réel dans le
-   dépôt, les fixtures ou les captures.
-4. Configurer le service (secret via Secret Manager, hors GitHub) :
+Flag ouvert avec configuration incomplète ou invalide = démarrage
+bloqué avant toute opération DB.
 
-   | Variable | Valeur |
-   |---|---|
-   | `OHADA_GOOGLE_AUTH_ENABLED` | `true` (désactivé par défaut) |
-   | `GOOGLE_OIDC_CLIENT_ID` | client ID du client OAuth Web préprod |
-   | `GOOGLE_OIDC_CLIENT_SECRET` | secret client, via Secret Manager |
-   | `OHADA_PUBLIC_ORIGIN` | origine HTTPS exacte, sans chemin |
-   | `GOOGLE_OIDC_REDIRECT_URI` | optionnel ; si présent, exactement `<origine>/auth/google/callback` |
-   | `OHADA_SESSION_TTL_SECONDS` | optionnel, 300 à 86400, défaut 14400 |
+## Étapes opérateur (hors dépôt, canal privé)
 
-   Configuration incomplète ou incohérente avec le flag ouvert =
-   démarrage bloqué, jamais de repli silencieux. L'autorité est
-   fixée dans le code à `https://accounts.google.com` ; découverte,
-   URL de retour et audience (client ID) sont fixées par la
-   configuration. Signature et clés Google, émetteur, destinataire,
-   expiration et nonce sont vérifiés à chaque connexion.
-5. Enrôler chaque identité (voir ci-dessous), puis déployer.
-6. Smoke réel séparé, après feu vert : un seul compte autorisé,
-   vérifier `/health`, la connexion, le bon tenant d'après `/me`, la
-   déconnexion, et qu'aucun identifiant de session, code OAuth ni
-   jeton ne remonte dans les erreurs, traces et journaux Cloud Run.
+1. Confirmer l'origine HTTPS de préprod et le mode d'audience
+   Google Auth Platform (ex. External en test pour des comptes
+   hors organisation, si disponible).
+2. Créer un client OAuth Web dédié à la préprod avec l'URI de
+   retour exacte `<origine>/auth/google/callback`.
+3. Mettre le secret en Secret Manager, configurer les variables
+   ci-dessus, garder `OHADA_GOOGLE_AUTH_ENABLED` fermé.
+4. Préautoriser chaque identité (ci-dessous), vérifier la liste
+   comptes/tenants/droits par canal privé.
+5. Ouvrir le flag, déployer, puis smoke réel séparé (ci-dessous).
 
-## Enrôlement et révocation
+Ne jamais mettre identifiants, secrets, adresses ou données de
+dossiers réels dans le dépôt, les fixtures ou les captures.
 
-Le `sub` est confirmé par l'opérateur hors navigateur (par exemple
-depuis la console Google ou un premier refus journalisé sans
-courriel), jamais lié côté navigateur :
+## Enrôlement d'une identité
 
-```bash
-DATABASE_URL=... api-server google-identity enroll \
-  --subject <sub-google-confirme> \
-  --tenant <tenant-id> \
-  --actor <acteur> \
-  --scopes read,hitl \
-  --email-hint <courriel-affiche-optionnel>
+L'association au `sub` est confirmée par l'opérateur, jamais liée
+côté navigateur. Procédure contrôlée :
 
-DATABASE_URL=... api-server google-identity disable \
-  --subject <sub-google>
+1. L'opérateur confirme hors bande le compte Google de la personne
+   et le tenant/droits à attribuer (`read` par défaut).
+2. Le `sub` vient d'un canal privé approuvé : fournisseur
+   d'identité de l'organisation, ou ID token vérifié par
+   l'opérateur hors application pour ce compte confirmé. Une
+   tentative refusée ne révèle pas le `sub` (audit en HMAC) et ne
+   lie aucun compte. Ne pas deviner un `sub`, ne pas utiliser le
+   courriel comme clé.
+3. Insertion administrée en base (exemple fictif) :
+
+```sql
+INSERT INTO browser_identities
+  (id, issuer, subject, tenant_id, actor_id, display_email, scopes,
+   disabled_at, created_at, updated_at)
+VALUES
+  ('identite-exemple', 'https://accounts.google.com', '<sub confirmé>',
+   '<tenant>', '<acteur>', NULL, 'read', NULL,
+   CAST(strftime('%s','now') AS INTEGER), CAST(strftime('%s','now') AS INTEGER));
 ```
 
-- `enroll` refuse un tenant inconnu, des scopes hors `read`/`hitl`,
-  et toute réassociation d'une identité déjà associée (désactiver
-  d'abord, jamais de réassociation implicite).
-- `disable` désactive l'association et révoque immédiatement toutes
-  ses sessions, sur toutes les instances.
-- Le courriel d'indice n'est qu'un affichage ; il ne donne aucun
-  droit.
+Sur PostgreSQL, remplacer les deux `CAST(strftime(...))` par
+`CAST(EXTRACT(EPOCH FROM now()) AS BIGINT)`.
+
+Droits possibles : `read`, `read,hitl`, `read,settings`,
+`read,hitl,settings`. Jamais `admin`.
+
+## Révocation et désactivation
+
+Désactiver une identité rend ses sessions inutilisables
+immédiatement ; révoquer aussi les lignes de session :
+
+```sql
+UPDATE browser_identities SET disabled_at = <epoch> WHERE id = '<id>';
+UPDATE browser_sessions SET revoked_at = <epoch>
+ WHERE identity_id = '<id>' AND revoked_at IS NULL;
+```
+
+La déconnexion utilisateur révoque sa session en base. L'expiration
+absolue borne toute session oubliée.
 
 ## Rollback
 
-Mettre `OHADA_GOOGLE_AUTH_ENABLED=false` (ou retirer la variable) et
-redéployer : l'écran de connexion n'affiche plus le bouton Google,
-aucun cookie n'authentifie, le Bearer et les six écrans sont
-inchangés. Les tables `google_identity_associations`,
-`browser_sessions` et `oidc_transactions` (migration 0022, additive)
-peuvent rester en place ; les sessions existantes deviennent
-inutilisables dès le flag fermé.
+Fermer `OHADA_GOOGLE_AUTH_ENABLED` et redéployer : le bouton
+disparaît, le démarrage OIDC refuse, le cookie de session
+n'authentifie plus, le Bearer manuel continue de fonctionner.
+Les tables `browser_identities`, `oidc_transactions` et
+`browser_sessions` (migration 0022, additive) peuvent rester en
+place ; aucune migration destructive.
 
-## Journaux
+## Exploitabilité
 
-Les événements `GOOGLE_LOGIN_SUCCESS`, `GOOGLE_LOGIN_FAILURE`
-(motif codé : annulation, state, rejeu, identité inconnue ou
-désactivée…) et `GOOGLE_LOGOUT` sont journalisés sans courriel, sans
-`sub` en clair (haché), sans code OAuth ni jeton. Ne jamais
-journaliser courriels ni secrets en clair.
+- Aucun identifiant de session, code OAuth, jeton Google, secret
+  ni courriel en clair dans les erreurs, traces et journaux
+  applicatifs : les audits portent des HMAC et des codes bornés.
+  Le retour `form_post` évite le code en query string ; la
+  redirection finale est une URL propre, sans cache ni referrer.
+- Vérifier en préprod que les journaux Cloud Run ne contiennent
+  ni code ni cookie : le callback est un POST, l'URL journalisée
+  ne porte pas le corps.
+
+## Smoke Google réel (séparé, après feu vert)
+
+Un seul compte autorisé, données fictives :
+
+1. `GET /health` répond 200.
+2. Ouvrir `/connexion`, « Se connecter avec Google », compte
+   autorisé : arrivée sur l'accueil, bon tenant affiché, bouton
+   « Se déconnecter » présent.
+3. Actualiser : session toujours valide. Se déconnecter :
+   retour `/connexion`, écrans métier fermés, bouton retour du
+   navigateur sans données de l'ancienne session.
+4. Compte Google non préautorisé : « Compte non autorisé »,
+   aucune écriture, aucun tenant affiché.
+5. Annuler chez Google : « Connexion annulée ».
+6. Contrôler les journaux : aucun code, cookie, jeton ni courriel.

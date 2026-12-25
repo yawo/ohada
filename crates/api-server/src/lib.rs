@@ -36,8 +36,8 @@ use tower_http::{
 };
 use uuid::Uuid;
 
+pub(crate) mod auth;
 pub(crate) mod files_settings;
-pub mod google_auth;
 pub mod ingestion;
 pub mod migrations;
 pub(crate) mod reconciliation;
@@ -46,6 +46,7 @@ mod suggestions;
 pub mod test_support;
 pub use suggestions::build_vertex_catalog_snapshot;
 
+pub use auth::{parse_google_auth_config, GoogleAuthConfig};
 pub use migrations::run_migrations;
 
 #[derive(Clone)]
@@ -79,10 +80,9 @@ pub struct AppState {
     /// seulement flag ouvert ET pack affecté effectivement
     /// published (`sn-2026-v1-2`) ; aucun repli CI/TG.
     sn_enabled: bool,
-    /// Connexion Google (#163), désactivée par défaut (`None`) :
-    /// aucun cookie de session n'authentifie alors, le Bearer est
-    /// inchangé. Activée seulement par configuration explicite.
-    google_auth: Option<Arc<google_auth::GoogleAuth>>,
+    /// Connexion Google / sessions navigateur (#163), désactivée par
+    /// défaut : le cookie de session n'authentifie alors pas.
+    browser_auth: auth::BrowserAuth,
 }
 
 /// Parse strict du flag SN (#112) : absent/`false`/`0` = fermé,
@@ -95,10 +95,6 @@ pub fn parse_sn_enabled(value: Option<&str>) -> Result<bool> {
     }
 }
 
-/// Mode d'authentification du principal (#163). Les deux modes sont
-/// mutuellement exclusifs : une requête Bearer n'est jamais
-/// authentifiée par cookie en repli, et une session navigateur
-/// n'envoie jamais de Bearer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AuthKind {
     Bearer,
@@ -112,12 +108,10 @@ struct TenantPrincipal {
     token_id: String,
     scopes: Vec<ApiScope>,
     auth_kind: AuthKind,
-    /// Courriel vérifié affiché (session Google uniquement), jamais
-    /// une clé d'autorisation.
-    email: Option<String>,
-    /// Jeton CSRF propre à la session (mode session uniquement),
-    /// exposé par `GET /me`, jamais stocké en clair.
+    /// Jeton CSRF propre à la session navigateur, exposé par `/me`
+    /// uniquement ; `None` en mode Bearer.
     csrf_token: Option<String>,
+    session_expires_at: Option<i64>,
 }
 
 pub struct TenantCredential {
@@ -143,6 +137,10 @@ fn country_code_str(country: CountryCode) -> &'static str {
 pub enum ApiScope {
     Read,
     Hitl,
+    /// Modification des réglages du tenant, isolée de l'administration
+    /// des jetons/tenants (#163) : attribuable explicitement à une
+    /// identité navigateur, jamais implicite.
+    Settings,
     Admin,
 }
 
@@ -151,6 +149,7 @@ impl ApiScope {
         match self {
             Self::Read => "read",
             Self::Hitl => "hitl",
+            Self::Settings => "settings",
             Self::Admin => "admin",
         }
     }
@@ -178,7 +177,7 @@ impl AppState {
             frontend_dist: None,
             country_pack_resolver: None,
             sn_enabled: false,
-            google_auth: None,
+            browser_auth: auth::BrowserAuth::disabled(),
         })
     }
 
@@ -219,15 +218,21 @@ impl AppState {
         self
     }
 
-    /// Active la connexion Google (#163) avec une configuration
-    /// validée. Sans cet appel, Google reste désactivé.
-    pub fn with_google_auth(mut self, google_auth: google_auth::GoogleAuth) -> Self {
-        self.google_auth = Some(Arc::new(google_auth));
-        self
+    /// Active la connexion Google (#163) si une configuration est
+    /// fournie (`parse_google_auth_config`) ; `None` = désactivée,
+    /// sessions navigateur refusées, Bearer inchangé.
+    pub fn with_google_auth(mut self, config: Option<GoogleAuthConfig>) -> Result<Self> {
+        self.browser_auth = match config {
+            Some(config) => auth::BrowserAuth::google(config)?,
+            None => auth::BrowserAuth::disabled(),
+        };
+        Ok(self)
     }
 
-    pub(crate) fn google_auth(&self) -> Option<&Arc<google_auth::GoogleAuth>> {
-        self.google_auth.as_ref()
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_browser_auth(mut self, browser_auth: auth::BrowserAuth) -> Self {
+        self.browser_auth = browser_auth;
+        self
     }
 
     /// Garde d'affectation pays/pack à la création d'un tenant
@@ -499,6 +504,7 @@ fn parse_scopes(value: &str) -> Option<Vec<ApiScope>> {
         .map(|scope| match scope {
             "read" => Some(ApiScope::Read),
             "hitl" => Some(ApiScope::Hitl),
+            "settings" => Some(ApiScope::Settings),
             "admin" => Some(ApiScope::Admin),
             _ => None,
         })
@@ -561,29 +567,77 @@ fn unix_timestamp() -> Result<i64, ApiError> {
     i64::try_from(seconds).map_err(|_| ApiError::internal())
 }
 
-/// Point d'entrée unique d'authentification. `Authorization` présent
-/// (même invalide) = mode Bearer, sans aucun repli cookie. Sans
-/// `Authorization`, un cookie de session valide authentifie en mode
-/// navigateur si Google est activé. Sinon, le chemin Bearer historique
-/// répond 401 comme avant.
-pub(crate) async fn authenticate(
-    headers: &HeaderMap,
+/// Quota applicatif partagé Bearer/session navigateur (#163) :
+/// même fenêtre, même limite, journalisation sans secret.
+pub(crate) async fn enforce_rate_limit(
     state: &AppState,
-    required_scope: ApiScope,
-) -> Result<TenantPrincipal, ApiError> {
-    if headers.get(header::AUTHORIZATION).is_none()
-        && google_auth::session_cookie(headers).is_some()
-    {
-        return google_auth::authenticate_session(headers, state, required_scope).await;
+    credential_hash: &str,
+    tenant_id: &str,
+    actor_id: &str,
+) -> Result<(), ApiError> {
+    let now = unix_timestamp()?;
+    let request_count: i64 = sqlx::query_scalar(
+        "INSERT INTO api_auth_state \
+         (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+         VALUES ($1, 0, $2, NULL, $2, 1, $2) \
+         ON CONFLICT (token_hash) DO UPDATE SET \
+           failures = 0, failure_window_start = $2, locked_until = NULL, \
+           request_count = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
+                                THEN 1 ELSE api_auth_state.request_count + 1 END, \
+           rate_window_start = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
+                                    THEN $2 ELSE api_auth_state.rate_window_start END, \
+           updated_at = $2 \
+         RETURNING request_count",
+    )
+    .bind(credential_hash)
+    .bind(now)
+    .bind(RATE_LIMIT_WINDOW_SECONDS)
+    .fetch_one(&state.pool)
+    .await?;
+    audit_auth_event(
+        &state.pool,
+        Some(tenant_id),
+        actor_id,
+        "AUTH_SUCCESS",
+        credential_hash,
+        "authenticated",
+    )
+    .await?;
+    if request_count > RATE_LIMIT_REQUESTS {
+        audit_auth_event(
+            &state.pool,
+            Some(tenant_id),
+            actor_id,
+            "AUTH_RATE_LIMITED",
+            credential_hash,
+            "request_limit_exceeded",
+        )
+        .await?;
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+        ));
     }
-    authenticate_bearer(headers, state, required_scope).await
+    Ok(())
 }
 
-async fn authenticate_bearer(
+async fn authenticate(
     headers: &HeaderMap,
     state: &AppState,
     required_scope: ApiScope,
 ) -> Result<TenantPrincipal, ApiError> {
+    // Modes mutuellement exclusifs (#163) : sans en-tête
+    // Authorization, seule la session navigateur peut authentifier ;
+    // avec un en-tête Authorization (même invalide), seul le Bearer
+    // décide, le cookie n'est jamais un repli.
+    if headers.get(header::AUTHORIZATION).is_none() {
+        if let Some(principal) =
+            auth::authenticate_browser_session(headers, state, required_scope).await?
+        {
+            return Ok(principal);
+        }
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -680,48 +734,7 @@ async fn authenticate_bearer(
     let token_id: String = row.try_get("id")?;
     let scope_value: String = row.try_get("scopes")?;
     let scopes = decode_scopes(&scope_value).ok_or_else(ApiError::internal)?;
-    let request_count: i64 = sqlx::query_scalar(
-        "INSERT INTO api_auth_state \
-         (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
-         VALUES ($1, 0, $2, NULL, $2, 1, $2) \
-         ON CONFLICT (token_hash) DO UPDATE SET \
-           failures = 0, failure_window_start = $2, locked_until = NULL, \
-           request_count = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
-                                THEN 1 ELSE api_auth_state.request_count + 1 END, \
-           rate_window_start = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
-                                    THEN $2 ELSE api_auth_state.rate_window_start END, \
-           updated_at = $2 \
-         RETURNING request_count",
-    )
-    .bind(&token_hash)
-    .bind(now)
-    .bind(RATE_LIMIT_WINDOW_SECONDS)
-    .fetch_one(&state.pool)
-    .await?;
-    audit_auth_event(
-        &state.pool,
-        Some(&tenant_id),
-        &actor_id,
-        "AUTH_SUCCESS",
-        &token_hash,
-        "authenticated",
-    )
-    .await?;
-    if request_count > RATE_LIMIT_REQUESTS {
-        audit_auth_event(
-            &state.pool,
-            Some(&tenant_id),
-            &actor_id,
-            "AUTH_RATE_LIMITED",
-            &token_hash,
-            "request_limit_exceeded",
-        )
-        .await?;
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate limit exceeded",
-        ));
-    }
+    enforce_rate_limit(state, &token_hash, &tenant_id, &actor_id).await?;
     if !scopes.contains(&ApiScope::Admin) && !scopes.contains(&required_scope) {
         audit_auth_event(
             &state.pool,
@@ -740,12 +753,26 @@ async fn authenticate_bearer(
         token_id,
         scopes,
         auth_kind: AuthKind::Bearer,
-        email: None,
         csrf_token: None,
+        session_expires_at: None,
     })
 }
 
-pub(crate) async fn audit_auth_event(
+/// Administration des jetons/tenants : Bearer admin uniquement, une
+/// session navigateur ne peut jamais y accéder (#163), même si une
+/// future association lui donne le droit de modifier les réglages.
+async fn authenticate_bearer_admin(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<TenantPrincipal, ApiError> {
+    let principal = authenticate(headers, state, ApiScope::Admin).await?;
+    if principal.auth_kind != AuthKind::Bearer {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    Ok(principal)
+}
+
+async fn audit_auth_event(
     pool: &AnyPool,
     tenant_id: Option<&str>,
     actor: &str,
@@ -753,14 +780,56 @@ pub(crate) async fn audit_auth_event(
     token_hash: &str,
     detail: &str,
 ) -> Result<(), ApiError> {
+    audit_auth_event_entity(
+        pool,
+        tenant_id,
+        actor,
+        action,
+        "API_TOKEN",
+        token_hash,
+        detail,
+    )
+    .await
+}
+
+pub(crate) async fn audit_browser_event(
+    pool: &AnyPool,
+    tenant_id: Option<&str>,
+    actor: &str,
+    action: &str,
+    entity_id_hash: &str,
+    detail: &str,
+) -> Result<(), ApiError> {
+    audit_auth_event_entity(
+        pool,
+        tenant_id,
+        actor,
+        action,
+        "BROWSER_SESSION",
+        entity_id_hash,
+        detail,
+    )
+    .await
+}
+
+async fn audit_auth_event_entity(
+    pool: &AnyPool,
+    tenant_id: Option<&str>,
+    actor: &str,
+    action: &str,
+    entity: &str,
+    token_hash: &str,
+    detail: &str,
+) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
-         VALUES ($1, $2, $3, $4, 'API_TOKEN', $5, $6, CAST(CURRENT_TIMESTAMP AS TEXT))",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, CAST(CURRENT_TIMESTAMP AS TEXT))",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(tenant_id)
     .bind(actor)
     .bind(action)
+    .bind(entity)
     .bind(token_hash)
     .bind(json!({ "detail": detail }).to_string())
     .execute(pool)
@@ -938,10 +1007,10 @@ const OPENAPI_SPEC: &str = include_str!("../../../specs/openapi.json");
 /// Routes exposees par l'API, en syntaxe axum. Source unique partagee par le
 /// routeur et le test de couverture du contrat OpenAPI.
 pub const API_ROUTES: &[&str] = &[
-    "/auth/config",
     "/auth/google/start",
     "/auth/google/callback",
     "/auth/logout",
+    "/auth/session-config",
     "/auth/rotate",
     "/documents",
     "/documents/:id",
@@ -1917,15 +1986,45 @@ async fn list_statement_line_allocations(
     })))
 }
 
+/// Garde CSRF (#163) : toute écriture portant un cookie de session
+/// valide sans Bearer exige Origin exact + en-tête CSRF propre à la
+/// session, formulaires multipart et déconnexion compris. Le
+/// callback Google `form_post` est exempté (POST intersite lié par
+/// le cookie de transaction à usage unique). Une session invalide
+/// ou expirée passe jusqu'à `authenticate`, qui répond 401.
+async fn csrf_guard(
+    State(state): State<AppState>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Result<Response, ApiError> {
+    let unsafe_method = matches!(
+        *request.method(),
+        Method::POST | Method::PATCH | Method::PUT | Method::DELETE
+    );
+    // La déconnexion agit sur le cookie même si un Bearer est
+    // présent : elle reste toujours protégée CSRF.
+    let logout = request.uri().path() == "/auth/logout";
+    if unsafe_method
+        && request.uri().path() != "/auth/google/callback"
+        && (logout || request.headers().get(header::AUTHORIZATION).is_none())
+    {
+        if let Some(session_id) = auth::cookie_value(request.headers(), auth::SESSION_COOKIE) {
+            if auth::session_is_valid(&state, &session_id).await? {
+                auth::verify_csrf(request.headers(), &state, &session_id)?;
+            }
+        }
+    }
+    Ok(next.run(request).await)
+}
+
 pub fn router(state: AppState) -> Router {
-    let state_for_csrf = state.clone();
     let cors_origins = state.cors_origins.clone();
     let frontend_dist = state.frontend_dist.clone();
     let router = Router::new()
-        .route("/auth/config", get(google_auth::get_auth_config))
-        .route("/auth/google/start", get(google_auth::google_start))
-        .route("/auth/google/callback", post(google_auth::google_callback))
-        .route("/auth/logout", post(google_auth::logout))
+        .route("/auth/google/start", get(auth::google_start))
+        .route("/auth/google/callback", post(auth::google_callback))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/session-config", get(auth::session_config))
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))
@@ -1995,7 +2094,8 @@ pub fn router(state: AppState) -> Router {
             "/tenants/:tenant_id/statement-lines/:line_id/allocations",
             post(allocate_statement_line).get(list_statement_line_allocations),
         )
-        .with_state(state);
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn_with_state(state, csrf_guard));
     // Frontend meme origine : tout GET hors prefixes API sert dist/
     // (assets) ou index.html (routes SPA). Les routes API ci-dessus
     // restent prioritaires, le fallback ne les masque jamais.
@@ -2006,18 +2106,8 @@ pub fn router(state: AppState) -> Router {
         }),
         None => router,
     };
-    // Garde CSRF des écritures sous cookie (#163) : Origin exact +
-    // en-tête propre à la session, avant tout handler. Le Bearer
-    // n'est pas concerné, le callback Google form_post a sa propre
-    // liaison navigateur (cookie de transaction + state).
-    let router = router.layer(axum::middleware::from_fn_with_state(
-        state_for_csrf,
-        google_auth::csrf_guard,
-    ));
     // Sans origine configuree, aucune couche CORS : les preflights
     // n'obtiennent pas d'en-tete et le navigateur bloque l'appel.
-    // Jamais de CORS avec credentials : la session cookie est
-    // même-origine uniquement.
     if cors_origins.is_empty() {
         router
     } else {
@@ -4052,11 +4142,7 @@ async fn rotate_token(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    // #163 : une session navigateur ne peut jamais faire tourner les
-    // jetons API, même si une future association lui donnait un droit
-    // de réglages. Garde explicite, indépendante des scopes.
-    google_auth::reject_browser_session(&headers)?;
-    let principal = authenticate(&headers, &state, ApiScope::Admin).await?;
+    let principal = authenticate_bearer_admin(&headers, &state).await?;
     let token = format!("ohada_{}", Uuid::new_v4().simple());
     let token_hash = hash_token(&state.token_hash_key, &token).map_err(|_| ApiError::internal())?;
     let token_id = Uuid::new_v4().to_string();
@@ -4207,9 +4293,7 @@ async fn create_tenant(
     headers: HeaderMap,
     Json(request): Json<CreateTenantRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    // #163 : idem rotation — jamais de création de tenant en session.
-    google_auth::reject_browser_session(&headers)?;
-    let principal = authenticate(&headers, &state, ApiScope::Admin).await?;
+    let principal = authenticate_bearer_admin(&headers, &state).await?;
     let tenant_id = request.id.trim().to_owned();
     let name = request.name.trim().to_owned();
     if tenant_id.is_empty() || name.is_empty() {
@@ -5676,6 +5760,11 @@ mod tests {
         .await?;
         sqlx::raw_sql(include_str!(
             "../../../migrations/0020_proposal_blocked_cases.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0022_browser_sessions.sql"
         ))
         .execute(&pool)
         .await?;

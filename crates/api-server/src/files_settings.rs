@@ -19,7 +19,7 @@
 
 use crate::{
     authenticate, bad_request, require_tenant_path, write_audit_for_tenant, ApiError, ApiScope,
-    AppState, AuthKind,
+    AppState,
 };
 use axum::{
     extract::{Path, State},
@@ -51,35 +51,25 @@ fn resolve_storage_dir(state: &AppState) -> Option<PathBuf> {
     })
 }
 
-/// `GET /me` : acteur courant et tenant résolus depuis le jeton
-/// Bearer ou la session navigateur (#163). N'importe quel scope
-/// valide suffit (lecture seule). En mode session, renvoie aussi le
-/// courriel vérifié affiché et le jeton CSRF propre à la session ;
-/// jamais de jeton Google.
+/// `GET /me` : acteur courant et tenant(s) resolus depuis le jeton.
+/// N'importe quel scope valide suffit (lecture seule).
 pub(crate) async fn get_me(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
-    let auth_mode = match principal.auth_kind {
-        AuthKind::Bearer => "bearer",
-        AuthKind::BrowserSession => "google_session",
-    };
-    let mut response = Json(json!({
+    Ok(Json(json!({
         "actor": principal.actor_id,
         "tenant_id": principal.tenant_id,
         "tenants": [principal.tenant_id],
         "scopes": principal.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
-        "auth_mode": auth_mode,
-        "email": principal.email,
+        "auth_method": match principal.auth_kind {
+            crate::AuthKind::Bearer => "bearer",
+            crate::AuthKind::BrowserSession => "browser_session",
+        },
         "csrf_token": principal.csrf_token,
-    }))
-    .into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    Ok(response)
+        "session_expires_at": principal.session_expires_at,
+    })))
 }
 
 /// `GET /tenants/{id}/documents/{doc_id}/file` : sert le fichier uploade
@@ -242,7 +232,9 @@ pub(crate) struct PatchTenantSettingsRequest {
     reconciliation_date_window_days: Option<i32>,
 }
 
-/// `PATCH /tenants/{id}/settings` (scope admin) : met a jour les seuils
+/// `PATCH /tenants/{id}/settings` (scope settings, admin Bearer
+/// inclus ; une session navigateur n'y accède que si le droit
+/// settings lui a été explicitement attribué, #163) : met a jour les seuils
 /// fournis uniquement (entiers uniquement, `0` desactive le seuil de
 /// montant). Chaque changement reel est ecrit dans `audit_log`.
 pub(crate) async fn patch_tenant_settings(
@@ -251,7 +243,7 @@ pub(crate) async fn patch_tenant_settings(
     Path(tenant_id): Path<String>,
     Json(request): Json<PatchTenantSettingsRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = authenticate(&headers, &state, ApiScope::Admin).await?;
+    let principal = authenticate(&headers, &state, ApiScope::Settings).await?;
     require_tenant_path(&principal, &tenant_id)?;
     if request.hitl_amount_threshold_xof.is_none()
         && request.hitl_confidence_threshold_bp.is_none()

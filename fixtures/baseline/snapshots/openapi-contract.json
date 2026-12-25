@@ -6,9 +6,6 @@
   },
   "openapi": "3.0.3",
   "paths": {
-    "/auth/config": [
-      "get"
-    ],
     "/auth/google/callback": [
       "post"
     ],
@@ -20,6 +17,9 @@
     ],
     "/auth/rotate": [
       "post"
+    ],
+    "/auth/session-config": [
+      "get"
     ],
     "/documents": [
       "post"
@@ -199,5 +199,5 @@
     "ThirdPartyView",
     "XofAmount"
   ],
-  "sha256_canonical": "b2e18d5d68f09487a3da434d45aa4592a927daadce52955b974ff7236a6d9e7a"
+  "sha256_canonical": "3c9c359478024ce6de95c1189982e6ed43a51808d99ddccffde2b5752c19741b"
 }
