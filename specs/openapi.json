@@ -1282,7 +1282,7 @@
       "get": {
         "operationId": "listJournalEntries",
         "summary": "Ecritures du grand livre",
-        "description": "Exige le scope read. Liste paginee des ecritures du tenant, avec leurs lignes. Filtres : status (EntryStatus), journal_code, from/to (entry_date YYYY-MM-DD).",
+        "description": "Exige le scope read. Liste paginee des ecritures du tenant, avec leurs lignes. Filtres : status (EntryStatus), journal_code, from/to (entry_date YYYY-MM-DD). Tri par defaut croissant (entry_date, created_at, id) ; sort=entry_date_desc trie par date d'ecriture decroissante (created_at, id decroissants a date egale), avant LIMIT/OFFSET. Toute autre valeur de sort est refusee (400).",
         "security": [
           {
             "bearerAuth": []
@@ -1348,6 +1348,18 @@
               "type": "integer",
               "minimum": 0,
               "default": 0
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "description": "Tri opt-in : entry_date_desc = dernieres ecritures d'abord, avant pagination",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "entry_date_desc"
+              ]
             }
           }
         ],

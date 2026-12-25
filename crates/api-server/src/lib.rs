@@ -4423,6 +4423,9 @@ struct JournalEntriesQuery {
     to: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    /// Tri opt-in (#155) : `entry_date_desc` = dernières écritures
+    /// d'abord. Absent = ordre historique croissant, inchangé.
+    sort: Option<String>,
 }
 
 async fn list_journal_entries(
@@ -4441,6 +4444,16 @@ async fn list_journal_entries(
             return Err(bad_request("invalid status"));
         }
     }
+    // Tri descendant opt-in (#155) : appliqué avant LIMIT/OFFSET,
+    // sinon la première page renversée ne donne pas les dernières
+    // écritures du tenant. À date d'écriture égale, created_at puis
+    // id décroissants : ordre total stable, déterministe entre pages.
+    // Toute autre valeur est refusée, jamais ignorée en silence.
+    let order = match query.sort.as_deref() {
+        None => "entry_date, created_at, id",
+        Some("entry_date_desc") => "entry_date DESC, created_at DESC, id DESC",
+        Some(_) => return Err(bad_request("invalid sort")),
+    };
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let rows = sqlx::query(&format!(
@@ -4449,7 +4462,7 @@ async fn list_journal_entries(
          AND ($3 IS NULL OR journal_code = $3) \
          AND ($4 IS NULL OR entry_date >= $4) \
          AND ($5 IS NULL OR entry_date <= $5) \
-         ORDER BY entry_date, created_at, id LIMIT $6 OFFSET $7"
+         ORDER BY {order} LIMIT $6 OFFSET $7"
     ))
     .bind(&tenant_id)
     .bind(query.status.as_deref())
@@ -7700,6 +7713,126 @@ mod tests {
             list_b["tasks"][1]["summary"]["primary_reason"]["code"],
             "TOTALS_INCONSISTENT"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn journal_entries_sort_entry_date_desc_before_pagination() -> Result<()> {
+        // #155 : tri descendant opt-in appliqué avant LIMIT/OFFSET,
+        // stable à date égale (created_at, id décroissants), ordre
+        // par défaut inchangé, valeur inconnue refusée. Scope read.
+        let (app, pool, tokens) = test_app().await?;
+        for (id, entry_date, status, created_at) in [
+            (
+                "entry-155-old",
+                "2026-01-01",
+                "POSTED",
+                "2026-01-01T09:00:00Z",
+            ),
+            (
+                "entry-155-mid-a",
+                "2026-02-01",
+                "POSTED",
+                "2026-02-01T10:00:00Z",
+            ),
+            (
+                "entry-155-mid-b",
+                "2026-02-01",
+                "POSTED",
+                "2026-02-01T11:00:00Z",
+            ),
+            (
+                // Même date et même created_at que mid-b : id départage.
+                "entry-155-mid-c",
+                "2026-02-01",
+                "POSTED",
+                "2026-02-01T11:00:00Z",
+            ),
+            (
+                "entry-155-draft",
+                "2026-03-01",
+                "DRAFT",
+                "2026-03-01T09:00:00Z",
+            ),
+            (
+                "entry-155-pending",
+                "2026-03-02",
+                "PENDING_HITL",
+                "2026-03-02T09:00:00Z",
+            ),
+            (
+                "entry-155-rejected",
+                "2026-03-03",
+                "REJECTED",
+                "2026-03-03T09:00:00Z",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO journal_entries \
+                 (id, tenant_id, journal_code, entry_date, description, status, created_at) \
+                 VALUES ($1, 'tenant-a', 'DB155', $2, 'Ecriture fictive 155', $3, $4)",
+            )
+            .bind(id)
+            .bind(entry_date)
+            .bind(status)
+            .bind(created_at)
+            .execute(&pool)
+            .await?;
+        }
+        let ids = |list: &Value| {
+            list["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .map(|entry| entry["id"].as_str().expect("id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        // Défaut : croissant historique, inchangé.
+        let (status, list) = fetch_json(
+            app.clone(),
+            &tokens.read_a,
+            "/tenants/tenant-a/journal-entries?status=POSTED&journal_code=DB155",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(
+            ids(&list),
+            vec![
+                "entry-155-old",
+                "entry-155-mid-a",
+                "entry-155-mid-b",
+                "entry-155-mid-c",
+            ]
+        );
+        // Descendant avant pagination : limit=2 donne les deux
+        // dernières POSTED (pas la première page renversée), les
+        // statuts plus récents non POSTED restent exclus.
+        let (status, list) = fetch_json(
+            app.clone(),
+            &tokens.read_a,
+            "/tenants/tenant-a/journal-entries?status=POSTED&journal_code=DB155\
+             &sort=entry_date_desc&limit=2",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(ids(&list), vec!["entry-155-mid-c", "entry-155-mid-b"]);
+        // Page suivante descendante, sans doublon ni omission.
+        let (_, list) = fetch_json(
+            app.clone(),
+            &tokens.read_a,
+            "/tenants/tenant-a/journal-entries?status=POSTED&journal_code=DB155\
+             &sort=entry_date_desc&limit=2&offset=2",
+        )
+        .await;
+        assert_eq!(ids(&list), vec!["entry-155-mid-a", "entry-155-old"]);
+        // Valeur de tri inconnue : refusée, jamais ignorée.
+        let (status, _) = fetch_json(
+            app,
+            &tokens.read_a,
+            "/tenants/tenant-a/journal-entries?sort=entry_date_asc",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         Ok(())
     }
 

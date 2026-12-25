@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState } from "react"
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
-import { Link } from "react-router-dom"
+import { Link, useSearchParams } from "react-router-dom"
 import { Info, Lock, TriangleAlert } from "lucide-react"
 import { useTenant } from "@/api/tenant"
 import { Button } from "@/components/ui/button"
@@ -22,6 +22,7 @@ import {
   loadHitlTasks,
   queueReasonTone,
   queueTtcLabel,
+  visibleQueueReasons,
   type HitlQueueReason,
   type HitlQueueStatus,
   type HitlQueueTask,
@@ -140,15 +141,8 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
   const blocked = task.status === "BLOCKED"
   const invoiceDate = formatInvoiceDate(summary.invoice_date)
   const enteredDate = formatInvoiceDate(task.created_at.slice(0, 10))
-  const expertNote = summary.expert_note
-  const primaryReason =
-    summary.primary_reason !== null &&
-    expertNote !== null &&
-    (summary.primary_reason.code === expertNote.code ||
-      (summary.primary_reason.message !== "" &&
-        summary.primary_reason.message === expertNote.message))
-      ? null
-      : summary.primary_reason
+  const { primary: primaryReason, expert: expertNote } =
+    visibleQueueReasons(task)
   const belowThreshold =
     task.confidence_bp !== null && task.confidence_bp < thresholdBp
   const reviewLabel = `Revoir le dossier ${
@@ -400,7 +394,26 @@ const EMPTY_MESSAGES: Record<QueueTab, { title: string; text: string }> = {
 function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean }) {
   const [tab, setTab] = useState<QueueTab>("ALL")
   const [page, setPage] = useState(0)
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+  // Lien profond (#155) : ?task=<id> ouvre le détail via
+  // GET /hitl/{task_id}, même hors de la page courante et après
+  // rechargement. Paramètre absent ou vide : file normale. Aucun
+  // jeton dans le lien. Onglet, pagination et focus survivent à
+  // l'aller-retour car l'état de la file reste monté.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const taskParam = searchParams.get("task")
+  const selectedTaskId =
+    taskParam !== null && taskParam.trim() !== "" ? taskParam : null
+  const setSelectedTaskId = (taskId: string | null) => {
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current)
+        if (taskId === null) next.delete("task")
+        else next.set("task", taskId)
+        return next
+      },
+      { replace: taskId === null },
+    )
+  }
   const reviewButtons = useRef(new Map<string, HTMLButtonElement>())
   const lastReviewedId = useRef<string | null>(null)
   const tabButtons = useRef(new Map<QueueTab, HTMLButtonElement>())

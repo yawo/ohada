@@ -1,15 +1,23 @@
-import { NavLink, Route, Routes } from "react-router-dom"
+import { NavLink, Route, Routes, useLocation } from "react-router-dom"
+import { useQuery } from "@tanstack/react-query"
+import { Landmark } from "lucide-react"
 import LedgerPage from "@/features/ledger/LedgerPage"
 import ReconciliationPage from "@/features/reconciliation/ReconciliationPage"
 import InvoicesPage from "@/features/invoices/InvoicesPage"
 import SettingsPage from "@/features/settings/SettingsPage"
 import UploadPage from "@/features/upload/UploadPage"
+import DashboardPage from "@/features/dashboard/DashboardPage"
+import { activeCountryCode, countryName } from "@/features/dashboard/dashboard"
+import { loadTenantSettings, tenantSettingsKey } from "@/features/settings/settingsQuery"
+import { useTenant } from "@/api/tenant"
 import { CopilotDrawer } from "@/components/copilot/CopilotDrawer"
 import { cn } from "@/lib/utils"
 
 // Routes declarees dans le scaffold (issue #61). Les issues d'ecrans de la
 // vague 2 (#63, #64, #65) remplissent leur dossier features/ sans toucher
-// a ce fichier.
+// a ce fichier. Exception #155 : l'accueil (tableau de bord) a son
+// habillage d'en-tête propre (vert pin, maquette validée) ; les autres
+// écrans gardent l'en-tête historique, destinations inchangées.
 const navItems = [
   { to: "/", label: "Accueil", end: true },
   { to: "/ledger", label: "Ledger", end: false },
@@ -19,47 +27,123 @@ const navItems = [
   { to: "/settings", label: "Réglages", end: false },
 ]
 
-function HomePage() {
+// Libellés de la maquette d'accueil (#155), mêmes destinations.
+const homeNavItems = [
+  { to: "/", label: "Accueil", end: true },
+  { to: "/invoices", label: "Factures / HITL", end: false },
+  { to: "/ledger", label: "Grand livre", end: false },
+  { to: "/reconciliation", label: "Rapprochement", end: false },
+  { to: "/upload", label: "Importer", end: false },
+  { to: "/settings", label: "Réglages", end: false },
+]
+
+/**
+ * Indicateur de pays de l'en-tête d'accueil : même provenance que la
+ * carte périmètre (réglages du tenant, country_code). Pays inconnu :
+ * aucun indicateur, jamais CI par défaut.
+ */
+function HomeCountryIndicator() {
+  const tenant = useTenant()
+  const settings = useQuery({
+    queryKey: tenantSettingsKey(tenant.tenantId ?? ""),
+    enabled: tenant.tenantId !== null,
+    retry: false,
+    queryFn: ({ signal }) => loadTenantSettings(tenant.tenantId ?? "", signal),
+  })
+  const active = activeCountryCode(settings.data?.country_code)
+  if (active === null) return null
   return (
-    <section className="space-y-2">
-      <h1 className="text-2xl font-semibold">Ohada</h1>
-      <p className="text-muted-foreground">
-        Espace comptable, revue OCR et copilote IA (SYSCOHADA, XOF entier).
-        Les écrans métier sont en préparation.
-      </p>
-    </section>
+    <span className="ml-auto hidden items-center gap-2 text-[13px] text-[#edf3ef] sm:inline-flex">
+      <span className="grid h-[25px] w-[27px] place-items-center rounded-[5px] border border-[#7e9a8f] text-[11px] font-bold tracking-wide text-[#f0d195]">
+        {active}
+      </span>
+      {countryName(active)}
+    </span>
+  )
+}
+
+function HomeHeader() {
+  return (
+    <header className="border-b-2 border-[#d9b677] bg-[#123a33] text-[#f8f5ef]">
+      <div className="mx-auto flex min-h-[69px] w-full max-w-[1280px] flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2 sm:px-6">
+        <span className="flex items-center gap-2.5 font-serif text-[28px] leading-none tracking-tight">
+          <span className="grid size-[33px] place-items-center rounded-lg border border-[#ab9a6d] text-[#e0bd75]">
+            <Landmark className="size-5" aria-hidden />
+          </span>
+          Ohada
+        </span>
+        <nav
+          aria-label="Navigation principale"
+          className="order-last flex w-full flex-wrap items-center gap-1 lg:order-none lg:w-auto"
+        >
+          {homeNavItems.map((item) => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.end}
+              className={({ isActive }) =>
+                cn(
+                  "rounded-lg px-3 py-2 text-sm text-[#e1e8e3] hover:bg-[#31554a] hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]",
+                  isActive && "bg-[#31554a] font-bold text-white",
+                )
+              }
+            >
+              {item.label}
+            </NavLink>
+          ))}
+        </nav>
+        <HomeCountryIndicator />
+        <CopilotDrawer className="border-[#7e9a8f] bg-transparent text-[#f8f5ef] disabled:opacity-100" />
+      </div>
+    </header>
   )
 }
 
 export default function App() {
+  const location = useLocation()
+  const isHome = location.pathname === "/"
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <header className="border-b">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
-          <span className="font-semibold">Ohada</span>
-          <nav aria-label="Navigation principale" className="order-last flex w-full flex-wrap items-center gap-1 sm:order-none sm:w-auto sm:flex-1">
-            {navItems.map((item) => (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                end={item.end}
-                className={({ isActive }) =>
-                  cn(
-                    "rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground",
-                    isActive && "bg-accent text-foreground",
-                  )
-                }
-              >
-                {item.label}
-              </NavLink>
-            ))}
-          </nav>
-          <CopilotDrawer />
-        </div>
-      </header>
-      <main className="mx-auto max-w-6xl px-4 py-6">
+    <div
+      className={cn(
+        "min-h-screen text-foreground",
+        isHome ? "bg-[#f4efec]" : "bg-background",
+      )}
+    >
+      {isHome ? (
+        <HomeHeader />
+      ) : (
+        <header className="border-b">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
+            <span className="font-semibold">Ohada</span>
+            <nav aria-label="Navigation principale" className="order-last flex w-full flex-wrap items-center gap-1 sm:order-none sm:w-auto sm:flex-1">
+              {navItems.map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
+                  className={({ isActive }) =>
+                    cn(
+                      "rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground",
+                      isActive && "bg-accent text-foreground",
+                    )
+                  }
+                >
+                  {item.label}
+                </NavLink>
+              ))}
+            </nav>
+            <CopilotDrawer />
+          </div>
+        </header>
+      )}
+      <main
+        className={cn(
+          "mx-auto w-full px-4 py-6",
+          isHome ? "max-w-[1280px] sm:px-6 sm:py-8" : "max-w-6xl",
+        )}
+      >
         <Routes>
-          <Route path="/" element={<HomePage />} />
+          <Route path="/" element={<DashboardPage />} />
           <Route path="/ledger" element={<LedgerPage />} />
           <Route path="/reconciliation" element={<ReconciliationPage />} />
           <Route path="/invoices" element={<InvoicesPage />} />

@@ -8,7 +8,7 @@ import type { components } from "@/api/schema.d.ts"
 import { Button } from "@/components/ui/button"
 import { formatXof, parseXof } from "@/lib/money"
 import { loadTenantSettings, tenantSettingsKey } from "../settings/settingsQuery"
-import { loadFinancialAccounts } from "./accounts"
+import { loadFinancialAccounts, loadStatementLines } from "./accounts"
 import { allocateStatementLine, loadPostedEntries, loadStatementLineAllocations, validateAllocations } from "./allocations"
 import { ruleLabel, scoreToPercent } from "./rules"
 import type { JournalEntryView } from "../ledger/entries.ts"
@@ -230,7 +230,7 @@ function Reconciliation({ tenantId, canWrite }: { tenantId: string; canWrite: bo
     queryKey: [...rootKey, "lines", account?.id], enabled: Boolean(account), retry: false,
     queryFn: ({ signal }) => {
       if (!account) throw new Error("Sélectionnez un compte financier.")
-      return callApi(api().GET("/tenants/{tenant_id}/financial-accounts/{financial_account_id}/statement-lines", { params: { path: { tenant_id: tenantId, financial_account_id: account.id } }, signal }))
+      return loadStatementLines(tenantId, account.id, signal)
     },
   })
   const activeLine = lines.data?.lines.find((line) => line.id === lineId)

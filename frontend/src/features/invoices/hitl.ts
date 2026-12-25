@@ -180,6 +180,26 @@ export function queueReasonTone(
   return status === "BLOCKED" ? "red" : "neutral"
 }
 
+/**
+ * Motifs à afficher pour un dossier : la note experte est unique —
+ * si le motif principal la répète (même code ou même message), il
+ * est masqué pour ne jamais montrer deux fois la même note (#153,
+ * repris par le tableau de bord #155).
+ */
+export function visibleQueueReasons(task: HitlQueueTask): {
+  primary: HitlQueueReason | null
+  expert: HitlQueueReason | null
+} {
+  const expert = task.summary.expert_note
+  const primary = task.summary.primary_reason
+  const duplicated =
+    primary !== null &&
+    expert !== null &&
+    (primary.code === expert.code ||
+      (primary.message !== "" && primary.message === expert.message))
+  return { primary: duplicated ? null : primary, expert }
+}
+
 /** Date de facture YYYY-MM-DD -> « 24 déc. 2026 » ; absent/illisible -> null. */
 export function formatInvoiceDate(value: string | null): string | null {
   if (value === null) return null
