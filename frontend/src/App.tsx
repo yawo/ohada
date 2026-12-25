@@ -93,7 +93,9 @@ function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean
           ))}
         </nav>
         <HomeCountryIndicator alwaysVisible={alwaysShowCountry} />
-        <CopilotDrawer className={cn("border-[#7e9a8f] bg-transparent text-[#f8f5ef] disabled:opacity-100", alwaysShowCountry && "max-lg:hidden")} />
+        {/* Copilot accessible à toute largeur, Grand livre compris :
+            l'en-tête se replie (flex-wrap) sans le masquer < 1024 px. */}
+        <CopilotDrawer className="shrink-0 whitespace-nowrap border-[#7e9a8f] bg-transparent text-[#f8f5ef] disabled:opacity-100" />
       </div>
     </header>
   )

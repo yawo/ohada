@@ -214,11 +214,20 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
   // des résultats visibles (page, filtre serveur ou filtre sur la
   // page), la première écriture visible est sélectionnée, ou
   // aucune. Jamais d'ancien détail sous une nouvelle sélection.
+  // Exception extourne (#158) : après le POST, la liste rechargée
+  // peut mettre l'extourne (datée du jour) en tête, voire pousser
+  // l'originale hors page. La sélection reste épinglée sur
+  // l'originale — détail relu par id, donc jamais périmé — pour
+  // que confirmation et remplacement ne disparaissent pas. Tout
+  // geste de navigation (autre écriture, filtre, tri, page)
+  // lève l'épinglage via clearReversal.
   const selectedId =
-    requestedSelectedId !== null &&
-    visibleEntries.some((entry) => entry.id === requestedSelectedId)
-      ? requestedSelectedId
-      : (visibleEntries[0]?.id ?? null)
+    reversal !== null
+      ? reversal.original.id
+      : requestedSelectedId !== null &&
+          visibleEntries.some((entry) => entry.id === requestedSelectedId)
+        ? requestedSelectedId
+        : (visibleEntries[0]?.id ?? null)
 
   const detailQuery = useQuery({
     queryKey: ["ledger", tenantId, "entry", selectedId],
@@ -240,6 +249,11 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
     void queryClient.invalidateQueries({ queryKey: ["ledger", tenantId] })
   }
 
+  const clearReversal = () => {
+    setReversal(null)
+    setReversalError(null)
+  }
+
   const handleReverse = async (entry: JournalEntryView) => {
     if (!canWrite || reversing) return
     setReversalError(null)
@@ -247,6 +261,9 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
     setReversing(true)
     try {
       const response = await reverseEntry(entry.id)
+      // Épingler avant l'invalidation : le GET suivant peut
+      // renvoyer l'extourne en tête de liste (#158).
+      setRequestedSelectedId(entry.id)
       setReversal({ original: entry, result: response })
       void queryClient.invalidateQueries({ queryKey: ["ledger", tenantId] })
     } catch (error) {
@@ -272,8 +289,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
   const selectEntry = (entry: JournalEntryView) => {
     if (entry.id !== selectedId) {
       setRequestedSelectedId(entry.id)
-      setReversal(null)
-      setReversalError(null)
+      clearReversal()
     }
     setMobileDetailOpen(true)
   }
@@ -340,6 +356,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               onChange={(event) => {
                 setJournalFilter(event.target.value)
                 setOffset(0)
+                clearReversal()
               }}
               className={cn(fieldControlClass, "min-w-[153px]")}
             >
@@ -359,6 +376,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               onChange={(event) => {
                 setFromFilter(event.target.value)
                 setOffset(0)
+                clearReversal()
               }}
               className={cn(fieldControlClass, "w-[145px]")}
             />
@@ -371,6 +389,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               onChange={(event) => {
                 setToFilter(event.target.value)
                 setOffset(0)
+                clearReversal()
               }}
               className={cn(fieldControlClass, "w-[145px]")}
             />
@@ -395,7 +414,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               Compte (ligne)
               <select
                 value={accountFilter}
-                onChange={(event) => setAccountFilter(event.target.value)}
+                onChange={(event) => { setAccountFilter(event.target.value); clearReversal() }}
                 className={cn(fieldControlClass, "min-w-[153px]")}
               >
                 <option value="">Tous les comptes</option>
@@ -410,7 +429,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               Tiers (ligne)
               <select
                 value={thirdPartyFilter}
-                onChange={(event) => setThirdPartyFilter(event.target.value)}
+                onChange={(event) => { setThirdPartyFilter(event.target.value); clearReversal() }}
                 className={cn(fieldControlClass, "min-w-[153px]")}
               >
                 <option value="">Tous les tiers</option>
@@ -428,7 +447,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 inputMode="numeric"
                 value={minTotal}
                 placeholder="Ex. 50000"
-                onChange={(event) => setMinTotal(event.target.value.replace(/[^0-9]/g, ""))}
+                onChange={(event) => { setMinTotal(event.target.value.replace(/[^0-9]/g, "")); clearReversal() }}
                 className={cn(fieldControlClass, "w-[125px]")}
               />
             </label>
@@ -439,13 +458,26 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 inputMode="numeric"
                 value={maxTotal}
                 placeholder="Ex. 500000"
-                onChange={(event) => setMaxTotal(event.target.value.replace(/[^0-9]/g, ""))}
+                onChange={(event) => { setMaxTotal(event.target.value.replace(/[^0-9]/g, "")); clearReversal() }}
                 className={cn(fieldControlClass, "w-[125px]")}
               />
             </label>
           </div>
         )}
       </section>
+
+      {reversal !== null && (
+        <div role="status" className="mb-[18px] flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-[var(--review-tone-14)] bg-[var(--review-green-bg)] px-4 py-3 text-sm">
+          <p className="[overflow-wrap:anywhere]">
+            Extourne créée (POSTED) — {reversal.result.reversal_entry_id} ·{" "}
+            {xof(reversal.result.total_xof)} · {reversal.result.entry_date}
+            {" · "}originale {reversal.original.id.slice(0, 8)} inchangée
+          </p>
+          <Button type="button" variant="outline" onClick={() => startReplacement(reversal.original)}>
+            Saisir l'écriture de remplacement
+          </Button>
+        </div>
+      )}
 
       <div className="grid items-start gap-[18px] lg:grid-cols-[minmax(0,1.48fr)_minmax(0,1fr)]">
         <section
@@ -469,6 +501,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 onChange={(event) => {
                   setSortOrder(event.target.value as "desc" | "asc")
                   setOffset(0)
+                  clearReversal()
                 }}
                 className="max-w-[155px] bg-transparent p-1 text-xs font-medium text-[var(--review-ink)]"
               >
@@ -491,6 +524,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 onClick={() => {
                   setStatusFilter(tab.value)
                   setOffset(0)
+                  clearReversal()
                 }}
                 className={cn(
                   "min-h-[30px] whitespace-nowrap rounded-md border border-transparent px-2 py-1 text-xs font-semibold text-[var(--review-dim)] hover:bg-[var(--review-tone-35)]",
@@ -611,7 +645,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 type="button"
                 aria-label="Page précédente"
                 disabled={offset === 0 || entriesQuery.isPending}
-                onClick={() => setOffset((value) => Math.max(0, value - PAGE_SIZE))}
+                onClick={() => { setOffset((value) => Math.max(0, value - PAGE_SIZE)); clearReversal() }}
                 className="grid min-h-[27px] w-[29px] place-items-center rounded-md border border-[var(--review-tone-19)] bg-[var(--review-panel)] disabled:cursor-default disabled:opacity-45"
               >
                 <ChevronLeft aria-hidden className="size-3.5" />
@@ -620,7 +654,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 type="button"
                 aria-label="Page suivante"
                 disabled={loadedEntries.length < PAGE_SIZE || entriesQuery.isPending}
-                onClick={() => setOffset((value) => value + PAGE_SIZE)}
+                onClick={() => { setOffset((value) => value + PAGE_SIZE); clearReversal() }}
                 className="grid min-h-[27px] w-[29px] place-items-center rounded-md border border-[var(--review-tone-19)] bg-[var(--review-panel)] disabled:cursor-default disabled:opacity-45"
               >
                 <ChevronRight aria-hidden className="size-3.5" />
@@ -835,17 +869,6 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 <p role="alert" className="m-4 rounded-lg border border-[var(--review-tone-22)] bg-[var(--review-red-bg)] px-4 py-3 text-sm text-[var(--review-tone-8)]">
                   Extourne refusée : {reversalError.message}
                 </p>
-              )}
-              {reversal?.original.id === detailEntry.id && (
-                <div role="status" className="m-4 space-y-2 rounded-lg border border-[var(--review-tone-14)] bg-[var(--review-green-bg)] px-4 py-3 text-sm">
-                  <p>
-                    Extourne créée (POSTED) — {reversal.result.reversal_entry_id} ·{" "}
-                    {xof(reversal.result.total_xof)} · {reversal.result.entry_date}
-                  </p>
-                  <Button type="button" variant="outline" onClick={() => startReplacement(reversal.original)}>
-                    Saisir l'écriture de remplacement
-                  </Button>
-                </div>
               )}
             </>
           )}

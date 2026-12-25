@@ -104,6 +104,12 @@ const ENTRIES = [
 ]
 
 async function mockApi(page: Page, many = false) {
+  let reversed = false
+  const reversalEntry = entry({
+    id: "extourne-9999", entry_date: "2026-12-25",
+    description: "EXT-Maintenance · Atelier fictif avec un libellé volontairement très long",
+    total_xof: "145679011", reverses_entry_id: "9b72e1c4-0001",
+  })
   const entries = many
     ? Array.from({ length: 101 }, (_, index) =>
         entry({
@@ -128,9 +134,18 @@ async function mockApi(page: Page, many = false) {
       return json({ tenant_id: "t", actor: "admin", scopes: ["admin"] })
     if (pathname === "/tenants/t/settings")
       return json({ country_code: "TG", hitl_confidence_threshold_bp: 8500 })
+    if (pathname.startsWith("/entries/") && pathname.endsWith("/reverse")) {
+      reversed = true
+      return json({
+        reversal_entry_id: "extourne-9999",
+        total_xof: "145679011",
+        entry_date: "2026-12-25",
+      })
+    }
     if (pathname === "/tenants/t/journal-entries") {
       const q = url.searchParams
-      let rows = (entries as Record<string, string>[]).filter(
+      const current = reversed ? [reversalEntry, ...entries] : entries
+      let rows = (current as Record<string, string>[]).filter(
         (row) =>
           (!q.get("status") || row.status === q.get("status")) &&
           (!q.get("journal_code") || row.journal_code === q.get("journal_code")) &&
@@ -150,7 +165,7 @@ async function mockApi(page: Page, many = false) {
     }
     const detail = pathname.match(/^\/tenants\/t\/journal-entries\/(.+)$/)
     if (detail) {
-      const found = entries.find(
+      const found = [reversalEntry, ...entries].find(
         (row) => (row as Record<string, string>).id === decodeURIComponent(detail[1] as string),
       )
       return found ? json({ entry: found }) : route.fulfill({ status: 404, body: "{}" })
@@ -218,6 +233,12 @@ for (const width of [1440, 390, 320]) {
     await page.goto(`${FRONTEND}/ledger`)
     await expect(page.getByRole("heading", { name: "Grand livre" })).toBeVisible()
     await expect(page.getByText("Togo")).toBeVisible()
+    const copilot = page.getByRole("button", { name: /Copilot/ })
+    await expect(copilot).toBeVisible()
+    const copilotBox = await copilot.boundingBox()
+    expect(copilotBox).not.toBeNull()
+    expect((copilotBox?.x ?? -1)).toBeGreaterThanOrEqual(0)
+    expect((copilotBox?.x ?? 0) + (copilotBox?.width ?? 0)).toBeLessThanOrEqual(width)
     const row = page.getByRole("button", { name: /Maintenance · Atelier fictif/ })
     await expect(row).toBeVisible()
     if (width === 1440) {
@@ -272,3 +293,42 @@ test("filtrer par statut et paginer (101 écritures)", async ({ page }) => {
     page.getByText("Aucune écriture pour ces filtres."),
   ).toBeVisible()
 })
+
+for (const width of [390, 320]) {
+  test(`extourne ${width} px : extourne en tête après POST, détail/confirmation stables, Copilot visible`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 })
+    await mockApi(page)
+    await page.goto(`${FRONTEND}/ledger`)
+    await expect(page.getByRole("button", { name: /Copilot/ })).toBeVisible()
+    const row = page.getByRole("button", { name: /Maintenance · Atelier fictif/ })
+    await row.click()
+    const detail = page.getByLabel("Détail de l'écriture")
+    await expect(detail.getByRole("heading", { name: /Maintenance · Atelier/ })).toBeVisible()
+    await detail.getByRole("button", { name: /Extourner/ }).click()
+    // Confirmation + remplacement visibles, détail toujours l'originale.
+    await expect(page.getByText(/Extourne créée \(POSTED\)/)).toBeVisible()
+    await expect(
+      page.getByRole("button", { name: "Saisir l'écriture de remplacement" }),
+    ).toBeVisible()
+    await expect(detail.getByRole("heading", { name: /Maintenance · Atelier/ })).toBeVisible()
+    await expect(detail.getByRole("heading", { name: /EXT-/ })).toHaveCount(0)
+    if (width === 390) {
+      await page.screenshot({
+        path: "../docs/grand-livre-157/grand-livre-390-extourne.png",
+        fullPage: true,
+      })
+    }
+    // Retour liste : l'extourne est en tête, l'originale reste sélectionnée.
+    await page.getByRole("button", { name: "Retour à la liste" }).click()
+    const rows = page.getByLabel("Écritures de la page").getByRole("button")
+    await expect(rows.first()).toContainText("EXT-Maintenance")
+    await expect(rows.nth(1)).toHaveAttribute("aria-pressed", "true")
+    await expect(page.getByText(/Extourne créée \(POSTED\)/)).toBeVisible()
+    const report = await page.evaluate(() => ({
+      docWidth: document.documentElement.scrollWidth,
+      bodyWidth: document.body.scrollWidth,
+    }))
+    expect(report.docWidth).toBeLessThanOrEqual(width)
+    expect(report.bodyWidth).toBeLessThanOrEqual(width)
+  })
+}

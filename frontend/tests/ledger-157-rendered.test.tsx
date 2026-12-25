@@ -120,12 +120,16 @@ type MockOptions = {
   holdDetailId?: string
   holdDetail?: Promise<void>
   reverseFail?: boolean
+  reverseInsertsHead?: boolean
+  reversePushesOriginalOut?: boolean
   tenantId?: string
 }
 
 function mockApi(options: MockOptions = {}) {
   const tenantId = options.tenantId ?? "t"
   const entries = options.entries ?? ENTRIES
+  let listEntries = [...entries]
+  const detailEntries = [...entries]
   setApiConfig("ohada_test", "https://ledger.invalid")
   resetApiClient()
   const seen: string[] = []
@@ -156,7 +160,7 @@ function mockApi(options: MockOptions = {}) {
         if (options.listFail)
           return Response.json({ error: "grand livre en panne" }, { status: 500 })
         const q = url.searchParams
-        let rows = entries.filter(
+        let rows = listEntries.filter(
           (row) =>
             (!q.get("status") || row.status === q.get("status")) &&
             (!q.get("journal_code") || row.journal_code === q.get("journal_code")) &&
@@ -182,7 +186,7 @@ function mockApi(options: MockOptions = {}) {
           await options.holdDetail
         if (options.detailFailIds?.includes(id))
           return Response.json({ error: "détail en panne" }, { status: 500 })
-        const found = entries.find((row) => row.id === id)
+        const found = detailEntries.find((row) => row.id === id)
         if (!found) return Response.json({ error: "introuvable" }, { status: 404 })
         return Response.json({ entry: found })
       }
@@ -213,6 +217,21 @@ function mockApi(options: MockOptions = {}) {
       if (path.startsWith("/entries/") && path.endsWith("/reverse")) {
         if (options.reverseFail)
           return Response.json({ error: "extourne impossible" }, { status: 409 })
+        if (options.reverseInsertsHead || options.reversePushesOriginalOut) {
+          const originalId = decodeURIComponent(path.split("/")[2] as string)
+          const original = detailEntries.find((row) => row.id === originalId) as Entry
+          const reversalEntry = entry({
+            id: "extourne-9999",
+            entry_date: "2026-12-25",
+            description: `EXT-${original.description}`,
+            total_xof: original.total_xof,
+            reverses_entry_id: originalId,
+          })
+          detailEntries.unshift(reversalEntry)
+          listEntries = options.reversePushesOriginalOut
+            ? [reversalEntry, ...listEntries.filter((row) => row.id !== originalId)]
+            : [reversalEntry, ...listEntries]
+        }
         return Response.json({
           reversal_entry_id: "extourne-9999",
           total_xof: "145679011",
@@ -444,9 +463,9 @@ test("extourne : succès, remplacement prérempli, refus affiché", async () => 
   const detail = await screen.findByLabelText("Détail de l'écriture")
   const reverse = await within(detail).findByRole("button", { name: /Extourner/ })
   await userEvent.click(reverse)
-  expect(await within(detail).findByText(/Extourne créée \(POSTED\)/)).toBeTruthy()
+  expect(await screen.findByText(/Extourne créée \(POSTED\)/)).toBeTruthy()
   await userEvent.click(
-    within(detail).getByRole("button", { name: "Saisir l'écriture de remplacement" }),
+    screen.getByRole("button", { name: "Saisir l'écriture de remplacement" }),
   )
   const form = await screen.findByLabelText("Saisie d'écriture")
   expect(
@@ -470,4 +489,58 @@ test("changement de tenant : aucune donnée du précédent", async () => {
   })
   expect(await screen.findByText("Écriture fictive tenant U")).toBeTruthy()
   expect(screen.queryByText(/Maintenance très longue/)).toBeNull()
+})
+
+test("extourne #158 : GET après POST renvoie l'extourne en tête, détail et confirmation stables", async () => {
+  mockApi({ scopes: ["admin"], reverseInsertsHead: true })
+  const detail = await screen.findByLabelText("Détail de l'écriture")
+  // Sélection automatique de la première écriture (tri décroissant).
+  expect(
+    await within(detail).findByRole("heading", { name: /Maintenance très longue/ }),
+  ).toBeTruthy()
+  await userEvent.click(within(detail).getByRole("button", { name: /Extourner/ }))
+  // La liste rechargée met l'extourne datée du jour en tête…
+  const reversalRow = await screen.findByRole("button", { name: /EXT-Maintenance/ })
+  const rows = within(screen.getByLabelText("Écritures de la page")).getAllByRole("button")
+  expect(rows[0]).toBe(reversalRow)
+  // …mais le détail reste l'originale, confirmation + remplacement visibles.
+  expect(
+    within(detail).getByRole("heading", { name: /Maintenance très longue/ }),
+  ).toBeTruthy()
+  expect(screen.getByText(/Extourne créée \(POSTED\)/)).toBeTruthy()
+  expect(
+    screen.getByRole("button", { name: "Saisir l'écriture de remplacement" }),
+  ).toBeTruthy()
+  const originalRow = rows[1] as HTMLElement
+  expect(originalRow.getAttribute("aria-pressed")).toBe("true")
+  expect(reversalRow.getAttribute("aria-pressed")).toBe("false")
+  // Navigation explicite : l'épinglage se lève, la confirmation part.
+  await userEvent.click(reversalRow)
+  expect(
+    await within(detail).findByRole("heading", { name: /EXT-Maintenance/ }),
+  ).toBeTruthy()
+  expect(screen.queryByText(/Extourne créée \(POSTED\)/)).toBeNull()
+})
+
+test("extourne #158 : originale poussée hors page, confirmation et détail conservés", async () => {
+  mockApi({ scopes: ["admin"], reversePushesOriginalOut: true })
+  const detail = await screen.findByLabelText("Détail de l'écriture")
+  await userEvent.click(
+    await within(detail).findByRole("button", { name: /Extourner/ }),
+  )
+  expect(await screen.findByRole("button", { name: /EXT-Maintenance/ })).toBeTruthy()
+  // L'originale n'est plus dans la liste, mais détail relu par id,
+  // confirmation et remplacement restent liés à elle.
+  expect(screen.queryByRole("button", { name: /^Maintenance très longue/ })).toBeNull()
+  expect(
+    within(detail).getByRole("heading", { name: /Maintenance très longue/ }),
+  ).toBeTruthy()
+  expect(screen.getByText(/Extourne créée \(POSTED\)/)).toBeTruthy()
+  await userEvent.click(
+    screen.getByRole("button", { name: "Saisir l'écriture de remplacement" }),
+  )
+  const form = await screen.findByLabelText("Saisie d'écriture")
+  expect(
+    (within(form).getByLabelText("Libellé", { exact: true }) as HTMLInputElement).value,
+  ).toContain("Remplacement de l'écriture 9b72e1c4")
 })
