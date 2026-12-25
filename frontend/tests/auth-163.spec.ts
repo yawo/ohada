@@ -373,6 +373,9 @@ for (const width of [1440, 390, 320]) {
       name: /Se connecter avec Google/,
     })
     await expect(button).toBeEnabled()
+    await page.screenshot({
+      path: `../docs/connexion-163/connexion-${width}.png`,
+    })
     await button.focus()
     await expect(button).toBeFocused()
     await page.keyboard.press("Enter")
