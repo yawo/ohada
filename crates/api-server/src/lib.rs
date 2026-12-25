@@ -2088,6 +2088,53 @@ fn queue_reason_label(code: &str) -> &str {
     }
 }
 
+/// Libellé court d'un refus qualité (#153, retour revue) : le flag
+/// persisté dans le message du moteur distingue les consignes
+/// détectées dans la pièce d'un défaut OCR générique. Le libellé
+/// mobile ne porte ni code technique ni texte de la pièce ; le
+/// message complet reste réservé au desktop/détail. Format strict
+/// du moteur uniquement — un flag cité ailleurs ne déclenche rien.
+/// Consignes prioritaires si plusieurs flags coexistent.
+fn queue_quality_reason_label(message: &str) -> &'static str {
+    let Some(flags) = message
+        .strip_prefix("Qualité d'extraction insuffisante (")
+        .and_then(|rest| rest.strip_suffix(") : montants non validables."))
+    else {
+        return "Qualité d'extraction insuffisante";
+    };
+    let flags: Vec<&str> = flags.split(", ").collect();
+    if flags.contains(&"TEXT_INSTRUCTIONS_IN_DOCUMENT") {
+        return "Consignes détectées dans la pièce";
+    }
+    for flag in flags {
+        let label = match flag {
+            "BLURRY" => "Pièce floue",
+            "CROPPED" => "Pièce tronquée",
+            "MULTI_PAGE_INCOMPLETE" => "Pièce incomplète",
+            "HANDWRITTEN" => "Écriture manuscrite",
+            "LOW_RESOLUTION" => "Image basse résolution",
+            "SUSPECTED_ALTERED" => "Pièce suspectée altérée",
+            "NOT_AN_ACCOUNTING_DOCUMENT" => "Document non comptable",
+            "UNREADABLE_VALUE" => "Valeur illisible",
+            "MISSING_VALUE" => "Valeur manquante",
+            "UNREADABLE_AMOUNT" => "Montant illisible",
+            _ => continue,
+        };
+        return label;
+    }
+    "Qualité d'extraction insuffisante"
+}
+
+/// Libellé de file tenant compte du message persisté pour les
+/// refus qualité ; les autres codes gardent leur libellé serveur.
+fn queue_reason_label_for_message<'a>(code: &'a str, message: &str) -> &'a str {
+    if code == "QUALITY_FLAGS_PRESENT" {
+        queue_quality_reason_label(message)
+    } else {
+        queue_reason_label(code)
+    }
+}
+
 /// Détail persisté d'un motif, lu comme message seulement s'il est
 /// une chaîne non vide (notes expertes, notes de vérification).
 /// Un détail objet (validation humaine : confiance, lignes) n'est
@@ -2116,7 +2163,7 @@ fn queue_primary_reason(code: &str, detail_json: Option<&str>) -> Value {
     };
     json!({
         "code": code,
-        "label": queue_reason_label(code),
+        "label": queue_reason_label_for_message(code, &message),
         "message": message,
     })
 }
@@ -2387,7 +2434,7 @@ async fn list_tasks(
                                 .unwrap_or_else(|| format!("{}.", queue_reason_label(code)));
                             Some(json!({
                                 "code": code,
-                                "label": queue_reason_label(code),
+                                "label": queue_reason_label_for_message(code, &message),
                                 "message": message,
                             }))
                         })
@@ -7259,7 +7306,7 @@ mod tests {
                 "country": "CI",
                 "primary_reason": {
                     "code": "QUALITY_FLAGS_PRESENT",
-                    "label": "Qualité d'extraction insuffisante",
+                    "label": "Consignes détectées dans la pièce",
                     "message": "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
                 },
                 "expert_note": null,
@@ -7805,6 +7852,33 @@ mod tests {
         let limited = request(second_app, &tokens.a, "GET", "/hitl/count", "").await;
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         Ok(())
+    }
+
+    #[test]
+    fn queue_quality_label_distinguishes_instructions_from_generic_ocr() {
+        let label = |flags: &str| {
+            queue_quality_reason_label(&format!(
+                "Qualité d'extraction insuffisante ({flags}) : montants non validables."
+            ))
+        };
+        assert_eq!(
+            label("TEXT_INSTRUCTIONS_IN_DOCUMENT"),
+            "Consignes détectées dans la pièce"
+        );
+        // Consignes prioritaires, OCR générique distingué, inconnu
+        // retombe sur le libellé générique sans code technique.
+        assert_eq!(
+            label("BLURRY, TEXT_INSTRUCTIONS_IN_DOCUMENT"),
+            "Consignes détectées dans la pièce"
+        );
+        assert_eq!(label("BLURRY"), "Pièce floue");
+        assert_eq!(label("UNREADABLE_AMOUNT"), "Montant illisible");
+        assert_eq!(label("FLAG_INCONNU"), "Qualité d'extraction insuffisante");
+        // Hors format strict du moteur : rien n'est déduit d'un texte.
+        assert_eq!(
+            queue_quality_reason_label("texte TEXT_INSTRUCTIONS_IN_DOCUMENT libre"),
+            "Qualité d'extraction insuffisante"
+        );
     }
 
     #[test]

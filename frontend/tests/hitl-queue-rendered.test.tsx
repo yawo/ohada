@@ -65,7 +65,7 @@ const TASKS = [
       total_ttc_xof: null, country: "CI",
       primary_reason: {
         code: "QUALITY_FLAGS_PRESENT",
-        label: "Qualité d'extraction insuffisante",
+        label: "Consignes détectées dans la pièce",
         message: "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
       },
       expert_note: null,
@@ -266,8 +266,10 @@ test("Tous : groupes séparés anciens d'abord, compteurs, identité/TTC/motifs"
   const airsiRefusal = screen.getByText("AIRSI non validé")
   expect(airsiRefusal.className).toContain("review-red")
   expect(airsiRefusal.className).not.toContain("review-green")
-  const quality = screen.getByText("Qualité d'extraction insuffisante")
+  // Libellé court fidèle au flag (consignes ≠ OCR générique), rouge.
+  const quality = screen.getByText("Consignes détectées dans la pièce")
   expect(quality.className).toContain("review-red")
+  expect(screen.queryByText("Qualité d'extraction insuffisante")).toBeNull()
   expect(screen.getByText(/TEXT_INSTRUCTIONS_IN_DOCUMENT/)).toBeTruthy()
   // Seuil tenant : faible signalé, haut discret.
   const lowRow = rowOf("Négoce Factice Abidjan")

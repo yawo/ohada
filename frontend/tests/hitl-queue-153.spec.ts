@@ -95,7 +95,7 @@ const TASKS = [
       total_ttc_xof: null, country: "CI",
       primary_reason: {
         code: "QUALITY_FLAGS_PRESENT",
-        label: "Qualité d'extraction insuffisante",
+        label: "Consignes détectées dans la pièce",
         message: "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
       },
       expert_note: null,
@@ -133,7 +133,7 @@ function paginatedTasks(): QueueTaskFixture[] {
       invoice_date: "2026-12-16", total_ttc_xof: null, country: "CI",
       primary_reason: {
         code: "QUALITY_FLAGS_PRESENT",
-        label: "Qualité d'extraction insuffisante",
+        label: "Consignes détectées dans la pièce",
         message: "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
       },
       expert_note: null,
@@ -248,6 +248,18 @@ for (const width of [1440, 390, 320]) {
     await expect(page.getByRole("tab", { name: /Bloqués 1/ })).toBeVisible()
     await expect(page.getByText(/Aucune validation depuis la file/)).toBeVisible()
     await expect(page.getByText("Non validé")).toBeVisible()
+    // Motif qualité : libellé court fidèle au flag, rouge, visible
+    // à 390/320 sans code technique ni message/texte de la pièce
+    // (réservés desktop/détail).
+    const qualityLabel = page.getByText("Consignes détectées dans la pièce", { exact: true })
+    await expect(qualityLabel).toBeVisible()
+    await expect(qualityLabel).toHaveClass(/review-red/)
+    await expect(page.getByText("Qualité d'extraction insuffisante", { exact: true })).toHaveCount(0)
+    if (width < 1440) {
+      await expect(page.getByText(/TEXT_INSTRUCTIONS_IN_DOCUMENT/)).toBeHidden()
+      await expect(page.getByText(/montants non validables/)).toBeHidden()
+      await expect(page.getByText("QUALITY_FLAGS_PRESENT")).toBeHidden()
+    }
     await expect(page.getByText("Note experte non bloquante", { exact: true })).toBeVisible()
     await expect(page.getByText(/AIRSI 2 %/)).toHaveCount(0)
     await expect(
