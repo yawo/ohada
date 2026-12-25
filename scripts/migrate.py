@@ -33,7 +33,7 @@ MIGRATIONS = {
         ROOT / "migrations/0019_extraction_v2.sql",
         ROOT / "migrations/0020_proposal_blocked_cases.sql",
         ROOT / "migrations/sqlite/0021_senegal_draft_tenant_config.sql",
-        ROOT / "migrations/0022_browser_sessions.sql",
+        ROOT / "migrations/0022_google_auth.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -58,7 +58,7 @@ MIGRATIONS = {
         ROOT / "migrations/0019_extraction_v2.sql",
         ROOT / "migrations/0020_proposal_blocked_cases.sql",
         ROOT / "migrations/pg/0021_senegal_draft_tenant_config.sql",
-        ROOT / "migrations/0022_browser_sessions.sql",
+        ROOT / "migrations/0022_google_auth.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

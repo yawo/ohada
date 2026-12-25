@@ -4,86 +4,6 @@
  */
 
 export interface paths {
-    "/auth/session-config": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Connexion Google activee ou non
-         * @description Public, sans cache. Indique seulement si le bouton Google doit etre propose ; aucune donnee sensible. Desactive par defaut (OHADA_GOOGLE_AUTH_ENABLED).
-         */
-        get: operations["getSessionConfig"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/auth/google/start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Demarrer la connexion Google (OIDC serveur)
-         * @description Cree une transaction state/nonce/PKCE S256 a usage unique liee au navigateur (cookie temporaire SameSite=None reserve au retour form_post intersite) et redirige 303 vers Google, scope openid email uniquement, response_mode=form_post. Aucun retour vers une URL arbitraire : le succes ouvre l'accueil. Google desactive : redirection vers /connexion?etat=indisponible.
-         */
-        get: operations["startGoogleLogin"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/auth/google/callback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Retour Google form_post
-         * @description POST intersite de Google (code, state ou error). Verifie le cookie de transaction, consomme la transaction une seule fois, echange le code cote serveur via openidconnect (signature, emetteur, destinataire, expiration, nonce, PKCE), exige une identite preautorisee active indexee par (issuer, sub), puis emet une session navigateur neuve et redirige 303 vers une URL propre sans cache ni referrer. Annulation, compte non autorise et erreurs redirigent vers /connexion avec un etat borne. Aucun jeton Google n'est renvoye au navigateur.
-         */
-        post: operations["googleLoginCallback"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/auth/logout": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Deconnexion de la session navigateur
-         * @description Revoque la session en base et efface le cookie. Sous cookie valide, exige Origin exact et en-tete X-OHADA-CSRF. Sans cookie, idempotent.
-         */
-        post: operations["logoutBrowserSession"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/openapi.json": {
         parameters: {
             query?: never;
@@ -104,6 +24,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Moyens de connexion activés
+         * @description Public. Indique si la connexion Google est activée. Aucun secret ni identifiant client.
+         */
+        get: operations["getAuthConfig"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/google/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Démarrer la connexion Google
+         * @description Transaction OIDC à usage unique (state, nonce, PKCE S256), redirection Google en response_mode=form_post, scope openid email. Désactivée par défaut.
+         */
+        get: operations["googleStart"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/google/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retour Google form_post
+         * @description Liaison navigateur vérifiée, transaction consommée une fois, code échangé côté serveur, ID token vérifié, association (issuer, sub) préautorisée exigée, session opaque émise, redirection propre. Aucun jeton Google renvoyé ni journalisé.
+         */
+        post: operations["googleCallback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Déconnexion de la session navigateur
+         * @description Invalide la session en base sur toutes les instances et efface le cookie. Origin exact + X-Ohada-CSRF exigés. Refusé en mode Bearer.
+         */
+        post: operations["logout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auth/rotate": {
         parameters: {
             query?: never;
@@ -115,7 +115,7 @@ export interface paths {
         put?: never;
         /**
          * Rotation des jetons du tenant
-         * @description Exige le scope admin en Bearer uniquement : une session navigateur ne peut jamais appeler cette route (#163). Revoque immediatement tous les jetons actifs du tenant et renvoie le nouveau jeton une seule fois.
+         * @description Exige le scope admin. Revoque immediatement tous les jetons actifs du tenant et renvoie le nouveau jeton une seule fois.
          */
         post: operations["rotateToken"];
         delete?: never;
@@ -192,8 +192,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Acteur courant et tenant resolus cote serveur
-         * @description Exige un jeton valide ou une session navigateur valide (scope read). Renvoie acteur, tenant, scopes, mode d'authentification et, en session navigateur, le jeton CSRF et l'expiration absolue.
+         * Acteur courant et tenant(s) du jeton ou de la session
+         * @description Exige un jeton Bearer valide ou une session navigateur Google valide (n'importe quel scope). Renvoie l'acteur, le tenant et le mode résolus côté serveur.
          */
         get: operations["getMe"];
         put?: never;
@@ -215,7 +215,7 @@ export interface paths {
         put?: never;
         /**
          * Creation de tenant avec seed des journaux et parametres HITL
-         * @description Exige le scope admin en Bearer uniquement : une session navigateur ne peut jamais appeler cette route (#163). Cree le tenant (country_code CI, TG ou SN (#112 : SN accepte seulement flag OHADA_SN_ENABLED ouvert et pack affecte sn-2026-v1-2 published, aucun repli)), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).
+         * @description Exige le scope admin. Cree le tenant (country_code CI, TG ou SN (#112 : SN accepte seulement flag OHADA_SN_ENABLED ouvert et pack affecte sn-2026-v1-2 published, aucun repli)), insere les journaux par defaut (HA, VE, BQ, CA, OD, AN, MM), cree les comptes financiers fournis a la creation, applique le seuil HITL du tenant (defaut 1000000 XOF, 0 = desactive) et emet le premier jeton API admin, renvoye une seule fois. La creation est tracee dans audit_log (TENANT_CREATE).
          */
         post: operations["createTenant"];
         delete?: never;
@@ -671,7 +671,7 @@ export interface paths {
         head?: never;
         /**
          * Mise a jour des reglages du tenant
-         * @description Exige le scope settings (admin Bearer inclus). Une session navigateur n'y accede que si le droit settings lui a ete explicitement attribue (#163). Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE).
+         * @description Exige le scope admin. Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE).
          */
         patch: operations["patchTenantSettings"];
         trace?: never;
@@ -1340,25 +1340,22 @@ export interface components {
             document: components["schemas"]["Document"];
         };
         MeResponse: {
-            /** @description Acteur resolu (jeton ou identite navigateur preautorisee) */
+            /** @description Acteur porte par le jeton */
             actor: string;
-            /** @description Tenant resolu cote serveur, jamais choisi par le navigateur */
+            /** @description Tenant resolu depuis le jeton */
             tenant_id: string;
             /** @description Tenant(s) accessibles avec ce jeton (un seul aujourd'hui) */
             tenants: string[];
-            scopes: ("read" | "hitl" | "settings" | "admin")[];
+            scopes: ("read" | "hitl" | "admin")[];
             /**
-             * @description Mode d'authentification effectif de cette requete
+             * @description Mode d'authentification effectif
              * @enum {string}
              */
-            auth_method: "bearer" | "browser_session";
-            /** @description Jeton CSRF propre a la session navigateur (en-tete X-OHADA-CSRF sur les ecritures), null en mode Bearer. Ne jamais stocker dans localStorage. */
+            auth_mode: "bearer" | "google_session";
+            /** @description Courriel vérifié affiché en session Google, sinon null. Jamais une clé d'autorisation. */
+            email: string | null;
+            /** @description Jeton CSRF propre à la session navigateur, sinon null. */
             csrf_token: string | null;
-            /**
-             * Format: int64
-             * @description Expiration absolue de la session navigateur (secondes Unix), null en mode Bearer
-             */
-            session_expires_at: number | null;
         };
         TenantSettings: {
             tenant_id: string;
@@ -1623,110 +1620,6 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
-    getSessionConfig: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Configuration de session */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        google_enabled: boolean;
-                    };
-                };
-            };
-        };
-    };
-    startGoogleLogin: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Redirection vers Google ou vers /connexion si desactive */
-            303: {
-                headers: {
-                    Location?: string;
-                    "Set-Cookie"?: string;
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Fournisseur d'identite injoignable */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    googleLoginCallback: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/x-www-form-urlencoded": {
-                    code?: string;
-                    state?: string;
-                    error?: string;
-                };
-            };
-        };
-        responses: {
-            /** @description Redirection vers l'accueil ou /connexion?etat=... */
-            303: {
-                headers: {
-                    Location?: string;
-                    "Set-Cookie"?: string;
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    logoutBrowserSession: {
-        parameters: {
-            query?: never;
-            header?: {
-                /** @description Exige sous session navigateur valide, valeur renvoyee par GET /me */
-                "X-OHADA-CSRF"?: string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Session revoquee */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @enum {string} */
-                        status: "logged_out";
-                    };
-                };
-            };
-            403: components["responses"]["Forbidden"];
-        };
-    };
     openapiSpec: {
         parameters: {
             query?: never;
@@ -1745,6 +1638,92 @@ export interface operations {
                     "application/json": Record<string, never>;
                 };
             };
+        };
+    };
+    getAuthConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configuration de connexion */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        google_enabled: boolean;
+                    };
+                };
+            };
+        };
+    };
+    googleStart: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redirection vers Google ou /connexion */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    googleCallback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": {
+                    code?: string;
+                    state?: string;
+                    error?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Redirection vers l'accueil ou /connexion?erreur=… */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    logout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Session invalidée */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
         };
     };
     rotateToken: {
@@ -1775,10 +1754,7 @@ export interface operations {
                 /** @description Compte financier du tenant, requis pour les releves (upload binaire uniquement ; en multipart, champ de formulaire) */
                 financial_account_id?: string;
             };
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -1861,10 +1837,7 @@ export interface operations {
                 /** @description Compte financier du tenant, pour un releve dont il n'a pas ete persiste a l'upload */
                 financial_account_id?: string;
             };
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant TEXT (UUID) du document */
                 id: components["parameters"]["DocumentId"];
@@ -1950,10 +1923,7 @@ export interface operations {
     reverseEntry: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant TEXT (UUID) de l'ecriture a extourner */
                 id: components["parameters"]["EntryId"];
@@ -2082,10 +2052,7 @@ export interface operations {
     approveTask: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant TEXT (UUID) de la tache HITL */
                 task_id: components["parameters"]["TaskId"];
@@ -2116,10 +2083,7 @@ export interface operations {
     correctTask: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant TEXT (UUID) de la tache HITL */
                 task_id: components["parameters"]["TaskId"];
@@ -2151,10 +2115,7 @@ export interface operations {
     rejectTask: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant TEXT (UUID) de la tache HITL */
                 task_id: components["parameters"]["TaskId"];
@@ -2186,10 +2147,7 @@ export interface operations {
     replayBlockedTask: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant TEXT (UUID) de la tache HITL */
                 task_id: components["parameters"]["TaskId"];
@@ -2216,10 +2174,7 @@ export interface operations {
     correctBlockedSource: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant TEXT (UUID) de la tache HITL */
                 task_id: components["parameters"]["TaskId"];
@@ -2311,10 +2266,7 @@ export interface operations {
     matchStatementLine: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant du tenant (doit correspondre au jeton, 403 sinon) */
                 tenant_id: string;
@@ -2347,10 +2299,7 @@ export interface operations {
     ignoreStatementLine: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant du tenant (doit correspondre au jeton, 403 sinon) */
                 tenant_id: string;
@@ -2383,10 +2332,7 @@ export interface operations {
     splitStatementLine: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant du tenant (doit correspondre au jeton, 403 sinon) */
                 tenant_id: string;
@@ -2448,10 +2394,7 @@ export interface operations {
     allocateStatementLine: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant du tenant (doit correspondre au jeton, 403 sinon) */
                 tenant_id: string;
@@ -2523,10 +2466,7 @@ export interface operations {
     submitJournalEntry: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -2695,10 +2635,7 @@ export interface operations {
     patchTenantSettings: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
-                "X-OHADA-CSRF"?: string;
-            };
+            header?: never;
             path: {
                 /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
                 tenant_id: components["parameters"]["TenantId"];

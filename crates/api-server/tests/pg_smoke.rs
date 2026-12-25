@@ -1977,179 +1977,150 @@ async fn pg_smoke_blocked_proposal_triage_and_replay() -> Result<()> {
     Ok(())
 }
 
-/// #163 : session navigateur sur PostgreSQL réel — identité
-/// préautorisée, connexion simulée à la frontière OIDC, /me,
-/// CSRF, interdiction d'administration, déconnexion partagée
-/// entre deux instances (même base).
+/// #163 : session navigateur Google sur PostgreSQL réel — migration
+/// 0022 sur base existante (rerun), /me par cookie, CSRF, refus admin,
+/// déconnexion vue par une seconde instance partageant la base.
 #[tokio::test]
 #[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
-async fn pg_smoke_browser_session() -> Result<()> {
+async fn pg_smoke_google_browser_session() -> Result<()> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
     let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
         return Ok(());
     };
-    assert!(
-        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
-        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
-    );
+    assert!(database_url.starts_with("postgres"));
+    // Deux passages : migration d'une base déjà migrée incluse.
+    run_migrations(&database_url).await?;
     run_migrations(&database_url).await?;
     let pool = connect_database(&database_url).await?;
-    let suffix = Uuid::new_v4().simple().to_string();
-    let tenant = format!("tenant-auth-{suffix}");
-    let issuer = "https://issuer.example.test";
-    let origin = "https://app.example.test";
-    let state = api_server::test_support::with_fake_google_auth(
-        AppState::new(pool.clone(), vec![9u8; 32])?,
-        issuer,
-        &format!("sub-{suffix}"),
-        "alice@example.test",
-        origin,
-    );
-    state
-        .bootstrap_tokens(vec![TenantCredential {
-            tenant_id: tenant.clone(),
-            actor_id: "admin".to_owned(),
-            token: format!("token-{suffix}"),
-            scopes: vec![ApiScope::Admin],
-            country_code: Some(core_accounting::CountryCode::Ci),
-        }])
-        .await?;
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-google-{s}");
+    let subject = format!("sub-pg-{s}");
+    sqlx::query(
+        "INSERT INTO tenants (id, name, country_code, created_at) \
+         VALUES ($1, 'Cabinet PG Google', 'CI', 'now')",
+    )
+    .bind(&tenant)
+    .execute(&pool)
+    .await?;
+    api_server::google_auth::enroll_identity(
+        &pool,
+        &subject,
+        &tenant,
+        "acteur-pg",
+        "read,hitl",
+        Some("personne@example.test"),
+    )
+    .await?;
+
+    let hash_key = b"pg-smoke-hash-key-at-least-32-bytes!!".to_vec();
+    let hash = |value: &str| -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&hash_key).expect("hmac");
+        mac.update(value.as_bytes());
+        format!("{:x}", mac.finalize().into_bytes())
+    };
+    let derive = |domain: &str, secret: &str| -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&hash_key).expect("hmac");
+        mac.update(domain.as_bytes());
+        mac.update(b":");
+        mac.update(secret.as_bytes());
+        format!("{:x}", mac.finalize().into_bytes())
+    };
+    let session_secret = format!("session-pg-{s}");
+    let csrf = derive("csrf", &session_secret);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
     sqlx::query(
-        "INSERT INTO browser_identities \
-         (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
-          disabled_at, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, 'alice', NULL, 'read,settings', NULL, $5, $5)",
+        "INSERT INTO browser_sessions \
+         (id_hash, issuer, subject, tenant_id, actor, email, csrf_hash, \
+          created_at, expires_at, revoked_at) \
+         VALUES ($1, $2, $3, $4, 'acteur-pg', 'personne@example.test', $5, $6, $7, NULL)",
     )
-    .bind(format!("id-{suffix}"))
-    .bind(issuer)
-    .bind(format!("sub-{suffix}"))
+    .bind(hash(&session_secret))
+    .bind(api_server::google_auth::GOOGLE_ISSUER)
+    .bind(&subject)
     .bind(&tenant)
+    .bind(hash(&csrf))
     .bind(now)
+    .bind(now + 3600)
     .execute(&pool)
     .await?;
-    let app = router(state.clone());
-    let app2 = router(state);
 
-    async fn raw(
-        app: Router,
-        method: &str,
-        uri: &str,
-        headers: &[(&str, &str)],
-        body: &str,
-    ) -> Result<(StatusCode, axum::http::HeaderMap, String)> {
-        let mut builder = Request::builder().method(method).uri(uri);
-        for (name, value) in headers {
-            builder = builder.header(*name, *value);
-        }
-        let response = app
-            .oneshot(builder.body(Body::from(body.to_owned()))?)
-            .await?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
-        Ok((
-            status,
-            headers,
-            String::from_utf8_lossy(&bytes).into_owned(),
+    let make_app = || -> Result<Router> {
+        let google = api_server::google_auth::GoogleAuth::new(
+            api_server::google_auth::GoogleAuthConfig::new(
+                "client-pg".to_owned(),
+                "secret-pg".to_owned(),
+                "https://preprod.example.test",
+                None,
+                None,
+            )?,
+        )?;
+        Ok(router(
+            AppState::new(pool.clone(), hash_key.clone())?.with_google_auth(google),
         ))
-    }
-
-    let (status, headers, _) = raw(app.clone(), "GET", "/auth/google/start", &[], "").await?;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    let location = headers
-        .get(header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .expect("location")
-        .to_owned();
-    let state_param = location
-        .split("state=")
-        .nth(1)
-        .and_then(|rest| rest.split('&').next())
-        .expect("state")
-        .to_owned();
-    let tx_cookie = headers
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|cookie| {
-            let pair = cookie.split(';').next()?.trim();
-            pair.starts_with("__Secure-ohada_oidc_tx=")
-                .then(|| pair.to_owned())
-        })
-        .expect("tx cookie");
-    let (status, headers, _) = raw(
-        app.clone(),
-        "POST",
-        "/auth/google/callback",
-        &[
-            ("content-type", "application/x-www-form-urlencoded"),
-            ("cookie", &tx_cookie),
-        ],
-        &format!("code=good&state={state_param}"),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(
-        headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
-        Some("/")
-    );
-    let session = headers
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|cookie| {
-            let pair = cookie.split(';').next()?.trim();
-            pair.starts_with("__Host-ohada_session=")
-                .then(|| pair.to_owned())
-        })
-        .expect("session cookie");
-    // /me sur la seconde instance : session partagée en base PG.
-    let (status, _, body) = raw(app2.clone(), "GET", "/me", &[("cookie", &session)], "").await?;
+    };
+    let cookie = format!("__Host-ohada_session={session_secret}");
+    let me = |app: Router| {
+        let cookie = cookie.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/me")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (status, body) = me(make_app()?).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let me: Value = serde_json::from_str(&body)?;
-    assert_eq!(me["tenant_id"], tenant);
-    assert_eq!(me["auth_method"], "browser_session");
-    let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
-    // Administration interdite, CSRF exigé, déconnexion révoque partout.
-    let (status, _, _) = raw(
-        app.clone(),
-        "POST",
-        "/auth/rotate",
-        &[
-            ("cookie", &session),
-            ("origin", origin),
-            ("x-ohada-csrf", &csrf),
-        ],
-        "",
-    )
-    .await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _, _) = raw(
-        app.clone(),
-        "POST",
-        "/auth/logout",
-        &[("cookie", &session), ("origin", origin)],
-        "",
-    )
-    .await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _, _) = raw(
-        app.clone(),
-        "POST",
-        "/auth/logout",
-        &[
-            ("cookie", &session),
-            ("origin", origin),
-            ("x-ohada-csrf", &csrf),
-        ],
-        "",
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = raw(app2, "GET", "/me", &[("cookie", &session)], "").await?;
+    assert_eq!(body["tenant_id"], tenant);
+    assert_eq!(body["auth_mode"], "google_session");
+
+    // Admin refusé en session, même avec CSRF valide.
+    let response = make_app()?
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/rotate")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "https://preprod.example.test")
+                .header("x-ohada-csrf", &csrf)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Déconnexion sur une instance, refus sur l'autre.
+    let response = make_app()?
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/logout")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "https://preprod.example.test")
+                .header("x-ohada-csrf", &csrf)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (status, _) = me(make_app()?).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     Ok(())
 }

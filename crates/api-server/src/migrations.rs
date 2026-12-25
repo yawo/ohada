@@ -131,8 +131,8 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/sqlite/0021_senegal_draft_tenant_config.sql"),
     ),
     (
-        "0022_browser_sessions.sql",
-        include_str!("../../../migrations/0022_browser_sessions.sql"),
+        "0022_google_auth.sql",
+        include_str!("../../../migrations/0022_google_auth.sql"),
     ),
 ];
 
@@ -228,8 +228,8 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/pg/0021_senegal_draft_tenant_config.sql"),
     ),
     (
-        "0022_browser_sessions.sql",
-        include_str!("../../../migrations/0022_browser_sessions.sql"),
+        "0022_google_auth.sql",
+        include_str!("../../../migrations/0022_google_auth.sql"),
     ),
 ];
 
@@ -455,6 +455,9 @@ mod tests {
             "source_documents",
             "ingestion_steps",
             "audit_log",
+            "google_identity_associations",
+            "browser_sessions",
+            "oidc_transactions",
             "_schema_migrations",
         ] {
             assert!(
