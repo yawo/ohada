@@ -10,12 +10,21 @@ export function loadFinancialAccounts(tenantId: string, signal?: AbortSignal, cl
   }))
 }
 
+export type StatementLineFilters = {
+  /** Bornes inclusives sur value_date (YYYY-MM-DD), facultatives. */
+  from?: string
+  to?: string
+  /** Au plus un statut ; absent = tous les statuts (#159). */
+  match_status?: "UNMATCHED" | "SUGGESTED" | "MATCHED" | "IGNORED"
+}
+
 /** Lignes du relevé d'un compte financier (rapprochement, tableau de bord #155). */
 export function loadStatementLines(
   tenantId: string,
   financialAccountId: string,
   signal?: AbortSignal,
   client: ApiClient = api(),
+  filters: StatementLineFilters = {},
 ) {
   return callApi(
     client.GET(
@@ -23,6 +32,7 @@ export function loadStatementLines(
       {
         params: {
           path: { tenant_id: tenantId, financial_account_id: financialAccountId },
+          query: { ...filters },
         },
         signal,
       },
