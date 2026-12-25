@@ -165,9 +165,10 @@ export function queueTtcLabel(task: HitlQueueTask): string {
 export type QueueReasonTone = "red" | "green" | "neutral"
 
 /**
- * Teinte d'un motif de file : qualité d'extraction en rouge, AIRSI en
- * vert (note experte non bloquante), blocage en rouge, le reste
- * neutre — une validation humaine requise n'est pas une alerte.
+ * Teinte d'un motif de file : vert réservé à la note experte non
+ * bloquante (kind expert), qualité et blocage en rouge — un refus
+ * AIRSI_NOT_VALIDATED n'est jamais vert — le reste neutre, une
+ * validation humaine requise n'est pas une alerte.
  */
 export function queueReasonTone(
   reason: HitlQueueReason,
@@ -175,7 +176,6 @@ export function queueReasonTone(
   kind: "primary" | "expert",
 ): QueueReasonTone {
   if (kind === "expert") return "green"
-  if (reason.code.includes("AIRSI")) return "green"
   if (reason.code.startsWith("QUALITY")) return "red"
   return status === "BLOCKED" ? "red" : "neutral"
 }
@@ -217,17 +217,28 @@ export function loadHitlCount(
  * GET /hitl (#153) : file de revue du tenant — tâches OPEN puis
  * BLOCKED, anciens d'abord, résumé d'identité et compteurs globaux.
  * `status` restreint à un groupe (onglets À valider / Bloqués) ; les
- * compteurs restent globaux.
+ * compteurs restent globaux. Pagination serveur explicite
+ * (limit/offset, filtre avant pagination côté backend) : au-delà de
+ * 50 dossiers, la page suivante les rend visibles dans chaque onglet.
  */
+export const HITL_QUEUE_PAGE_SIZE = 50
+
 export async function loadHitlTasks(
   signal?: AbortSignal,
   client: ApiClient = api(),
   status?: HitlQueueStatus,
+  page = 0,
 ): Promise<HitlQueueResponse> {
   const data = await callApi(
     client.GET("/hitl", {
       signal,
-      ...(status === undefined ? {} : { params: { query: { status } } }),
+      params: {
+        query: {
+          ...(status === undefined ? {} : { status }),
+          limit: HITL_QUEUE_PAGE_SIZE,
+          offset: page * HITL_QUEUE_PAGE_SIZE,
+        },
+      },
     }),
   )
   return normalizeHitlQueue(data)

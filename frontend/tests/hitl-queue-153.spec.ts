@@ -1,5 +1,6 @@
 // Navigateur #153 : file de revue aux formats 1440 / 390 / 320 px,
-// montant 9 chiffres entier, aucun scroll horizontal, captures
+// montant 9 chiffres entier, pagination serveur (51e dossier),
+// aucun scroll horizontal, captures
 // docs/file-153/. API mockée au contrat GET /hitl (#153), interface
 // réelle (Vite dev), Chromium réel.
 // Rejeu : npx playwright test tests/hitl-queue-153.spec.ts
@@ -62,24 +63,24 @@ const TASKS = [
       invoice_date: "2026-12-17", total_ttc_xof: "145679011", country: "CI",
       primary_reason: {
         code: "HUMAN_VALIDATION_REQUIRED", label: "Validation humaine requise",
-        message: "Proposition IA à valider par un humain.",
+        message: "Proposition en attente de validation humaine : étape normale, pas un blocage.",
       },
       expert_note: {
-        code: "UNVERIFIED_TAX_RULE", label: "AIRSI 2 %",
-        message: "Taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12).",
+        code: "CI_AIRSI_REDUCED_2", label: "Note experte non bloquante",
+        message: "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel",
       },
     },
   },
   {
     id: "open-faible", entry_id: "e2", created_at: "2026-12-20T10:00:00Z",
-    entry_date: "2026-12-19", description: "Facture TEST-TG",
+    entry_date: "2026-12-19", description: "Facture TEST-CI-2",
     confidence_bp: 7200, status: "OPEN",
     summary: {
-      supplier_name: "Négoce Factice Lomé", invoice_reference: "TEST-TG",
-      invoice_date: "2026-12-19", total_ttc_xof: "118000", country: "TG",
+      supplier_name: "Négoce Factice Abidjan", invoice_reference: "TEST-CI-2",
+      invoice_date: "2026-12-19", total_ttc_xof: "118000", country: "CI",
       primary_reason: {
-        code: "LOW_CONFIDENCE", label: "Confiance faible",
-        message: "Confiance sous le seuil du tenant.",
+        code: "LOW_CONFIDENCE", label: "Confiance insuffisante",
+        message: "Confiance insuffisante.",
       },
       expert_note: null,
     },
@@ -89,12 +90,12 @@ const TASKS = [
     entry_date: null, description: "Facture TEST-QUALITE",
     confidence_bp: null, status: "BLOCKED",
     summary: {
-      supplier_name: "Imprimerie Factice Dakar",
+      supplier_name: "Imprimerie Factice Abidjan",
       invoice_reference: "TEST-QUALITE", invoice_date: "2026-12-16",
-      total_ttc_xof: null, country: "SN",
+      total_ttc_xof: null, country: "CI",
       primary_reason: {
         code: "QUALITY_FLAGS_PRESENT",
-        label: "Qualité d’extraction insuffisante",
+        label: "Qualité d'extraction insuffisante",
         message: "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
       },
       expert_note: null,
@@ -102,7 +103,46 @@ const TASKS = [
   },
 ]
 
-async function mockApi(page: Page) {
+type QueueTaskFixture = (typeof TASKS)[number]
+
+function paginatedTasks(): QueueTaskFixture[] {
+  const open = Array.from({ length: 51 }, (_, index) => ({
+    id: `dossier-${index + 1}`, entry_id: `e-${index + 1}`,
+    created_at: "2026-12-18T10:00:00Z", entry_date: "2026-12-17",
+    description: `Facture fictive ${index + 1}`, confidence_bp: 9999,
+    status: "OPEN",
+    summary: {
+      supplier_name: `Fournisseur Factice ${index + 1}`,
+      invoice_reference: `TEST-PAGE-${index + 1}`,
+      invoice_date: "2026-12-17", total_ttc_xof: "118000", country: "CI",
+      primary_reason: {
+        code: "HUMAN_VALIDATION_REQUIRED", label: "Validation humaine requise",
+        message: "Proposition en attente de validation humaine : étape normale, pas un blocage.",
+      },
+      expert_note: null,
+    },
+  }))
+  const blocked = [1, 2].map((index) => ({
+    id: `bloque-page-${index}`, entry_id: null,
+    created_at: "2026-12-17T10:00:00Z", entry_date: null,
+    description: `Facture bloquée ${index}`, confidence_bp: null,
+    status: "BLOCKED",
+    summary: {
+      supplier_name: `Bloqué Factice ${index}`,
+      invoice_reference: `TEST-BLOQUE-${index}`,
+      invoice_date: "2026-12-16", total_ttc_xof: null, country: "CI",
+      primary_reason: {
+        code: "QUALITY_FLAGS_PRESENT",
+        label: "Qualité d'extraction insuffisante",
+        message: "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
+      },
+      expert_note: null,
+    },
+  }))
+  return [...open, ...blocked] as QueueTaskFixture[]
+}
+
+async function mockApi(page: Page, tasks: QueueTaskFixture[] = TASKS) {
   await page.addInitScript(() => {
     localStorage.setItem(
       "ohada.apiConfig",
@@ -120,15 +160,22 @@ async function mockApi(page: Page) {
       return json({ hitl_confidence_threshold_bp: 8500 })
     if (pathname === "/hitl") {
       const status = url.searchParams.get("status")
+      const filtered = status ? tasks.filter((task) => task.status === status) : tasks
+      const limit = Number(url.searchParams.get("limit") ?? 50)
+      const offset = Number(url.searchParams.get("offset") ?? 0)
       return json({
-        tasks: status ? TASKS.filter((task) => task.status === status) : TASKS,
-        counts: { open: 2, blocked: 1, total: 3 },
+        tasks: filtered.slice(offset, offset + limit),
+        counts: {
+          open: tasks.filter((task) => task.status === "OPEN").length,
+          blocked: tasks.filter((task) => task.status === "BLOCKED").length,
+          total: tasks.length,
+        },
       })
     }
-    if (pathname === "/hitl/open-vieux")
+    if (pathname.startsWith("/hitl/"))
       return json({
         task: {
-          id: "open-vieux", entry_id: "e1", document_id: "d1", status: "OPEN",
+          id: pathname.slice("/hitl/".length), entry_id: "e1", document_id: "d1", status: "OPEN",
           created_at: "2026-12-18T10:00:00Z", resolved_by: null,
           resolved_at: null, resolution_note: null,
         },
@@ -201,7 +248,8 @@ for (const width of [1440, 390, 320]) {
     await expect(page.getByRole("tab", { name: /Bloqués 1/ })).toBeVisible()
     await expect(page.getByText(/Aucune validation depuis la file/)).toBeVisible()
     await expect(page.getByText("Non validé")).toBeVisible()
-    await expect(page.getByText(/Note experte · AIRSI 2 %/)).toBeVisible()
+    await expect(page.getByText("Note experte non bloquante", { exact: true })).toBeVisible()
+    await expect(page.getByText(/AIRSI 2 %/)).toHaveCount(0)
     await expect(
       page.getByRole("button", { name: /Revoir le dossier/ }).first(),
     ).toBeVisible()
@@ -220,7 +268,7 @@ test("390 px : filtre Bloqués puis aller-retour détail au clavier", async ({ p
   await page.goto(`${FRONTEND}/invoices`)
   await expect(page.getByText("Atelier Factice Azur CI")).toBeVisible()
   await page.getByRole("tab", { name: /Bloqués 1/ }).click()
-  await expect(page.getByText("Imprimerie Factice Dakar")).toBeVisible()
+  await expect(page.getByText("Imprimerie Factice Abidjan")).toBeVisible()
   await expect(page.getByText("Atelier Factice Azur CI")).toHaveCount(0)
   await page.getByRole("tab", { name: /À valider 2/ }).click()
   const review = page.getByRole("button", {
@@ -238,4 +286,86 @@ test("390 px : filtre Bloqués puis aller-retour détail au clavier", async ({ p
   )
   await expect(review).toBeFocused()
   await assertNoOverflow(page, 390)
+})
+
+test("1440 px : en-têtes alignés avec les cellules de la première ligne", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await mockApi(page)
+  await page.goto(`${FRONTEND}/invoices`)
+  await expect(page.getByText("Atelier Factice Azur CI")).toBeVisible()
+  const alignment = await page.evaluate(() => {
+    const columns = ["supplier", "reference", "country", "amount", "state", "confidence"]
+    return columns.map((column) => {
+      const header = document.querySelector(`[data-queue-column="${column}"]`)
+      const cell = document.querySelector(`[data-queue-cell="${column}"]`)
+      const h = header?.getBoundingClientRect()
+      const c = cell?.getBoundingClientRect()
+      return {
+        column,
+        headerLeft: h?.left ?? -1, cellLeft: c?.left ?? -2,
+        headerWidth: h?.width ?? -1, cellWidth: c?.width ?? -2,
+      }
+    })
+  })
+  for (const item of alignment) {
+    expect(Math.abs(item.headerLeft - item.cellLeft), item.column).toBeLessThanOrEqual(1)
+    expect(Math.abs(item.headerWidth - item.cellWidth), item.column).toBeLessThanOrEqual(1)
+  }
+})
+
+test("390 px : cartes compactes, motif court, codes techniques masqués", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 })
+  await mockApi(page)
+  await page.goto(`${FRONTEND}/invoices`)
+  const supplier = page.getByText("Atelier Factice Azur CI")
+  await expect(supplier).toBeVisible()
+  const card = supplier.locator("xpath=ancestor::li[1]")
+  const box = await card.boundingBox()
+  expect(box).not.toBeNull()
+  expect(box!.height).toBeLessThanOrEqual(250)
+  // Motif court sous le statut ; message long et code technique
+  // réservés au détail/desktop.
+  await expect(card.getByText("Validation humaine requise")).toBeVisible()
+  await expect(card.getByText(/Proposition en attente de validation humaine/)).toBeHidden()
+  await expect(card.getByText("HUMAN_VALIDATION_REQUIRED")).toBeHidden()
+  await expect(card.getByText("Note experte non bloquante", { exact: true })).toBeVisible()
+  await assertNoOverflow(page, 390)
+})
+
+test("pagination : 51e dossier visible Tous/À valider, passage OPEN→BLOCKED, retour détail page 2", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await mockApi(page, paginatedTasks())
+  await page.goto(`${FRONTEND}/invoices`)
+  // Page 1 Tous : 50 OPEN, badge groupe = compteur global serveur (51).
+  await expect(page.getByRole("tab", { name: /Tous 53/ })).toBeVisible()
+  await expect(page.getByRole("heading", { name: /À valider 51/ })).toBeVisible()
+  await expect(page.getByText("Fournisseur Factice 50", { exact: true })).toBeVisible()
+  await expect(page.getByText("Fournisseur Factice 51", { exact: true })).toHaveCount(0)
+  await expect(page.getByText(/Dossiers 1–50 sur 53 · Page 1 sur 2/)).toBeVisible()
+  await expect(page.getByRole("button", { name: "Précédent" })).toBeDisabled()
+  // Page 2 Tous : 51e OPEN puis les BLOCKED (passage de groupe).
+  await page.getByRole("button", { name: "Suivant" }).click()
+  await expect(page.getByText("Fournisseur Factice 51", { exact: true })).toBeVisible()
+  await expect(page.getByText("Bloqué Factice 1", { exact: true })).toBeVisible()
+  await expect(page.getByRole("heading", { name: /À valider 51/ })).toBeVisible()
+  await expect(page.getByRole("heading", { name: /Bloqués 2/ })).toBeVisible()
+  await expect(page.getByText(/Dossiers 51–53 sur 53 · Page 2 sur 2/)).toBeVisible()
+  await expect(page.getByRole("button", { name: "Suivant" })).toBeDisabled()
+  // Aller-retour détail depuis la page 2 : onglet et page restaurés.
+  await page.getByRole("button", { name: "Revoir le dossier Fournisseur Factice 51" }).click()
+  await expect(page.getByText("Décision comptable")).toBeVisible()
+  await page.getByRole("button", { name: /File de revue/ }).click()
+  await expect(page.getByText("Fournisseur Factice 51", { exact: true })).toBeVisible()
+  await expect(page.getByText(/Page 2 sur 2/)).toBeVisible()
+  // Onglet À valider : pagination propre, 51e en page 2.
+  await page.getByRole("tab", { name: /À valider 51/ }).click()
+  await expect(page.getByText(/Dossiers 1–50 sur 51 · Page 1 sur 2/)).toBeVisible()
+  await page.getByRole("button", { name: "Suivant" }).click()
+  await expect(page.getByText("Fournisseur Factice 51", { exact: true })).toBeVisible()
+  await expect(page.getByText("Bloqué Factice 1", { exact: true })).toHaveCount(0)
+  // Onglet Bloqués : une seule page, compteurs globaux inchangés.
+  await page.getByRole("tab", { name: /Bloqués 2/ }).click()
+  await expect(page.getByText("Bloqué Factice 2", { exact: true })).toBeVisible()
+  await expect(page.getByText(/Dossiers 1–2 sur 2 · Page 1 sur 1/)).toBeVisible()
+  await expect(page.getByRole("tab", { name: /Tous 53/ })).toBeVisible()
 })

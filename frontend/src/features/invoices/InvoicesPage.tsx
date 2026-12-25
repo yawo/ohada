@@ -17,6 +17,7 @@ import {
   formatConfidenceBp,
   formatInvoiceDate,
   groupQueueTasks,
+  HITL_QUEUE_PAGE_SIZE,
   hitlTasksKey,
   loadHitlTasks,
   queueReasonTone,
@@ -42,9 +43,12 @@ const COUNTRY_NAMES: Record<string, string> = {
   SN: "Sénégal",
 }
 
+// Pistes desktop toutes fixes ou fractionnelles : aucune piste auto,
+// sinon l'en-tête et chaque ligne dimensionnent leurs colonnes selon
+// leur contenu et les en-têtes ne s'alignent plus avec les cellules.
 const ROW_GRID =
-  "grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 " +
-  "lg:grid-cols-[minmax(0,1.4fr)_minmax(0,0.9fr)_64px_minmax(148px,auto)_minmax(0,1.5fr)_118px_auto] lg:items-start lg:gap-x-4"
+  "grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 " +
+  "lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.8fr)_64px_172px_minmax(0,1.7fr)_118px_92px] lg:items-start lg:gap-x-4"
 const DESKTOP_CELL = "lg:col-span-1 lg:col-start-auto lg:row-start-auto"
 
 function QueueHeader({ thresholdBp, settingsError }: {
@@ -87,13 +91,13 @@ function ReasonBlock({ reason, status, kind }: {
   const tone = queueReasonTone(reason, status, kind)
   if (kind === "expert") {
     return (
-      <div className="mt-2 rounded-lg border border-[var(--review-tone-14)] border-l-[3px] border-l-[var(--review-tone-6)] bg-[var(--review-green-bg)] px-2.5 py-2 text-[var(--review-green-ink)]">
-        <p className="flex items-center gap-1.5 text-[13px] font-semibold">
+      <div className="mt-1.5 rounded-lg border border-[var(--review-tone-14)] border-l-[3px] border-l-[var(--review-tone-6)] bg-[var(--review-green-bg)] px-2.5 py-1.5 text-[var(--review-green-ink)] lg:py-2">
+        <p className="flex items-center gap-1.5 text-xs font-semibold lg:text-[13px]">
           <Info className="size-3.5 shrink-0" aria-hidden />
-          Note experte{reason.label ? ` · ${reason.label}` : ""}
+          {reason.label || "Note experte non bloquante"}
         </p>
-        {reason.message && (
-          <p className="mt-0.5 text-[13px] leading-snug [overflow-wrap:anywhere]">
+        {reason.message && reason.message !== reason.label && (
+          <p className="mt-0.5 line-clamp-2 text-[12px] leading-tight [overflow-wrap:anywhere] lg:line-clamp-none lg:text-[13px] lg:leading-snug">
             {reason.message}
           </p>
         )}
@@ -101,10 +105,10 @@ function ReasonBlock({ reason, status, kind }: {
     )
   }
   return (
-    <div className="mt-1.5 min-w-0">
+    <div className="mt-1 min-w-0 lg:mt-1.5">
       <p
         className={cn(
-          "text-sm font-semibold leading-snug [overflow-wrap:anywhere]",
+          "text-[13px] font-semibold leading-snug [overflow-wrap:anywhere] lg:text-sm",
           tone === "red" && "text-[var(--review-red)]",
           tone === "green" && "text-[var(--review-green-ink)]",
           tone === "neutral" && "text-[var(--review-ink)]",
@@ -113,12 +117,12 @@ function ReasonBlock({ reason, status, kind }: {
         {reason.label}
       </p>
       {reason.message && reason.message !== reason.label && (
-        <p className="mt-0.5 text-[13px] leading-snug text-[var(--review-dim)] [overflow-wrap:anywhere]">
+        <p className="mt-0.5 hidden text-[13px] leading-snug text-[var(--review-dim)] [overflow-wrap:anywhere] lg:block">
           {reason.message}
         </p>
       )}
       {reason.code && (
-        <p className="mt-0.5 font-mono text-[11px] text-[var(--review-soft)] [overflow-wrap:anywhere]">
+        <p className="mt-0.5 hidden font-mono text-[11px] text-[var(--review-soft)] [overflow-wrap:anywhere] lg:block">
           {reason.code}
         </p>
       )}
@@ -140,8 +144,9 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
   const primaryReason =
     summary.primary_reason !== null &&
     expertNote !== null &&
-    summary.primary_reason.code === expertNote.code &&
-    summary.primary_reason.message === expertNote.message
+    (summary.primary_reason.code === expertNote.code ||
+      (summary.primary_reason.message !== "" &&
+        summary.primary_reason.message === expertNote.message))
       ? null
       : summary.primary_reason
   const belowThreshold =
@@ -150,10 +155,10 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
     summary.supplier_name ?? summary.invoice_reference ?? task.id
   }`
   return (
-    <li className={cn(ROW_GRID, "px-4 py-3.5 hover:bg-[var(--review-sand)] sm:px-5")}>
-      <div className={cn("col-start-1 row-start-1 min-w-0", DESKTOP_CELL)}>
+    <li className={cn(ROW_GRID, "px-4 py-2.5 hover:bg-[var(--review-sand)] sm:px-5 lg:py-3.5")}>
+      <div className={cn("col-start-1 row-start-1 min-w-0", DESKTOP_CELL)} data-queue-cell="supplier">
         {summary.supplier_name ? (
-          <p className="review-title text-lg leading-snug [overflow-wrap:anywhere]">
+          <p className="review-title text-base leading-snug [overflow-wrap:anywhere] lg:text-lg">
             {summary.supplier_name}
           </p>
         ) : (
@@ -162,7 +167,7 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
           </p>
         )}
       </div>
-      <div className={cn("col-span-2 row-start-2 min-w-0", DESKTOP_CELL)}>
+      <div className={cn("col-start-1 row-start-2 flex min-w-0 flex-wrap items-baseline gap-x-2 lg:block", DESKTOP_CELL)} data-queue-cell="reference">
         {summary.invoice_reference ? (
           <p className="text-sm font-medium [overflow-wrap:anywhere]">
             Réf. {summary.invoice_reference}
@@ -172,7 +177,7 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
             Réf. non disponible
           </p>
         )}
-        <p className="mt-0.5 text-[13px] text-[var(--review-dim)]">
+        <p className="text-[13px] text-[var(--review-dim)] lg:mt-0.5">
           {invoiceDate ?? (
             <span className="italic text-[var(--review-soft)]">
               Date non disponible
@@ -180,14 +185,15 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
           )}
         </p>
         {enteredDate && (
-          <p className="mt-0.5 text-xs text-[var(--review-soft)]">
+          <p className="mt-0.5 hidden text-xs text-[var(--review-soft)] lg:block">
             Depuis le {enteredDate}
           </p>
         )}
       </div>
       <div
+        data-queue-cell="country"
         className={cn(
-          "col-start-2 row-start-1 justify-self-end lg:justify-self-start",
+          "col-start-2 row-start-1 justify-self-end lg:justify-self-auto",
           DESKTOP_CELL,
         )}
       >
@@ -206,16 +212,14 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
         )}
       </div>
       <div
+        data-queue-cell="amount"
         className={cn(
-          "col-span-2 row-start-3 flex items-baseline justify-between gap-3 lg:block",
+          "col-start-2 row-start-2 justify-self-end text-right lg:justify-self-auto",
           DESKTOP_CELL,
         )}
       >
-        <span className="whitespace-nowrap text-[11px] font-semibold uppercase tracking-wide text-[var(--review-soft)] lg:hidden">
-          Total TTC
-        </span>
         {summary.total_ttc_xof !== null ? (
-          <p className="review-amount text-lg font-semibold lg:text-base">
+          <p className="review-amount text-base font-semibold">
             {queueTtcLabel(task)}
           </p>
         ) : (
@@ -231,10 +235,10 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
           </p>
         )}
       </div>
-      <div className={cn("col-span-2 row-start-4 min-w-0", DESKTOP_CELL)}>
+      <div data-queue-cell="state" className={cn("col-span-2 row-start-3 min-w-0", DESKTOP_CELL)}>
         <span
           className={cn(
-            "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[13px] font-semibold",
+            "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold lg:py-1 lg:text-[13px]",
             blocked
               ? "border-[var(--review-tone-21)] bg-[var(--review-tone-34)] text-[var(--review-red)]"
               : "border-[var(--review-tone-18)] bg-[var(--review-amber-bg)] text-[var(--review-gold-ink)]",
@@ -259,28 +263,29 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
         )}
       </div>
       <div
+        data-queue-cell="confidence"
         className={cn(
-          "col-start-1 row-start-5 min-w-0 self-center lg:self-start",
+          "col-start-1 row-start-4 min-w-0 self-center lg:self-start",
           DESKTOP_CELL,
         )}
       >
         {task.confidence_bp === null ? (
-          <p className="text-sm italic text-[var(--review-soft)]">
+          <p className="whitespace-nowrap text-[13px] italic text-[var(--review-soft)] lg:text-sm">
             <span className="lg:hidden">Confiance · </span>Non notée
           </p>
         ) : belowThreshold ? (
           <>
-            <p className="flex items-center gap-1.5 text-sm font-semibold text-[var(--review-gold-ink)]">
+            <p className="flex items-center gap-1.5 whitespace-nowrap text-[13px] font-semibold text-[var(--review-gold-ink)] lg:text-sm">
               <TriangleAlert className="size-3.5 shrink-0" aria-hidden />
               <span className="lg:hidden">Confiance · </span>
               {formatConfidenceBp(task.confidence_bp)}
             </p>
-            <p className="mt-0.5 text-xs text-[var(--review-gold-ink)]">
+            <p className="mt-0.5 hidden text-xs text-[var(--review-gold-ink)] lg:block">
               Sous le seuil de {formatConfidenceBp(thresholdBp)}
             </p>
           </>
         ) : (
-          <p className="text-sm text-[var(--review-soft)]">
+          <p className="whitespace-nowrap text-[13px] text-[var(--review-soft)] lg:text-sm">
             <span className="lg:hidden">Confiance · </span>
             {formatConfidenceBp(task.confidence_bp)}
           </p>
@@ -288,7 +293,7 @@ function QueueRow({ task, thresholdBp, onReview, reviewRef }: {
       </div>
       <div
         className={cn(
-          "col-start-2 row-start-5 self-center justify-self-end lg:self-start",
+          "col-start-2 row-start-4 self-center justify-self-end lg:self-start",
           DESKTOP_CELL,
         )}
       >
@@ -316,20 +321,21 @@ function ColumnHeader() {
         "hidden border-b border-[var(--review-rule)] bg-[var(--review-sand)] px-5 py-2.5 text-xs font-semibold uppercase tracking-wide text-[var(--review-soft)] lg:grid",
       )}
     >
-      <span>Fournisseur</span>
-      <span>Référence / date</span>
-      <span>Pays</span>
-      <span className="text-right">Total TTC</span>
-      <span>État et motif</span>
-      <span>Confiance</span>
+      <span data-queue-column="supplier">Fournisseur</span>
+      <span data-queue-column="reference">Référence / date</span>
+      <span data-queue-column="country">Pays</span>
+      <span data-queue-column="amount" className="text-right">Total TTC</span>
+      <span data-queue-column="state">État et motif</span>
+      <span data-queue-column="confidence">Confiance</span>
       <span className="sr-only">Action</span>
     </div>
   )
 }
 
-function QueueGroup({ title, tasks, thresholdBp, onReview, reviewRef }: {
+function QueueGroup({ title, tasks, totalCount, thresholdBp, onReview, reviewRef }: {
   title: string | null
   tasks: HitlQueueTask[]
+  totalCount: number
   thresholdBp: number
   onReview: (taskId: string) => void
   reviewRef: (taskId: string, element: HTMLButtonElement | null) => void
@@ -352,7 +358,7 @@ function QueueGroup({ title, tasks, thresholdBp, onReview, reviewRef }: {
             {blocked && <Lock className="size-4" aria-hidden />}
             {title}
             <span className="rounded-full bg-[var(--review-sand)] px-2 py-0.5 text-[13px] font-semibold text-[var(--review-dim)]">
-              {tasks.length}
+              {totalCount}
             </span>
           </h2>
           <p className="text-xs text-[var(--review-soft)]">
@@ -393,6 +399,7 @@ const EMPTY_MESSAGES: Record<QueueTab, { title: string; text: string }> = {
 
 function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean }) {
   const [tab, setTab] = useState<QueueTab>("ALL")
+  const [page, setPage] = useState(0)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const reviewButtons = useRef(new Map<string, HTMLButtonElement>())
   const lastReviewedId = useRef<string | null>(null)
@@ -405,12 +412,12 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
   const thresholdBp =
     settings.data?.hitl_confidence_threshold_bp ?? DEFAULT_CONFIDENCE_THRESHOLD_BP
   const tasks = useQuery({
-    queryKey: [...hitlTasksKey, tab],
+    queryKey: [...hitlTasksKey, tab, page],
     retry: false,
     refetchInterval: 15_000,
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
-      loadHitlTasks(signal, undefined, tab === "ALL" ? undefined : tab),
+      loadHitlTasks(signal, undefined, tab === "ALL" ? undefined : tab, page),
   })
 
   // Retour du détail : focus rendu au bouton Revoir du dossier quitté.
@@ -421,6 +428,15 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
     }
   }, [selectedTaskId, tasks.data])
 
+  const tabTotal =
+    tasks.data === undefined
+      ? 0
+      : tab === "ALL"
+        ? tasks.data.counts.total
+        : tab === "OPEN"
+          ? tasks.data.counts.open
+          : tasks.data.counts.blocked
+  const pageCount = Math.max(1, Math.ceil(tabTotal / HITL_QUEUE_PAGE_SIZE))
   if (selectedTaskId) {
     return (
       <HitlDetail
@@ -467,6 +483,7 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
     if (!next) return
     event.preventDefault()
     setTab(next.id)
+    setPage(0)
     tabButtons.current.get(next.id)?.focus()
   }
 
@@ -491,7 +508,7 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
                 if (element) tabButtons.current.set(candidate.id, element)
                 else tabButtons.current.delete(candidate.id)
               }}
-              onClick={() => setTab(candidate.id)}
+              onClick={() => { setTab(candidate.id); setPage(0) }}
               className={cn(
                 "rounded-full px-2.5 py-1.5 text-[13px] font-semibold text-[var(--review-dim)] sm:px-3.5 sm:text-sm",
                 tab === candidate.id &&
@@ -563,16 +580,32 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
         </section>
       ) : (tasks.data?.tasks.length ?? 0) === 0 ? (
         <section className="review-panel px-5 py-10 text-center">
-          <h2 className="review-title text-2xl">{EMPTY_MESSAGES[tab].title}</h2>
+          <h2 className="review-title text-2xl">
+            {tabTotal > 0 ? "Cette page est vide" : EMPTY_MESSAGES[tab].title}
+          </h2>
           <p className="mx-auto mt-2 max-w-md text-sm text-[var(--review-dim)]">
-            {EMPTY_MESSAGES[tab].text}
+            {tabTotal > 0
+              ? "La file a changé depuis l’ouverture de cette page."
+              : EMPTY_MESSAGES[tab].text}
           </p>
+          {tabTotal > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="mt-3 h-9 bg-[var(--review-panel)] px-4"
+              onClick={() => setPage(pageCount - 1)}
+            >
+              Revenir à la dernière page
+            </Button>
+          )}
         </section>
       ) : tab === "ALL" ? (
         <>
           <QueueGroup
             title="À valider"
             tasks={groups.open}
+            totalCount={counts?.open ?? groups.open.length}
             thresholdBp={thresholdBp}
             onReview={onReview}
             reviewRef={reviewRef}
@@ -580,6 +613,7 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
           <QueueGroup
             title="Bloqués"
             tasks={groups.blocked}
+            totalCount={counts?.blocked ?? groups.blocked.length}
             thresholdBp={thresholdBp}
             onReview={onReview}
             reviewRef={reviewRef}
@@ -589,10 +623,45 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
         <QueueGroup
           title={null}
           tasks={tasks.data?.tasks ?? []}
+          totalCount={tabTotal}
           thresholdBp={thresholdBp}
           onReview={onReview}
           reviewRef={reviewRef}
         />
+      )}
+      {!showLoading && !tasks.isError && tabTotal > 0 && (
+        <nav
+          aria-label="Pagination de la file de revue"
+          className="flex flex-wrap items-center justify-between gap-3 text-sm text-[var(--review-dim)]"
+        >
+          <p>
+            Dossiers {Math.min(page, pageCount - 1) * HITL_QUEUE_PAGE_SIZE + 1}–
+            {Math.min(tabTotal, (Math.min(page, pageCount - 1) + 1) * HITL_QUEUE_PAGE_SIZE)} sur{" "}
+            {tabTotal} · Page {Math.min(page, pageCount - 1) + 1} sur {pageCount}
+          </p>
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-9 bg-[var(--review-panel)] px-4"
+              disabled={page === 0}
+              onClick={() => setPage((current) => Math.max(0, current - 1))}
+            >
+              Précédent
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-9 bg-[var(--review-panel)] px-4"
+              disabled={page + 1 >= pageCount}
+              onClick={() => setPage((current) => current + 1)}
+            >
+              Suivant
+            </Button>
+          </div>
+        </nav>
       )}
     </div>
   )

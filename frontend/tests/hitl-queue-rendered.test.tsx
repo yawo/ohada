@@ -1,6 +1,7 @@
 // File de revue #153 rendue : groupes/compteurs/filtres, absences,
 // raisons et notes, seuil tenant, aller-retour file -> détail -> file.
-// Fixtures conformes au contrat GET /hitl, données fictives.
+// Fixtures fidèles à une vraie réponse GET /hitl (tenant CI unique,
+// code CI_AIRSI_REDUCED_2, libellé générique), données fictives.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
@@ -22,24 +23,24 @@ const TASKS = [
       invoice_date: "2026-12-17", total_ttc_xof: "145679011", country: "CI",
       primary_reason: {
         code: "HUMAN_VALIDATION_REQUIRED", label: "Validation humaine requise",
-        message: "Proposition IA à valider par un humain.",
+        message: "Proposition en attente de validation humaine : étape normale, pas un blocage.",
       },
       expert_note: {
-        code: "UNVERIFIED_TAX_RULE", label: "AIRSI 2 %",
-        message: "Taux réduit AIRSI visible : pas de retenue côté acheteur.",
+        code: "CI_AIRSI_REDUCED_2", label: "Note experte non bloquante",
+        message: "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel",
       },
     },
   },
   {
     id: "open-faible", entry_id: "e2", created_at: "2026-12-20T10:00:00Z",
-    entry_date: "2026-12-19", description: "Facture TEST-TG",
+    entry_date: "2026-12-19", description: "Facture TEST-CI-2",
     confidence_bp: 7200, status: "OPEN",
     summary: {
-      supplier_name: "Négoce Factice Lomé", invoice_reference: "TEST-TG",
-      invoice_date: "2026-12-19", total_ttc_xof: "118000", country: "TG",
+      supplier_name: "Négoce Factice Abidjan", invoice_reference: "TEST-CI-2",
+      invoice_date: "2026-12-19", total_ttc_xof: "118000", country: "CI",
       primary_reason: {
-        code: "LOW_CONFIDENCE", label: "Confiance faible",
-        message: "Confiance sous le seuil du tenant.",
+        code: "LOW_CONFIDENCE", label: "Confiance insuffisante",
+        message: "Confiance insuffisante.",
       },
       expert_note: null,
     },
@@ -50,7 +51,7 @@ const TASKS = [
     confidence_bp: null, status: "OPEN",
     summary: {
       supplier_name: null, invoice_reference: null, invoice_date: null,
-      total_ttc_xof: null, country: null, primary_reason: null,
+      total_ttc_xof: null, country: "CI", primary_reason: null,
       expert_note: null,
     },
   },
@@ -59,12 +60,12 @@ const TASKS = [
     entry_date: null, description: "Facture TEST-QUALITE",
     confidence_bp: null, status: "BLOCKED",
     summary: {
-      supplier_name: "Imprimerie Factice Dakar",
+      supplier_name: "Imprimerie Factice Abidjan",
       invoice_reference: "TEST-QUALITE", invoice_date: "2026-12-16",
-      total_ttc_xof: null, country: "SN",
+      total_ttc_xof: null, country: "CI",
       primary_reason: {
         code: "QUALITY_FLAGS_PRESENT",
-        label: "Qualité d’extraction insuffisante",
+        label: "Qualité d'extraction insuffisante",
         message: "Qualité d'extraction insuffisante (TEXT_INSTRUCTIONS_IN_DOCUMENT) : montants non validables.",
       },
       expert_note: null,
@@ -79,14 +80,29 @@ const TASKS = [
       invoice_reference: "TEST-COMPTE", invoice_date: "2026-12-21",
       total_ttc_xof: null, country: "CI",
       primary_reason: {
-        code: "ACCOUNT_SUGGESTION_MISSING", label: "Compte à corriger",
-        message: "Aucune suggestion de compte pour cette ligne.",
+        code: "ACCOUNT_SUGGESTION_MISSING", label: "Suggestion de compte manquante",
+        message: "Suggestion de compte manquante.",
+      },
+      expert_note: null,
+    },
+  },
+  {
+    id: "bloque-airsi", entry_id: null, created_at: "2026-12-23T10:00:00Z",
+    entry_date: null, description: "Facture TEST-AIRSI-REFUS",
+    confidence_bp: 9800, status: "BLOCKED",
+    summary: {
+      supplier_name: "Transport Factice Abidjan",
+      invoice_reference: "TEST-AIRSI-REFUS", invoice_date: "2026-12-22",
+      total_ttc_xof: null, country: "CI",
+      primary_reason: {
+        code: "AIRSI_NOT_VALIDATED", label: "AIRSI non validé",
+        message: "AIRSI non validé.",
       },
       expert_note: null,
     },
   },
 ]
-const COUNTS = { open: 3, blocked: 2, total: 5 }
+const COUNTS = { open: 3, blocked: 3, total: 6 }
 
 function detailFixture() {
   return {
@@ -124,7 +140,7 @@ function detailFixture() {
     entry_proposal: {
       status: "PROPOSED", total_ht_xof: "123456789", total_vat_xof: "22222222",
       total_ttc_xof: "145679011", total_airsi_xof: "0",
-      hitl_warnings: ["Taux réduit AIRSI visible : pas de retenue côté acheteur."],
+      hitl_warnings: ["taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel"],
       refusals: [], lines: [],
     },
     reasons: [
@@ -167,8 +183,11 @@ function mockApi(options: MockOptions = {}) {
         return Response.json({ error: "panne fictive" }, { status: 500 })
       const status = url.searchParams.get("status")
       const all = options.tasks ?? TASKS
+      const filtered = status ? all.filter((task) => task.status === status) : all
+      const limit = Number(url.searchParams.get("limit") ?? 50)
+      const offset = Number(url.searchParams.get("offset") ?? 0)
       return Response.json({
-        tasks: status ? all.filter((task) => task.status === status) : all,
+        tasks: filtered.slice(offset, offset + limit),
         counts: options.counts ?? COUNTS,
       })
     }
@@ -202,15 +221,15 @@ test("Tous : groupes séparés anciens d'abord, compteurs, identité/TTC/motifs"
   mockApi()
   expect(await screen.findByText("Atelier Factice Azur CI")).toBeTruthy()
   // Onglets + compteurs globaux.
-  expect(screen.getByRole("tab", { name: /Tous 5/ })).toBeTruthy()
+  expect(screen.getByRole("tab", { name: /Tous 6/ })).toBeTruthy()
   expect(screen.getByRole("tab", { name: /À valider 3/ })).toBeTruthy()
-  expect(screen.getByRole("tab", { name: /Bloqués 2/ })).toBeTruthy()
+  expect(screen.getByRole("tab", { name: /Bloqués 3/ })).toBeTruthy()
   // Groupes séparés, ordre backend préservé dans chaque groupe.
   const body = document.body.textContent ?? ""
   const order = [
-    "Atelier Factice Azur CI", "Négoce Factice Lomé",
-    "Fournisseur non disponible", "Imprimerie Factice Dakar",
-    "Quincaillerie Factice Abidjan",
+    "Atelier Factice Azur CI", "Négoce Factice Abidjan",
+    "Fournisseur non disponible", "Imprimerie Factice Abidjan",
+    "Quincaillerie Factice Abidjan", "Transport Factice Abidjan",
   ].map((name) => body.indexOf(name))
   expect(order).toEqual([...order].sort((a, b) => a - b))
   expect(screen.getByRole("heading", { name: /À valider/ })).toBeTruthy()
@@ -222,13 +241,13 @@ test("Tous : groupes séparés anciens d'abord, compteurs, identité/TTC/motifs"
   )
   expect(amounts).toContain(`145${NBSP}679${NBSP}011${NBSP}XOF`)
   expect(amounts).toContain(`118${NBSP}000${NBSP}XOF`)
-  expect(screen.getAllByText("Non validé")).toHaveLength(2)
+  expect(screen.getAllByText("Non validé")).toHaveLength(3)
   expect(amounts).not.toContain(`0${NBSP}XOF`)
   // Absences explicites.
   const absent = rowOf("Fournisseur non disponible")
   expect(within(absent).getByText("Réf. non disponible")).toBeTruthy()
   expect(within(absent).getByText("Date non disponible")).toBeTruthy()
-  expect(within(absent).getAllByText("Non disponible").length).toBeGreaterThanOrEqual(2)
+  expect(within(absent).getAllByText("Non disponible").length).toBeGreaterThanOrEqual(1)
   expect(within(absent).getByText(/Non notée/)).toBeTruthy()
   expect(within(absent).getByText("Motif non disponible")).toBeTruthy()
   // Motif sous l'état, note AIRSI verte, qualité rouge.
@@ -237,13 +256,21 @@ test("Tous : groupes séparés anciens d'abord, compteurs, identité/TTC/motifs"
   expect(airsiText.indexOf("À valider")).toBeLessThan(
     airsiText.indexOf("Validation humaine requise"),
   )
-  const note = within(airsiRow).getByText(/Note experte · AIRSI 2 %/)
+  // Note experte : libellé serveur générique, une seule fois, sans
+  // doublon de préfixe ni taux inventé, en vert.
+  const note = within(airsiRow).getByText("Note experte non bloquante")
+  expect(within(airsiRow).getAllByText("Note experte non bloquante")).toHaveLength(1)
+  expect(airsiText).not.toContain("AIRSI 2 %")
   expect(note.closest("div")?.className).toContain("review-green-bg")
-  const quality = screen.getByText("Qualité d’extraction insuffisante")
+  // Refus AIRSI : rouge, jamais vert.
+  const airsiRefusal = screen.getByText("AIRSI non validé")
+  expect(airsiRefusal.className).toContain("review-red")
+  expect(airsiRefusal.className).not.toContain("review-green")
+  const quality = screen.getByText("Qualité d'extraction insuffisante")
   expect(quality.className).toContain("review-red")
   expect(screen.getByText(/TEXT_INSTRUCTIONS_IN_DOCUMENT/)).toBeTruthy()
   // Seuil tenant : faible signalé, haut discret.
-  const lowRow = rowOf("Négoce Factice Lomé")
+  const lowRow = rowOf("Négoce Factice Abidjan")
   expect(within(lowRow).getByText(/Sous le seuil de 85 %/)).toBeTruthy()
   expect(within(airsiRow).queryByText(/Sous le seuil/)).toBeNull()
   // Aucune décision depuis la file.
@@ -251,25 +278,25 @@ test("Tous : groupes séparés anciens d'abord, compteurs, identité/TTC/motifs"
   expect(screen.queryByRole("button", { name: /Approuver/ })).toBeNull()
   expect(screen.queryByRole("button", { name: /Corriger/ })).toBeNull()
   expect(screen.queryByRole("button", { name: /Rejeter/ })).toBeNull()
-  expect(screen.getAllByRole("button", { name: /Revoir le dossier/ })).toHaveLength(5)
+  expect(screen.getAllByRole("button", { name: /Revoir le dossier/ })).toHaveLength(6)
 })
 
 test("filtres : status en query, compteurs globaux, flèches clavier", async () => {
   const user = userEvent.setup()
   const { seen } = mockApi()
   await screen.findByText("Atelier Factice Azur CI")
-  await user.click(screen.getByRole("tab", { name: /Bloqués 2/ }))
-  expect(await screen.findByText("Imprimerie Factice Dakar")).toBeTruthy()
+  await user.click(screen.getByRole("tab", { name: /Bloqués 3/ }))
+  expect(await screen.findByText("Imprimerie Factice Abidjan")).toBeTruthy()
   await waitFor(() => expect(screen.queryByText("Atelier Factice Azur CI")).toBeNull())
-  expect(screen.getByRole("tab", { name: /Tous 5/ })).toBeTruthy()
-  expect(seen).toContain("/hitl?status=BLOCKED")
+  expect(screen.getByRole("tab", { name: /Tous 6/ })).toBeTruthy()
+  expect(seen).toContain("/hitl?status=BLOCKED&limit=50&offset=0")
   // Flèche droite depuis Bloqués -> Tous (boucle), focus suit.
   await user.keyboard("{ArrowRight}")
   expect(await screen.findByText("Atelier Factice Azur CI")).toBeTruthy()
   expect(document.activeElement?.textContent).toContain("Tous")
   await user.keyboard("{ArrowRight}")
-  await waitFor(() => expect(screen.queryByText("Imprimerie Factice Dakar")).toBeNull())
-  expect(seen).toContain("/hitl?status=OPEN")
+  await waitFor(() => expect(screen.queryByText("Imprimerie Factice Abidjan")).toBeNull())
+  expect(seen).toContain("/hitl?status=OPEN&limit=50&offset=0")
   expect(screen.getByRole("tab", { name: /À valider 3/ }).getAttribute("aria-selected")).toBe("true")
 })
 
@@ -278,7 +305,7 @@ test("aller-retour file -> détail -> file : onglet et focus restaurés", async 
   mockApi()
   await screen.findByText("Atelier Factice Azur CI")
   await user.click(screen.getByRole("tab", { name: /À valider 3/ }))
-  await waitFor(() => expect(screen.queryByText("Imprimerie Factice Dakar")).toBeNull())
+  await waitFor(() => expect(screen.queryByText("Imprimerie Factice Abidjan")).toBeNull())
   const review = screen.getByRole("button", {
     name: "Revoir le dossier Atelier Factice Azur CI",
   })

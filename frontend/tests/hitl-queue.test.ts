@@ -1,6 +1,6 @@
 // File de revue #153 : contrat GET /hitl (résumé, compteurs, filtre
 // status), groupes anciens d'abord, absences jamais rendues en 0,
-// tons de motif (qualité rouge, AIRSI vert). Données fictives.
+// tons de motif (qualité/refus AIRSI rouge, note experte verte).
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createApiClient } from "../src/api/client.ts"
@@ -37,12 +37,12 @@ function task(overrides: Record<string, unknown> = {}): HitlQueueTask {
           primary_reason: {
             code: "HUMAN_VALIDATION_REQUIRED",
             label: "Validation humaine requise",
-            message: "Proposition IA à valider par un humain.",
+            message: "Proposition en attente de validation humaine : étape normale, pas un blocage.",
           },
           expert_note: {
-            code: "UNVERIFIED_TAX_RULE",
-            label: "AIRSI 2 %",
-            message: "Taux réduit AIRSI visible : pas de retenue côté acheteur.",
+            code: "CI_AIRSI_REDUCED_2",
+            label: "Note experte non bloquante",
+            message: "taux réduit AIRSI visible : pas de retenue côté acheteur (validation expert 24/12), la retenue AIRSI ventes est du côté du vendeur formel",
           },
         },
         ...overrides,
@@ -52,7 +52,7 @@ function task(overrides: Record<string, unknown> = {}): HitlQueueTask {
   }).tasks[0]!
 }
 
-test("chargeur : filtre status en query, compteurs globaux préservés", async () => {
+test("chargeur : filtre status + pagination limit/offset en query, compteurs globaux", async () => {
   setApiConfig("ohada_test", "https://ledger.invalid")
   const seen: string[] = []
   const client = createApiClient(async (request) => {
@@ -69,8 +69,12 @@ test("chargeur : filtre status en query, compteurs globaux préservés", async (
     total: 5,
   })
   await loadHitlTasks(undefined, client, "OPEN")
-  await loadHitlTasks(undefined, client, "BLOCKED")
-  assert.deepEqual(seen, ["/hitl", "/hitl?status=OPEN", "/hitl?status=BLOCKED"])
+  await loadHitlTasks(undefined, client, "BLOCKED", 1)
+  assert.deepEqual(seen, [
+    "/hitl?limit=50&offset=0",
+    "/hitl?status=OPEN&limit=50&offset=0",
+    "/hitl?status=BLOCKED&limit=50&offset=50",
+  ])
 })
 
 test("normalisation : résumé/compteurs absents = absences, jamais de 0 inventé", () => {
@@ -135,11 +139,12 @@ test("TTC : NBSP, bloqué null = Non validé, ouvert null = Non disponible, vrai
   assert.equal(queueTtcLabel(realZero), `0${NBSP}XOF`)
 })
 
-test("tons : qualité rouge, AIRSI/note experte vert, validation humaine neutre", () => {
+test("tons : qualité/refus AIRSI rouge, vert réservé note experte, validation neutre", () => {
   const reason = (code: string) => ({ code, label: code, message: "" })
   assert.equal(queueReasonTone(reason("QUALITY_FLAGS_PRESENT"), "BLOCKED", "primary"), "red")
-  assert.equal(queueReasonTone(reason("AIRSI_NOT_VALIDATED"), "OPEN", "primary"), "green")
-  assert.equal(queueReasonTone(reason("UNVERIFIED_TAX_RULE"), "OPEN", "expert"), "green")
+  assert.equal(queueReasonTone(reason("AIRSI_NOT_VALIDATED"), "BLOCKED", "primary"), "red")
+  assert.equal(queueReasonTone(reason("CI_AIRSI_REDUCED_2"), "OPEN", "primary"), "neutral")
+  assert.equal(queueReasonTone(reason("CI_AIRSI_REDUCED_2"), "OPEN", "expert"), "green")
   assert.equal(queueReasonTone(reason("HUMAN_VALIDATION_REQUIRED"), "OPEN", "primary"), "neutral")
   assert.equal(queueReasonTone(reason("LOW_CONFIDENCE"), "OPEN", "primary"), "neutral")
   assert.equal(queueReasonTone(reason("ACCOUNT_UNKNOWN"), "BLOCKED", "primary"), "red")
