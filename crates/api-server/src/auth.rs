@@ -1105,10 +1105,16 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         assert_eq!(identity.email, "alice@example.test");
         // Nonce invalide.
         assert!(verified_identity_from_id_token(&client, &token, "autre").is_err());
-        // Signature altérée.
+        // Signature altérée : premier caractère du segment signature
+        // (le dernier caractère base64url peut ne porter que des bits
+        // de remplissage et laisser la signature décodée inchangée).
         let mut raw = token.to_string();
-        let last = raw.pop().expect("token");
-        raw.push(if last == 'A' { 'B' } else { 'A' });
+        let signature_start = raw.rfind('.').expect("token segments") + 1;
+        let first = raw.as_bytes()[signature_start] as char;
+        raw.replace_range(
+            signature_start..signature_start + 1,
+            if first == 'A' { "B" } else { "A" },
+        );
         let tampered: openidconnect::core::CoreIdToken =
             serde_json::from_value(serde_json::Value::String(raw)).expect("parse token");
         assert!(verified_identity_from_id_token(&client, &tampered, "n-1").is_err());
