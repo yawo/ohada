@@ -42,7 +42,7 @@ const homeNavItems = [
  * carte périmètre (réglages du tenant, country_code). Pays inconnu :
  * aucun indicateur, jamais CI par défaut.
  */
-function HomeCountryIndicator() {
+function HomeCountryIndicator({ alwaysVisible = false }: { alwaysVisible?: boolean }) {
   const tenant = useTenant()
   const settings = useQuery({
     queryKey: tenantSettingsKey(tenant.tenantId ?? ""),
@@ -53,7 +53,7 @@ function HomeCountryIndicator() {
   const active = activeCountryCode(settings.data?.country_code)
   if (active === null) return null
   return (
-    <span className="ml-auto hidden items-center gap-2 text-[13px] text-[#edf3ef] sm:inline-flex">
+    <span className={cn("ml-auto items-center gap-2 text-[13px] text-[#edf3ef]", alwaysVisible ? "inline-flex" : "hidden sm:inline-flex")}>
       <span className="grid h-[25px] w-[27px] place-items-center rounded-[5px] border border-[#7e9a8f] text-[11px] font-bold tracking-wide text-[#f0d195]">
         {active}
       </span>
@@ -62,7 +62,7 @@ function HomeCountryIndicator() {
   )
 }
 
-function HomeHeader() {
+function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean }) {
   return (
     <header className="border-b-2 border-[#d9b677] bg-[#123a33] text-[#f8f5ef]">
       <div className="mx-auto flex min-h-[69px] w-full max-w-[1280px] flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2 sm:px-6">
@@ -92,8 +92,10 @@ function HomeHeader() {
             </NavLink>
           ))}
         </nav>
-        <HomeCountryIndicator />
-        <CopilotDrawer className="border-[#7e9a8f] bg-transparent text-[#f8f5ef] disabled:opacity-100" />
+        <HomeCountryIndicator alwaysVisible={alwaysShowCountry} />
+        {/* Copilot accessible à toute largeur, Grand livre compris :
+            l'en-tête se replie (flex-wrap) sans le masquer < 1024 px. */}
+        <CopilotDrawer className="shrink-0 whitespace-nowrap border-[#7e9a8f] bg-transparent text-[#f8f5ef] disabled:opacity-100" />
       </div>
     </header>
   )
@@ -102,15 +104,17 @@ function HomeHeader() {
 export default function App() {
   const location = useLocation()
   const isHome = location.pathname === "/"
+  const isLedger = location.pathname === "/ledger"
+  const pineHeader = isHome || isLedger
   return (
     <div
       className={cn(
         "min-h-screen text-foreground",
-        isHome ? "bg-[#f4efec]" : "bg-background",
+        pineHeader ? "bg-[#f4efec]" : "bg-background",
       )}
     >
-      {isHome ? (
-        <HomeHeader />
+      {pineHeader ? (
+        <HomeHeader alwaysShowCountry={isLedger} />
       ) : (
         <header className="border-b">
           <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
@@ -139,7 +143,7 @@ export default function App() {
       <main
         className={cn(
           "mx-auto w-full px-4 py-6",
-          isHome ? "max-w-[1280px] sm:px-6 sm:py-8" : "max-w-6xl",
+          pineHeader ? "max-w-[1280px] sm:px-6 sm:py-8" : "max-w-6xl",
         )}
       >
         <Routes>
