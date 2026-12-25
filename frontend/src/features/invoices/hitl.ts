@@ -11,7 +11,7 @@
 // schéma d'extraction v1 n'en porte aucune).
 
 import { api, callApi, type ApiClient } from "../../api/client.ts"
-import { getBaseUrl, getAuthMode, getSameOriginBaseUrl } from "../../api/config.ts"
+import { getBaseUrl } from "../../api/config.ts"
 import type { components } from "../../api/schema.d.ts"
 import { formatXof, parseXof, serializeXof } from "../../lib/money.ts"
 import { XofSchema } from "../../api/schemas.ts"
@@ -377,7 +377,7 @@ export function correctHitlTask(
  * "/" ne sort jamais de son préfixe.
  */
 export function documentFileUrl(tenantId: string, docId: string): string {
-  return `${getAuthMode() === "google" ? getSameOriginBaseUrl() : getBaseUrl()}/tenants/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(docId)}/file`
+  return `${getBaseUrl()}/tenants/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(docId)}/file`
 }
 
 /** Confiance bp -> "85 %" (format fr-FR, comme les scores de règles). */
