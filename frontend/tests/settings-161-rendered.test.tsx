@@ -342,20 +342,30 @@ test("changement de session pendant PATCH, même tenant autre origine : réponse
 test("PATCH différé, aller-retour de route : relecture alignée, reprise de saisie conservée", async () => {
   let release = () => {}
   const hold = new Promise<void>((resolve) => { release = resolve })
-  const { client, settingsFor } = mockApi({ holdPatch: hold })
+  const { client, patches, settingsFor } = mockApi({ holdPatch: hold })
   expect(await screen.findByText("tg-2026-v2-1")).toBeTruthy()
   fireEvent.change(daysInput(), { target: { value: "5" } })
   await userEvent.click(saveButton())
   expect(saveButton().disabled).toBe(true)
+  expect(patches).toHaveLength(1)
 
   // Quitter puis revenir pendant que le PATCH est en vol : le GET du
   // remontage lit encore 3 j côté serveur.
   await userEvent.click(screen.getByRole("link", { name: "Accueil" }))
   await userEvent.click(screen.getByRole("link", { name: "Réglages" }))
   await waitFor(() => expect(daysInput().value).toBe("3"))
-  // Reprise de saisie sur la nouvelle instance avant la réponse.
+  // Reprise de saisie sur la nouvelle instance avant la réponse, mais
+  // un seul PATCH en vol par tenant/session : le second envoi est
+  // bloqué (bouton désactivé et garde à la soumission du formulaire),
+  // aucun second PATCH ne part avant la fin du premier.
   fireEvent.change(daysInput(), { target: { value: "7" } })
   expect(screen.getByText("Valeur enregistrée : 3 jours")).toBeTruthy()
+  expect(saveButton().disabled).toBe(true)
+  expect(screen.getAllByText("Enregistrement…").length).toBeGreaterThanOrEqual(1)
+  const form = daysInput().closest("form")
+  if (form) fireEvent.submit(form)
+  await act(async () => { await Promise.resolve() })
+  expect(patches).toHaveLength(1)
 
   release()
   // La référence enregistrée suit le serveur (5 j), le brouillon 7 est
@@ -364,8 +374,15 @@ test("PATCH différé, aller-retour de route : relecture alignée, reprise de sa
   expect(daysInput().value).toBe("7")
   expect(screen.getByText("1 modification non enregistrée")).toBeTruthy()
   expect(screen.queryByText(/Réglages enregistrés/)).toBeNull()
-  await userEvent.click(screen.getByRole("button", { name: "Annuler" }))
-  expect(daysInput().value).toBe("5")
+  // Le premier PATCH terminé, l'envoi du brouillon redevient possible
+  // et le serveur comme l'écran confirment 7 j.
+  expect(saveButton().disabled).toBe(false)
+  await userEvent.click(saveButton())
+  expect(await screen.findByText("Réglages enregistrés.")).toBeTruthy()
+  expect(patches).toHaveLength(2)
+  expect(patches[1].body).toEqual({ reconciliation_date_window_days: 7 })
+  expect(daysInput().value).toBe("7")
+  expect(settingsFor(ORIGIN_A).reconciliation_date_window_days).toBe(7)
 
   // Relecture ultérieure (autre changement serveur) : les champs non
   // modifiés adoptent la nouvelle référence, le brouillon en cours est

@@ -14,9 +14,14 @@
 // l'écrase pas), et la relecture aligne la référence « enregistrée »
 // et les champs non modifiés sans écraser un nouveau brouillon ni
 // réafficher l'ancien message de succès. Une saisie plus récente
-// pendant l'attente n'est jamais écrasée par la réponse.
+// pendant l'attente n'est jamais écrasée par la réponse. Un seul
+// PATCH en vol par tenant et session, y compris après remontage de
+// l'éditeur (état partagé hors composant) : le brouillon peut être
+// préparé, mais aucun second envoi ne part avant la fin du premier,
+// dont la réponse tardive ne peut donc pas écraser une valeur plus
+// récente déjà confirmée par le serveur.
 
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Building2,
@@ -364,13 +369,52 @@ type SaveStatus =
   | { kind: "error"; message: string }
   | null
 
+
+// PATCH en vol, partagé entre instances de l'éditeur : clé tenant +
+// version de session. Un remontage (aller-retour de route) retrouve
+// l'envoi en cours et ne peut pas en lancer un second ; un changement
+// de session a sa propre clé et n'est pas bloqué par l'ancien envoi.
+const pendingPatches = new Set<string>()
+const pendingListeners = new Set<() => void>()
+
+function patchKey(tenantId: string, sessionVersion: number): string {
+  return `${tenantId}:${sessionVersion}`
+}
+
+function subscribePending(listener: () => void): () => void {
+  pendingListeners.add(listener)
+  return () => pendingListeners.delete(listener)
+}
+
+function notifyPending() {
+  for (const listener of pendingListeners) listener()
+}
+
+function acquirePatch(key: string): boolean {
+  if (pendingPatches.has(key)) return false
+  pendingPatches.add(key)
+  notifyPending()
+  return true
+}
+
+function releasePatch(key: string) {
+  if (pendingPatches.delete(key)) notifyPending()
+}
+
+function usePatchPending(tenantId: string): boolean {
+  const sessionVersion = getSessionVersion()
+  return useSyncExternalStore(subscribePending, () =>
+    pendingPatches.has(patchKey(tenantId, sessionVersion)),
+  )
+}
+
 function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: string }) {
   const queryClient = useQueryClient()
   // Dernière valeur confirmée par l'API, distincte du brouillon.
   const [confirmed, setConfirmed] = useState<Settings>(settings)
   const [draft, setDraft] = useState<TenantSettingsForm>(() => groupedForm(settings))
   const [attempted, setAttempted] = useState(false)
-  const [pending, setPending] = useState(false)
+  const pending = usePatchPending(tenantId)
   const [status, setStatus] = useState<SaveStatus>(null)
   // Dernières valeurs serveur déjà intégrées au formulaire : une
   // relecture (GET ultérieur, réponse PATCH reçue après remontage)
@@ -403,7 +447,6 @@ function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: 
       if (status?.kind === "saved" || status?.kind === "saved-dirty") setStatus(null)
     }
   }
-  const pendingRef = useRef(false)
   const mountedRef = useRef(true)
   const draftRef = useRef(draft)
   const tenantRef = useRef(tenantId)
@@ -428,8 +471,8 @@ function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: 
 
   function edit(field: FieldName, value: string) {
     setDraft((current) => ({ ...current, [field]: value }))
-    if (!pendingRef.current && status?.kind === "error") setStatus(null)
-    if (!pendingRef.current && status?.kind === "saved") setStatus(null)
+    if (!pending && status?.kind === "error") setStatus(null)
+    if (!pending && status?.kind === "saved") setStatus(null)
   }
 
   function cancel() {
@@ -440,9 +483,11 @@ function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: 
 
   async function submit(event: React.FormEvent) {
     event.preventDefault()
-    // Garde synchrone : un second envoi (clic ou clavier) pendant
-    // l'attente ne part jamais, la saisie reste possible.
-    if (pendingRef.current) return
+    // Garde synchrone partagée : un second envoi (clic ou clavier),
+    // y compris depuis une instance remontée, ne part jamais pendant
+    // qu'un PATCH du même tenant/session est en vol ; la saisie du
+    // brouillon reste possible.
+    if (pendingPatches.has(patchKey(tenantId, getSessionVersion()))) return
     setAttempted(true)
     if (!validation.ok) {
       const firstInvalid = FIELD_ORDER.find(
@@ -467,8 +512,8 @@ function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: 
     ) as Record<FieldName, string | null>
     const sessionVersion = getSessionVersion()
     const submittedTenant = tenantId
-    pendingRef.current = true
-    setPending(true)
+    const key = patchKey(submittedTenant, sessionVersion)
+    if (!acquirePatch(key)) return
     setStatus(null)
     const stillCurrent = () =>
       mountedRef.current &&
@@ -527,8 +572,7 @@ function SettingsEditor({ settings, tenantId }: { settings: Settings; tenantId: 
         }. Vos modifications sont conservées.`,
       })
     } finally {
-      pendingRef.current = false
-      if (mountedRef.current) setPending(false)
+      releasePatch(key)
     }
   }
 
