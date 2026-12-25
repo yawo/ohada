@@ -12,7 +12,7 @@
 
 import { useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { api, callApi } from "@/api/client"
+import { api, callApi, isApiError } from "@/api/client"
 import { useTenant } from "@/api/tenant"
 import type { components } from "@/api/schema.d.ts"
 import { Button } from "@/components/ui/button"
@@ -349,14 +349,28 @@ export function HitlDetail({
   })
   if (detail.isPending) return <p role="status">Chargement de la tâche…</p>
   if (detail.isError) {
+    // Dossier absent ou hors tenant (#155) : même état, sans
+    // divulgation — le message backend n'est pas affiché.
+    const unavailable =
+      isApiError(detail.error) && detail.error.status === 404
     return (
-      <div className="space-y-3">
+      <div className="hitl-review space-y-3">
         <Button type="button" variant="outline" size="sm" onClick={onBack}>
           Retour à la file
         </Button>
-        <p role="alert" className="text-sm text-destructive">
-          {detail.error.message}
-        </p>
+        {unavailable ? (
+          <section className="review-panel px-5 py-8">
+            <h2 className="review-title text-2xl">Dossier indisponible</h2>
+            <p className="mt-2 text-sm text-[var(--review-dim)]">
+              Ce dossier n’est pas accessible depuis ce tenant. Revenez à
+              la file de revue pour choisir un dossier en attente.
+            </p>
+          </section>
+        ) : (
+          <p role="alert" className="text-sm text-destructive">
+            {detail.error.message}
+          </p>
+        )}
       </div>
     )
   }

@@ -23,6 +23,8 @@ export type ListEntriesFilters = {
   to?: string
   limit?: number
   offset?: number
+  /** Tri opt-in (#155) : dernières écritures d'abord, avant pagination. */
+  sort?: "entry_date_desc"
 }
 
 function tenantPath(tenantId: string) {

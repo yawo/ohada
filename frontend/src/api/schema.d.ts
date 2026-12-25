@@ -477,7 +477,7 @@ export interface paths {
         };
         /**
          * Ecritures du grand livre
-         * @description Exige le scope read. Liste paginee des ecritures du tenant, avec leurs lignes. Filtres : status (EntryStatus), journal_code, from/to (entry_date YYYY-MM-DD).
+         * @description Exige le scope read. Liste paginee des ecritures du tenant, avec leurs lignes. Filtres : status (EntryStatus), journal_code, from/to (entry_date YYYY-MM-DD). Tri par defaut croissant (entry_date, created_at, id) ; sort=entry_date_desc trie par date d'ecriture decroissante (created_at, id decroissants a date egale), avant LIMIT/OFFSET. Toute autre valeur de sort est refusee (400).
          */
         get: operations["listJournalEntries"];
         put?: never;
@@ -2265,6 +2265,8 @@ export interface operations {
                 limit?: number;
                 /** @description Decalage */
                 offset?: number;
+                /** @description Tri opt-in : entry_date_desc = dernieres ecritures d'abord, avant pagination */
+                sort?: "entry_date_desc";
             };
             header?: never;
             path?: never;
