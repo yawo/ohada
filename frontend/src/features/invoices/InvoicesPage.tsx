@@ -27,7 +27,7 @@ import {
   type HitlQueueStatus,
   type HitlQueueTask,
 } from "./hitl"
-import { loadTenantSettings } from "../settings/settingsQuery"
+import { loadTenantSettings, tenantSettingsKey } from "../settings/settingsQuery"
 import { HitlDetail } from "./HitlDetail"
 
 type QueueTab = "ALL" | HitlQueueStatus
@@ -418,7 +418,7 @@ function HitlQueue({ tenantId, canWrite }: { tenantId: string; canWrite: boolean
   const lastReviewedId = useRef<string | null>(null)
   const tabButtons = useRef(new Map<QueueTab, HTMLButtonElement>())
   const settings = useQuery({
-    queryKey: ["tenant", tenantId, "settings"],
+    queryKey: tenantSettingsKey(tenantId),
     retry: false,
     queryFn: ({ signal }) => loadTenantSettings(tenantId, signal),
   })

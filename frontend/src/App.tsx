@@ -18,8 +18,8 @@ import { cn } from "@/lib/utils"
 // a ce fichier. Exception #155 : l'accueil (tableau de bord) a son
 // habillage d'en-tête propre (vert pin, maquette validée) ; les autres
 // écrans gardent l'en-tête historique, destinations inchangées.
-// #157/#158 Grand livre et #159 Rapprochement réutilisent le même
-// en-tête pin, limité à leur route.
+// #157/#158 Grand livre, #159 Rapprochement et #161 Réglages
+// réutilisent le même en-tête pin, limité à leur route.
 const navItems = [
   { to: "/", label: "Accueil", end: true },
   { to: "/ledger", label: "Ledger", end: false },
@@ -108,7 +108,8 @@ export default function App() {
   const isHome = location.pathname === "/"
   const isLedger = location.pathname === "/ledger"
   const isReconciliation = location.pathname === "/reconciliation"
-  const pineHeader = isHome || isLedger || isReconciliation
+  const isSettings = location.pathname === "/settings"
+  const pineHeader = isHome || isLedger || isReconciliation || isSettings
   return (
     <div
       className={cn(
@@ -117,7 +118,7 @@ export default function App() {
       )}
     >
       {pineHeader ? (
-        <HomeHeader alwaysShowCountry={isLedger || isReconciliation} />
+        <HomeHeader alwaysShowCountry={isLedger || isReconciliation || isSettings} />
       ) : (
         <header className="border-b">
           <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
