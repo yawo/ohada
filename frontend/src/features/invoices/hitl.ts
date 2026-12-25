@@ -13,10 +13,13 @@
 import { api, callApi, type ApiClient } from "../../api/client.ts"
 import { getBaseUrl } from "../../api/config.ts"
 import type { components } from "../../api/schema.d.ts"
-import { parseXof, serializeXof } from "../../lib/money.ts"
+import { formatXof, parseXof, serializeXof } from "../../lib/money.ts"
 import { XofSchema } from "../../api/schemas.ts"
 
 export type TaskSummary = components["schemas"]["TaskSummary"]
+export type TaskCounts = components["schemas"]["TaskCounts"]
+export type TaskPrimaryReason = components["schemas"]["TaskPrimaryReason"]
+export type HitlQueueStatus = TaskSummary["status"]
 export type TaskDetail = components["schemas"]["TaskDetail"]
 export type TaskInfo = components["schemas"]["TaskInfo"]
 export type JournalLineView = components["schemas"]["JournalLineView"]
@@ -51,12 +54,59 @@ export function loadHitlCount(
   return callApi(client.GET("/hitl/count", { signal }))
 }
 
-/** GET /hitl : tâches ouvertes du tenant (paginées, 50 par défaut). */
+export type HitlQueueOptions = {
+  /** Filtre serveur (#153), appliqué avant pagination. */
+  status?: HitlQueueStatus
+  limit?: number
+  offset?: number
+}
+
+/**
+ * GET /hitl : file du tenant (paginée, 50 par défaut), résumé par
+ * ligne et compteurs sur toute la file (#153). Tri serveur : à
+ * valider avant bloqués, plus anciens d'abord dans chaque groupe.
+ */
 export function loadHitlTasks(
   signal?: AbortSignal,
   client: ApiClient = api(),
+  options: HitlQueueOptions = {},
 ) {
-  return callApi(client.GET("/hitl", { signal }))
+  const query: { status?: HitlQueueStatus; limit?: number; offset?: number } = {}
+  if (options.status !== undefined) query.status = options.status
+  if (options.limit !== undefined) query.limit = options.limit
+  if (options.offset !== undefined) query.offset = options.offset
+  return callApi(
+    client.GET("/hitl", {
+      params: Object.keys(query).length > 0 ? { query } : undefined,
+      signal,
+    }),
+  )
+}
+
+/**
+ * TTC XOF entier de la file (#153) : groupes de milliers séparés
+ * par des espaces insécables, sans suffixe (l'en-tête porte
+ * « TTC · XOF »). Jamais appelé sur une donnée absente.
+ */
+export function formatQueueXof(totalTtcXof: string): string {
+  return formatXof(totalTtcXof).replace(/ XOF$/, "").replace(/ /g, "\u00a0")
+}
+
+/** Date de facture `YYYY-MM-DD` -> « 24 déc. 2026 » (UTC, sans décalage). */
+export function formatInvoiceDate(invoiceDate: string): string {
+  const parsed = new Date(`${invoiceDate}T00:00:00Z`)
+  if (Number.isNaN(parsed.getTime())) return invoiceDate
+  return new Intl.DateTimeFormat("fr-FR", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(parsed)
+}
+
+/** Nom lisible du pays du tenant pour le marqueur de file (#153). */
+export function countryLabel(countryCode: TaskSummary["country_code"]): string {
+  return { CI: "Côte d’Ivoire", TG: "Togo", SN: "Sénégal" }[countryCode]
 }
 
 /** GET /hitl/{task_id} : tâche + écriture + extraction + imputation. */

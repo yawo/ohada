@@ -393,7 +393,7 @@
       "get": {
         "operationId": "listTasks",
         "summary": "Taches HITL ouvertes et dossiers BLOCKED",
-        "description": "Exige le scope read. Liste paginee des taches ouvertes et des dossiers BLOCKED en tri du tenant (#105, entry_id null, jamais approuvables).",
+        "description": "Exige le scope read. Liste paginee des taches ouvertes et des dossiers BLOCKED en tri du tenant (#105, entry_id null, jamais approuvables), enrichie d'un resume par ligne (#153 : fournisseur, reference et date de facture, TTC valide, pays du tenant, motif principal, note experte non bloquante ; null si donnee absente, jamais de valeur inventee). Filtre status et tri (a valider avant bloques, created_at croissant, departage id) appliques avant pagination ; counts porte sur toute la file du tenant.",
         "security": [
           {
             "bearerAuth": []
@@ -420,11 +420,24 @@
               "minimum": 0,
               "default": 0
             }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filtre de file (#153) applique avant pagination : OPEN = a valider, BLOCKED = bloques. Absent : toute la file. Toute autre valeur : 400.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "OPEN",
+                "BLOCKED"
+              ]
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Page de taches",
+            "description": "Page de taches avec compteurs de toute la file",
             "content": {
               "application/json": {
                 "schema": {
@@ -432,6 +445,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -446,7 +462,7 @@
       "get": {
         "operationId": "countTasks",
         "summary": "Nombre de taches HITL ouvertes et dossiers BLOCKED",
-        "description": "Exige le scope read. Point de comptage pour le polling.",
+        "description": "Exige le scope read. Point de comptage pour le polling : count (total, inchange) plus open et blocked sur toute la file du tenant (#153).",
         "security": [
           {
             "bearerAuth": []
@@ -2159,7 +2175,14 @@
           "entry_date",
           "description",
           "confidence_bp",
-          "status"
+          "status",
+          "supplier_name",
+          "invoice_reference",
+          "invoice_date",
+          "total_ttc_xof",
+          "country_code",
+          "primary_reason",
+          "expert_note"
         ],
         "properties": {
           "id": {
@@ -2198,13 +2221,108 @@
               "BLOCKED"
             ],
             "description": "OPEN : tache en validation ; BLOCKED : dossier en tri, jamais approuvable (#105)"
+          },
+          "supplier_name": {
+            "type": "string",
+            "nullable": true,
+            "description": "Fournisseur lu sur l'extraction persistee (#153), null si absent ou illisible"
+          },
+          "invoice_reference": {
+            "type": "string",
+            "nullable": true,
+            "description": "Reference de facture persistee (#153), null si absente, jamais fabriquee"
+          },
+          "invoice_date": {
+            "type": "string",
+            "format": "date",
+            "nullable": true,
+            "description": "Date de facture persistee YYYY-MM-DD (#153), distincte de entry_date, null si absente ou illisible"
+          },
+          "total_ttc_xof": {
+            "type": "string",
+            "pattern": "^[0-9]+$",
+            "nullable": true,
+            "description": "TTC XOF entier en chaine de la proposition validee persistee (#153). Null pour un dossier BLOCKED ou sans proposition exploitable : jamais deduit des totaux de l'ecriture ni d'un OCR non valide"
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG",
+              "SN"
+            ],
+            "description": "Pays du tenant du jeton (#153), la file est propre au tenant"
+          },
+          "primary_reason": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TaskPrimaryReason"
+              }
+            ],
+            "nullable": true,
+            "description": "Motif principal stable de la ligne (#153), null si aucun motif persiste"
+          },
+          "expert_note": {
+            "type": "string",
+            "nullable": true,
+            "description": "Note experte non bloquante persistee par le serveur (#153, ex. note AIRSI), exposee une seule fois, null si absente"
+          }
+        }
+      },
+      "TaskPrimaryReason": {
+        "type": "object",
+        "description": "Motif principal d'une ligne de file (#153). BLOCKED : premier refus persiste, code QUALITY_FLAGS_PRESENT et flag (ex. TEXT_INSTRUCTIONS_IN_DOCUMENT) conserve dans message, sans le texte de la piece. OPEN : motif bloquant reel avant la validation humaine normale HUMAN_VALIDATION_REQUIRED.",
+        "required": [
+          "code",
+          "label",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Code persiste du motif ou du refus"
+          },
+          "label": {
+            "type": "string",
+            "description": "Libelle lisible du motif"
+          },
+          "message": {
+            "type": "string",
+            "nullable": true,
+            "description": "Message persiste du motif, null si absent"
+          }
+        }
+      },
+      "TaskCounts": {
+        "type": "object",
+        "description": "Compteurs sur toute la file du tenant (#153), independants du filtre et de la page",
+        "required": [
+          "total",
+          "open",
+          "blocked"
+        ],
+        "properties": {
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "open": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Dossiers a valider (OPEN)"
+          },
+          "blocked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Dossiers bloques (BLOCKED)"
           }
         }
       },
       "TaskListResponse": {
         "type": "object",
         "required": [
-          "tasks"
+          "tasks",
+          "counts"
         ],
         "properties": {
           "tasks": {
@@ -2212,18 +2330,34 @@
             "items": {
               "$ref": "#/components/schemas/TaskSummary"
             }
+          },
+          "counts": {
+            "$ref": "#/components/schemas/TaskCounts"
           }
         }
       },
       "CountResponse": {
         "type": "object",
         "required": [
-          "count"
+          "count",
+          "open",
+          "blocked"
         ],
         "properties": {
           "count": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "Total de la file (open + blocked), inchange"
+          },
+          "open": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Dossiers a valider (OPEN), toute la file du tenant"
+          },
+          "blocked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Dossiers bloques (BLOCKED), toute la file du tenant"
           }
         }
       },

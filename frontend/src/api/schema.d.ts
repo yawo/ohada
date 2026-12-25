@@ -173,7 +173,7 @@ export interface paths {
         };
         /**
          * Taches HITL ouvertes et dossiers BLOCKED
-         * @description Exige le scope read. Liste paginee des taches ouvertes et des dossiers BLOCKED en tri du tenant (#105, entry_id null, jamais approuvables).
+         * @description Exige le scope read. Liste paginee des taches ouvertes et des dossiers BLOCKED en tri du tenant (#105, entry_id null, jamais approuvables), enrichie d'un resume par ligne (#153 : fournisseur, reference et date de facture, TTC valide, pays du tenant, motif principal, note experte non bloquante ; null si donnee absente, jamais de valeur inventee). Filtre status et tri (a valider avant bloques, created_at croissant, departage id) appliques avant pagination ; counts porte sur toute la file du tenant.
          */
         get: operations["listTasks"];
         put?: never;
@@ -193,7 +193,7 @@ export interface paths {
         };
         /**
          * Nombre de taches HITL ouvertes et dossiers BLOCKED
-         * @description Exige le scope read. Point de comptage pour le polling.
+         * @description Exige le scope read. Point de comptage pour le polling : count (total, inchange) plus open et blocked sur toute la file du tenant (#153).
          */
         get: operations["countTasks"];
         put?: never;
@@ -792,13 +792,71 @@ export interface components {
              * @enum {string}
              */
             status: "OPEN" | "BLOCKED";
+            /** @description Fournisseur lu sur l'extraction persistee (#153), null si absent ou illisible */
+            supplier_name: string | null;
+            /** @description Reference de facture persistee (#153), null si absente, jamais fabriquee */
+            invoice_reference: string | null;
+            /**
+             * Format: date
+             * @description Date de facture persistee YYYY-MM-DD (#153), distincte de entry_date, null si absente ou illisible
+             */
+            invoice_date: string | null;
+            /** @description TTC XOF entier en chaine de la proposition validee persistee (#153). Null pour un dossier BLOCKED ou sans proposition exploitable : jamais deduit des totaux de l'ecriture ni d'un OCR non valide */
+            total_ttc_xof: string | null;
+            /**
+             * @description Pays du tenant du jeton (#153), la file est propre au tenant
+             * @enum {string}
+             */
+            country_code: "CI" | "TG" | "SN";
+            /** @description Motif principal stable de la ligne (#153), null si aucun motif persiste */
+            primary_reason: components["schemas"]["TaskPrimaryReason"] | null;
+            /** @description Note experte non bloquante persistee par le serveur (#153, ex. note AIRSI), exposee une seule fois, null si absente */
+            expert_note: string | null;
+        };
+        /** @description Motif principal d'une ligne de file (#153). BLOCKED : premier refus persiste, code QUALITY_FLAGS_PRESENT et flag (ex. TEXT_INSTRUCTIONS_IN_DOCUMENT) conserve dans message, sans le texte de la piece. OPEN : motif bloquant reel avant la validation humaine normale HUMAN_VALIDATION_REQUIRED. */
+        TaskPrimaryReason: {
+            /** @description Code persiste du motif ou du refus */
+            code: string;
+            /** @description Libelle lisible du motif */
+            label: string;
+            /** @description Message persiste du motif, null si absent */
+            message: string | null;
+        };
+        /** @description Compteurs sur toute la file du tenant (#153), independants du filtre et de la page */
+        TaskCounts: {
+            /** Format: int64 */
+            total: number;
+            /**
+             * Format: int64
+             * @description Dossiers a valider (OPEN)
+             */
+            open: number;
+            /**
+             * Format: int64
+             * @description Dossiers bloques (BLOCKED)
+             */
+            blocked: number;
         };
         TaskListResponse: {
             tasks: components["schemas"]["TaskSummary"][];
+            counts: components["schemas"]["TaskCounts"];
         };
         CountResponse: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Total de la file (open + blocked), inchange
+             */
             count: number;
+            /**
+             * Format: int64
+             * @description Dossiers a valider (OPEN), toute la file du tenant
+             */
+            open: number;
+            /**
+             * Format: int64
+             * @description Dossiers bloques (BLOCKED), toute la file du tenant
+             */
+            blocked: number;
         };
         JournalLineView: {
             line_no: number;
@@ -1727,6 +1785,8 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
+                /** @description Filtre de file (#153) applique avant pagination : OPEN = a valider, BLOCKED = bloques. Absent : toute la file. Toute autre valeur : 400. */
+                status?: "OPEN" | "BLOCKED";
             };
             header?: never;
             path?: never;
@@ -1734,7 +1794,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Page de taches */
+            /** @description Page de taches avec compteurs de toute la file */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1743,6 +1803,7 @@ export interface operations {
                     "application/json": components["schemas"]["TaskListResponse"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
         };
