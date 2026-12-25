@@ -142,7 +142,17 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
   const [offset, setOffset] = useState(0)
   const [requestedSelectedId, setRequestedSelectedId] = useState<string | null>(null)
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false)
-  const [reversal, setReversal] = useState<{ original: JournalEntryView; result: ReversalResponse } | null>(null)
+  const [reversal, setReversal] = useState<{
+    original: JournalEntryView
+    result: ReversalResponse
+    pinned: boolean
+  } | null>(null)
+  // Génération de navigation (#158) : incrémentée à chaque geste
+  // (sélection, filtre, tri, page). Une réponse d'extourne tardive
+  // ne réépingle l'originale que si elle n'a pas bougé depuis le
+  // départ du POST ; sinon confirmation/remplacement restent liés
+  // à l'originale sans voler la sélection courante.
+  const navigationGeneration = useRef(0)
   const [reversing, setReversing] = useState(false)
   const [reversalError, setReversalError] = useState<{ entryId: string; message: string } | null>(null)
   const [replacementDraft, setReplacementDraft] = useState<DraftInput | null>(null)
@@ -220,9 +230,9 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
   // l'originale — détail relu par id, donc jamais périmé — pour
   // que confirmation et remplacement ne disparaissent pas. Tout
   // geste de navigation (autre écriture, filtre, tri, page)
-  // lève l'épinglage via clearReversal.
+  // lève l'épinglage via noteNavigation.
   const selectedId =
-    reversal !== null
+    reversal !== null && reversal.pinned
       ? reversal.original.id
       : requestedSelectedId !== null &&
           visibleEntries.some((entry) => entry.id === requestedSelectedId)
@@ -254,17 +264,28 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
     setReversalError(null)
   }
 
+  const noteNavigation = () => {
+    navigationGeneration.current += 1
+    clearReversal()
+  }
+
   const handleReverse = async (entry: JournalEntryView) => {
     if (!canWrite || reversing) return
     setReversalError(null)
     setReversal(null)
     setReversing(true)
+    const generationAtStart = navigationGeneration.current
     try {
       const response = await reverseEntry(entry.id)
-      // Épingler avant l'invalidation : le GET suivant peut
-      // renvoyer l'extourne en tête de liste (#158).
-      setRequestedSelectedId(entry.id)
-      setReversal({ original: entry, result: response })
+      // Épingler avant l'invalidation seulement si aucune
+      // navigation n'a eu lieu pendant le POST (#158) : le GET
+      // suivant peut renvoyer l'extourne en tête de liste, mais
+      // une réponse tardive ne doit ni réépingler l'originale ni
+      // écraser le détail choisi entre-temps. Confirmation et
+      // remplacement restent affichés, liés à l'originale.
+      const pinned = navigationGeneration.current === generationAtStart
+      if (pinned) setRequestedSelectedId(entry.id)
+      setReversal({ original: entry, result: response, pinned })
       void queryClient.invalidateQueries({ queryKey: ["ledger", tenantId] })
     } catch (error) {
       setReversalError({
@@ -289,7 +310,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
   const selectEntry = (entry: JournalEntryView) => {
     if (entry.id !== selectedId) {
       setRequestedSelectedId(entry.id)
-      clearReversal()
+      noteNavigation()
     }
     setMobileDetailOpen(true)
   }
@@ -356,7 +377,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               onChange={(event) => {
                 setJournalFilter(event.target.value)
                 setOffset(0)
-                clearReversal()
+                noteNavigation()
               }}
               className={cn(fieldControlClass, "min-w-[153px]")}
             >
@@ -376,7 +397,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               onChange={(event) => {
                 setFromFilter(event.target.value)
                 setOffset(0)
-                clearReversal()
+                noteNavigation()
               }}
               className={cn(fieldControlClass, "w-[145px]")}
             />
@@ -389,7 +410,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               onChange={(event) => {
                 setToFilter(event.target.value)
                 setOffset(0)
-                clearReversal()
+                noteNavigation()
               }}
               className={cn(fieldControlClass, "w-[145px]")}
             />
@@ -414,7 +435,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               Compte (ligne)
               <select
                 value={accountFilter}
-                onChange={(event) => { setAccountFilter(event.target.value); clearReversal() }}
+                onChange={(event) => { setAccountFilter(event.target.value); noteNavigation() }}
                 className={cn(fieldControlClass, "min-w-[153px]")}
               >
                 <option value="">Tous les comptes</option>
@@ -429,7 +450,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               Tiers (ligne)
               <select
                 value={thirdPartyFilter}
-                onChange={(event) => { setThirdPartyFilter(event.target.value); clearReversal() }}
+                onChange={(event) => { setThirdPartyFilter(event.target.value); noteNavigation() }}
                 className={cn(fieldControlClass, "min-w-[153px]")}
               >
                 <option value="">Tous les tiers</option>
@@ -447,7 +468,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 inputMode="numeric"
                 value={minTotal}
                 placeholder="Ex. 50000"
-                onChange={(event) => { setMinTotal(event.target.value.replace(/[^0-9]/g, "")); clearReversal() }}
+                onChange={(event) => { setMinTotal(event.target.value.replace(/[^0-9]/g, "")); noteNavigation() }}
                 className={cn(fieldControlClass, "w-[125px]")}
               />
             </label>
@@ -458,7 +479,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 inputMode="numeric"
                 value={maxTotal}
                 placeholder="Ex. 500000"
-                onChange={(event) => { setMaxTotal(event.target.value.replace(/[^0-9]/g, "")); clearReversal() }}
+                onChange={(event) => { setMaxTotal(event.target.value.replace(/[^0-9]/g, "")); noteNavigation() }}
                 className={cn(fieldControlClass, "w-[125px]")}
               />
             </label>
@@ -501,7 +522,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 onChange={(event) => {
                   setSortOrder(event.target.value as "desc" | "asc")
                   setOffset(0)
-                  clearReversal()
+                  noteNavigation()
                 }}
                 className="max-w-[155px] bg-transparent p-1 text-xs font-medium text-[var(--review-ink)]"
               >
@@ -524,7 +545,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 onClick={() => {
                   setStatusFilter(tab.value)
                   setOffset(0)
-                  clearReversal()
+                  noteNavigation()
                 }}
                 className={cn(
                   "min-h-[30px] whitespace-nowrap rounded-md border border-transparent px-2 py-1 text-xs font-semibold text-[var(--review-dim)] hover:bg-[var(--review-tone-35)]",
@@ -645,7 +666,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 type="button"
                 aria-label="Page précédente"
                 disabled={offset === 0 || entriesQuery.isPending}
-                onClick={() => { setOffset((value) => Math.max(0, value - PAGE_SIZE)); clearReversal() }}
+                onClick={() => { setOffset((value) => Math.max(0, value - PAGE_SIZE)); noteNavigation() }}
                 className="grid min-h-[27px] w-[29px] place-items-center rounded-md border border-[var(--review-tone-19)] bg-[var(--review-panel)] disabled:cursor-default disabled:opacity-45"
               >
                 <ChevronLeft aria-hidden className="size-3.5" />
@@ -654,7 +675,7 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
                 type="button"
                 aria-label="Page suivante"
                 disabled={loadedEntries.length < PAGE_SIZE || entriesQuery.isPending}
-                onClick={() => { setOffset((value) => value + PAGE_SIZE); clearReversal() }}
+                onClick={() => { setOffset((value) => value + PAGE_SIZE); noteNavigation() }}
                 className="grid min-h-[27px] w-[29px] place-items-center rounded-md border border-[var(--review-tone-19)] bg-[var(--review-panel)] disabled:cursor-default disabled:opacity-45"
               >
                 <ChevronRight aria-hidden className="size-3.5" />

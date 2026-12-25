@@ -122,6 +122,7 @@ type MockOptions = {
   reverseFail?: boolean
   reverseInsertsHead?: boolean
   reversePushesOriginalOut?: boolean
+  holdReverse?: Promise<void>
   tenantId?: string
 }
 
@@ -215,6 +216,7 @@ function mockApi(options: MockOptions = {}) {
       if (path === `/tenants/${tenantId}/tax-rules`)
         return Response.json({ tax_rules: [] })
       if (path.startsWith("/entries/") && path.endsWith("/reverse")) {
+        if (options.holdReverse) await options.holdReverse
         if (options.reverseFail)
           return Response.json({ error: "extourne impossible" }, { status: 409 })
         if (options.reverseInsertsHead || options.reversePushesOriginalOut) {
@@ -543,4 +545,36 @@ test("extourne #158 : originale poussée hors page, confirmation et détail cons
   expect(
     (within(form).getByLabelText("Libellé", { exact: true }) as HTMLInputElement).value,
   ).toContain("Remplacement de l'écriture 9b72e1c4")
+})
+
+test("extourne #158 : réponse suspendue, changement de filtre pendant le POST ne vole pas le détail", async () => {
+  let release = () => {}
+  const hold = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  mockApi({ scopes: ["admin"], reverseInsertsHead: true, holdReverse: hold })
+  const detail = await screen.findByLabelText("Détail de l'écriture")
+  expect(
+    await within(detail).findByRole("heading", { name: /Maintenance très longue/ }),
+  ).toBeTruthy()
+  await userEvent.click(within(detail).getByRole("button", { name: /Extourner/ }))
+  expect(await within(detail).findByRole("button", { name: /Extourne…/ })).toBeTruthy()
+  // Navigation pendant le POST : filtre « À valider », détail PENDING_HITL.
+  await userEvent.click(screen.getByRole("button", { name: "À valider", exact: true }))
+  expect(
+    await within(detail).findByRole("heading", { name: "Règlement fictif à valider" }),
+  ).toBeTruthy()
+  // Réponse tardive : confirmation liée à l'originale, sélection intacte.
+  release()
+  expect(await screen.findByText(/Extourne créée \(POSTED\)/)).toBeTruthy()
+  expect(
+    screen.getByRole("button", { name: "Saisir l'écriture de remplacement" }),
+  ).toBeTruthy()
+  expect(
+    within(detail).getByRole("heading", { name: "Règlement fictif à valider" }),
+  ).toBeTruthy()
+  expect(
+    screen.getByRole("button", { name: "À valider", exact: true }).getAttribute("aria-pressed"),
+  ).toBe("true")
+  expect(screen.queryByRole("button", { name: /Maintenance très longue/ })).toBeNull()
 })
