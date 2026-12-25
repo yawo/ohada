@@ -58,6 +58,11 @@ type HitlReason = components["schemas"]["HitlReasonView"]
 function formatReviewAmount(value: string): string {
   return formatXof(value).replace(/ XOF$/, "").replace(/ /g, "\u00a0")
 }
+// Tuiles OCR étroites : espaces ordinaires pour un retour à la ligne
+// entre groupes de milliers (gros montants XOF à 320 px).
+function formatReviewAmountWrap(value: string): string {
+  return formatXof(value).replace(/ XOF$/, "")
+}
 function reasonMessage(reason: HitlReason): string | null {
   if (typeof reason.detail === "string" && reason.detail !== "") return reason.detail
   if (reason.detail !== null && typeof reason.detail === "object" && "message" in reason.detail && typeof reason.detail.message === "string") return reason.detail.message
@@ -429,7 +434,7 @@ export function HitlDetail({
           value:
             extractionView.totals.totalHt === null
               ? "—"
-              : formatReviewAmount(String(extractionView.totals.totalHt)),
+              : formatReviewAmountWrap(String(extractionView.totals.totalHt)),
           unit: "XOF",
         },
         {
@@ -437,7 +442,7 @@ export function HitlDetail({
           value:
             extractionView.totals.totalVat === null
               ? "—"
-              : formatReviewAmount(String(extractionView.totals.totalVat)),
+              : formatReviewAmountWrap(String(extractionView.totals.totalVat)),
           unit: "XOF",
         },
         {
@@ -445,7 +450,7 @@ export function HitlDetail({
           value:
             extractionView.totals.totalTtc === null
               ? "—"
-              : formatReviewAmount(String(extractionView.totals.totalTtc)),
+              : formatReviewAmountWrap(String(extractionView.totals.totalTtc)),
           unit: "XOF",
         },
         ...(airsiRatePct === null
@@ -605,9 +610,9 @@ export function HitlDetail({
                             : "Motif de revue bloquant"}
                     </h4>
                     {reasonMessage(reason) && (
-                      <p className="mt-1 text-sm leading-relaxed">{reasonMessage(reason)}</p>
+                      <p className="mt-1 text-sm leading-relaxed [overflow-wrap:anywhere]">{reasonMessage(reason)}</p>
                     )}
-                    <p className="mt-2 inline-block rounded bg-[var(--review-tone-31)] px-1.5 py-1 font-mono text-[11px] text-[var(--review-tone-9)]">
+                    <p className="mt-2 inline-block max-w-full rounded bg-[var(--review-tone-31)] px-1.5 py-1 font-mono text-[11px] text-[var(--review-tone-9)] [overflow-wrap:anywhere]">
                       {reason.reason_code}
                     </p>
                     {reason.policy_id && (
@@ -618,8 +623,8 @@ export function HitlDetail({
               ))}
             {warningReasons.map((reason, index) => (
               <div key={`${reason.reason_code}-${index}`} className="rounded-lg border border-[var(--review-tone-18)] bg-[var(--review-amber-bg)] p-3 text-sm text-[var(--review-gold-ink)]">
-                <p className="font-semibold">{reason.reason_code} · Avertissement</p>
-                {reasonMessage(reason) && <p className="mt-1">{reasonMessage(reason)}</p>}
+                <p className="font-semibold [overflow-wrap:anywhere]">{reason.reason_code} · Avertissement</p>
+                {reasonMessage(reason) && <p className="mt-1 [overflow-wrap:anywhere]">{reasonMessage(reason)}</p>}
               </div>
             ))}
             {data.reasons.length === 0 && expertNotes.length === 0 && !isBlocked && (
@@ -650,7 +655,7 @@ export function HitlDetail({
                   {facts.map((fact) => (
                     <div key={fact.label} className="min-w-0 border-[var(--review-rule)] p-3 odd:border-r sm:border-r sm:last:border-r-0">
                       <dt className="truncate text-xs text-[var(--review-dim)]">{fact.label}</dt>
-                      <dd className="mt-1 whitespace-nowrap text-lg font-semibold tracking-tight">
+                      <dd className="review-fact-value mt-1 text-base font-semibold leading-snug tracking-tight sm:text-lg">
                         {fact.value} <small className="text-[11px] font-medium text-[var(--review-soft)]">{fact.unit}</small>
                       </dd>
                     </div>
@@ -688,7 +693,7 @@ export function HitlDetail({
                     .map((refusal, index) => (
                       <p key={`${refusal.code}-${index}`} className="text-[var(--review-dim)]">
                         {refusal.line_ref ? `${refusal.line_ref} : ` : ""}{refusal.message}
-                        <span className="ml-2 font-mono text-[11px]">{refusal.code}</span>
+                        <span className="ml-2 font-mono text-[11px] [overflow-wrap:anywhere]">{refusal.code}</span>
                       </p>
                     ))}
                 </div>
@@ -718,7 +723,7 @@ export function HitlDetail({
               ) : (
                 <>
                   <div className="overflow-x-auto rounded-lg border border-[var(--review-rule)]">
-                    <table className="w-full table-fixed text-[11px] sm:text-sm">
+                    <table className="review-lines w-full table-fixed text-[11px] sm:text-sm">
                       <colgroup><col className="w-10 sm:w-20" /><col /><col className="w-[3.65rem] sm:w-28" /><col className="w-[3.65rem] sm:w-28" /></colgroup>
                       <thead>
                         <tr className="bg-[var(--review-tone-32)] text-left text-xs text-[var(--review-dim)]">
@@ -747,10 +752,10 @@ export function HitlDetail({
                                 </span>
                                 <span className="block break-all text-[10px] text-[var(--review-soft)] sm:text-xs">{line.line_role}</span>
                               </td>
-                              <td className="review-amount px-2 py-2.5 font-semibold sm:px-3">
+                              <td data-label="Débit" className="review-amount px-2 py-2.5 font-semibold sm:px-3">
                                 {line.debit === "0" ? <span className="font-normal text-[var(--review-tone-11)]">–</span> : formatReviewAmount(line.debit)}
                               </td>
-                              <td className="review-amount px-2 py-2.5 font-semibold sm:px-3">
+                              <td data-label="Crédit" className="review-amount px-2 py-2.5 font-semibold sm:px-3">
                                 {line.credit === "0" ? <span className="font-normal text-[var(--review-tone-11)]">–</span> : formatReviewAmount(line.credit)}
                               </td>
                             </tr>
@@ -762,8 +767,8 @@ export function HitlDetail({
                           <th className="px-2 py-2.5 text-left sm:px-3" colSpan={2}>
                             Totaux{linesSummary.balanced ? "" : " · déséquilibrée"}
                           </th>
-                          <td className="review-amount px-1.5 py-2.5 sm:px-3">{formatReviewAmount(linesSummary.totalDebit)}</td>
-                          <td className="review-amount px-1.5 py-2.5 sm:px-3">{formatReviewAmount(linesSummary.totalCredit)}</td>
+                          <td data-label="Débit" className="review-amount px-1.5 py-2.5 sm:px-3">{formatReviewAmount(linesSummary.totalDebit)}</td>
+                          <td data-label="Crédit" className="review-amount px-1.5 py-2.5 sm:px-3">{formatReviewAmount(linesSummary.totalCredit)}</td>
                         </tr>
                       </tfoot>
                     </table>

@@ -208,3 +208,34 @@
 .hitl-review .review-primary { background: var(--review-pine); color: var(--review-panel); }
 .hitl-review .review-primary:hover:not(:disabled) { background: var(--review-pine-dark); }
 .hitl-review .review-primary:disabled { background: var(--review-sand); color: var(--review-soft); }
+/* Étroit (<640 px, #152) : gros montants XOF lisibles à 320 px.
+   Tuiles OCR : retour à la ligne entre groupes de milliers.
+   Écriture : lignes empilées étiquetées Débit/Crédit, montants
+   dimensionnés au contenu, aucun chevauchement ni troncature. */
+.hitl-review .review-fact-value { overflow-wrap: break-word; }
+@media (max-width: 639px) {
+  .hitl-review .review-lines thead { display: none; }
+  .hitl-review .review-lines,
+  .hitl-review .review-lines tbody,
+  .hitl-review .review-lines tfoot { display: block; }
+  .hitl-review .review-lines tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 0.75rem;
+  }
+  .hitl-review .review-lines tbody td:nth-child(1) { grid-column: 1; }
+  .hitl-review .review-lines tbody td:nth-child(2) { grid-column: 2; }
+  .hitl-review .review-lines tfoot th { grid-column: 1 / -1; }
+  .hitl-review .review-lines td.review-amount {
+    display: block;
+    text-align: left;
+    font-size: 13px;
+  }
+  .hitl-review .review-lines td.review-amount::before {
+    content: attr(data-label) " XOF";
+    display: block;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--review-soft);
+  }
+}
