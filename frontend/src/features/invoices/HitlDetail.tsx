@@ -17,7 +17,8 @@ import { useTenant } from "@/api/tenant"
 import type { components } from "@/api/schema.d.ts"
 import { Button } from "@/components/ui/button"
 import { ConfidenceBadge } from "@/components/ocr/ConfidenceBadge"
-import { OcrReview } from "@/components/ocr/OcrReview"
+import { DocumentViewer, OcrReview } from "@/components/ocr/OcrReview"
+import { ArrowLeft, Check, ChevronRight, FileText, Info, Lock, PenLine, TriangleAlert } from "lucide-react"
 import { formatXof } from "@/lib/money"
 import { cn } from "@/lib/utils"
 import {
@@ -52,9 +53,27 @@ import {
 
 type HitlReason = components["schemas"]["HitlReasonView"]
 
-const SEVERITY_LABELS: Record<string, string> = {
-  BLOCKING: "Bloquant",
-  WARNING: "Avertissement",
+
+
+function formatReviewAmount(value: string): string {
+  return formatXof(value).replace(/ XOF$/, "").replace(/ /g, "\u00a0")
+}
+// Tuiles OCR étroites : espaces ordinaires pour un retour à la ligne
+// entre groupes de milliers (gros montants XOF à 320 px).
+function formatReviewAmountWrap(value: string): string {
+  return formatXof(value).replace(/ XOF$/, "")
+}
+function reasonMessage(reason: HitlReason): string | null {
+  if (typeof reason.detail === "string" && reason.detail !== "") return reason.detail
+  if (reason.detail !== null && typeof reason.detail === "object" && "message" in reason.detail && typeof reason.detail.message === "string") return reason.detail.message
+  return null
+}
+function provenanceFromTaxContext(taxContext: unknown) {
+  if (taxContext === null || typeof taxContext !== "object") return null
+  const c = taxContext as Record<string, unknown>
+  return typeof c.pack_id === "string" && typeof c.pack_version === "string" && typeof c.content_hash === "string"
+    ? { packId: c.pack_id, packVersion: c.pack_version, contentHash: c.content_hash }
+    : null
 }
 
 type Resolution =
@@ -366,603 +385,649 @@ export function HitlDetail({
     resolve.mutate(action)
   }
   const resolved = detail.data.task
+  const extractionView = extraction.ok ? extraction.data : null
+  const provenance =
+    extractionView?.packProvenance ??
+    provenanceFromTaxContext(data.entry?.tax_context)
+  const airsiRatePct =
+    extractionView?.lines.find((line) => line.airsiRatePct !== null)
+      ?.airsiRatePct ?? null
+  const vatRatePct =
+    extractionView?.lines.find((line) => line.vatRatePct !== null)
+      ?.vatRatePct ?? null
+  const title =
+    extractionView?.supplierName ??
+    data.entry?.description ??
+    (isBlocked ? "Facture fournisseur" : "Revue comptable")
+  const statusLabel = isBlocked
+    ? "Bloqué"
+    : isPosted
+      ? "Comptabilisée"
+      : isOpen
+        ? "À valider"
+        : data.task.status
+  const statusCode = isBlocked
+    ? "BLOCKED"
+    : (data.entry?.status ?? data.task.status)
+  const expertNotes = [...new Set(proposal?.hitl_warnings ?? [])]
+  const expertNoteSet = new Set(expertNotes.map((note) => note.trim()))
+  // Format réel backend : HUMAN_VALIDATION_REQUIRED arrive en
+  // BLOCKING sur un dossier approuvable, et la note AIRSI est à la
+  // fois hitl_warnings et motif UNVERIFIED_TAX_RULE WARNING.
+  // Validation humaine affichée une fois, neutre (en-tête décision) ;
+  // note experte seulement dans son bandeau vert. Les autres
+  // avertissements restent visibles.
+  const blockingReasons = data.reasons.filter(
+    (reason) =>
+      reason.severity === "BLOCKING" &&
+      (isBlocked || reason.reason_code !== "HUMAN_VALIDATION_REQUIRED"),
+  )
+  const warningReasons = data.reasons.filter((reason) => {
+    if (reason.severity === "BLOCKING") return false
+    const message = reasonMessage(reason)?.trim()
+    return !(message && expertNoteSet.has(message))
+  })
+  const facts = extractionView
+    ? [
+        {
+          label: "Montant HT",
+          value:
+            extractionView.totals.totalHt === null
+              ? "—"
+              : formatReviewAmountWrap(String(extractionView.totals.totalHt)),
+          unit: "XOF",
+        },
+        {
+          label: vatRatePct === null ? "TVA" : `TVA à ${vatRatePct} %`,
+          value:
+            extractionView.totals.totalVat === null
+              ? "—"
+              : formatReviewAmountWrap(String(extractionView.totals.totalVat)),
+          unit: "XOF",
+        },
+        {
+          label: "Montant TTC",
+          value:
+            extractionView.totals.totalTtc === null
+              ? "—"
+              : formatReviewAmountWrap(String(extractionView.totals.totalTtc)),
+          unit: "XOF",
+        },
+        ...(airsiRatePct === null
+          ? []
+          : [
+              {
+                label: "AIRSI imprimé",
+                value: String(airsiRatePct),
+                unit: "%",
+              },
+            ]),
+      ]
+    : []
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Button type="button" variant="outline" size="sm" onClick={onBack}>
-          Retour à la file
-        </Button>
-        <ConfidenceBadge
-          confidenceBp={data.entry?.confidence_bp}
-          thresholdBp={thresholdBp}
-          confirmed={isPosted}
-        />
+    <div className="hitl-review space-y-4">
+      <div className="flex flex-wrap items-center gap-2 text-sm text-[var(--review-soft)]">
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-2 font-semibold text-[var(--review-pine)]"
+        >
+          <ArrowLeft className="size-4" aria-hidden /> File de revue
+        </button>
+        <ChevronRight className="size-3.5" aria-hidden />
+        <span>Revue d’une facture</span>
+        <span className="ml-auto hidden sm:block">
+          <ConfidenceBadge
+            confidenceBp={data.entry?.confidence_bp}
+            thresholdBp={thresholdBp}
+            confirmed={isPosted}
+          />
+        </span>
       </div>
-      <section className="space-y-2 rounded-lg border p-4" aria-labelledby="entry-title">
-        <h2 id="entry-title" className="text-lg font-semibold">
-          {data.entry?.description ?? "Proposition bloquée"}
-        </h2>
-        <p className="text-sm text-muted-foreground">
-          {data.entry
-            ? `Écriture du ${data.entry.entry_date} · statut ${data.entry.status} · `
-            : "Aucune écriture : refus dur en tri, rien de comptabilisé · "}
-          tâche {data.task.status} · créée le {data.task.created_at}
-        </p>
-        {isBlocked && (
-          <p className="text-sm font-medium">
-            Dossier bloqué : ni approuvable ni corrigeable. Corrigez la
-            source puis rejouez l'évaluation, ou rejetez avec motif.
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="review-title text-4xl leading-tight sm:text-5xl">
+            {title}
+          </h2>
+          <p className="mt-2 text-sm font-medium text-[var(--review-dim)]">
+            {extractionView?.documentNumber
+              ? `Facture n° ${extractionView.documentNumber}`
+              : `Dossier ${data.task.id.slice(0, 8)}`}
+            {" · "}
+            {extractionView?.issueDate ?? data.entry?.entry_date ?? data.task.created_at.slice(0, 10)}
           </p>
-        )}
-        {isPosted && (
-          <p className="text-sm font-medium">
-            Écriture comptabilisée : aucune modification ici, correction par
-            extourne uniquement.
-          </p>
-        )}
-      </section>
-      <section className="space-y-2 rounded-lg border p-4" aria-labelledby="reasons-title">
-        <h2 id="reasons-title" className="font-semibold">
-          Motifs HITL ({data.reasons.length})
-        </h2>
-        {data.reasons.length === 0 ? (
-          <p className="text-sm text-muted-foreground">Aucun motif enregistré.</p>
-        ) : (
-          <ul className="space-y-2">
-            {data.reasons.map((reason: HitlReason, index: number) => (
-              <li
-                key={`${reason.reason_code}-${index}`}
-                className={cn(
-                  "rounded-md border p-2 text-sm",
-                  reason.severity === "BLOCKING" && "border-destructive",
-                  reason.severity === "WARNING" && "border-amber-500",
-                )}
-              >
-                <p className="font-medium">
-                  {reason.reason_code} ·{" "}
-                  {SEVERITY_LABELS[reason.severity] ?? reason.severity}
-                </p>
-                {reason.policy_id && (
-                  <p className="text-xs text-muted-foreground">
-                    Politique : {reason.policy_id}
-                  </p>
-                )}
-                {typeof reason.detail === "string" && reason.detail !== "" && (
-                  <p className="text-muted-foreground">{reason.detail}</p>
-                )}
-                {reason.detail !== null &&
-                  typeof reason.detail === "object" &&
-                  "message" in reason.detail &&
-                  typeof reason.detail.message === "string" && (
-                    <p className="text-muted-foreground">{reason.detail.message}</p>
-                  )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      <section className="min-w-0 space-y-2 rounded-lg border p-4" aria-labelledby="ocr-title">
-        <h2 id="ocr-title" className="font-semibold">
-          Pièce et valeurs extraites
-        </h2>
-        {extractionState.kind === "NONE" ? (
-          <p className="text-sm text-muted-foreground">
-            Tâche manuelle sans OCR : aucune extraction attendue,
-            approbation et correction possibles.
-          </p>
-        ) : !data.task.document_id ? (
-          <p className="text-sm text-muted-foreground">
-            Aucune pièce liée à cette tâche.
-          </p>
-        ) : (
-          <>
-          {document.isPending ? (
-            <p role="status" className="text-sm">Chargement du document…</p>
-          ) : document.isError || !document.data ? (
-            <p role="alert" className="text-sm text-destructive">
-              Document indisponible : {document.error?.message ?? "erreur inconnue"}
-            </p>
-          ) : (
-            <OcrReview
-              tenantId={tenantId}
-              documentId={data.task.document_id}
-              mimeType={document.data.document.mime_type}
-              extraction={extraction.ok ? extraction.data : null}
-              thresholdBp={thresholdBp}
-            />
-          )}
-          {!extractionState.approvable && (
-            <p role="alert" className="text-sm text-destructive">
-              Extraction invalide : {extractionState.error}
-            </p>
-          )}
-          {extractionState.kind === "V1" && !extraction.ok && (
-            <p role="alert" className="text-sm text-amber-600">
-              Lecture OCR v1 impossible à afficher
-              {extraction.errors.length > 0
-                ? ` : ${extraction.errors.join(" ")}`
-                : ""}
-              . Les décisions autorisées en v1 restent inchangées.
-            </p>
-          )}
-        </>
-        )}
-      </section>
-      <section className="min-w-0 space-y-2 rounded-lg border p-4" aria-labelledby="imputation-title">
-        <h2 id="imputation-title" className="font-semibold">
-          Suggestions IA
-        </h2>
-        {suggestion.ok ? (
-          <div className="space-y-3">
-            <p className="flex flex-wrap items-center gap-2 text-sm">
-              <span>
-                Modèle {suggestion.data.model ?? "non renseigné"} · confiance
-                globale
+        </div>
+        <div className="grid justify-items-end gap-1.5">
+          <span
+            className={cn(
+              "inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-semibold",
+              isBlocked
+                ? "border-[var(--review-tone-21)] bg-[var(--review-tone-34)] text-[var(--review-red)]"
+                : isPosted
+                  ? "border-[var(--review-tone-14)] bg-[var(--review-green-bg)] text-[var(--review-green-ink)]"
+                  : "border-[var(--review-tone-18)] bg-[var(--review-amber-bg)] text-[var(--review-gold-ink)]",
+            )}
+          >
+            {isBlocked ? (
+              <Lock className="size-4" aria-hidden />
+            ) : (
+              <span className="size-2 rounded-full bg-current" aria-hidden />
+            )}
+            {statusLabel}
+          </span>
+          <span className="font-mono text-[11px] text-[var(--review-soft)]">
+            {statusCode}
+          </span>
+        </div>
+      </div>
+
+      <div className="flex flex-col items-stretch gap-5 lg:grid lg:grid-cols-[minmax(0,0.865fr)_minmax(0,1fr)]">
+        <section className="review-panel order-2 flex min-w-0 flex-col overflow-hidden lg:order-none" aria-labelledby="source-title">
+          <header className="flex min-h-[71px] items-center justify-between gap-3 border-b border-[var(--review-rule)] px-5 py-3">
+            <div className="flex items-center gap-3">
+              <span className="grid size-9 place-items-center rounded-lg border border-[var(--review-tone-17)] bg-[var(--review-tone-26)] text-[var(--review-tone-3)]">
+                <FileText className="size-5" aria-hidden />
               </span>
-              <ConfidenceBadge
-                confidenceBp={suggestion.data.overallConfidenceBp}
-                thresholdBp={thresholdBp}
+              <div>
+                <h3 id="source-title" className="text-xl font-semibold">Pièce source</h3>
+                <p className="text-[13px] text-[var(--review-soft)]">
+                  Facture fournisseur · {document.data?.document.mime_type === "application/pdf" ? "PDF" : "pièce"}
+                </p>
+              </div>
+            </div>
+          </header>
+          <div className="flex flex-1 items-center justify-center bg-[radial-gradient(ellipse_at_45%_33%,var(--review-tone-24),var(--review-tone-19))] p-3">
+            {extractionState.kind === "NONE" ? (
+              <p className="max-w-sm text-center text-sm text-[var(--review-dim)]">
+                Tâche manuelle sans OCR : aucune extraction attendue,
+                approbation et correction possibles.
+              </p>
+            ) : !data.task.document_id ? (
+              <p className="text-sm text-[var(--review-dim)]">Aucune pièce liée à cette tâche.</p>
+            ) : document.isPending ? (
+              <p role="status" className="text-sm">Chargement du document…</p>
+            ) : document.isError || !document.data ? (
+              <p role="alert" className="text-sm text-destructive">
+                Document indisponible : {document.error?.message ?? "erreur inconnue"}
+              </p>
+            ) : (
+              <DocumentViewer
+                tenantId={tenantId}
+                documentId={data.task.document_id}
+                mimeType={document.data.document.mime_type}
               />
-            </p>
-            {suggestion.data.taxRiskFlags.some((flag) => flag !== "NONE") && (
-              <p className="text-sm text-muted-foreground">
-                Risques fiscaux :{" "}
-                {suggestion.data.taxRiskFlags
-                  .filter((flag) => flag !== "NONE")
-                  .join(", ")}
+            )}
+          </div>
+        </section>
+
+        <section className="review-panel order-1 flex min-w-0 flex-col overflow-hidden lg:order-none" aria-labelledby="review-title">
+          <header className="flex min-h-[71px] items-center border-b border-[var(--review-rule)] px-5 py-3">
+            <div className="flex items-center gap-3">
+              <span className="grid size-9 place-items-center rounded-lg border border-[var(--review-tone-17)] bg-[var(--review-tone-26)] text-[var(--review-tone-3)]">
+                <PenLine className="size-5" aria-hidden />
+              </span>
+              <div>
+                <h3 id="review-title" className="text-xl font-semibold">Décision comptable</h3>
+                <p className="text-[13px] text-[var(--review-soft)]">
+                  {isBlocked
+                    ? "Validation impossible tant que le blocage persiste"
+                    : isPosted
+                      ? "Écriture comptabilisée, correction par extourne uniquement"
+                      : "Validation humaine obligatoire"}
+                </p>
+              </div>
+            </div>
+          </header>
+          <div className="flex flex-1 flex-col gap-4 px-3 pt-4 sm:px-[18px]">
+            {expertNotes.map((note) => (
+              <div key={note} className="flex gap-3 rounded-lg border border-[var(--review-tone-14)] border-l-[3px] border-l-[var(--review-tone-6)] bg-[var(--review-green-bg)] p-3 text-[var(--review-green-ink)]">
+                <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--review-tone-15)] text-[var(--review-tone-4)]">
+                  <Info className="size-4" aria-hidden />
+                </span>
+                <div className="min-w-0">
+                  <h4 className="font-semibold">
+                    Note experte{airsiRatePct === null ? "" : ` · AIRSI ${airsiRatePct} %`}
+                  </h4>
+                  <p className="mt-1 text-sm leading-relaxed">« {note} »</p>
+                  <p className="mt-1 text-xs">Note non bloquante du serveur.</p>
+                </div>
+              </div>
+            ))}
+            {(isBlocked || blockingReasons.length > 0) &&
+              blockingReasons.map((reason, index) => (
+                <div key={`${reason.reason_code}-${index}`} role="alert" className="flex gap-3 rounded-lg border border-[var(--review-tone-22)] border-l-[3px] border-l-[var(--review-tone-12)] bg-[var(--review-red-bg)] p-3 text-[var(--review-tone-8)]">
+                  <span className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--review-tone-31)] text-[var(--review-red)]">
+                    <TriangleAlert className="size-4" aria-hidden />
+                  </span>
+                  <div className="min-w-0">
+                    <h4 className="font-semibold">
+                      {reason.reason_code === "QUALITY_FLAGS_PRESENT"
+                        ? "Qualité d’extraction insuffisante"
+                        : reason.reason_code.startsWith("ACCOUNT_")
+                          ? "Compte à corriger"
+                          : isBlocked
+                            ? "Motif de blocage"
+                            : "Motif de revue bloquant"}
+                    </h4>
+                    {reasonMessage(reason) && (
+                      <p className="mt-1 text-sm leading-relaxed [overflow-wrap:anywhere]">{reasonMessage(reason)}</p>
+                    )}
+                    <p className="mt-2 inline-block max-w-full rounded bg-[var(--review-tone-31)] px-1.5 py-1 font-mono text-[11px] text-[var(--review-tone-9)] [overflow-wrap:anywhere]">
+                      {reason.reason_code}
+                    </p>
+                    {reason.policy_id && (
+                      <p className="mt-1 text-xs">Politique : {reason.policy_id}</p>
+                    )}
+                  </div>
+                </div>
+              ))}
+            {warningReasons.map((reason, index) => (
+              <div key={`${reason.reason_code}-${index}`} className="rounded-lg border border-[var(--review-tone-18)] bg-[var(--review-amber-bg)] p-3 text-sm text-[var(--review-gold-ink)]">
+                <p className="font-semibold [overflow-wrap:anywhere]">{reason.reason_code} · Avertissement</p>
+                {reasonMessage(reason) && <p className="mt-1 [overflow-wrap:anywhere]">{reasonMessage(reason)}</p>}
+              </div>
+            ))}
+            {data.reasons.length === 0 && expertNotes.length === 0 && !isBlocked && (
+              <p className="text-sm text-[var(--review-dim)]">Aucun motif enregistré.</p>
+            )}
+            {!extractionState.approvable && extractionState.kind !== "NONE" && (
+              <p role="alert" className="rounded-lg border border-[var(--review-tone-22)] bg-[var(--review-red-bg)] p-3 text-sm text-[var(--review-tone-8)]">
+                Extraction invalide : {extractionState.error}
               </p>
             )}
-            <ul className="space-y-3">
-              {suggestion.data.lines.map((line) => (
-                <li key={line.lineRef} className="rounded-md border p-3 text-sm">
-                  <p className="flex flex-wrap items-center gap-2 font-medium">
-                    <span>
-                      Ligne {line.lineRef} · compte suggéré{" "}
-                      {line.selectedAccount ?? "aucun"}
-                    </span>
-                    <ConfidenceBadge
-                      confidenceBp={line.confidenceBp}
-                      rank={line.candidateRank}
-                      thresholdBp={thresholdBp}
-                    />
-                  </p>
-                  {line.rationale && (
-                    <p className="mt-1 text-muted-foreground">{line.rationale}</p>
-                  )}
-                  {line.candidates.length === 0 ? (
-                    <p className="mt-2 text-muted-foreground">
-                      Aucun candidat Top-5 persisté pour cette ligne.
-                    </p>
-                  ) : (
-                    <ol className="mt-2 space-y-1">
-                      {line.candidates.map((candidate) => (
-                        <li
-                          key={`${line.lineRef}-${candidate.rank}-${candidate.accountCode}`}
-                          className={cn(
-                            "flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-md px-2 py-1",
-                            candidate.selected && "bg-accent font-medium",
-                          )}
-                        >
-                          <span className="min-w-0 break-words">
-                            {candidate.rank}. {candidate.accountCode} —{" "}
-                            {candidate.label}
-                            {candidate.selected ? " (sélectionné)" : ""}
-                          </span>
-                          <span className="text-xs text-muted-foreground">
-                            score recherche {formatConfidenceBp(candidate.scoreBp)}
-                          </span>
-                        </li>
-                      ))}
-                    </ol>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : data.imputation_suggestion !== null &&
-          data.imputation_suggestion !== undefined ? (
-          <p role="alert" className="text-sm text-destructive">
-            Suggestion IA illisible : {suggestion.errors.join(" ")}
-          </p>
-        ) : null}
-        {data.imputation.length > 0 && (
-          <ul className="space-y-3">
-            {data.imputation.map((run) => {
-              const candidates = topCandidates(run)
-              const decision = parseImputationDecision(run.decision)
-              return (
-                <li key={`${run.line_ref}-${run.created_at}`} className="rounded-md border p-2 text-sm">
-                  <p className="font-medium">
-                    Ligne {run.line_ref} · modèle {run.model} ·{" "}
-                    <ConfidenceBadge
-                      confidenceBp={run.confidence_bp}
-                      thresholdBp={thresholdBp}
-                    />
-                  </p>
-                  {decision.ok && decision.data.tax_risk_flags.length > 0 && (
-                    <p className="text-muted-foreground">
-                      Risques fiscaux : {decision.data.tax_risk_flags.join(", ")}
-                    </p>
-                  )}
-                  {candidates.length === 0 ? (
-                    <p className="text-muted-foreground">Aucun candidat.</p>
-                  ) : (
-                    <ol className="mt-1 list-decimal space-y-1 pl-5">
-                      {candidates.map((candidate, index) => (
-                        <li key={`${candidate.accountCode ?? "none"}-${index}`}>
-                          {candidate.accountCode ?? "Aucun compte convenable"}
-                          {candidate.selected ? " (sélectionné)" : ""}{" "}
-                          <ConfidenceBadge
-                            confidenceBp={candidate.confidenceBp}
-                            rank={candidate.rank}
-                            thresholdBp={thresholdBp}
-                          />
-                        </li>
-                      ))}
-                    </ol>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-        )}
-        {!suggestion.ok &&
-          (data.imputation_suggestion === null ||
-            data.imputation_suggestion === undefined) &&
-          data.imputation.length === 0 && (
-            <p className="text-sm text-muted-foreground">
-              Aucune suggestion IA pour cette tâche.
-            </p>
-          )}
-      </section>
-      <section className="min-w-0 space-y-2 rounded-lg border p-4" aria-labelledby="lines-title">
-        <h2 id="lines-title" className="font-semibold">
-          {proposal
-            ? isOpen
-              ? "Écriture proposée"
-              : "Écriture issue de la proposition"
-            : "Lignes d'écriture"}
-        </h2>
-        {proposal?.status === "REFUSED" && (
-          <div role="alert" className="space-y-1 rounded-md border border-amber-500 p-3 text-sm">
-            <p className="font-medium">Proposition recalculée refusée</p>
-            {proposal.refusals.map((refusal, index) => (
-              <p key={`${refusal.code}-${index}`} className="text-muted-foreground">
-                {refusal.line_ref ? `${refusal.line_ref} : ` : ""}
-                {refusal.message}
+            {extractionState.kind === "V1" && !extraction.ok && (
+              <p role="alert" className="text-sm text-amber-700">
+                Lecture OCR v1 impossible à afficher
+                {extraction.errors.length > 0 ? ` : ${extraction.errors.join(" ")}` : ""}.
+                Les décisions autorisées en v1 restent inchangées.
               </p>
-            ))}
-          </div>
-        )}
-        {proposal?.status === "PROPOSED" && (
-          <p className="text-sm text-muted-foreground">
-            Totaux de la proposition : HT{" "}
-            {proposal.total_ht_xof ? formatXof(proposal.total_ht_xof) : "—"} ·
-            TVA {proposal.total_vat_xof ? formatXof(proposal.total_vat_xof) : "—"}{" "}
-            · TTC {proposal.total_ttc_xof ? formatXof(proposal.total_ttc_xof) : "—"}
-            {!isOpen && data.task.status === "CORRECTED"
-              ? " · les lignes ci-dessous sont les lignes corrigées comptabilisées."
-              : ""}
-          </p>
-        )}
-        {data.entry === null ? (
-          <p className="text-sm text-muted-foreground">
-            Aucune ligne comptable : le refus est motivé ci-dessus, aucune
-            écriture fictive n'a été créée.
-          </p>
-        ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[34rem] text-sm">
-            <thead>
-              <tr className="text-left text-muted-foreground">
-                <th className="py-1 pr-2">Compte</th>
-                <th className="py-1 pr-2">Rôle</th>
-                <th className="py-1 pr-2 text-right">Débit</th>
-                <th className="py-1 text-right">Crédit</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.lines.map((line) => {
-                const badge = proposalBadgeForLine(proposal, line)
-                return (
-                  <tr key={line.line_no} className="border-t align-top">
-                    <td className="py-1 pr-2">
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium">{line.account_code}</span>
-                        {badge && (
-                          <ConfidenceBadge
-                            confidenceBp={badge.confidenceBp}
-                            rank={badge.candidateRank}
-                            thresholdBp={thresholdBp}
-                            confirmed={isPosted}
-                          />
-                        )}
+            )}
+
+            {facts.length > 0 && !isBlocked && (
+              <div>
+                <div className="flex items-center justify-between gap-3">
+                  <h4 className="text-sm font-semibold">Valeurs extraites</h4>
+                  <span className="text-xs text-[var(--review-soft)]">
+                    Extraction {extractionView?.version === "2" ? "V2" : "V1"}
+                  </span>
+                </div>
+                <dl className={cn("mt-2 grid grid-cols-2 overflow-hidden rounded-lg border border-[var(--review-rule)] bg-[var(--review-tone-36)]", facts.length > 3 ? "sm:grid-cols-4" : "sm:grid-cols-3")}>
+                  {facts.map((fact) => (
+                    <div key={fact.label} className="min-w-0 border-[var(--review-rule)] p-3 odd:border-r sm:border-r sm:last:border-r-0">
+                      <dt className="truncate text-xs text-[var(--review-dim)]">{fact.label}</dt>
+                      <dd className="review-fact-value mt-1 text-base font-semibold leading-snug tracking-tight sm:text-lg">
+                        {fact.value} <small className="text-[11px] font-medium text-[var(--review-soft)]">{fact.unit}</small>
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            )}
+
+            <div>
+              <div className="flex min-h-8 flex-wrap items-center justify-between gap-2">
+                <h4 className="text-lg font-semibold">
+                  {proposal && !isOpen && !isBlocked ? "Écriture issue de la proposition" : "Écriture proposée"}
+                </h4>
+                {data.entry !== null && linesSummary.balanced && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[var(--review-tone-20)] px-2.5 py-1 text-xs font-semibold text-[var(--review-tone-1)]">
+                    <Check className="size-3.5" aria-hidden />
+                    {isPosted ? "Comptabilisée" : "Équilibrée"}
+                  </span>
+                )}
+              </div>
+              {proposal?.status === "REFUSED" && (
+                <div className="mb-3 space-y-1 rounded-lg border border-dashed border-[var(--review-tone-13)] bg-[var(--review-tone-35)] p-4 text-sm">
+                  <p className="flex items-center gap-2 font-semibold">
+                    <Lock className="size-4" aria-hidden /> Aucune écriture générée
+                  </p>
+                  {proposal.refusals
+                    .filter(
+                      (refusal) =>
+                        !data.reasons.some(
+                          (reason) =>
+                            reason.reason_code === refusal.code &&
+                            reasonMessage(reason) === refusal.message,
+                        ),
+                    )
+                    .map((refusal, index) => (
+                      <p key={`${refusal.code}-${index}`} className="text-[var(--review-dim)]">
+                        {refusal.line_ref ? `${refusal.line_ref} : ` : ""}{refusal.message}
+                        <span className="ml-2 font-mono text-[11px] [overflow-wrap:anywhere]">{refusal.code}</span>
+                      </p>
+                    ))}
+                </div>
+              )}
+              {data.entry === null ? (
+                <>
+                  {proposal?.status !== "REFUSED" && (
+                    <div className="flex items-center gap-3 rounded-lg border border-dashed border-[var(--review-tone-13)] bg-[var(--review-tone-35)] p-4">
+                      <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-[var(--review-tone-27)] text-[var(--review-tone-10)]">
+                        <Lock className="size-5" aria-hidden />
                       </span>
-                      {line.label ? (
-                        <span className="block text-xs text-muted-foreground">
-                          {line.label}
-                        </span>
-                      ) : null}
-                    </td>
-                    <td className="py-1 pr-2">{line.line_role}</td>
-                    <td className="py-1 pr-2 text-right">{formatXof(line.debit)}</td>
-                    <td className="py-1 text-right">{formatXof(line.credit)}</td>
-                  </tr>
-                )
-              })}
-            </tbody>
-            <tfoot>
-              <tr className="border-t font-medium">
-                <td className="py-1 pr-2" colSpan={2}>
-                  Totaux {linesSummary.balanced ? "· équilibrée" : "· déséquilibrée"}
-                </td>
-                <td className="py-1 pr-2 text-right">
-                  {formatXof(linesSummary.totalDebit)}
-                </td>
-                <td className="py-1 text-right">
-                  {formatXof(linesSummary.totalCredit)}
-                </td>
-              </tr>
-            </tfoot>
-          </table>
-        </div>
-        )}
-      </section>
-      <section className="space-y-3 rounded-lg border p-4" aria-labelledby="actions-title">
-        <h2 id="actions-title" className="font-semibold">
-          Décision
-        </h2>
+                      <div>
+                        <p className="font-semibold">Aucune écriture générée</p>
+                        <p className="mt-1 text-sm text-[var(--review-dim)]">
+                          Aucune ligne comptable : le refus est motivé ci-dessus, aucune écriture fictive n’a été créée.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                  <div className="mt-4 rounded-lg bg-[var(--review-sand)] p-4">
+                    <h5 className="font-semibold">Que faire ?</h5>
+                    <p className="mt-1 text-sm leading-relaxed text-[var(--review-dim)]">
+                      Vérifiez la pièce source. Si elle doit être remplacée, déposez la pièce corrigée dans un nouveau dossier. Pour rejeter ce dossier, indiquez un motif.
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="overflow-x-auto rounded-lg border border-[var(--review-rule)]">
+                    <table className="review-lines w-full table-fixed text-[11px] sm:text-sm">
+                      <colgroup><col className="w-10 sm:w-20" /><col /><col className="w-[3.65rem] sm:w-28" /><col className="w-[3.65rem] sm:w-28" /></colgroup>
+                      <thead>
+                        <tr className="bg-[var(--review-tone-32)] text-left text-xs text-[var(--review-dim)]">
+                          <th className="px-1.5 py-2 font-semibold sm:px-3"><span className="sm:hidden">Cpte</span><span className="hidden sm:inline">Compte</span></th>
+                          <th className="px-1.5 py-2 font-semibold sm:px-3">Libellé</th>
+                          <th className="px-1.5 py-2 text-right font-semibold sm:px-3">Débit <small>XOF</small></th>
+                          <th className="px-1.5 py-2 text-right font-semibold sm:px-3">Crédit <small>XOF</small></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.lines.map((line) => {
+                          const badge = proposalBadgeForLine(proposal, line)
+                          return (
+                            <tr key={line.line_no} className="border-t border-[var(--review-tone-23)] align-top">
+                              <td className="px-1.5 py-2.5 sm:px-3">
+                                <span className="rounded bg-[var(--review-tone-25)] px-1 py-1 font-mono text-[10px] sm:px-1.5 sm:text-xs font-semibold text-[var(--review-tone-5)]">{line.account_code}</span>
+                              </td>
+                              <td className="min-w-0 px-1.5 py-2.5 sm:px-3">
+                                <span className="flex flex-wrap items-center gap-2">
+                                  <span className="break-words">{line.label ?? line.line_role}</span>
+                                  {badge && (
+                                    <span className="hidden sm:inline-flex">
+                                      <ConfidenceBadge confidenceBp={badge.confidenceBp} rank={badge.candidateRank} thresholdBp={thresholdBp} confirmed={isPosted} />
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="block break-all text-[10px] text-[var(--review-soft)] sm:text-xs">{line.line_role}</span>
+                              </td>
+                              <td data-label="Débit" className="review-amount px-2 py-2.5 font-semibold sm:px-3">
+                                {line.debit === "0" ? <span className="font-normal text-[var(--review-tone-11)]">–</span> : formatReviewAmount(line.debit)}
+                              </td>
+                              <td data-label="Crédit" className="review-amount px-2 py-2.5 font-semibold sm:px-3">
+                                {line.credit === "0" ? <span className="font-normal text-[var(--review-tone-11)]">–</span> : formatReviewAmount(line.credit)}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                      <tfoot>
+                        <tr className="border-t border-[var(--review-tone-16)] bg-[var(--review-tone-30)] font-semibold text-[var(--review-tone-2)]">
+                          <th className="px-2 py-2.5 text-left sm:px-3" colSpan={2}>
+                            Totaux{linesSummary.balanced ? "" : " · déséquilibrée"}
+                          </th>
+                          <td data-label="Débit" className="review-amount px-1.5 py-2.5 sm:px-3">{formatReviewAmount(linesSummary.totalDebit)}</td>
+                          <td data-label="Crédit" className="review-amount px-1.5 py-2.5 sm:px-3">{formatReviewAmount(linesSummary.totalCredit)}</td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                  {proposal?.total_airsi_xof != null && (
+                    <p className="mt-2 text-[13px] text-[var(--review-dim)]">
+                      Retenue AIRSI sur cet achat : <strong className="text-[var(--review-ink)]">{formatXof(proposal.total_airsi_xof).replace(/ /g, " ")}</strong>.
+                    </p>
+                  )}
+                  {proposal?.status === "PROPOSED" && !isOpen && data.task.status === "CORRECTED" && (
+                    <p className="mt-2 text-sm text-[var(--review-dim)]">
+                      Les lignes ci-dessus sont les lignes corrigées comptabilisées.
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+
+            {provenance && (
+              <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-[var(--review-rule)] py-3 text-xs text-[var(--review-soft)]">
+                <span>
+                  Pack fiscal{isBlocked ? " · extraction" : ""}{" "}
+                  <strong className="text-[var(--review-dim)]">{provenance.packId}</strong>{" "}
+                  <span className="rounded bg-[var(--review-tone-28)] px-1.5 py-1 font-mono text-[11px]">{provenance.packVersion}</span>
+                </span>
+                <details className="relative">
+                  <summary className="cursor-pointer font-medium">Empreinte SHA-256</summary>
+                  <code className="absolute bottom-6 right-0 z-10 max-w-[80vw] break-all rounded-lg border border-[var(--review-rule)] bg-white p-2.5 shadow">
+                    {provenance.contentHash}
+                  </code>
+                </details>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      <section className="review-panel space-y-3 p-4" aria-labelledby="actions-title">
+        <h3 id="actions-title" className="sr-only">Décision</h3>
         {!canWrite ? (
-          <p className="text-sm text-muted-foreground">
-            Lecture seule : les actions demandent le scope hitl.
-          </p>
+          <p className="text-sm text-[var(--review-dim)]">Lecture seule : les actions demandent le scope hitl.</p>
         ) : isBlocked ? (
           <>
-            <p className="text-sm text-muted-foreground">
-              Correction à la source : compte d'une ligne dans la
-              suggestion persistée, sans modifier la pièce ni créer
-              d'écriture. Rejouez ensuite l'évaluation.
+            <p className="text-sm text-[var(--review-dim)]">
+              Correction à la source : compte d’une ligne dans la suggestion persistée, sans modifier la pièce ni créer d’écriture. Rejouez ensuite l’évaluation.
             </p>
             <div className="flex flex-wrap gap-2">
               <label className="grid gap-1 text-sm">
                 <span className="font-medium">Ligne à corriger</span>
-                <input
-                  className="w-28 rounded-md border bg-background px-3 py-2"
-                  value={
-                    sourceLineRef ??
-                    proposal?.refusals?.find((refusal) => refusal.line_ref)
-                      ?.line_ref ??
-                    "L1"
-                  }
-                  disabled={busy}
-                  onChange={(event) => setSourceLineRef(event.target.value)}
-                />
+                <input className="w-28 rounded-md border bg-background px-3 py-2" value={sourceLineRef ?? proposal?.refusals?.find((refusal) => refusal.line_ref)?.line_ref ?? "L1"} disabled={busy} onChange={(event) => setSourceLineRef(event.target.value)} />
               </label>
               <label className="grid gap-1 text-sm">
-                <span className="font-medium">Compte d'achat corrigé</span>
-                <input
-                  className="w-40 rounded-md border bg-background px-3 py-2"
-                  placeholder="ex. 604"
-                  value={sourceAccount}
-                  disabled={busy}
-                  onChange={(event) => setSourceAccount(event.target.value)}
-                />
+                <span className="font-medium">Compte d’achat corrigé</span>
+                <input className="w-40 rounded-md border bg-background px-3 py-2" placeholder="ex. 604" value={sourceAccount} disabled={busy} onChange={(event) => setSourceAccount(event.target.value)} />
               </label>
-              <Button
-                type="button"
-                variant="outline"
-                className="self-end"
-                disabled={busy || sourceAccount.trim() === ""}
-                onClick={() =>
-                  correctSource.mutate({
-                    line_ref:
-                      sourceLineRef ??
-                      proposal?.refusals?.find((refusal) => refusal.line_ref)
-                        ?.line_ref ??
-                      "L1",
-                    account_code: sourceAccount.trim(),
-                  })
-                }
-              >
-                {correctSource.isPending
-                  ? "Correction…"
-                  : "Corriger le compte à la source"}
+              <Button type="button" variant="outline" className="self-end" disabled={busy || sourceAccount.trim() === ""} onClick={() => correctSource.mutate({ line_ref: sourceLineRef ?? proposal?.refusals?.find((refusal) => refusal.line_ref)?.line_ref ?? "L1", account_code: sourceAccount.trim() })}>
+                {correctSource.isPending ? "Correction…" : "Corriger le compte à la source"}
+              </Button>
+              <Button type="button" variant="outline" className="self-end" disabled={busy} onClick={() => replay.mutate()}>
+                {replay.isPending ? "Rejeu…" : "Rejouer après correction"}
               </Button>
             </div>
             {sourceCorrection && (
               <p role="status" className="text-sm">
                 Compte corrigé à la source : ligne {sourceCorrection.line_ref}{" "}
-                {sourceCorrection.previous_account_code ?? "non sélectionné"} →{" "}
-                {sourceCorrection.account_code}. Rejouez l'évaluation.
+                {sourceCorrection.previous_account_code ?? "non sélectionné"} → {sourceCorrection.account_code}. Rejouez l’évaluation.
               </p>
             )}
             <label className="grid gap-1 text-sm">
               <span className="font-medium">Motif de rejet (obligatoire)</span>
-              <input
-                className="rounded-md border bg-background px-3 py-2"
-                value={note}
-                disabled={busy}
-                onChange={(event) => setNote(event.target.value)}
-              />
+              <input className="rounded-md border bg-background px-3 py-2" value={note} disabled={busy} onChange={(event) => setNote(event.target.value)} />
             </label>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                type="button"
-                className="flex-1 sm:flex-none"
-                disabled={busy}
-                onClick={() => replay.mutate()}
-              >
-                {replay.isPending ? "Rejeu…" : "Rejouer après correction"}
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                className="flex-1 sm:flex-none"
-                disabled={busy || note.trim() === ""}
-                onClick={() => submitResolution("reject")}
-              >
-                Rejeter
-              </Button>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--review-rule)] pt-3">
+              <div className="flex items-center gap-3">
+                <span className="grid size-8 place-items-center rounded-full bg-[var(--review-tone-33)] text-[var(--review-red)]"><Lock className="size-4" aria-hidden /></span>
+                <div>
+                  <p className="text-sm font-semibold">Approbation indisponible</p>
+                  <p className="text-[13px] text-[var(--review-dim)]">Le blocage ne peut pas être levé par une approbation.</p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="ghost" className="text-[var(--review-red)]" disabled={busy || note.trim() === ""} onClick={() => submitResolution("reject")}>Rejeter</Button>
+                <Button type="button" className="review-primary min-w-36" disabled>
+                  <Lock className="size-4" aria-hidden /> Approuver
+                </Button>
+              </div>
             </div>
             {(resolve.isError || replay.isError || correctSource.isError) && (
-              <p role="alert" className="text-sm text-destructive">
-                {
-                  (resolve.error ?? replay.error ?? correctSource.error)
-                    ?.message
-                }
-              </p>
+              <p role="alert" className="text-sm text-destructive">{(resolve.error ?? replay.error ?? correctSource.error)?.message}</p>
             )}
           </>
         ) : !isOpen ? (
-          <p className="text-sm text-muted-foreground">
-            Tâche {data.task.status.toLowerCase()} : plus aucune action.
-          </p>
+          <p className="text-sm text-[var(--review-dim)]">Tâche {data.task.status.toLowerCase()} : plus aucune action.</p>
         ) : (
           <>
             <label className="grid gap-1 text-sm">
               <span className="font-medium">Note de résolution (optionnel)</span>
-              <input
-                className="rounded-md border bg-background px-3 py-2"
-                value={note}
-                disabled={busy}
-                onChange={(event) => setNote(event.target.value)}
-              />
+              <input className="rounded-md border bg-background px-3 py-2" value={note} disabled={busy} onChange={(event) => setNote(event.target.value)} />
             </label>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                type="button"
-                className="flex-1 sm:flex-none"
-                disabled={approveDisabled}
-                onClick={() => submitResolution("approve")}
-              >
-                Approuver
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                className="flex-1 sm:flex-none"
-                disabled={approveDisabled}
-                onClick={() => setShowCorrect((current) => !current)}
-              >
-                {showCorrect ? "Masquer la correction" : "Corriger les lignes"}
-              </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                className="flex-1 sm:flex-none"
-                disabled={actionsDisabled}
-                onClick={() => submitResolution("reject")}
-              >
-                Rejeter
-              </Button>
+            <div className="flex flex-wrap items-center justify-between gap-3 lg:flex-nowrap">
+              <div className="flex max-w-xl items-center gap-3">
+                <span className="grid size-8 place-items-center rounded-full bg-[var(--review-tone-29)] text-[var(--review-tone-7)]"><Lock className="size-4" aria-hidden /></span>
+                <div>
+                  <p className="text-sm font-semibold">{isPosted ? "Comptabilisée" : "Non comptabilisée"}</p>
+                  <p className="text-[13px] text-[var(--review-dim)]">
+                    Approuver inscrit la proposition au grand livre. Ouvrir la correction ne comptabilise pas ; soumettre une correction valide, oui.
+                  </p>
+                </div>
+              </div>
+              <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+                <Button type="button" variant="ghost" className="flex-1 text-[var(--review-red)] sm:flex-none" disabled={actionsDisabled} onClick={() => submitResolution("reject")}>Rejeter</Button>
+                <Button type="button" variant="outline" className="flex-1 sm:flex-none" disabled={approveDisabled} onClick={() => setShowCorrect((current) => !current)}>
+                  <PenLine className="size-4" aria-hidden />
+                  {showCorrect ? "Masquer la correction" : "Corriger"}
+                </Button>
+                <Button type="button" className="review-primary min-w-36 flex-1 sm:flex-none" disabled={approveDisabled} onClick={() => submitResolution("approve")}>
+                  <Check className="size-4" aria-hidden /> Approuver
+                </Button>
+              </div>
             </div>
-            {resolve.isError && (
-              <p role="alert" className="text-sm text-destructive">
-                {resolve.error.message}
-              </p>
-            )}
+            {resolve.isError && <p role="alert" className="text-sm text-destructive">{resolve.error.message}</p>}
             {showCorrect && (
-              <CorrectionForm
-                taskId={taskId}
-                initialLines={data.lines}
-                note={note}
-                disabled={resolve.isPending}
-                onPendingChange={setCorrecting}
-                onDone={(response) => {
-                  setShowCorrect(false)
-                  setResolution({ kind: "correction", response })
-                }}
-              />
+              <CorrectionForm taskId={taskId} initialLines={data.lines} note={note} disabled={resolve.isPending} onPendingChange={setCorrecting} onDone={(response) => { setShowCorrect(false); setResolution({ kind: "correction", response }) }} />
             )}
           </>
         )}
       </section>
+
+      <details className="review-panel p-4">
+        <summary className="cursor-pointer font-semibold">Détail OCR et suggestions IA</summary>
+        <div className="mt-4 space-y-4">
+          {data.task.document_id && document.data ? (
+            <OcrReview tenantId={tenantId} documentId={data.task.document_id} mimeType={document.data.document.mime_type} extraction={extractionView} thresholdBp={thresholdBp} showDocument={false} />
+          ) : (
+            <p className="text-sm text-[var(--review-dim)]">Aucune pièce détaillée disponible.</p>
+          )}
+          <section aria-labelledby="imputation-title">
+            <h3 id="imputation-title" className="font-semibold">Suggestions IA</h3>
+            {suggestion.ok ? (
+              <div className="mt-2 space-y-3">
+                <p className="flex flex-wrap items-center gap-2 text-sm">
+                  <span>Modèle {suggestion.data.model ?? "non renseigné"} · confiance globale</span>
+                  <ConfidenceBadge confidenceBp={suggestion.data.overallConfidenceBp} thresholdBp={thresholdBp} />
+                </p>
+                {suggestion.data.taxRiskFlags.some((flag) => flag !== "NONE") && (
+                  <p className="text-sm text-[var(--review-dim)]">Risques fiscaux : {suggestion.data.taxRiskFlags.filter((flag) => flag !== "NONE").join(", ")}</p>
+                )}
+                <ul className="space-y-3">
+                  {suggestion.data.lines.map((line) => (
+                    <li key={line.lineRef} className="rounded-md border p-3 text-sm">
+                      <p className="flex flex-wrap items-center gap-2 font-medium">
+                        <span>Ligne {line.lineRef} · compte suggéré {line.selectedAccount ?? "aucun"}</span>
+                        <ConfidenceBadge confidenceBp={line.confidenceBp} rank={line.candidateRank} thresholdBp={thresholdBp} />
+                      </p>
+                      {line.rationale && <p className="mt-1 text-[var(--review-dim)]">{line.rationale}</p>}
+                      {line.candidates.length === 0 ? (
+                        <p className="mt-2 text-[var(--review-dim)]">Aucun candidat Top-5 persisté pour cette ligne.</p>
+                      ) : (
+                        <ol className="mt-2 space-y-1">
+                          {line.candidates.map((candidate) => (
+                            <li key={`${line.lineRef}-${candidate.rank}-${candidate.accountCode}`} className={cn("flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-md px-2 py-1", candidate.selected && "bg-accent font-medium")}>
+                              <span className="min-w-0 break-words">{candidate.rank}. {candidate.accountCode} — {candidate.label}{candidate.selected ? " (sélectionné)" : ""}</span>
+                              <span className="text-xs text-[var(--review-soft)]">score recherche {formatConfidenceBp(candidate.scoreBp)}</span>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : data.imputation_suggestion !== null && data.imputation_suggestion !== undefined ? (
+              <p role="alert" className="mt-2 text-sm text-destructive">Suggestion IA illisible : {suggestion.errors.join(" ")}</p>
+            ) : null}
+            {data.imputation.length > 0 && (
+              <ul className="mt-3 space-y-3">
+                {data.imputation.map((run) => {
+                  const candidates = topCandidates(run)
+                  const decision = parseImputationDecision(run.decision)
+                  return (
+                    <li key={`${run.line_ref}-${run.created_at}`} className="rounded-md border p-2 text-sm">
+                      <p className="font-medium">Ligne {run.line_ref} · modèle {run.model} · <ConfidenceBadge confidenceBp={run.confidence_bp} thresholdBp={thresholdBp} /></p>
+                      {decision.ok && decision.data.tax_risk_flags.length > 0 && (
+                        <p className="text-[var(--review-dim)]">Risques fiscaux : {decision.data.tax_risk_flags.join(", ")}</p>
+                      )}
+                      {candidates.length === 0 ? <p className="text-[var(--review-dim)]">Aucun candidat.</p> : (
+                        <ol className="mt-1 list-decimal space-y-1 pl-5">
+                          {candidates.map((candidate, index) => (
+                            <li key={`${candidate.accountCode ?? "none"}-${index}`}>
+                              {candidate.accountCode ?? "Aucun compte convenable"}{candidate.selected ? " (sélectionné)" : ""}{" "}
+                              <ConfidenceBadge confidenceBp={candidate.confidenceBp} rank={candidate.rank} thresholdBp={thresholdBp} />
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+            {!suggestion.ok && (data.imputation_suggestion === null || data.imputation_suggestion === undefined) && data.imputation.length === 0 && (
+              <p className="mt-2 text-sm text-[var(--review-dim)]">Aucune suggestion IA pour cette tâche.</p>
+            )}
+          </section>
+        </div>
+      </details>
+
       {replayResult && (
         <p role="status" className="text-sm">
           {replayResult.abstention_only
             ? `Rejeu : abstention seule (aucun compte sélectionné), dossier toujours ${replayResult.status === "BLOCKED" ? "bloqué" : "rejeté"}, motifs d'origine conservés, aucune écriture créée.`
             : replayResult.status === "BLOCKED" || replayResult.status === "REJECTED"
-            ? replayResult.linked_task_id
-              ? `Rejeu : écriture liée ${replayResult.status.toLowerCase()}, aucune renotification.`
-              : `Rejeu : toujours ${replayResult.status === "BLOCKED" ? "bloqué" : "rejeté"}, raisons mises à jour.`
-            : replayResult.status === "POSTED"
-              ? "Rejeu : écriture liée déjà comptabilisée, aucune renotification."
-              : `Rejeu : proposition liée en validation humaine (${replayResult.linked_task_id ?? ""}), rien de comptabilisé.`}
+              ? replayResult.linked_task_id
+                ? `Rejeu : écriture liée ${replayResult.status.toLowerCase()}, aucune renotification.`
+                : `Rejeu : toujours ${replayResult.status === "BLOCKED" ? "bloqué" : "rejeté"}, raisons mises à jour.`
+              : replayResult.status === "POSTED"
+                ? "Rejeu : écriture liée déjà comptabilisée, aucune renotification."
+                : `Rejeu : proposition liée en validation humaine (${replayResult.linked_task_id ?? ""}), rien de comptabilisé.`}
         </p>
       )}
       {resolution && (
-        <section className="space-y-2 rounded-lg border p-4" aria-labelledby="audit-title">
-          <h2 id="audit-title" className="font-semibold">
-            Résumé de la résolution
-          </h2>
+        <section className="review-panel space-y-2 p-4" aria-labelledby="audit-title">
+          <h3 id="audit-title" className="font-semibold">Résumé de la résolution</h3>
           {resolution.kind === "resolution" ? (
-            <p className="text-sm">
-              Tâche {resolution.action.toLowerCase()} : écriture{" "}
-              {resolution.response.entry_id} → {resolution.response.status}.
-            </p>
+            <p className="text-sm">Tâche {resolution.action.toLowerCase()} : écriture {resolution.response.entry_id} → {resolution.response.status}.</p>
           ) : (
             <div className="space-y-1 text-sm">
-              <p>
-                Écriture corrigée {resolution.response.entry_id} →{" "}
-                {resolution.response.status}.
-              </p>
-              {resolution.response.reversal_entry_id && (
-                <p>
-                  Extourne créée : {resolution.response.reversal_entry_id}{" "}
-                  (l'originale n'a pas été modifiée).
-                </p>
-              )}
-              {resolution.response.replacement_entry_id && (
-                <p>
-                  Nouvelle écriture : {resolution.response.replacement_entry_id}.
-                </p>
-              )}
+              <p>Écriture corrigée {resolution.response.entry_id} → {resolution.response.status}.</p>
+              {resolution.response.reversal_entry_id && <p>Extourne créée : {resolution.response.reversal_entry_id} (l’originale n’a pas été modifiée).</p>}
+              {resolution.response.replacement_entry_id && <p>Nouvelle écriture : {resolution.response.replacement_entry_id}.</p>}
             </div>
           )}
-          <p className="text-sm text-muted-foreground">
-            Résolu par {resolved.resolved_by ?? "—"} le{" "}
-            {resolved.resolved_at ?? "—"}
+          <p className="text-sm text-[var(--review-dim)]">
+            Résolu par {resolved.resolved_by ?? "—"} le {resolved.resolved_at ?? "—"}
             {resolved.resolution_note ? ` · note : ${resolved.resolution_note}` : ""}
             {tenant.actor ? ` · acteur du jeton : ${tenant.actor}` : ""}
           </p>
         </section>
       )}
       {!isOpen && (
-        <section className="space-y-2 rounded-lg border p-4" aria-labelledby="audit-entry-title">
-          <h2 id="audit-entry-title" className="font-semibold">
-            Entrée d'audit enregistrée
-          </h2>
+        <section className="review-panel space-y-2 p-4" aria-labelledby="audit-entry-title">
+          <h3 id="audit-entry-title" className="font-semibold">Entrée d’audit enregistrée</h3>
           {audit.isPending ? (
-            <p role="status" className="text-sm">
-              Chargement de l'entrée d'audit…
-            </p>
+            <p role="status" className="text-sm">Chargement de l’entrée d’audit…</p>
           ) : audit.isError || !audit.data || audit.data.entries.length === 0 ? (
             <div className="space-y-1 text-sm">
-              <p role="alert" className="font-medium">
-                Entrée d'audit indisponible.
-              </p>
-              <p className="text-muted-foreground">
-                La lecture de l'entrée enregistrée a échoué : ce qui suit est
-                un résumé de la résolution, pas l'entrée d'audit.
-              </p>
-              <p className="text-muted-foreground">
-                Résolu par {resolved.resolved_by ?? "—"} le{" "}
-                {resolved.resolved_at ?? "—"}
-                {resolved.resolution_note
-                  ? ` · note : ${resolved.resolution_note}`
-                  : ""}
+              <p role="alert" className="font-medium">Entrée d’audit indisponible.</p>
+              <p className="text-[var(--review-dim)]">La lecture de l’entrée enregistrée a échoué : ce qui suit est un résumé de la résolution, pas l’entrée d’audit.</p>
+              <p className="text-[var(--review-dim)]">
+                Résolu par {resolved.resolved_by ?? "—"} le {resolved.resolved_at ?? "—"}
+                {resolved.resolution_note ? ` · note : ${resolved.resolution_note}` : ""}
               </p>
             </div>
           ) : (
             <ul className="space-y-2">
               {audit.data.entries.map((entry) => (
                 <li key={entry.id} className="rounded-md border p-2 text-sm">
-                  <p className="font-medium">
-                    {entry.action} · {entry.actor} · {entry.at}
-                  </p>
-                  <p className="text-muted-foreground">
-                    Entrée {entry.id} · {entry.entity} {entry.entity_id}
-                  </p>
+                  <p className="font-medium">{entry.action} · {entry.actor} · {entry.at}</p>
+                  <p className="text-[var(--review-dim)]">Entrée {entry.id} · {entry.entity} {entry.entity_id}</p>
                 </li>
               ))}
             </ul>

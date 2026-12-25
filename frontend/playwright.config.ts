@@ -7,7 +7,7 @@ import { defineConfig } from "@playwright/test"
 // (inchangés) : rejeu manuel, voir fixtures/pilot-togo/README.md.
 export default defineConfig({
   testDir: "./tests",
-  testMatch: "pilot-togo-browser.spec.ts",
+  testMatch: ["pilot-togo-browser.spec.ts", "hitl-review-320.spec.ts"],
   timeout: 180_000,
   workers: 1,
   reporter: "list",

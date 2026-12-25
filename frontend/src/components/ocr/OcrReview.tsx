@@ -51,7 +51,7 @@ function Field({
   )
 }
 
-function DocumentViewer({
+export function DocumentViewer({
   tenantId,
   documentId,
   mimeType,
@@ -106,7 +106,7 @@ function DocumentViewer({
       <img
         src={objectUrl}
         alt="Pièce comptable"
-        className="max-h-[24rem] w-full rounded-md border object-contain sm:max-h-[32rem]"
+        className="max-h-[34rem] w-full bg-white object-contain shadow-sm"
       />
     )
   }
@@ -115,7 +115,7 @@ function DocumentViewer({
       <embed
         src={objectUrl}
         type="application/pdf"
-        className="h-[24rem] w-full rounded-md border sm:h-[32rem]"
+        className="h-[28rem] w-full bg-white shadow-sm sm:h-[34rem]"
       />
     )
   }
@@ -148,15 +148,18 @@ export function OcrReview({
   mimeType,
   extraction,
   thresholdBp,
+  showDocument = true,
 }: {
   tenantId: string
   documentId: string
   mimeType: string
   extraction: ExtractionView | null
   thresholdBp: number
+  showDocument?: boolean
 }) {
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
+    <div className={showDocument ? "grid gap-4 lg:grid-cols-2" : "grid gap-4"}>
+      {showDocument && (
       <section className="min-w-0 space-y-2" aria-labelledby="ocr-document-title">
         <h3 id="ocr-document-title" className="font-semibold">
           Pièce
@@ -167,6 +170,7 @@ export function OcrReview({
           d'extraction ne porte pas de coordonnées.
         </p>
       </section>
+      )}
       <section className="min-w-0 space-y-3" aria-labelledby="ocr-values-title">
         <h3 id="ocr-values-title" className="font-semibold">
           Valeurs extraites

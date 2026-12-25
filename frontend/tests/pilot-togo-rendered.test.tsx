@@ -339,16 +339,17 @@ test.each([{ label: "v1", extraction: EXTRACTION }, { label: "v2", extraction: E
   //    PENDING_HITL, motif de validation humaine, badge IA 9999.
   expect(
     await screen.findByRole("heading", {
-      name: /FACT-FICTIVE-TG-114-001/,
+      name: /Fournisseur Fictif Pilote Togo/,
     }),
   ).toBeTruthy()
-  expect(screen.getByText(/statut PENDING_HITL/)).toBeTruthy()
-  expect(screen.getByText(/HUMAN_VALIDATION_REQUIRED/)).toBeTruthy()
+  expect(screen.getByText(/PENDING_HITL/)).toBeTruthy()
+  expect(screen.getByText("Validation humaine obligatoire")).toBeTruthy()
+  expect(screen.queryByText(/HUMAN_VALIDATION_REQUIRED/)).toBeNull()
   expect(
     screen.getAllByText("Fournisseur Fictif Pilote Togo").length,
   ).toBeGreaterThan(0)
-  expect(screen.getAllByText(/118 000 XOF/).length).toBeGreaterThan(0)
-  expect(screen.getAllByText(/100 000 XOF/).length).toBeGreaterThan(0)
+  expect(screen.getAllByText(/118\s000/).length).toBeGreaterThan(0)
+  expect(screen.getAllByText(/100\s000/).length).toBeGreaterThan(0)
   expect(screen.getAllByText(/IA · 99,99 %/).length).toBeGreaterThan(0)
   // Zéro comptabilisation avant le clic, malgré la confiance 9999.
   expect(screen.queryByText(/Extraction invalide/)).toBeNull()
@@ -369,7 +370,7 @@ test.each([{ label: "v1", extraction: EXTRACTION }, { label: "v2", extraction: E
     ),
   ).toBeTruthy()
   await waitFor(() =>
-    expect(screen.getByText(/statut POSTED/)).toBeTruthy(),
+    expect(screen.getAllByText(/POSTED/).length).toBeGreaterThan(0),
   )
   expect(screen.getByText(/Écriture comptabilisée/)).toBeTruthy()
   expect(screen.queryByRole("button", { name: "Approuver" })).toBeNull()
@@ -382,7 +383,7 @@ test.each([{ label: "v1", extraction: EXTRACTION }, { label: "v2", extraction: E
     sendEntry.compareDocumentPosition(approveEntry) &
       Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy()
-  expect(screen.getByText(/Entrée d'audit enregistrée/)).toBeTruthy()
+  expect(screen.getByText(/Entrée d.audit enregistrée/)).toBeTruthy()
 
   // 5. Le POST approve n'a eu lieu qu'une fois, après l'affichage.
   expect(
@@ -432,7 +433,7 @@ test("tâche manuelle sans OCR : approbation possible à l'écran", async () => 
   expect(await screen.findByText(/Tâche manuelle sans OCR/)).toBeTruthy()
   const approve = screen.getByRole("button", { name: "Approuver" }) as HTMLButtonElement
   expect(approve.disabled).toBe(false)
-  expect((screen.getByRole("button", { name: "Corriger les lignes" }) as HTMLButtonElement).disabled).toBe(false)
+  expect((screen.getByRole("button", { name: "Corriger" }) as HTMLButtonElement).disabled).toBe(false)
   await userEvent.click(approve)
   await waitFor(() => expect(seen).toContain(`POST /hitl/${TASK_ID}/approve`))
 })
@@ -443,7 +444,7 @@ test("v2 incomplet : approuver/corriger bloqués, rejet libre", async () => {
     { ...EXTRACTION_V2, normalized: null }, DOC_ID)
   expect(await screen.findByText(/Extraction invalide : extraction v2 invalide/)).toBeTruthy()
   expect((screen.getByRole("button", { name: "Approuver" }) as HTMLButtonElement).disabled).toBe(true)
-  expect((screen.getByRole("button", { name: "Corriger les lignes" }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole("button", { name: "Corriger" }) as HTMLButtonElement).disabled).toBe(true)
   const reject = screen.getByRole("button", { name: "Rejeter" }) as HTMLButtonElement
   expect(reject.disabled).toBe(false)
   await userEvent.click(reject)

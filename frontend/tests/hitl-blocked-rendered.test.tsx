@@ -185,10 +185,12 @@ test("BLOCKED rendu : pas d'approbation, motif requis, correction à la source p
       <HitlDetail taskId={CASE_ID} tenantId="tenant-105" thresholdBp={8500} canWrite onBack={() => {}} />
     </QueryClientProvider>,
   )
-  expect(await screen.findByRole("heading", { name: /Proposition bloquée/ })).toBeTruthy()
-  expect(screen.getByText(/ni approuvable ni corrigeable/)).toBeTruthy()
+  expect(await screen.findByRole("heading", { name: /Fournisseur Fictif/ })).toBeTruthy()
+  expect(screen.getByText("Bloqué")).toBeTruthy()
+  expect(screen.getByText(/Approbation indisponible/)).toBeTruthy()
+  expect(screen.getByText(/Aucune écriture générée/)).toBeTruthy()
   expect(screen.getAllByText(/Compte suggéré absent/).length).toBeGreaterThan(0)
-  expect(screen.queryByRole("button", { name: "Approuver" })).toBeNull()
+  expect((screen.getByRole("button", { name: /Approuver/ }) as HTMLButtonElement).disabled).toBe(true)
   expect(
     screen.queryByRole("button", { name: /Corriger les lignes/ }),
   ).toBeNull()
@@ -203,7 +205,7 @@ test("BLOCKED rendu : pas d'approbation, motif requis, correction à la source p
   expect(
     (screen.getByLabelText(/Ligne à corriger/) as HTMLInputElement).value,
   ).toBe("L1")
-  await userEvent.type(screen.getByLabelText(/Compte d'achat corrigé/), "604")
+  await userEvent.type(screen.getByLabelText(/Compte d.achat corrigé/), "604")
   await userEvent.click(
     screen.getByRole("button", { name: /Corriger le compte à la source/ }),
   )
