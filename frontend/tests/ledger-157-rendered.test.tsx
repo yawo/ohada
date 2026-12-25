@@ -578,3 +578,44 @@ test("extourne #158 : réponse suspendue, changement de filtre pendant le POST n
   ).toBe("true")
   expect(screen.queryByRole("button", { name: /Maintenance très longue/ })).toBeNull()
 })
+
+test("extourne #158 : clic explicite sur l'originale déjà sélectionnée pendant le POST, détail conservé", async () => {
+  let release = () => {}
+  const hold = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  mockApi({ scopes: ["admin"], reverseInsertsHead: true, holdReverse: hold })
+  const detail = await screen.findByLabelText("Détail de l'écriture")
+  const originalTitle =
+    "Maintenance très longue description fictive qui doit rester lisible sans déborder"
+  expect(
+    await within(detail).findByRole("heading", { name: originalTitle }),
+  ).toBeTruthy()
+  await userEvent.click(within(detail).getByRole("button", { name: /Extourner/ }))
+  expect(await within(detail).findByRole("button", { name: /Extourne…/ })).toBeTruthy()
+  // Pendant le POST : filtre « Comptabilisées », puis clic explicite
+  // sur l'originale, toujours visible et déjà surlignée.
+  await userEvent.click(screen.getByRole("button", { name: "Comptabilisées", exact: true }))
+  const list = screen.getByLabelText("Écritures de la page")
+  const originalRow = await within(list).findByRole("button", { name: /Maintenance très longue/ })
+  expect(originalRow.getAttribute("aria-pressed")).toBe("true")
+  await userEvent.click(originalRow)
+  // Réponse tardive : l'extourne passe en tête, mais le détail reste
+  // l'originale explicitement choisie, confirmation conservée.
+  release()
+  expect(await screen.findByText(/Extourne créée \(POSTED\)/)).toBeTruthy()
+  const reversalRow = await within(list).findByRole("button", { name: /EXT-Maintenance/ })
+  const rows = within(list).getAllByRole("button")
+  expect(rows[0]).toBe(reversalRow)
+  expect(
+    within(detail).getByRole("heading", { name: originalTitle }),
+  ).toBeTruthy()
+  expect(
+    screen.getByRole("button", { name: "Saisir l'écriture de remplacement" }),
+  ).toBeTruthy()
+  expect((rows[1] as HTMLElement).getAttribute("aria-pressed")).toBe("true")
+  expect(reversalRow.getAttribute("aria-pressed")).toBe("false")
+  expect(
+    screen.getByRole("button", { name: "Comptabilisées", exact: true }).getAttribute("aria-pressed"),
+  ).toBe("true")
+})

@@ -153,6 +153,11 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
   // départ du POST ; sinon confirmation/remplacement restent liés
   // à l'originale sans voler la sélection courante.
   const navigationGeneration = useRef(0)
+  // Dernier clic explicite sur une ligne, avec la génération de
+  // navigation au moment du clic (#158) : un clic sur la ligne déjà
+  // sélectionnée par défaut vaut choix explicite, même si l'id ne
+  // change pas. Toute navigation ultérieure périme ce clic.
+  const lastExplicitSelection = useRef<{ id: string; generation: number } | null>(null)
   const [reversing, setReversing] = useState(false)
   const [reversalError, setReversalError] = useState<{ entryId: string; message: string } | null>(null)
   const [replacementDraft, setReplacementDraft] = useState<DraftInput | null>(null)
@@ -278,12 +283,20 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
     try {
       const response = await reverseEntry(entry.id)
       // Épingler avant l'invalidation seulement si aucune
-      // navigation n'a eu lieu pendant le POST (#158) : le GET
-      // suivant peut renvoyer l'extourne en tête de liste, mais
-      // une réponse tardive ne doit ni réépingler l'originale ni
-      // écraser le détail choisi entre-temps. Confirmation et
-      // remplacement restent affichés, liés à l'originale.
-      const pinned = navigationGeneration.current === generationAtStart
+      // navigation n'a eu lieu pendant le POST (#158), ou si le
+      // dernier geste est un clic explicite sur l'originale
+      // elle-même (déjà surlignée par défaut) sans navigation
+      // depuis : le GET suivant peut renvoyer l'extourne en tête
+      // de liste, mais une réponse tardive ne doit ni réépingler
+      // l'originale ni écraser le détail choisi entre-temps.
+      // Confirmation et remplacement restent affichés, liés à
+      // l'originale.
+      const explicit = lastExplicitSelection.current
+      const pinned =
+        navigationGeneration.current === generationAtStart ||
+        (explicit !== null &&
+          explicit.id === entry.id &&
+          explicit.generation === navigationGeneration.current)
       if (pinned) setRequestedSelectedId(entry.id)
       setReversal({ original: entry, result: response, pinned })
       void queryClient.invalidateQueries({ queryKey: ["ledger", tenantId] })
@@ -308,9 +321,16 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
   }
 
   const selectEntry = (entry: JournalEntryView) => {
-    if (entry.id !== selectedId) {
-      setRequestedSelectedId(entry.id)
-      noteNavigation()
+    // Toujours mémoriser le clic, même sur la ligne déjà
+    // sélectionnée par défaut (#158) : sans cela, une réponse
+    // d'extourne tardive remplaçait le détail par l'extourne en
+    // tête de liste. Le clic sur la même ligne ne lève pas
+    // l'épinglage : confirmation et remplacement sont conservés.
+    setRequestedSelectedId(entry.id)
+    if (entry.id !== selectedId) noteNavigation()
+    lastExplicitSelection.current = {
+      id: entry.id,
+      generation: navigationGeneration.current,
     }
     setMobileDetailOpen(true)
   }
