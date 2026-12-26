@@ -2500,8 +2500,11 @@ async fn pg_smoke_demo_google_concurrent_binding_serialized() -> Result<()> {
         assert_eq!(status, StatusCode::OK);
         let binding = cookie_pair(&headers, "__Secure-ohada_browser_binding").expect("binding");
         let value = binding.split('=').nth(1).expect("binding value").to_owned();
+        // Liaison signée (#166 tour 7) : le hash stocké porte sur
+        // la liaison seule, avant le point de signature.
+        let binding_part = value.split('.').next().expect("binding part");
         let mut mac = Hmac::<Sha256>::new_from_slice(&[9u8; 32]).expect("hmac key");
-        mac.update(format!("browser-binding:{value}").as_bytes());
+        mac.update(format!("browser-binding:{binding_part}").as_bytes());
         Ok((binding, format!("{:x}", mac.finalize().into_bytes())))
     }
     async fn google_start(app: Router, binding: &str) -> Result<(String, String)> {
