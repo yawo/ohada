@@ -145,20 +145,20 @@ const saveButton = () =>
 test("TG en-tête et cartes, métadonnées, valeurs groupées, connexion vérifiée", async () => {
   mockApi()
   expect(await screen.findByRole("heading", { name: "Réglages" })).toBeTruthy()
-  const nav = screen.getByRole("navigation", { name: "Navigation principale" })
+  const nav = await screen.findByRole("navigation", { name: "Navigation principale" })
   expect(within(nav).getByRole("link", { name: "Réglages" }).getAttribute("aria-current")).toBe("page")
   expect(screen.getByRole("button", { name: /Copilot \(Phase 3\)/ })).toBeTruthy()
   // Pastille pays de l'en-tête + carte : Togo, jamais repli CI.
   expect((await screen.findAllByText("Togo")).length).toBeGreaterThanOrEqual(2)
   expect(screen.getByText("TG", { exact: true })).toBeTruthy()
   expect(screen.queryByText(/Côte d’Ivoire/)).toBeNull()
-  expect(screen.getByText("demo-lome")).toBeTruthy()
+  expect(screen.getAllByText("demo-lome").length).toBeGreaterThan(0)
   expect(screen.getByText("tg-2026-v2-1")).toBeTruthy()
   expect(screen.getByText("Système normal")).toBeTruthy()
   expect(screen.getByText("1 janv. 2026")).toBeTruthy()
   expect(screen.getByText("Confirmée")).toBeTruthy()
   expect(screen.getByText("Lecture seule")).toBeTruthy()
-  expect(screen.getByText("Admin")).toBeTruthy()
+  expect(screen.getByText("Modification autorisée")).toBeTruthy()
   // Affichage initial groupé comme la maquette, unités en suffixe.
   expect(daysInput().value).toBe("3")
   expect(amountInput().value).toBe("1 000 000")
@@ -225,7 +225,7 @@ test("non-admin (read + hitl) : lecture seule, rappel HITL, aucun PATCH", async 
   expect(screen.queryByLabelText("Fenêtre de rapprochement")).toBeNull()
   expect(screen.queryByRole("button", { name: "Enregistrer les réglages" })).toBeNull()
   expect(screen.getByText(REMINDER)).toBeTruthy()
-  expect(screen.getByText(/seul un jeton avec le droit admin/)).toBeTruthy()
+  expect(screen.getByText(/seul le droit settings/)).toBeTruthy()
   expect(patches).toHaveLength(0)
 })
 

@@ -63,6 +63,12 @@ pub(crate) async fn get_me(
         "tenant_id": principal.tenant_id,
         "tenants": [principal.tenant_id],
         "scopes": principal.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
+        "auth_method": match principal.auth_kind {
+            crate::AuthKind::Bearer => "bearer",
+            crate::AuthKind::BrowserSession => "browser_session",
+        },
+        "csrf_token": principal.csrf_token,
+        "session_expires_at": principal.session_expires_at,
     })))
 }
 
@@ -226,7 +232,9 @@ pub(crate) struct PatchTenantSettingsRequest {
     reconciliation_date_window_days: Option<i32>,
 }
 
-/// `PATCH /tenants/{id}/settings` (scope admin) : met a jour les seuils
+/// `PATCH /tenants/{id}/settings` (scope settings, admin Bearer
+/// inclus ; une session navigateur n'y accède que si le droit
+/// settings lui a été explicitement attribué, #163) : met a jour les seuils
 /// fournis uniquement (entiers uniquement, `0` desactive le seuil de
 /// montant). Chaque changement reel est ecrit dans `audit_log`.
 pub(crate) async fn patch_tenant_settings(
@@ -235,7 +243,7 @@ pub(crate) async fn patch_tenant_settings(
     Path(tenant_id): Path<String>,
     Json(request): Json<PatchTenantSettingsRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = authenticate(&headers, &state, ApiScope::Admin).await?;
+    let principal = authenticate(&headers, &state, ApiScope::Settings).await?;
     require_tenant_path(&principal, &tenant_id)?;
     if request.hitl_amount_threshold_xof.is_none()
         && request.hitl_confidence_threshold_bp.is_none()

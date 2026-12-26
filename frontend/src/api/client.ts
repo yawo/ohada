@@ -1,16 +1,34 @@
 // Client API type (issue #62) : openapi-fetch genere a partir de
-// specs/openapi.json (27 chemins). Aucun type API ecrit a la main ici :
-// les types viennent de ./schema.d.ts, les miroirs zod de ./schemas.ts.
+// specs/openapi.json. Aucun type API ecrit a la main ici : les types
+// viennent de ./schema.d.ts, les miroirs zod de ./schemas.ts.
 //
-// Auth : jeton porteur (Authorization: Bearer, issue #35) injecte par
-// middleware, capturé avec l’URL à la création du client. Toutes les requêtes
-// sont tenant-scopees : le tenant vient de GET /me (voir ./tenant.ts).
-// Une 401 (jeton absent/invalide) ou une 403 (scope insuffisant ou
-// tenant different) remonte en ApiError, jamais en page blanche.
+// Auth (#163), modes mutuellement exclusifs :
+// - navigateur : cookie de session même origine (credentials
+//   "include"), aucun Bearer, en-tête CSRF sur les écritures ;
+// - manuel : Bearer injecté, credentials "omit" pour ne jamais
+//   envoyer le cookie de session.
+// Mode, URL et jeton sont capturés à la création du client. Toutes
+// les requêtes sont tenant-scopees : le tenant vient de GET /me
+// (voir ./tenant.ts). Une 401/403 remonte en ApiError typée.
 
 import createClient from "openapi-fetch"
 import type { paths } from "./schema.d.ts"
-import { getBaseUrl, getSessionVersion, getToken } from "./config.ts"
+import {
+  announceConfirmedBrowserSession,
+  expireSessionLocally,
+  getAuthMode,
+  getBaseUrl,
+  getCsrfToken,
+  getSessionVersion,
+  getToken,
+  isAuthenticated,
+  isCurrentSession,
+  isSessionExpiredLocally,
+  scheduleSessionExpiry,
+  rotateAuthSession,
+  setAuthenticated,
+  setCsrfToken,
+} from "./config.ts"
 
 export type ApiErrorKind = "unauthorized" | "forbidden" | "http" | "network"
 
@@ -43,7 +61,7 @@ export function toApiError(
   if (status === 401) {
     return new ApiError(
       "unauthorized",
-      "Jeton absent, invalide, limite ou verrouille",
+      "Session ou jeton absent, invalide, expiré ou verrouillé",
       401,
     )
   }
@@ -59,9 +77,12 @@ export type ApiClient = ReturnType<typeof createClient<paths>>
  * Client typé. Le fetch sous-jacent est injectable (tests) ; par defaut
  * celui du navigateur. URL et jeton appartiennent à la même session.
  */
+const UNSAFE_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"])
+
 export function createApiClient(
   fetchImpl?: (input: Request) => Promise<Response>,
 ): ApiClient {
+  const mode = getAuthMode()
   const token = getToken()
   const version = getSessionVersion()
   const client = createClient<paths>({
@@ -73,11 +94,60 @@ export function createApiClient(
       if (version !== getSessionVersion()) {
         throw new ApiError("unauthorized", "La session API a changé", 401)
       }
+      if (mode === "browser") {
+        request.headers.delete("Authorization")
+        if (UNSAFE_METHODS.has(request.method)) {
+          const csrf = getCsrfToken()
+          if (csrf) request.headers.set("X-OHADA-CSRF", csrf)
+        }
+        return new Request(request, { credentials: "include", cache: "no-store" })
+      }
       if (token) request.headers.set("Authorization", `Bearer ${token}`)
-      return request
+      return new Request(request, { credentials: "omit", cache: "no-store" })
+    },
+    onResponse({ response }) {
+      // Réponse d'une génération périmée (bascule de mode,
+      // déconnexion, expiration pendant l'appel) : aucun effet —
+      // ni donnée, ni CSRF, ni 401 — ne doit toucher la session
+      // courante. Elle est rejetée comme une session changée.
+      if (!isCurrentSession(version)) {
+        throw new ApiError("unauthorized", "La session API a changé", 401)
+      }
+      // Expiration/révocation en cours de session : invalider
+      // identité et caches une seule fois, les autres onglets
+      // suivent par le ping d'époque. Le /me initial non
+      // authentifié (authenticated=false) ne boucle pas.
+      if (response.status === 401 && mode === "browser" && isAuthenticated()) {
+        rotateAuthSession("expiree")
+      }
+      return response
     },
   })
   return client
+}
+
+/**
+ * Initialisation d'authentification pour un fetch direct hors
+ * client typé (visualiseur de pièces) : mêmes règles de mode.
+ */
+export function authFetchInit(method = "GET"): RequestInit {
+  if (getAuthMode() === "browser") {
+    const csrf = getCsrfToken()
+    return {
+      credentials: "include",
+      cache: "no-store",
+      headers:
+        UNSAFE_METHODS.has(method) && csrf
+          ? { "X-OHADA-CSRF": csrf }
+          : {},
+    }
+  }
+  const token = getToken()
+  return {
+    credentials: "omit",
+    cache: "no-store",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  }
 }
 
 let singleton: ApiClient | undefined
@@ -135,8 +205,87 @@ export async function callApi<Data, ErrorBody extends { error?: string }>(
   return result.data
 }
 
-/** GET /me : acteur courant + tenant(s) resolus depuis le jeton. */
+/** GET /me : acteur, tenant et droits résolus côté serveur. */
 export async function fetchMe(fetchImpl?: (input: Request) => Promise<Response>) {
+  // Expiration déjà traitée localement : aucune relecture /me,
+  // même sur refetch manuel, jusqu'à une action explicite de
+  // reconnexion qui lève le verrou (voir config.ts).
+  if (isSessionExpiredLocally()) {
+    throw new ApiError(
+      "unauthorized",
+      "Session ou jeton absent, invalide, expiré ou verrouillé",
+      401,
+    )
+  }
+  const version = getSessionVersion()
   const client = fetchImpl !== undefined ? createApiClient(fetchImpl) : api()
-  return callApi(client.GET("/me", {}))
+  const me = await callApi(client.GET("/me", {}))
+  // Effets bornés à la génération d'émission : un /me retardé
+  // après bascule/déconnexion ne réinstalle ni CSRF ni identité.
+  if (!isCurrentSession(version)) {
+    throw new ApiError("unauthorized", "La session API a changé", 401)
+  }
+  // /me 200 mais échéance déjà passée côté navigateur : écart
+  // d'horloge navigateur/serveur. Session traitée expirée
+  // localement, une fois, sans installer identité ni CSRF et
+  // sans enchaîner rotation ni relecture à chaque remontage.
+  if (
+    me.session_expires_at !== null &&
+    me.session_expires_at !== undefined &&
+    me.session_expires_at * 1000 <= Date.now()
+  ) {
+    expireSessionLocally()
+    throw new ApiError(
+      "unauthorized",
+      "Session ou jeton absent, invalide, expiré ou verrouillé",
+      401,
+    )
+  }
+  setCsrfToken(me.csrf_token ?? null, version)
+  setAuthenticated(true, version)
+  scheduleSessionExpiry(me.session_expires_at, version)
+  // Session navigateur confirmée après retour du fournisseur :
+  // réveiller les autres onglets reverrouillés pendant
+  // l'approbation (#165 tour 4). Sans marqueur de départ dans
+  // cet onglet, aucun effet.
+  if (me.auth_method === "browser_session") {
+    announceConfirmedBrowserSession()
+  }
+  return me
+}
+
+/** GET /auth/session-config : bouton Google proposé ou non. */
+export async function fetchSessionConfig(): Promise<{ google_enabled: boolean }> {
+  const client = api()
+  return callApi(client.GET("/auth/session-config", {}))
+}
+
+/**
+ * POST /auth/logout : révocation serveur puis invalidation locale
+ * et inter-onglets. Une 401 (déjà expirée) vaut déconnexion ; un
+ * échec réseau remonte sans prétendre que la session est fermée.
+ */
+export async function logoutBrowserSession(): Promise<void> {
+  const version = getSessionVersion()
+  const csrf = getCsrfToken()
+  let response: Response
+  try {
+    response = await fetch(`${getBaseUrl()}/auth/logout`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      headers: csrf ? { "X-OHADA-CSRF": csrf } : {},
+    })
+  } catch (error) {
+    throw new ApiError(
+      "network",
+      error instanceof Error ? error.message : "Erreur reseau",
+    )
+  }
+  if (!response.ok && response.status !== 401) {
+    throw toApiError(response.status, undefined)
+  }
+  // Réponse tardive après bascule/reconnexion : ne pas fermer la
+  // nouvelle génération.
+  if (isCurrentSession(version)) rotateAuthSession()
 }

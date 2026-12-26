@@ -78,7 +78,7 @@ export const SeveritySchema = z.enum(["BLOCKING", "WARNING"])
 export const CountryCodeSchema = z.enum(["CI", "TG", "SN"])
 
 /** Scope d'un jeton (spec : MeResponse.scopes, minuscules). */
-export const ScopeSchema = z.enum(["read", "hitl", "admin"])
+export const ScopeSchema = z.enum(["read", "hitl", "settings", "admin"])
 
 /** Statut de rapprochement d'une ligne de releve. */
 export const MatchStatusSchema = z.enum([

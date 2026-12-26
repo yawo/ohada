@@ -130,6 +130,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0021_senegal_draft_tenant_config.sql",
         include_str!("../../../migrations/sqlite/0021_senegal_draft_tenant_config.sql"),
     ),
+    (
+        "0022_browser_sessions.sql",
+        include_str!("../../../migrations/0022_browser_sessions.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -222,6 +226,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0021_senegal_draft_tenant_config.sql",
         include_str!("../../../migrations/pg/0021_senegal_draft_tenant_config.sql"),
+    ),
+    (
+        "0022_browser_sessions.sql",
+        include_str!("../../../migrations/0022_browser_sessions.sql"),
     ),
 ];
 

@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use api_server::{
-    connect_database, parse_cors_origins, parse_sn_enabled, parse_tenant_credentials,
-    resolve_bind_address, router, run_migrations, seed_accounts, AppState,
+    connect_database, parse_cors_origins, parse_google_auth_config, parse_sn_enabled,
+    parse_tenant_credentials, resolve_bind_address, router, run_migrations, seed_accounts,
+    AppState,
 };
 use std::env;
 
@@ -26,6 +27,16 @@ async fn main() -> Result<()> {
     api_server::ingestion::ExtractionVersion::validate_startup_env()
         .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     // #112 : flag SN fermé par défaut, valeur illisible = démarrage bloqué.
+    // #163 : connexion Google désactivée par défaut ; flag ouvert
+    // avec configuration incomplète/invalide = démarrage bloqué,
+    // avant toute opération DB. Le secret vient de l'environnement
+    // (Secret Manager en préprod), jamais du dépôt ni des logs.
+    let google_auth = parse_google_auth_config(|name| match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => Some(String::new()),
+    })
+    .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     let sn_enabled = match env::var("OHADA_SN_ENABLED") {
         Ok(value) => parse_sn_enabled(Some(&value))?,
         Err(env::VarError::NotPresent) => parse_sn_enabled(None)?,
@@ -54,7 +65,9 @@ async fn main() -> Result<()> {
     // le démarrage plutôt que de servir un ledger inutilisable.
     let seeded = seed_accounts(&pool).await?;
     eprintln!("seeded {seeded} accounts from embedded SYSCOHADA catalog");
-    let mut state = AppState::new(pool, token_hash_key)?.with_sn_enabled(sn_enabled);
+    let mut state = AppState::new(pool, token_hash_key)?
+        .with_sn_enabled(sn_enabled)
+        .with_google_auth(google_auth)?;
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
     }

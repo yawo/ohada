@@ -1,39 +1,59 @@
-// Contexte tenant (issue #62) : resolu depuis le jeton via GET /me.
-// Toutes les requetes sont tenant-scopees ; le tenant_id vient d'ici,
-// jamais d'une saisie libre. Une 401 (jeton invalide) ou une 403 (scope
-// insuffisant) est exposee telle quelle pour l'ecran de configuration.
+// Contexte tenant (#62, #163) : résolu côté serveur via GET /me,
+// en mode navigateur (session cookie) comme en mode manuel (jeton).
+// Le tenant_id vient d'ici, jamais d'une saisie libre.
 
 import { useSyncExternalStore } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { fetchMe, isApiError, type ApiError } from "./client.ts"
-import { getSessionVersion, hasToken, subscribeToSession } from "./config.ts"
+import {
+  getAuthMode,
+  getSessionVersion,
+  hasToken,
+  isSessionExpiredLocally,
+  subscribeToSession,
+  type AuthMode,
+} from "./config.ts"
 
 export type TenantContext = {
-  /** Tenant resolu depuis le jeton (null tant que /me n'a pas repondu). */
+  /** Tenant résolu côté serveur (null tant que /me n'a pas répondu). */
   tenantId: string | null
-  /** Acteur porte par le jeton. */
+  /** Acteur résolu côté serveur. */
   actor: string | null
-  /** Scopes du jeton (read, hitl, admin). */
+  /** Scopes effectifs (read, hitl, settings, admin Bearer). */
   scopes: string[]
-  /** Vrai quand un jeton est configure (meme invalide). */
+  /** Mode d'authentification local effectif. */
+  authMode: AuthMode
+  /** Mode effectif confirmé par /me, null avant réponse. */
+  authMethod: "bearer" | "browser_session" | null
+  /** Vrai si /me peut être tenté (navigateur, ou jeton manuel). */
   isConfigured: boolean
-  /** Vrai pendant l'appel GET /me. */
+  /** Vrai pendant l'appel GET /me initial. */
   isLoading: boolean
-  /** Erreur API de GET /me (401/403/reseau), le cas echeant. */
+  /** Erreur API de GET /me (401/403/réseau), le cas échéant. */
   error: ApiError | null
+  /** Revalide /me (erreur réseau, retour sur l'onglet). */
+  refetch: () => void
 }
 
 export const meQueryKey = (version: number) => ["api", "me", version] as const
 
 export function useTenant(): TenantContext {
   const version = useSyncExternalStore(subscribeToSession, getSessionVersion)
-  const configured = hasToken()
+  const authMode = getAuthMode()
+  const configured = authMode === "browser" || hasToken()
+  // Expiration traitée localement : ne pas relire /me au remontage
+  // (boucle si le serveur répond encore 200, écart d'horloge).
+  // L'écran de connexion reste stable jusqu'à reconnexion explicite.
+  const expiredLocally = isSessionExpiredLocally()
   const query = useQuery({
     queryKey: meQueryKey(version),
     queryFn: () => fetchMe(),
-    enabled: configured,
+    enabled: configured && !expiredLocally,
     retry: false,
-    staleTime: 60_000,
+    // Revalidation au retour sur l'onglet : déconnexion ou
+    // expiration dans un autre onglet ne laisse pas l'ancien tenant.
+    staleTime: 10_000,
+    refetchOnWindowFocus: "always",
   })
 
   const error =
@@ -45,8 +65,11 @@ export function useTenant(): TenantContext {
     tenantId: identity?.tenant_id ?? null,
     actor: identity?.actor ?? null,
     scopes: identity?.scopes ?? [],
+    authMode,
+    authMethod: identity?.auth_method ?? null,
     isConfigured: configured,
-    isLoading: query.isPending,
+    isLoading: configured && !expiredLocally && query.isPending,
     error,
+    refetch: () => void query.refetch(),
   }
 }

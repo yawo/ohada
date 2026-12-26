@@ -97,3 +97,64 @@ fn fictitious_profile_passes_config_control() {
         "stderr : {stderr}"
     );
 }
+
+#[test]
+fn google_auth_invalid_config_refused_before_database() {
+    // #163 : flag illisible, flag ouvert incomplet, origine publique
+    // non exacte et TTL hors bornes bloquent le démarrage.
+    for envs in [
+        vec![("OHADA_GOOGLE_AUTH_ENABLED", "oui")],
+        vec![("OHADA_GOOGLE_AUTH_ENABLED", "true")],
+        vec![
+            ("OHADA_GOOGLE_AUTH_ENABLED", "true"),
+            ("GOOGLE_OIDC_ISSUER", "https://accounts.google.com"),
+            ("GOOGLE_OIDC_CLIENT_ID", "client-test"),
+            ("GOOGLE_OIDC_CLIENT_SECRET", "secret-test"),
+            ("OHADA_PUBLIC_ORIGIN", "http://app.example.test"),
+        ],
+        vec![
+            ("OHADA_GOOGLE_AUTH_ENABLED", "true"),
+            ("GOOGLE_OIDC_ISSUER", "https://accounts.google.com"),
+            ("GOOGLE_OIDC_CLIENT_ID", "client-test"),
+            ("GOOGLE_OIDC_CLIENT_SECRET", "secret-test"),
+            ("OHADA_PUBLIC_ORIGIN", "https://app.example.test"),
+            ("OHADA_BROWSER_SESSION_TTL_SECONDS", "60"),
+        ],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(!stderr.contains("secret-test"), "secret journalisé");
+    }
+}
+
+#[test]
+fn google_auth_disabled_or_valid_passes_config_control() {
+    // Rollback par flag : désactivé, les autres variables sont
+    // ignorées ; activé complet, l'échec vient de la DB injoignable.
+    for envs in [
+        vec![
+            ("OHADA_GOOGLE_AUTH_ENABLED", "false"),
+            ("OHADA_PUBLIC_ORIGIN", "pas-une-origine"),
+        ],
+        vec![
+            ("OHADA_GOOGLE_AUTH_ENABLED", "true"),
+            ("GOOGLE_OIDC_ISSUER", "https://accounts.google.com"),
+            ("GOOGLE_OIDC_CLIENT_ID", "client-test"),
+            ("GOOGLE_OIDC_CLIENT_SECRET", "secret-test"),
+            ("OHADA_PUBLIC_ORIGIN", "https://app.example.test"),
+        ],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+    }
+}

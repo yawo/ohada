@@ -28,6 +28,43 @@ const inputClassName =
 function ConnectionStatus() {
   const tenant = useTenant()
 
+  if (tenant.authMode === "browser" && tenant.tenantId !== null) {
+    return (
+      <div role="status" className="rounded-lg bg-[var(--review-green-bg)] px-4 py-3.5 text-sm">
+        <p className="flex items-center gap-2 font-bold text-[var(--review-green-ink)]">
+          <Check className="size-4 flex-none" aria-hidden />
+          Session navigateur connectée
+        </p>
+        <p className="mt-0.5 text-[13px] text-[var(--review-dim)]">
+          Espace : <strong className="text-[var(--review-ink)]">{tenant.tenantId}</strong>
+          {" · Acteur : "}
+          <strong className="text-[var(--review-ink)]">{tenant.actor ?? "Indisponible"}</strong>
+          {" · Droits : "}
+          <strong className="text-[var(--review-ink)]">
+            {tenant.scopes.length > 0 ? tenant.scopes.join(", ") : "aucun"}
+          </strong>
+        </p>
+      </div>
+    )
+  }
+  if (tenant.authMode === "browser" && tenant.isLoading) {
+    return (
+      <div role="status" aria-live="polite" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
+        <p className="font-bold">Vérification de la session…</p>
+      </div>
+    )
+  }
+  if (tenant.authMode === "browser") {
+    return (
+      <div role="status" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
+        <p className="font-bold">Aucune session navigateur</p>
+        <p className="mt-0.5 text-[13px] text-[var(--review-dim)]">
+          Connectez-vous avec Google depuis la page de connexion, ou
+          enregistrez un jeton manuel ci-dessous.
+        </p>
+      </div>
+    )
+  }
   if (!tenant.isConfigured) {
     return (
       <div role="status" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
@@ -43,7 +80,7 @@ function ConnectionStatus() {
       <div role="status" aria-live="polite" className="rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
         <p className="font-bold">Vérification de la connexion…</p>
         <p className="mt-0.5 text-[13px] text-[var(--review-dim)]">
-          Appel à l'API avec le jeton enregistré dans ce navigateur.
+          Appel à l'API avec le jeton manuel enregistré dans ce navigateur.
         </p>
       </div>
     )
