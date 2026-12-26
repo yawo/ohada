@@ -24,14 +24,40 @@
 //! - Désactivé par défaut (`OHADA_GOOGLE_AUTH_ENABLED`) : sans le
 //!   flag, aucun démarrage OIDC et le cookie de session
 //!   n'authentifie pas (rollback), le Bearer reste inchangé.
+//!
+//! Lien de démo à usage unique (#164), même socle de session :
+//! - code d'invitation émis par l'opérateur hors produit (aucune
+//!   route publique d'émission), stocké haché, TTL 15 min, tenant
+//!   fictif d'une liste explicite, scopes `read` seuls ;
+//! - échange `POST /auth/demo/exchange` même origine, code dans le
+//!   corps uniquement, consommation atomique et création de la
+//!   session (60 min max) dans la même transaction, refus
+//!   générique, quotas d'échecs, aucun secret journalisé. Aucun
+//!   cookie n'est déposé à l'échange : un claim court en mémoire
+//!   navigateur, présenté après revalidation multi-onglets,
+//!   fait tourner l'identifiant de session et dépose le cookie
+//!   seulement si aucune session n'est devenue active ;
+//! - cookie démo distinct du cookie Google (#166 tour 3) et
+//!   liaison navigateur opaque partagée par les deux parcours
+//!   (#166 tour 4, stockée hachée) : le callback Google et la
+//!   déconnexion révoquent définitivement, dans leur transaction
+//!   et erreurs propagées, les sessions démo de la même liaison —
+//!   même cookie démo non présenté, sans requête commune
+//!   préalable ; Google a priorité côté serveur quand les deux
+//!   cookies sont présents, expiration et déconnexion ne font
+//!   jamais réapparaître l'identité démo concurrente ;
+//! - jamais de remplacement silencieux d'une session active ;
+//! - désactivé par défaut (`OHADA_DEMO_LINK_ENABLED`) : flag fermé
+//!   = échange arrêté et sessions démo refusées (rollback), sans
+//!   effet sur Google ni le Bearer.
 
 use crate::{
-    audit_auth_event, audit_browser_event, decode_scopes, hash_token, unix_timestamp, ApiError,
-    ApiScope, AppState, AuthKind, TenantPrincipal,
+    audit_auth_event, audit_browser_event, audit_demo_event, decode_scopes, hash_token,
+    unix_timestamp, ApiError, ApiScope, AppState, AuthKind, TenantPrincipal,
 };
 use anyhow::{bail, Context, Result};
 use axum::{
-    extract::{Form, State},
+    extract::{ConnectInfo, Form, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -50,6 +76,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use std::{
     future::Future,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -58,10 +85,66 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub(crate) const SESSION_COOKIE: &str = "__Host-ohada_session";
+/// #166 tour 3 : cookie de session démo distinct du cookie
+/// Google, pour qu'aucune des deux connexions ne puisse écraser
+/// l'autre dans le navigateur. La priorité Google est décidée
+/// côté serveur (voir `authenticate_browser_session`).
+pub(crate) const DEMO_SESSION_COOKIE: &str = "__Host-ohada_demo_session";
 pub(crate) const TRANSACTION_COOKIE: &str = "__Secure-ohada_oidc_tx";
+/// #166 tour 4 : liaison navigateur opaque, commune aux parcours
+/// Google et démo du même navigateur (jamais une authentification).
+/// `SameSite=None` pour survivre au retour Google `form_post`
+/// intersite ; seule sa valeur hachée est stockée.
+pub(crate) const BROWSER_BINDING_COOKIE: &str = "__Secure-ohada_browser_binding";
+const BROWSER_BINDING_TTL_SECONDS: i64 = 24 * 60 * 60;
+/// Rétention des lignes de verrou de liaison (#166 tour 6) :
+/// 48 h après la dernière transition, soit au-delà du cookie de
+/// liaison (24 h) et de la session navigateur maximale (24 h).
+/// Une liaison encore active (session, transaction OIDC ou claim
+/// non expirés) n'est jamais purgée, quelle que soit son ancienneté.
+const BROWSER_BINDING_LOCK_RETENTION_SECONDS: i64 = 48 * 60 * 60;
+/// Allocation de lignes de verrou (#166 tour 7) : la liaison est
+/// signée côté serveur (une valeur forgée n'est pas reconnue et
+/// n'alloue rien) et les allocations « pures » — liaison signée
+/// sans session associée en base, présentée à la déconnexion sans
+/// session active — sont bornées par source. Les allocations
+/// adossées à une session (Google authentifiée, démo sur
+/// invitation à usage unique) ou à une ligne existante ne passent
+/// pas par ce quota : leur création est déjà bornée en amont.
+const BROWSER_BINDING_ALLOCATION_LIMIT: i64 = 30;
+const BROWSER_BINDING_ALLOCATION_WINDOW_SECONDS: i64 = 300;
+const BROWSER_BINDING_QUOTA_KEY_PREFIX: &str = "binding-alloc:";
 pub(crate) const CSRF_HEADER: &str = "x-ohada-csrf";
 const TRANSACTION_TTL_SECONDS: i64 = 600;
 const DEFAULT_SESSION_TTL_SECONDS: i64 = 4 * 60 * 60;
+/// #164 : émetteur interne des identités démo (une par invitation).
+pub(crate) const DEMO_ISSUER: &str = "ohada-demo";
+/// TTL du code d'invitation démo : 15 minutes, non configurable.
+pub(crate) const DEMO_CODE_TTL_SECONDS: i64 = 15 * 60;
+/// TTL maximal de la session démo : 60 minutes, non configurable.
+pub(crate) const DEMO_SESSION_TTL_SECONDS: i64 = 60 * 60;
+/// Rétention des enregistrements démo terminaux avant nettoyage.
+const DEMO_RETENTION_SECONDS: i64 = 24 * 60 * 60;
+/// Quota d'échecs d'échange démo par source (partagé entre
+/// instances via `api_auth_state`, clé hachée par source) : un
+/// invité ou des requêtes rejetées ne verrouillent pas les autres.
+const DEMO_EXCHANGE_FAILURE_LIMIT: i64 = 30;
+const DEMO_EXCHANGE_FAILURE_WINDOW_SECONDS: i64 = 300;
+const DEMO_EXCHANGE_LOCK_SECONDS: i64 = 300;
+/// Rétention maximale des compteurs de quota démo par source :
+/// fenêtre et verrou font 5 min, les compteurs sont purgés hors
+/// chemin public après 24 h sans échec (clé préfixée, hachée).
+const DEMO_QUOTA_RETENTION_SECONDS: i64 = 24 * 60 * 60;
+const DEMO_QUOTA_KEY_PREFIX: &str = "demo-exchange:";
+/// Fenêtre du claim post-échange : le navigateur revalide son
+/// état multi-onglets puis présente le claim ; passé ce délai, la
+/// session créée n'est plus réclamable (cookie jamais déposé).
+const DEMO_CLAIM_TTL_SECONDS: i64 = 120;
+/// Bornes de lecture de `X-Forwarded-For` en chaîne de confiance :
+/// occurrences, taille totale et entrées au-delà = en-tête ignoré.
+const DEMO_XFF_MAX_VALUES: usize = 8;
+const DEMO_XFF_MAX_BYTES: usize = 1024;
+const DEMO_XFF_MAX_ENTRIES: usize = 32;
 
 /// Configuration Google OIDC, fixée par l'environnement serveur.
 /// Le secret n'est jamais journalisé ni exposé (pas de `Debug`).
@@ -175,6 +258,77 @@ pub fn parse_google_auth_config(
         client_secret: required(&get, "GOOGLE_OIDC_CLIENT_SECRET")?,
         public_origin: parse_public_origin(&required(&get, "OHADA_PUBLIC_ORIGIN")?)?,
         session_ttl_seconds,
+    }))
+}
+
+/// Configuration du lien de démo (#164), fixée par l'environnement
+/// serveur : origine publique exacte (même variable que Google) et
+/// liste explicite de tenants fictifs autorisés. Le navigateur ne
+/// choisit jamais tenant ni scopes.
+#[derive(Clone)]
+pub struct DemoAuthConfig {
+    pub(crate) public_origin: String,
+    pub(crate) tenant_ids: Vec<String>,
+    /// Chaîne de confiance proxy explicitement établie par
+    /// l'opérateur (`OHADA_DEMO_TRUST_X_FORWARDED_FOR`) : seulement
+    /// alors la dernière entrée de `X-Forwarded-For` désigne la
+    /// source du quota. Fermé par défaut : pair TCP seul, un
+    /// en-tête forgé ne change pas de compteur.
+    pub(crate) trust_x_forwarded_for: bool,
+}
+
+impl DemoAuthConfig {
+    pub(crate) fn public_origin(&self) -> &str {
+        &self.public_origin
+    }
+    pub(crate) fn tenant_allowed(&self, tenant_id: &str) -> bool {
+        self.tenant_ids.iter().any(|id| id == tenant_id)
+    }
+}
+
+/// Lit la configuration démo depuis l'environnement. Désactivée par
+/// défaut : flag fermé = `Ok(None)`, autres variables ignorées
+/// (rollback). Flag ouvert = origine exacte et liste de tenants
+/// fictifs non vide exigées, sinon démarrage bloqué.
+pub fn parse_demo_auth_config(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<DemoAuthConfig>> {
+    if !parse_bool_flag(
+        "OHADA_DEMO_LINK_ENABLED",
+        get("OHADA_DEMO_LINK_ENABLED").as_deref(),
+    )? {
+        return Ok(None);
+    }
+    let public_origin = parse_public_origin(&required(&get, "OHADA_PUBLIC_ORIGIN")?)?;
+    let raw = get("OHADA_DEMO_TENANT_IDS")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("OHADA_DEMO_TENANT_IDS must be set"))?;
+    let mut tenant_ids: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let tenant_id = part.trim();
+        if tenant_id.is_empty()
+            || tenant_id.len() > 128
+            || tenant_id
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+        {
+            bail!("OHADA_DEMO_TENANT_IDS must be a comma-separated list of tenant ids");
+        }
+        if !tenant_ids.iter().any(|id| id == tenant_id) {
+            tenant_ids.push(tenant_id.to_owned());
+        }
+    }
+    if tenant_ids.is_empty() {
+        bail!("OHADA_DEMO_TENANT_IDS must name at least one fictitious tenant");
+    }
+    let trust_x_forwarded_for = parse_bool_flag(
+        "OHADA_DEMO_TRUST_X_FORWARDED_FOR",
+        get("OHADA_DEMO_TRUST_X_FORWARDED_FOR").as_deref(),
+    )?;
+    Ok(Some(DemoAuthConfig {
+        public_origin,
+        tenant_ids,
+        trust_x_forwarded_for,
     }))
 }
 
@@ -467,6 +621,7 @@ fn verified_identity_from_id_token(
 pub(crate) struct BrowserAuth {
     config: Option<GoogleAuthConfig>,
     provider: Option<Arc<dyn OidcProvider>>,
+    demo: Option<DemoAuthConfig>,
 }
 
 impl BrowserAuth {
@@ -474,6 +629,7 @@ impl BrowserAuth {
         Self {
             config: None,
             provider: None,
+            demo: None,
         }
     }
 
@@ -482,6 +638,7 @@ impl BrowserAuth {
         Ok(Self {
             config: Some(config),
             provider: Some(Arc::new(provider)),
+            demo: None,
         })
     }
 
@@ -490,7 +647,29 @@ impl BrowserAuth {
         Self {
             config: Some(config),
             provider: Some(provider),
+            demo: None,
         }
+    }
+
+    /// Active le lien de démo (#164) sur le même socle. Google et
+    /// démo partagent l'origine publique : origines divergentes =
+    /// configuration refusée (démarrage bloqué).
+    pub(crate) fn with_demo(mut self, demo: Option<DemoAuthConfig>) -> Result<Self> {
+        if let (Some(google), Some(demo)) = (&self.config, &demo) {
+            if google.public_origin() != demo.public_origin() {
+                bail!("OHADA_PUBLIC_ORIGIN must be identical for Google and demo auth");
+            }
+        }
+        self.demo = demo;
+        Ok(self)
+    }
+
+    pub(crate) fn demo_enabled(&self) -> bool {
+        self.demo.is_some()
+    }
+
+    pub(crate) fn demo_config(&self) -> Option<&DemoAuthConfig> {
+        self.demo.as_ref()
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -498,7 +677,10 @@ impl BrowserAuth {
     }
 
     pub(crate) fn public_origin(&self) -> Option<&str> {
-        self.config.as_ref().map(|config| config.public_origin())
+        self.config
+            .as_ref()
+            .map(|config| config.public_origin())
+            .or_else(|| self.demo.as_ref().map(|demo| demo.public_origin()))
     }
 }
 
@@ -544,13 +726,189 @@ pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn session_cookie(session_id: &str, max_age: i64) -> String {
-    format!(
-        "{SESSION_COOKIE}={session_id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"
-    )
+    named_session_cookie(SESSION_COOKIE, session_id, max_age)
+}
+
+fn demo_session_cookie(session_id: &str, max_age: i64) -> String {
+    named_session_cookie(DEMO_SESSION_COOKIE, session_id, max_age)
+}
+
+fn named_session_cookie(name: &str, session_id: &str, max_age: i64) -> String {
+    format!("{name}={session_id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}")
 }
 
 fn clear_session_cookie() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+    clear_named_session_cookie(SESSION_COOKIE)
+}
+
+fn clear_demo_session_cookie() -> String {
+    clear_named_session_cookie(DEMO_SESSION_COOKIE)
+}
+
+fn clear_named_session_cookie(name: &str) -> String {
+    format!("{name}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+fn browser_binding_cookie(state: &AppState, binding: &str) -> Result<String, ApiError> {
+    // Valeur signée (#166 tour 7) : `liaison.signature`, signature
+    // HMAC sous la clé serveur. Seule une liaison émise par le
+    // serveur est reconnue à la présentation ; une valeur forgée
+    // ou altérée est traitée comme absente et n'alloue aucune
+    // ligne de verrou.
+    let signature = hash_secret(&state.token_hash_key, "browser-binding-signature", binding)?;
+    Ok(format!(
+        "{BROWSER_BINDING_COOKIE}={binding}.{signature}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age={BROWSER_BINDING_TTL_SECONDS}"
+    ))
+}
+
+fn clear_browser_binding_cookie() -> String {
+    format!("{BROWSER_BINDING_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=0")
+}
+
+/// Liaison présentée et validée côté serveur : format émis
+/// (64 hex) et signature HMAC exacte, sinon absente (non
+/// reconnue, aucune allocation, #166 tour 7).
+fn presented_browser_binding(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let value = cookie_value(headers, BROWSER_BINDING_COOKIE)?;
+    let (binding, signature) = value.split_once('.')?;
+    if binding.len() != 64
+        || !binding.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || signature.len() != 64
+        || !signature.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let expected = hash_secret(&state.token_hash_key, "browser-binding-signature", binding).ok()?;
+    constant_time_eq(&expected, signature).then(|| binding.to_owned())
+}
+
+/// Liaison du navigateur : présentée si valide, sinon neuve à
+/// déposer par la réponse (`Some(cookie)`). Deux parcours démarrés
+/// en parallèle depuis un navigateur vierge émettent chacun la
+/// leur ; le navigateur n'en conserve qu'une, et le claim démo
+/// exige celle de l'échange — la bascule Google gagne donc dans
+/// les deux ordres (révocation par liaison au callback, ou claim
+/// brûlé sur liaison divergente).
+fn browser_binding(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(String, Option<String>), ApiError> {
+    match presented_browser_binding(state, headers) {
+        Some(binding) => Ok((binding, None)),
+        None => {
+            let binding = random_secret();
+            let cookie = browser_binding_cookie(state, &binding)?;
+            Ok((binding, Some(cookie)))
+        }
+    }
+}
+
+fn browser_binding_hash(state: &AppState, binding: &str) -> Result<String, ApiError> {
+    hash_secret(&state.token_hash_key, "browser-binding", binding)
+}
+
+/// #166 tour 5 : génération courante de la liaison (0 si aucune
+/// transition n'a encore créé sa ligne de verrou). Lue hors
+/// transaction au début d'un échange/claim démo, comparée sous
+/// verrou : tout changement entre les deux lectures signifie
+/// qu'une bascule Google ou une déconnexion s'est intercalée.
+async fn binding_generation(state: &AppState, binding_hash: &str) -> Result<i64, ApiError> {
+    let generation: Option<i64> =
+        sqlx::query_scalar("SELECT generation FROM browser_binding_locks WHERE binding_hash = $1")
+            .bind(binding_hash)
+            .fetch_optional(&state.pool)
+            .await?;
+    Ok(generation.unwrap_or(0))
+}
+
+/// Verrouille la liaison pour la durée de la transaction et rend
+/// sa génération. L'insertion puis la mise à jour de la ligne
+/// prennent un verrou de ligne PostgreSQL (une insertion
+/// concurrente de la même clé attend, puis `ON CONFLICT` passe) ;
+/// sur SQLite, l'écriture prend le verrou d'écriture de la base.
+/// Portable sqlx Any, aucun SQL spécifique moteur. À appeler en
+/// premier dans la transaction, liaisons triées si plusieurs,
+/// avant toute autre écriture : ordre unique, pas d'interblocage
+/// entre transitions.
+async fn lock_binding(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    binding_hash: &str,
+    now: i64,
+) -> Result<(i64, bool), ApiError> {
+    // UPDATE d'abord : sur ligne existante, file d'attente FIFO du
+    // verrou de ligne PostgreSQL (l'insertion spéculative
+    // `ON CONFLICT` peut contourner la file, #166 tour 6).
+    let generation: Option<i64> = sqlx::query_scalar(
+        "UPDATE browser_binding_locks SET updated_at = $2 \
+         WHERE binding_hash = $1 RETURNING generation",
+    )
+    .bind(binding_hash)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(generation) = generation {
+        return Ok((generation, false));
+    }
+    // `created` (#166 tour 8) : vrai seulement si CETTE transaction
+    // alloue la ligne. Une insertion concurrente commitée pendant
+    // l'attente spéculative donne 0 ligne affectée : pas une
+    // allocation de cette transaction.
+    let inserted = sqlx::query(
+        "INSERT INTO browser_binding_locks (binding_hash, generation, updated_at) \
+         VALUES ($1, 0, $2) ON CONFLICT (binding_hash) DO NOTHING",
+    )
+    .bind(binding_hash)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let generation: i64 = sqlx::query_scalar(
+        "UPDATE browser_binding_locks SET updated_at = $2 \
+         WHERE binding_hash = $1 RETURNING generation",
+    )
+    .bind(binding_hash)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((generation, inserted == 1))
+}
+
+/// Bascule définitive (callback Google, déconnexion) : incrémente
+/// la génération sous verrou, pour qu'un échange/claim démo
+/// commencé avant et débloqué après refuse au lieu de survivre.
+async fn bump_binding_generation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    binding_hash: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE browser_binding_locks SET generation = generation + 1 \
+         WHERE binding_hash = $1",
+    )
+    .bind(binding_hash)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Cookie de session qui décide, priorité Google (#166 tour 3) :
+/// cookie Google présent et mode Google ouvert = Google décide
+/// seul, même invalide/expiré (aucun repli démo implicite) ;
+/// sinon le cookie démo décide. Rend `(identifiant, est_démo)`.
+pub(crate) fn selected_session_cookie(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Option<(String, bool)> {
+    if state.browser_auth.enabled() {
+        if let Some(session_id) = cookie_value(headers, SESSION_COOKIE) {
+            return Some((session_id, false));
+        }
+    }
+    if let Some(session_id) = cookie_value(headers, DEMO_SESSION_COOKIE) {
+        return Some((session_id, true));
+    }
+    // Google fermé mais cookie Google résiduel sans cookie démo :
+    // il décide encore (et échouera), pas de session fantôme.
+    cookie_value(headers, SESSION_COOKIE).map(|session_id| (session_id, false))
 }
 
 fn transaction_cookie(transaction_id: &str, max_age: i64) -> String {
@@ -608,14 +966,31 @@ fn no_store_json(value: Value) -> Response {
 
 /// `GET /auth/session-config` : le frontend sait si le bouton
 /// Google doit être proposé. Aucune donnée sensible.
-pub(crate) async fn session_config(State(state): State<AppState>) -> Response {
-    no_store_json(json!({ "google_enabled": state.browser_auth.enabled() }))
+pub(crate) async fn session_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let mut response = no_store_json(json!({
+        "google_enabled": state.browser_auth.enabled(),
+        "demo_enabled": state.browser_auth.demo_enabled(),
+    }));
+    // Liaison navigateur posée dès la page de connexion/démo,
+    // avant tout parcours : Google et démo du même navigateur la
+    // partagent. Aucun suivi si les deux modes sont fermés.
+    if state.browser_auth.enabled() || state.browser_auth.demo_enabled() {
+        if let Ok((_, Some(cookie))) = browser_binding(&state, &headers) {
+            if let Ok(value) = HeaderValue::from_str(&cookie) {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
+        }
+    }
+    response
 }
 
 /// `GET /auth/google/start` : crée la transaction (state, nonce,
 /// PKCE, cookie navigateur) et redirige vers Google. Aucun retour
 /// vers une URL arbitraire : le succès ouvre toujours l'accueil.
-pub(crate) async fn google_start(State(state): State<AppState>) -> Result<Response, ApiError> {
+pub(crate) async fn google_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let auth = &state.browser_auth;
     let Some(provider) = &auth.provider else {
         return Ok(redirect_response(
@@ -632,6 +1007,7 @@ pub(crate) async fn google_start(State(state): State<AppState>) -> Result<Respon
         .await
         .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "identity provider unavailable"))?;
     let transaction_id = random_secret();
+    let (binding, binding_cookie) = browser_binding(&state, &headers)?;
     let now = unix_timestamp()?;
     // Purge opportuniste des transactions expirées.
     sqlx::query("DELETE FROM oidc_transactions WHERE expires_at <= $1")
@@ -640,8 +1016,8 @@ pub(crate) async fn google_start(State(state): State<AppState>) -> Result<Respon
         .await?;
     sqlx::query(
         "INSERT INTO oidc_transactions \
-         (id_hash, state_hash, nonce, pkce_verifier, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         (id_hash, state_hash, nonce, pkce_verifier, created_at, expires_at, browser_binding_hash) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(hash_secret(
         &state.token_hash_key,
@@ -657,12 +1033,14 @@ pub(crate) async fn google_start(State(state): State<AppState>) -> Result<Respon
     .bind(&pkce_verifier)
     .bind(now)
     .bind(now + TRANSACTION_TTL_SECONDS)
+    .bind(browser_binding_hash(&state, &binding)?)
     .execute(&state.pool)
     .await?;
-    Ok(redirect_response(
-        &authorization_url,
-        &[transaction_cookie(&transaction_id, TRANSACTION_TTL_SECONDS)],
-    ))
+    let mut cookies = vec![transaction_cookie(&transaction_id, TRANSACTION_TTL_SECONDS)];
+    if let Some(cookie) = binding_cookie {
+        cookies.push(cookie);
+    }
+    Ok(redirect_response(&authorization_url, &cookies))
 }
 
 #[derive(Deserialize)]
@@ -699,7 +1077,7 @@ pub(crate) async fn google_callback(
     };
     let id_hash = hash_secret(&state.token_hash_key, "oidc-tx", &transaction_id)?;
     let row = sqlx::query(
-        "SELECT state_hash, nonce, pkce_verifier, expires_at \
+        "SELECT state_hash, nonce, pkce_verifier, expires_at, browser_binding_hash \
          FROM oidc_transactions WHERE id_hash = $1",
     )
     .bind(&id_hash)
@@ -735,6 +1113,7 @@ pub(crate) async fn google_callback(
     let Some(code) = form.code.filter(|code| !code.is_empty()) else {
         return Ok(failure("erreur"));
     };
+    let tx_binding_hash: Option<String> = row.try_get("browser_binding_hash")?;
     let nonce: String = row.try_get("nonce")?;
     let pkce_verifier: String = row.try_get("pkce_verifier")?;
     let identity = match provider.exchange_code(&code, &pkce_verifier, &nonce).await {
@@ -795,7 +1174,38 @@ pub(crate) async fn google_callback(
     // la même identité sont révoquées (renouvellement d'identifiant).
     let session_id = random_secret();
     let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
+    // #166 tour 5 : liaisons concernées (parcours Google et, le
+    // cas échéant, session démo présentée d'un parcours antérieur)
+    // verrouillées triées en tête de transaction, génération
+    // incrémentée : création démo concurrente sérialisée, jamais
+    // active après la bascule.
+    let mut lock_hashes: Vec<String> = Vec::new();
+    if let Some(binding_hash) = &tx_binding_hash {
+        lock_hashes.push(binding_hash.clone());
+    }
+    if let Some(demo_session_id) = cookie_value(&headers, DEMO_SESSION_COOKIE) {
+        let demo_hash = hash_secret(&state.token_hash_key, "browser-session", &demo_session_id)?;
+        let presented_binding: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT s.browser_binding_hash FROM browser_sessions s \
+             JOIN browser_identities i ON i.id = s.identity_id \
+             WHERE s.id_hash = $1 AND i.issuer = $2",
+        )
+        .bind(&demo_hash)
+        .bind(DEMO_ISSUER)
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some(Some(binding_hash)) = presented_binding {
+            if !lock_hashes.contains(&binding_hash) {
+                lock_hashes.push(binding_hash);
+            }
+        }
+    }
+    lock_hashes.sort();
     let mut tx = state.pool.begin().await?;
+    for binding_hash in &lock_hashes {
+        lock_binding(&mut tx, binding_hash, now).await?;
+        bump_binding_generation(&mut tx, binding_hash).await?;
+    }
     sqlx::query(
         "UPDATE browser_sessions SET revoked_at = $1 \
          WHERE identity_id = $2 AND revoked_at IS NULL",
@@ -804,17 +1214,54 @@ pub(crate) async fn google_callback(
     .bind(&identity_id)
     .execute(&mut *tx)
     .await?;
+    // #166 tour 4 : liaison du parcours Google, lue dans la
+    // transaction OIDC (posée au départ), jamais déduite du seul
+    // cookie présenté au retour.
     sqlx::query(
         "INSERT INTO browser_sessions \
-         (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at) \
-         VALUES ($1, $2, $3, $4, NULL, $3)",
+         (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at, browser_binding_hash) \
+         VALUES ($1, $2, $3, $4, NULL, $3, $5)",
     )
     .bind(&session_hash)
     .bind(&identity_id)
     .bind(now)
     .bind(now + config.session_ttl_seconds)
+    .bind(&tx_binding_hash)
     .execute(&mut *tx)
     .await?;
+    // Bascule définitive : toutes les sessions démo de la même
+    // liaison navigateur sont révoquées dans cette transaction —
+    // cookie démo présenté ou non, claim pas encore déposé
+    // compris, sans requête commune préalable. Erreur de
+    // persistance = transaction annulée, aucune session Google
+    // émise (jamais un nettoyage au mieux). La session démo
+    // présentée est aussi révoquée (parcours antérieur à la
+    // liaison). Les démos d'autres navigateurs sont intactes.
+    if let Some(binding_hash) = &tx_binding_hash {
+        sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = $1 \
+             WHERE browser_binding_hash = $2 AND revoked_at IS NULL \
+               AND identity_id IN (SELECT id FROM browser_identities WHERE issuer = $3)",
+        )
+        .bind(now)
+        .bind(binding_hash)
+        .bind(DEMO_ISSUER)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(demo_session_id) = cookie_value(&headers, DEMO_SESSION_COOKIE) {
+        let demo_hash = hash_secret(&state.token_hash_key, "browser-session", &demo_session_id)?;
+        sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = $1 \
+             WHERE id_hash = $2 AND revoked_at IS NULL \
+               AND identity_id IN (SELECT id FROM browser_identities WHERE issuer = $3)",
+        )
+        .bind(now)
+        .bind(&demo_hash)
+        .bind(DEMO_ISSUER)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     audit_browser_event(
         &state.pool,
@@ -830,6 +1277,7 @@ pub(crate) async fn google_callback(
         &[
             clear_transaction_cookie(),
             session_cookie(&session_id, config.session_ttl_seconds),
+            clear_demo_session_cookie(),
         ],
     ))
 }
@@ -843,16 +1291,34 @@ pub(crate) async fn authenticate_browser_session(
     state: &AppState,
     required_scope: ApiScope,
 ) -> Result<Option<TenantPrincipal>, ApiError> {
-    let Some(session_id) = cookie_value(headers, SESSION_COOKIE) else {
+    // #166 tour 4 : aucun nettoyage au mieux ici. La démo
+    // concurrente est déjà révoquée côté serveur par le callback
+    // Google / la déconnexion (liaison navigateur, transaction,
+    // erreurs propagées) ; cette fonction ne fait que décider
+    // l'identité, priorité Google, sans repli démo.
+    authenticate_selected_session(headers, state, required_scope).await
+}
+
+async fn authenticate_selected_session(
+    headers: &HeaderMap,
+    state: &AppState,
+    required_scope: ApiScope,
+) -> Result<Option<TenantPrincipal>, ApiError> {
+    // #166 tour 3 : cookies Google et démo distincts, priorité
+    // Google côté serveur — cookie Google présent (mode ouvert)
+    // décide seul, même expiré/révoqué : aucun retour implicite
+    // sous identité démo, quelle que soit l'ordre d'arrivée des
+    // deux réponses de connexion dans le navigateur.
+    let Some((session_id, expect_demo)) = selected_session_cookie(headers, state) else {
         return Ok(None);
     };
-    if !state.browser_auth.enabled() {
+    if !state.browser_auth.enabled() && !state.browser_auth.demo_enabled() {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
     let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
     let now = unix_timestamp()?;
     let row = sqlx::query(
-        "SELECT s.expires_at, s.revoked_at, i.id AS identity_id, i.tenant_id, \
+        "SELECT s.expires_at, s.revoked_at, i.id AS identity_id, i.issuer, i.tenant_id, \
                 i.actor_id, i.scopes, i.disabled_at \
          FROM browser_sessions s \
          JOIN browser_identities i ON i.id = s.identity_id \
@@ -872,12 +1338,35 @@ pub(crate) async fn authenticate_browser_session(
     }
     let tenant_id: String = row.try_get("tenant_id")?;
     let actor_id: String = row.try_get("actor_id")?;
+    let issuer: String = row.try_get("issuer")?;
     let scope_value: String = row.try_get("scopes")?;
     let scopes = decode_scopes(&scope_value).ok_or_else(ApiError::internal)?;
     // Défense en profondeur : même si la base contenait un scope
     // admin pour une identité navigateur, il ne serait jamais honoré.
     if scopes.contains(&ApiScope::Admin) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    // #164 : une session démo n'authentifie que flag démo ouvert,
+    // tenant toujours dans la liste fictive explicite et scopes
+    // exactement `read` ; une session Google n'authentifie que flag
+    // Google ouvert. Fermer un flag ne laisse jamais l'autre mode
+    // authentifier ses sessions (rollback complet par mode).
+    let is_demo = issuer == DEMO_ISSUER;
+    // Isolation des cookies : une session démo présentée dans le
+    // cookie Google (ou l'inverse) n'authentifie jamais.
+    if is_demo != expect_demo {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+    if is_demo {
+        let allowed = state
+            .browser_auth
+            .demo_config()
+            .is_some_and(|demo| demo.tenant_allowed(&tenant_id));
+        if !allowed || scopes != [ApiScope::Read] {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+        }
+    } else if !state.browser_auth.enabled() {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
     crate::enforce_rate_limit(state, &session_hash, &tenant_id, &actor_id).await?;
     sqlx::query("UPDATE browser_sessions SET last_seen_at = $1 WHERE id_hash = $2")
@@ -902,55 +1391,310 @@ pub(crate) async fn authenticate_browser_session(
         actor_id,
         token_id: session_hash,
         scopes,
-        auth_kind: AuthKind::BrowserSession,
+        auth_kind: if is_demo {
+            AuthKind::DemoSession
+        } else {
+            AuthKind::BrowserSession
+        },
         csrf_token: Some(csrf_token_for(&state.token_hash_key, &session_id)?),
         session_expires_at: Some(expires_at),
     }))
 }
 
-/// `POST /auth/logout` : révoque la session en base et efface le
-/// cookie. Protégé CSRF par le middleware (Origin + en-tête) quand
-/// un cookie de session est présent ; sans cookie, idempotent.
-pub(crate) async fn logout(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
-        let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
-        let now = unix_timestamp()?;
-        let row = sqlx::query(
-            "SELECT i.tenant_id, i.actor_id FROM browser_sessions s \
-             JOIN browser_identities i ON i.id = s.identity_id \
-             WHERE s.id_hash = $1 AND s.revoked_at IS NULL",
+/// Réserve une allocation pure dans le quota par source (compteur
+/// en base partagé entre instances, clé hachée préfixée, même
+/// source que le quota démo : pair TCP, XFF seulement en chaîne de
+/// confiance établie par l'opérateur). Rend `false` au-delà de la
+/// limite : aucune ligne de verrou n'est alors allouée.
+async fn reserve_binding_allocation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    now: i64,
+) -> Result<bool, ApiError> {
+    let trust_x_forwarded_for = state
+        .browser_auth
+        .demo_config()
+        .is_some_and(|demo| demo.trust_x_forwarded_for);
+    let quota_key = format!(
+        "{BROWSER_BINDING_QUOTA_KEY_PREFIX}{}",
+        hash_secret(
+            &state.token_hash_key,
+            "browser-binding-allocation-source",
+            &demo_source(headers, peer, trust_x_forwarded_for),
+        )?
+    );
+    let allocations: i64 = sqlx::query_scalar(
+        "INSERT INTO api_auth_state \
+         (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+         VALUES ($1, 0, $2, NULL, $2, 1, $2) \
+         ON CONFLICT (token_hash) DO UPDATE SET \
+           request_count = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
+                                THEN 1 ELSE api_auth_state.request_count + 1 END, \
+           rate_window_start = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
+                                    THEN $2 ELSE api_auth_state.rate_window_start END, \
+           updated_at = $2 \
+         RETURNING request_count",
+    )
+    .bind(&quota_key)
+    .bind(now)
+    .bind(BROWSER_BINDING_ALLOCATION_WINDOW_SECONDS)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(allocations <= BROWSER_BINDING_ALLOCATION_LIMIT)
+}
+
+/// Une tentative de transaction de déconnexion. Rend `false`
+/// uniquement sur refus de quota d'allocation pure (rollback,
+/// compteur inchangé, aucune ligne) ; `true` après commit des
+/// révocations. Au rejeu (`replay`, après un refus de quota avec
+/// session active présentée, #166 tour 10), la liaison présentée
+/// est revalidée sous verrou dans cette transaction finale :
+/// devenue connue entre-temps (ligne créée ou session associée),
+/// elle est révoquée sans quota ni comptage ; toujours pure, la
+/// ligne transitoirement verrouillée est supprimée dans la même
+/// transaction — aucune ligne créée hors quota, compteur
+/// inchangé. Le rejeu ne réserve donc jamais de quota.
+#[allow(clippy::too_many_arguments)]
+async fn logout_transaction(
+    state: &AppState,
+    presented: &[(String, String, String, bool)],
+    binding_hashes: &[String],
+    presented_binding_hash: Option<&str>,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    now: i64,
+    replay: bool,
+) -> Result<bool, ApiError> {
+    let mut tx = state.pool.begin().await?;
+    // #166 tour 5 : même sérialisation par liaison que le
+    // callback (verrou trié + génération), avant révocation.
+    let mut presented_created = false;
+    for binding_hash in binding_hashes {
+        let (_, created) = lock_binding(&mut tx, binding_hash, now).await?;
+        if created && presented_binding_hash == Some(binding_hash.as_str()) {
+            presented_created = true;
+        }
+    }
+    let mut discard_presented = false;
+    if presented_created {
+        let binding_hash = presented_binding_hash.expect("presented");
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_sessions \
+             WHERE browser_binding_hash = $1",
         )
-        .bind(&session_hash)
-        .fetch_optional(&state.pool)
+        .bind(binding_hash)
+        .fetch_one(&mut *tx)
         .await?;
+        if sessions == 0 {
+            if replay {
+                // Toujours pure au rejeu : écartée, ligne
+                // supprimée dans cette transaction, aucun
+                // comptage.
+                sqlx::query("DELETE FROM browser_binding_locks WHERE binding_hash = $1")
+                    .bind(binding_hash)
+                    .execute(&mut *tx)
+                    .await?;
+                discard_presented = true;
+            } else if !reserve_binding_allocation(&mut tx, state, headers, peer, now).await? {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+    }
+    for binding_hash in binding_hashes {
+        if discard_presented && presented_binding_hash == Some(binding_hash.as_str()) {
+            continue;
+        }
+        bump_binding_generation(&mut tx, binding_hash).await?;
+    }
+    for (session_hash, _, _, _) in presented {
         sqlx::query(
             "UPDATE browser_sessions SET revoked_at = $1 \
              WHERE id_hash = $2 AND revoked_at IS NULL",
         )
         .bind(now)
-        .bind(&session_hash)
-        .execute(&state.pool)
+        .bind(session_hash)
+        .execute(&mut *tx)
         .await?;
-        if let Some(row) = row {
-            let tenant_id: String = row.try_get("tenant_id")?;
-            let actor_id: String = row.try_get("actor_id")?;
-            audit_browser_event(
-                &state.pool,
-                Some(&tenant_id),
-                &actor_id,
-                "BROWSER_LOGOUT",
-                &session_hash,
-                "logout",
-            )
-            .await?;
+    }
+    for binding_hash in binding_hashes {
+        if discard_presented && presented_binding_hash == Some(binding_hash.as_str()) {
+            continue;
+        }
+        // Toutes les sessions de la liaison (Google et démo) :
+        // la déconnexion est définitive même cookies de session
+        // tombés, sans toucher aux autres navigateurs.
+        sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = $1 \
+             WHERE browser_binding_hash = $2 AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(binding_hash)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// `POST /auth/logout` : déconnexion définitive côté serveur
+/// (#166 tour 4). Révoque, dans une seule transaction et erreurs
+/// propagées, les sessions présentées (Google et démo, cookies
+/// distincts) et toutes les sessions démo de la même liaison
+/// navigateur — cookie démo présenté ou non, cookie Google déjà
+/// tombé compris (liaison + Origin exact suffisent alors). Une
+/// déconnexion Google ne laisse jamais réapparaître une identité
+/// démo concurrente, et inversement. Protégé CSRF par le
+/// middleware quand la session qui décide est valide ; sans
+/// cookie ni liaison, idempotent. Efface les trois cookies.
+pub(crate) async fn logout(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = unix_timestamp()?;
+    // Liaison présentée seulement si signée côté serveur (#166
+    // tour 7) : une valeur forgée est non reconnue, elle
+    // n'alloue aucune ligne et la déconnexion reste idempotente.
+    let presented_binding_hash = match presented_browser_binding(&state, &headers) {
+        Some(binding) => Some(browser_binding_hash(&state, &binding)?),
+        None => None,
+    };
+    let mut binding_hashes: Vec<String> = Vec::new();
+    if let Some(binding_hash) = &presented_binding_hash {
+        binding_hashes.push(binding_hash.clone());
+    }
+    // Sessions présentées : liaison lue en base (même expirée ou
+    // déjà révoquée), isolation par type de cookie conservée.
+    let mut presented: Vec<(String, String, String, bool)> = Vec::new();
+    for (cookie_name, expect_demo) in [(SESSION_COOKIE, false), (DEMO_SESSION_COOKIE, true)] {
+        let Some(session_id) = cookie_value(&headers, cookie_name) else {
+            continue;
+        };
+        let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
+        let row = sqlx::query(
+            "SELECT i.tenant_id, i.actor_id, i.issuer, s.revoked_at, s.browser_binding_hash \
+             FROM browser_sessions s \
+             JOIN browser_identities i ON i.id = s.identity_id \
+             WHERE s.id_hash = $1",
+        )
+        .bind(&session_hash)
+        .fetch_optional(&state.pool)
+        .await?;
+        let Some(row) = row.filter(|row| {
+            row.try_get::<String, _>("issuer")
+                .map(|issuer| (issuer == DEMO_ISSUER) == expect_demo)
+                .unwrap_or(false)
+        }) else {
+            continue;
+        };
+        if let Some(binding_hash) = row.try_get::<Option<String>, _>("browser_binding_hash")? {
+            if !binding_hashes.contains(&binding_hash) {
+                binding_hashes.push(binding_hash);
+            }
+        }
+        if row.try_get::<Option<i64>, _>("revoked_at")?.is_none() {
+            presented.push((
+                session_hash,
+                row.try_get("tenant_id")?,
+                row.try_get("actor_id")?,
+                expect_demo,
+            ));
         }
     }
+    // Révocation par la seule liaison (aucune session présentée
+    // active) : Origin exact exigé, le cookie de liaison étant
+    // SameSite=None. Avec session présentée, la garde CSRF du
+    // middleware a déjà décidé.
+    if presented.is_empty() && !binding_hashes.is_empty() {
+        let origin = headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if state.browser_auth.public_origin() != Some(origin) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf check failed"));
+        }
+    }
+    // #166 tours 7-10 : allocation pure bornée par source, quota
+    // compté uniquement sur une allocation réellement validée.
+    // La transaction verrouille d'abord les liaisons (triées) :
+    // si elle crée effectivement la ligne de la liaison présentée
+    // et qu'aucune session ne lui est associée, le compteur est
+    // incrémenté dans CETTE transaction, avant commit — allocation
+    // et comptage valident ou annulent ensemble. Liaison déjà
+    // connue (ligne existante) ou adossée à une session : aucun
+    // comptage, révocation indépendante du quota, cookie de
+    // session absent compris. Quota dépassé : rollback (compteur
+    // inchangé, aucune ligne) ; sans session active présentée
+    // 429, avec session active rejeu : la transaction finale
+    // revalide la liaison présentée sous verrou — devenue connue
+    // entre-temps, elle est révoquée sans quota ; toujours pure,
+    // elle est écartée sans ligne ni comptage. La déconnexion
+    // n'est jamais bloquée. Ordre de verrous : liaisons triées
+    // puis compteur ; la purge supprime compteurs et verrous en
+    // requêtes séparées et le script opérateur ne touche pas les
+    // compteurs d'allocation, aucun cycle — deux allocations
+    // concurrentes de même source se sérialisent sur le compteur
+    // après leurs liaisons distinctes.
+    binding_hashes.sort();
+    binding_hashes.dedup();
+    let peer_addr = peer.map(|ConnectInfo(addr)| addr);
+    if !logout_transaction(
+        &state,
+        &presented,
+        &binding_hashes,
+        presented_binding_hash.as_deref(),
+        &headers,
+        peer_addr,
+        now,
+        false,
+    )
+    .await?
+    {
+        if presented.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate limit exceeded",
+            ));
+        }
+        // Rejeu après refus de quota : revalidation finale, voir
+        // `logout_transaction`. Il ne peut pas refuser à nouveau
+        // (aucun comptage au rejeu).
+        let committed = logout_transaction(
+            &state,
+            &presented,
+            &binding_hashes,
+            presented_binding_hash.as_deref(),
+            &headers,
+            peer_addr,
+            now,
+            true,
+        )
+        .await?;
+        debug_assert!(committed, "rejeu de déconnexion sans refus de quota");
+    }
+    for (session_hash, tenant_id, actor_id, _) in &presented {
+        audit_browser_event(
+            &state.pool,
+            Some(tenant_id),
+            actor_id,
+            "BROWSER_LOGOUT",
+            session_hash,
+            "logout",
+        )
+        .await?;
+    }
     let mut response = no_store_json(json!({ "status": "logged_out" }));
-    if let Ok(value) = HeaderValue::from_str(&clear_session_cookie()) {
-        response.headers_mut().append(header::SET_COOKIE, value);
+    for cookie in [
+        clear_session_cookie(),
+        clear_demo_session_cookie(),
+        clear_browser_binding_cookie(),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
     }
     Ok(response)
 }
@@ -985,26 +1729,939 @@ pub(crate) fn verify_csrf(
     Ok(())
 }
 
+/// Réponse d'échange démo : jamais en cache, jamais de referrer,
+/// aucun secret dans le corps (succès comme refus générique).
+fn demo_exchange_response(status: StatusCode, value: Value, cookie: Option<String>) -> Response {
+    let mut response = (status, Json(value)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    if let Some(cookie) = cookie {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            headers.append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+fn demo_refusal(status: StatusCode) -> Response {
+    // Refus générique unique : absent, invalide, expiré, révoqué,
+    // déjà consommé ou tenant non autorisé sont indiscernables.
+    demo_exchange_response(
+        status,
+        json!({ "error": "demo link invalid or expired" }),
+        None,
+    )
+}
+
+/// Nettoyage opportuniste (#164) : invitations terminales
+/// (consommées, révoquées ou expirées) au-delà de la rétention,
+/// leurs sessions et leur identité dédiée. L'audit reste. Ne touche
+/// ni aux invitations récentes, ni aux sessions Google, ni aux
+/// jetons tenant.
+/// Nettoyage hors chemin public : tâche de fond du binaire
+/// (démarrage puis périodique) et commande opérateur `purge`.
+/// Jamais déclenché par une requête d'échange.
+pub async fn purge_demo_records_once(state: &AppState) -> bool {
+    match unix_timestamp() {
+        Ok(now) => purge_demo_records(state, now).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+async fn purge_demo_records(state: &AppState, now: i64) -> Result<(), ApiError> {
+    let cutoff = now - DEMO_RETENTION_SECONDS;
+    let terminal = "COALESCE(revoked_at, consumed_at, expires_at) < $1";
+    sqlx::query(&format!(
+        "DELETE FROM browser_sessions WHERE identity_id IN \
+         (SELECT identity_id FROM demo_invitations WHERE {terminal})"
+    ))
+    .bind(cutoff)
+    .execute(&state.pool)
+    .await?;
+    sqlx::query(&format!("DELETE FROM demo_invitations WHERE {terminal}"))
+        .bind(cutoff)
+        .execute(&state.pool)
+        .await?;
+    sqlx::query(
+        "DELETE FROM browser_identities WHERE issuer = $1 \
+         AND id NOT IN (SELECT identity_id FROM demo_invitations)",
+    )
+    .bind(DEMO_ISSUER)
+    .execute(&state.pool)
+    .await?;
+    // Claims expirés non présentés : la session créée à l'échange
+    // n'a jamais été déposée en cookie, elle est révoquée et le
+    // claim effacé (l'invitation reste consommée, usage unique).
+    sqlx::query(
+        "UPDATE browser_sessions SET revoked_at = $1 \
+         WHERE revoked_at IS NULL AND id_hash IN \
+           (SELECT session_id_hash FROM demo_invitations \
+            WHERE claim_hash IS NOT NULL AND claim_expires_at <= $1)",
+    )
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE demo_invitations SET claim_hash = NULL, claim_expires_at = NULL \
+         WHERE claim_hash IS NOT NULL AND claim_expires_at <= $1",
+    )
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    // Compteurs de quota par source : rétention bornée, seuls les
+    // compteurs démo (clé préfixée) inactifs et déverrouillés sont
+    // supprimés ; les compteurs Bearer <redacted> sont jamais touchés.
+    sqlx::query(
+        "DELETE FROM api_auth_state \
+         WHERE token_hash LIKE $1 AND updated_at < $2 \
+           AND (locked_until IS NULL OR locked_until <= $3)",
+    )
+    .bind(format!("{DEMO_QUOTA_KEY_PREFIX}%"))
+    .bind(now - DEMO_QUOTA_RETENTION_SECONDS)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    // Compteurs d'allocation de liaison (#166 tour 7) : même
+    // rétention bornée, préfixe propre, hors chemin public.
+    sqlx::query(
+        "DELETE FROM api_auth_state \
+         WHERE token_hash LIKE $1 AND updated_at < $2 \
+           AND (locked_until IS NULL OR locked_until <= $3)",
+    )
+    .bind(format!("{BROWSER_BINDING_QUOTA_KEY_PREFIX}%"))
+    .bind(now - DEMO_QUOTA_RETENTION_SECONDS)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    // Verrous de liaison (#166 tour 6) : le callback Google et la
+    // déconnexion alimentent cette table même flag démo fermé, la
+    // purge tourne donc aussi flag fermé (tâche de fond du
+    // binaire). Suppression seulement au-delà de la rétention ET
+    // sans liaison active : aucune session non révoquée/non
+    // expirée, aucune transaction OIDC en cours, aucun claim démo
+    // en cours sur cette liaison. Une transition en vol tient le
+    // verrou de ligne (PostgreSQL) : le DELETE attend, puis
+    // réévalue `updated_at` rafraîchi et ne supprime pas.
+    sqlx::query(
+        "DELETE FROM browser_binding_locks \
+         WHERE updated_at < $1 \
+           AND NOT EXISTS (SELECT 1 FROM browser_sessions \
+             WHERE browser_binding_hash = browser_binding_locks.binding_hash \
+               AND revoked_at IS NULL AND expires_at > $2) \
+           AND NOT EXISTS (SELECT 1 FROM oidc_transactions \
+             WHERE browser_binding_hash = browser_binding_locks.binding_hash \
+               AND expires_at > $2) \
+           AND NOT EXISTS (SELECT 1 FROM demo_invitations d \
+             JOIN browser_sessions s ON s.id_hash = d.session_id_hash \
+             WHERE s.browser_binding_hash = browser_binding_locks.binding_hash \
+               AND d.claim_hash IS NOT NULL AND d.claim_expires_at > $2)",
+    )
+    .bind(now - BROWSER_BINDING_LOCK_RETENTION_SECONDS)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+/// Source de la requête pour le quota d'échange.
+/// Hors chaîne de confiance explicitement établie par
+/// l'opérateur, `X-Forwarded-For` est entièrement ignoré : un
+/// client direct ne peut pas changer de compteur en forgeant
+/// l'en-tête, seul le pair TCP compte. Chaîne de confiance
+/// établie (ex. Cloud Run direct `run.app`, aucun load balancer
+/// devant, front-end Google qui ajoute l'adresse du client en
+/// DERNIÈRE entrée) : toutes les occurrences de l'en-tête sont
+/// lues dans l'ordre, bornées en nombre/taille/entrées, et seule
+/// la dernière entrée compte — les entrées à gauche, fournies
+/// par le client, sont ignorées. En-tête inexploitable ou hors
+/// bornes : repli pair TCP. IPv6 regroupée par préfixe /64.
+/// Aucune adresse stockée en clair : seule sa clé hachée l'est.
+fn demo_source(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_x_forwarded_for: bool,
+) -> String {
+    let forwarded = if trust_x_forwarded_for {
+        let values: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        let total_bytes: usize = values.iter().map(|value| value.len()).sum();
+        if values.is_empty()
+            || values.len() > DEMO_XFF_MAX_VALUES
+            || total_bytes > DEMO_XFF_MAX_BYTES
+        {
+            None
+        } else {
+            let entries: Vec<&str> = values
+                .iter()
+                .flat_map(|value| value.split(','))
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .collect();
+            if entries.is_empty() || entries.len() > DEMO_XFF_MAX_ENTRIES {
+                None
+            } else {
+                entries
+                    .last()
+                    .and_then(|entry| entry.parse::<IpAddr>().ok())
+            }
+        }
+    } else {
+        None
+    };
+    let ip = forwarded.or_else(|| peer.map(|addr| addr.ip()));
+    match ip {
+        Some(IpAddr::V4(v4)) => format!("v4:{v4}"),
+        Some(IpAddr::V6(v6)) => {
+            let segments = v6.segments();
+            format!(
+                "v6:{:x}:{:x}:{:x}:{:x}::/64",
+                segments[0], segments[1], segments[2], segments[3]
+            )
+        }
+        None => "unknown".to_owned(),
+    }
+}
+
+fn demo_quota_key(state: &AppState, source: &str) -> Result<String, ApiError> {
+    // Préfixe de domaine : les compteurs démo sont identifiables
+    // pour la purge de rétention sans exposer l'adresse (hachée).
+    Ok(format!(
+        "{DEMO_QUOTA_KEY_PREFIX}{}",
+        hash_secret(&state.token_hash_key, "demo-exchange-source", source)?
+    ))
+}
+
+async fn demo_exchange_locked(
+    state: &AppState,
+    quota_key: &str,
+    now: i64,
+) -> Result<bool, ApiError> {
+    let locked_until: Option<i64> =
+        sqlx::query_scalar("SELECT locked_until FROM api_auth_state WHERE token_hash = $1")
+            .bind(quota_key)
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten();
+    Ok(locked_until.is_some_and(|until| until > now))
+}
+
+/// Enregistre un échec d'échange dans le quota de la source,
+/// partagé entre instances ; verrouille cette source seule.
+async fn record_demo_exchange_failure(
+    state: &AppState,
+    quota_key: &str,
+    now: i64,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "INSERT INTO api_auth_state \
+         (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+         VALUES ($1, 1, $2, NULL, $2, 0, $2) \
+         ON CONFLICT (token_hash) DO UPDATE SET \
+           failures = CASE WHEN $2 - api_auth_state.failure_window_start >= $3 \
+                           THEN 1 ELSE api_auth_state.failures + 1 END, \
+           failure_window_start = CASE WHEN $2 - api_auth_state.failure_window_start >= $3 \
+                                       THEN $2 ELSE api_auth_state.failure_window_start END, \
+           locked_until = CASE \
+             WHEN CASE WHEN $2 - api_auth_state.failure_window_start >= $3 \
+                       THEN 1 ELSE api_auth_state.failures + 1 END >= $4 \
+             THEN $2 + $5 ELSE NULL END, \
+           updated_at = $2",
+    )
+    .bind(quota_key)
+    .bind(now)
+    .bind(DEMO_EXCHANGE_FAILURE_WINDOW_SECONDS)
+    .bind(DEMO_EXCHANGE_FAILURE_LIMIT)
+    .bind(DEMO_EXCHANGE_LOCK_SECONDS)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct DemoExchangeRequest {
+    code: Option<String>,
+}
+
+/// `POST /auth/demo/exchange` (#164) : échange du code d'invitation
+/// (corps JSON uniquement, même origine exacte) contre la session
+/// navigateur du socle #163. Consommation atomique à usage unique
+/// et création de session dans la même transaction : deux POST
+/// concurrents, y compris sur deux instances, un seul gagne.
+/// Aucune session active n'est remplacée silencieusement (409,
+/// code non consommé). Tenant et scopes viennent de l'invitation
+/// et de la liste explicite, jamais du navigateur. Aucun cookie
+/// n'est déposé ici : la réponse rend un claim court, en mémoire
+/// navigateur seulement, que `POST /auth/demo/claim` présente
+/// après revalidation multi-onglets ; c'est le claim, et lui
+/// seul, qui dépose le cookie (voir `demo_claim`).
+pub(crate) async fn demo_exchange(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let Some(demo) = state.browser_auth.demo_config().cloned() else {
+        // Flag fermé : arrêt complet, rien n'est consommé.
+        return Ok(demo_refusal(StatusCode::NOT_FOUND));
+    };
+    // Validation AVANT tout accès base : une origine étrangère
+    // ne consomme rien, n'alimente aucun quota, ne déclenche
+    // aucun nettoyage. Même origine exacte exigée (le POST du navigateur envoie
+    // Origin) ; un Bearer présent ne se mélange jamais à l'échange.
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if origin != demo.public_origin()
+        || !content_type.starts_with("application/json")
+        || headers.get(header::AUTHORIZATION).is_some()
+    {
+        return Ok(demo_refusal(StatusCode::FORBIDDEN));
+    }
+    let now = unix_timestamp()?;
+    let quota_key = demo_quota_key(
+        &state,
+        &demo_source(
+            &headers,
+            peer.map(|ConnectInfo(addr)| addr),
+            demo.trust_x_forwarded_for,
+        ),
+    )?;
+    if demo_exchange_locked(&state, &quota_key, now).await? {
+        return Ok(demo_refusal(StatusCode::TOO_MANY_REQUESTS));
+    }
+    let (binding, binding_cookie) = browser_binding(&state, &headers)?;
+    let binding_hash = browser_binding_hash(&state, &binding)?;
+    // #166 tour 5 : génération lue dès la liaison connue, avant
+    // tout contrôle ; comparée sous verrou dans la transaction.
+    let generation_at_start = binding_generation(&state, &binding_hash).await?;
+    // Session déjà active (Google ou démo, cookies distincts) :
+    // jamais remplacée silencieusement, code non consommé. Même
+    // verdict si le cookie Google est tombé mais qu'une session
+    // Google de la même liaison navigateur est encore active.
+    if any_session_active(&state, &headers).await?
+        || active_google_session_for_binding(&state, &binding_hash).await?
+    {
+        return Ok(demo_exchange_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "session already active" }),
+            None,
+        ));
+    }
+    let code = serde_json::from_slice::<DemoExchangeRequest>(&body)
+        .ok()
+        .and_then(|request| request.code)
+        .filter(|code| {
+            (16..=256).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        });
+    let Some(code) = code else {
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
+        audit_demo_event(
+            &state.pool,
+            None,
+            "anonymous",
+            "DEMO_EXCHANGE_DENIED",
+            &hash_secret(&state.token_hash_key, "demo-code-absent", "v1")?,
+            "invalid_or_expired",
+        )
+        .await?;
+        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    };
+    let code_hash = hash_secret(&state.token_hash_key, "demo-code", &code)?;
+    let session_id = random_secret();
+    let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
+    // Claim post-échange : secret court rendu au navigateur (mémoire
+    // vive uniquement), stocké haché, jamais l'identifiant de
+    // session lui-même. Le claim fera tourner cet identifiant.
+    let claim = random_secret();
+    let claim_hash = hash_secret(&state.token_hash_key, "demo-claim", &claim)?;
+    let claim_expires_at = now + DEMO_CLAIM_TTL_SECONDS;
+    let session_expires_at = now + DEMO_SESSION_TTL_SECONDS;
+    // Consommation atomique bornée à la liste explicite : un tenant
+    // retiré de la liste refuse sans consommer l'invitation.
+    let placeholders = (0..demo.tenant_ids.len())
+        .map(|index| format!("${}", index + 7))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let consume_sql = format!(
+        "UPDATE demo_invitations SET consumed_at = $2, session_id_hash = $3, \
+           claim_hash = $5, claim_expires_at = $6 \
+         WHERE code_hash = $1 AND consumed_at IS NULL AND revoked_at IS NULL \
+           AND expires_at > $2 AND expires_at <= created_at + $4 \
+           AND tenant_id IN ({placeholders}) \
+         RETURNING id, tenant_id, identity_id"
+    );
+    let mut tx = state.pool.begin().await?;
+    // Sérialisation par liaison : verrou tenu jusqu'au commit.
+    // Génération changée = bascule Google/déconnexion intercalée
+    // depuis le début de la requête : refus 409, code non
+    // consommé. Session (Google ou démo) de la liaison devenue
+    // active entre-temps : même refus, revérifié sous verrou.
+    let (generation_locked, _) = lock_binding(&mut tx, &binding_hash, now).await?;
+    let active_for_binding: Option<String> = sqlx::query_scalar(
+        "SELECT s.id_hash FROM browser_sessions s \
+         JOIN browser_identities i ON i.id = s.identity_id \
+         WHERE s.browser_binding_hash = $1 AND s.revoked_at IS NULL \
+           AND s.expires_at > $2 AND i.disabled_at IS NULL \
+         LIMIT 1",
+    )
+    .bind(&binding_hash)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if generation_locked != generation_at_start || active_for_binding.is_some() {
+        tx.rollback().await?;
+        return Ok(demo_exchange_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "session already active" }),
+            None,
+        ));
+    }
+    let mut query = sqlx::query(&consume_sql)
+        .bind(&code_hash)
+        .bind(now)
+        .bind(&session_hash)
+        .bind(DEMO_CODE_TTL_SECONDS)
+        .bind(&claim_hash)
+        .bind(claim_expires_at);
+    for tenant_id in &demo.tenant_ids {
+        query = query.bind(tenant_id);
+    }
+    let consumed = query.fetch_optional(&mut *tx).await?;
+    let Some(consumed) = consumed else {
+        tx.rollback().await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
+        audit_demo_event(
+            &state.pool,
+            None,
+            "anonymous",
+            "DEMO_EXCHANGE_DENIED",
+            &code_hash,
+            "invalid_or_expired",
+        )
+        .await?;
+        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    };
+    let invitation_id: String = consumed.try_get("id")?;
+    let tenant_id: String = consumed.try_get("tenant_id")?;
+    let identity_id: String = consumed.try_get("identity_id")?;
+    // Identité dédiée vérifiée dans la même transaction : émetteur
+    // démo, même tenant, `read` seul, active. Toute divergence
+    // annule la consommation (rollback), refus générique.
+    let identity = sqlx::query(
+        "SELECT issuer, tenant_id, actor_id, scopes, disabled_at \
+         FROM browser_identities WHERE id = $1",
+    )
+    .bind(&identity_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let identity_ok = identity.as_ref().is_some_and(|row| {
+        row.try_get::<String, _>("issuer").ok().as_deref() == Some(DEMO_ISSUER)
+            && row.try_get::<String, _>("tenant_id").ok().as_deref() == Some(tenant_id.as_str())
+            && row.try_get::<String, _>("scopes").ok().as_deref() == Some("read")
+            && row
+                .try_get::<Option<i64>, _>("disabled_at")
+                .ok()
+                .flatten()
+                .is_none()
+    });
+    if !identity_ok {
+        tx.rollback().await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
+        audit_demo_event(
+            &state.pool,
+            None,
+            "anonymous",
+            "DEMO_EXCHANGE_DENIED",
+            &code_hash,
+            "invalid_or_expired",
+        )
+        .await?;
+        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    }
+    let actor_id: String = identity
+        .as_ref()
+        .and_then(|row| row.try_get("actor_id").ok())
+        .unwrap_or_else(|| "demo-guest".to_owned());
+    sqlx::query(
+        "INSERT INTO browser_sessions \
+         (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at, browser_binding_hash) \
+         VALUES ($1, $2, $3, $4, NULL, $3, $5)",
+    )
+    .bind(&session_hash)
+    .bind(&identity_id)
+    .bind(now)
+    .bind(session_expires_at)
+    .bind(&binding_hash)
+    .execute(&mut *tx)
+    .await?;
+    // Audit par identifiant d'invitation non secret, même transaction.
+    sqlx::query(
+        "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
+         VALUES ($1, $2, $3, 'DEMO_EXCHANGE', 'DEMO_INVITATION', $4, $5, CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&tenant_id)
+    .bind(&actor_id)
+    .bind(&invitation_id)
+    .bind(json!({ "detail": "exchanged" }).to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    // Aucun cookie de session à ce stade : les cookies du
+    // navigateur (session Google d'un autre onglet comprise) sont
+    // intacts tant que le claim n'a pas été présenté après
+    // revalidation. Seule la liaison navigateur est déposée si
+    // elle n'existait pas encore.
+    Ok(demo_exchange_response(
+        StatusCode::OK,
+        json!({
+            "status": "ok",
+            "tenant_id": tenant_id,
+            "scopes": ["read"],
+            "session_expires_at": session_expires_at,
+            "claim": claim,
+            "claim_expires_at": claim_expires_at,
+        }),
+        binding_cookie,
+    ))
+}
+
+#[derive(Deserialize)]
+struct DemoClaimRequest {
+    claim: Option<String>,
+}
+
+/// Pré-validation commune claim/abort, avant tout accès base pour
+/// l'origine : flag, origine exacte, JSON, aucun Bearer. Rend la
+/// configuration, la clé de quota de la source et le claim au
+/// format valide, ou la réponse de refus déjà construite.
+#[allow(clippy::result_large_err)]
+fn demo_claim_precheck(
+    state: &AppState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(DemoAuthConfig, String, String), Response> {
+    let Some(demo) = state.browser_auth.demo_config().cloned() else {
+        return Err(demo_refusal(StatusCode::NOT_FOUND));
+    };
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if origin != demo.public_origin()
+        || !content_type.starts_with("application/json")
+        || headers.get(header::AUTHORIZATION).is_some()
+    {
+        return Err(demo_refusal(StatusCode::FORBIDDEN));
+    }
+    let quota_key = demo_quota_key(
+        state,
+        &demo_source(headers, peer, demo.trust_x_forwarded_for),
+    )
+    .map_err(|_| demo_refusal(StatusCode::UNAUTHORIZED))?;
+    let claim = serde_json::from_slice::<DemoClaimRequest>(body)
+        .ok()
+        .and_then(|request| request.claim)
+        .filter(|claim| {
+            (16..=256).contains(&claim.len())
+                && claim
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        });
+    match claim {
+        Some(claim) => Ok((demo, quota_key, claim)),
+        None => Err(demo_refusal(StatusCode::UNAUTHORIZED)),
+    }
+}
+
+/// Brûle un claim valide et révoque sa session jamais déposée :
+/// la session déjà active (Google notamment) gagne, le claim ne
+/// pourra pas être présenté plus tard après une déconnexion.
+async fn burn_demo_claim(state: &AppState, claim_hash: &str, now: i64) -> Result<(), ApiError> {
+    // #166 tour 5 : liaison de la session du claim verrouillée
+    // comme toute transition (ordre unique : verrou d'abord).
+    let binding_hash: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT s.browser_binding_hash FROM demo_invitations d \
+         JOIN browser_sessions s ON s.id_hash = d.session_id_hash \
+         WHERE d.claim_hash = $1",
+    )
+    .bind(claim_hash)
+    .fetch_optional(&state.pool)
+    .await?;
+    let mut tx = state.pool.begin().await?;
+    if let Some(Some(binding_hash)) = &binding_hash {
+        lock_binding(&mut tx, binding_hash, now).await?;
+    }
+    let row = sqlx::query(
+        "UPDATE demo_invitations SET claim_hash = NULL, claim_expires_at = NULL \
+         WHERE claim_hash = $1 AND claim_expires_at > $2 \
+         RETURNING session_id_hash",
+    )
+    .bind(claim_hash)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(row) = row {
+        let session_hash: Option<String> = row.try_get("session_id_hash")?;
+        if let Some(session_hash) = session_hash {
+            sqlx::query(
+                "UPDATE browser_sessions SET revoked_at = $1 \
+                 WHERE id_hash = $2 AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(&session_hash)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `POST /auth/demo/claim` (#164 tour 2) : second temps de
+/// l'échange. Le navigateur a revalidé son état multi-onglets
+/// (génération/configuration inchangées, `/me` sans session) ;
+/// le serveur revérifie ici, au moment du dépôt, qu'aucune
+/// session Google/démo n'est active — une session Google ouverte
+/// entre-temps dans un autre onglet n'est jamais écrasée (409,
+/// claim brûlé, aucun Set-Cookie). Sinon le claim est consommé
+/// atomiquement, l'identifiant de session tourne et le cookie
+/// démo distinct est déposé, dans la même transaction.
+pub(crate) async fn demo_claim(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let (demo, quota_key, claim) =
+        match demo_claim_precheck(&state, peer.map(|ConnectInfo(addr)| addr), &headers, &body) {
+            Ok(parts) => parts,
+            Err(response) => return Ok(response),
+        };
+    let now = unix_timestamp()?;
+    if demo_exchange_locked(&state, &quota_key, now).await? {
+        return Ok(demo_refusal(StatusCode::TOO_MANY_REQUESTS));
+    }
+    let claim_hash = hash_secret(&state.token_hash_key, "demo-claim", &claim)?;
+    if any_session_active(&state, &headers).await? {
+        burn_demo_claim(&state, &claim_hash, now).await?;
+        return Ok(demo_exchange_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "session already active" }),
+            None,
+        ));
+    }
+    // Liaison navigateur : le claim ne dépose le cookie que dans
+    // le navigateur de l'échange. Liaison absente ou divergente
+    // (bascule Google parallèle depuis un navigateur vierge, le
+    // navigateur n'a conservé que la liaison Google) = claim
+    // brûlé, session démo révoquée, aucun cookie déposé.
+    let presented_binding_hash = match presented_browser_binding(&state, &headers) {
+        Some(binding) => Some(browser_binding_hash(&state, &binding)?),
+        None => None,
+    };
+    // #166 tour 5 : génération au début du claim, comparée sous
+    // verrou (bascule Google/déconnexion intercalée = claim brûlé).
+    let generation_at_start = match &presented_binding_hash {
+        Some(binding_hash) => Some(binding_generation(&state, binding_hash).await?),
+        None => None,
+    };
+    let stored_binding_hash: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT s.browser_binding_hash FROM demo_invitations d \
+         JOIN browser_sessions s ON s.id_hash = d.session_id_hash \
+         WHERE d.claim_hash = $1 AND d.claim_expires_at > $2",
+    )
+    .bind(&claim_hash)
+    .bind(now)
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some(stored) = stored_binding_hash {
+        if stored.is_none() || stored != presented_binding_hash {
+            burn_demo_claim(&state, &claim_hash, now).await?;
+            return Ok(demo_exchange_response(
+                StatusCode::CONFLICT,
+                json!({ "error": "session already active" }),
+                None,
+            ));
+        }
+    }
+    let placeholders = (0..demo.tenant_ids.len())
+        .map(|index| format!("${}", index + 3))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let claim_sql = format!(
+        "UPDATE demo_invitations SET claim_hash = NULL, claim_expires_at = NULL \
+         WHERE claim_hash = $1 AND claim_expires_at > $2 AND revoked_at IS NULL \
+           AND tenant_id IN ({placeholders}) \
+         RETURNING id, tenant_id, identity_id, session_id_hash"
+    );
+    let mut tx = state.pool.begin().await?;
+    if let (Some(binding_hash), Some(generation_at_start)) =
+        (&presented_binding_hash, generation_at_start)
+    {
+        let (generation_locked, _) = lock_binding(&mut tx, binding_hash, now).await?;
+        // Session Google de la liaison devenue active entre-temps
+        // (cookie Google tombé inclus) : même verdict que la
+        // génération changée, revérifié sous verrou.
+        let google_active: Option<String> = sqlx::query_scalar(
+            "SELECT s.id_hash FROM browser_sessions s \
+             JOIN browser_identities i ON i.id = s.identity_id \
+             WHERE s.browser_binding_hash = $1 AND s.revoked_at IS NULL \
+               AND s.expires_at > $2 AND i.issuer != $3 AND i.disabled_at IS NULL \
+             LIMIT 1",
+        )
+        .bind(binding_hash)
+        .bind(now)
+        .bind(DEMO_ISSUER)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if generation_locked != generation_at_start || google_active.is_some() {
+            tx.rollback().await?;
+            burn_demo_claim(&state, &claim_hash, now).await?;
+            return Ok(demo_exchange_response(
+                StatusCode::CONFLICT,
+                json!({ "error": "session already active" }),
+                None,
+            ));
+        }
+    }
+    let mut query = sqlx::query(&claim_sql).bind(&claim_hash).bind(now);
+    for tenant_id in &demo.tenant_ids {
+        query = query.bind(tenant_id);
+    }
+    let claimed = query.fetch_optional(&mut *tx).await?;
+    let Some(claimed) = claimed else {
+        tx.rollback().await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
+        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    };
+    let invitation_id: String = claimed.try_get("id")?;
+    let tenant_id: String = claimed.try_get("tenant_id")?;
+    let identity_id: String = claimed.try_get("identity_id")?;
+    let old_session_hash: Option<String> = claimed.try_get("session_id_hash")?;
+    let Some(old_session_hash) = old_session_hash else {
+        tx.rollback().await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
+        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    };
+    // Identité et session revérifiées dans la transaction, comme
+    // à l'échange : émetteur démo, même tenant, `read` seul.
+    let identity = sqlx::query(
+        "SELECT issuer, tenant_id, actor_id, scopes, disabled_at \
+         FROM browser_identities WHERE id = $1",
+    )
+    .bind(&identity_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let identity_ok = identity.as_ref().is_some_and(|row| {
+        row.try_get::<String, _>("issuer").ok().as_deref() == Some(DEMO_ISSUER)
+            && row.try_get::<String, _>("tenant_id").ok().as_deref() == Some(tenant_id.as_str())
+            && row.try_get::<String, _>("scopes").ok().as_deref() == Some("read")
+            && row
+                .try_get::<Option<i64>, _>("disabled_at")
+                .ok()
+                .flatten()
+                .is_none()
+    });
+    if !identity_ok {
+        tx.rollback().await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
+        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    }
+    let actor_id: String = identity
+        .as_ref()
+        .and_then(|row| row.try_get("actor_id").ok())
+        .unwrap_or_else(|| "demo-guest".to_owned());
+    // Rotation de l'identifiant au dépôt du cookie : l'identifiant
+    // créé à l'échange n'a jamais quitté le serveur.
+    let session_id = random_secret();
+    let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
+    let rotated = sqlx::query(
+        "UPDATE browser_sessions SET id_hash = $1, last_seen_at = $2 \
+         WHERE id_hash = $3 AND revoked_at IS NULL AND expires_at > $2 \
+         RETURNING expires_at",
+    )
+    .bind(&session_hash)
+    .bind(now)
+    .bind(&old_session_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(rotated) = rotated else {
+        tx.rollback().await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
+        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    };
+    let session_expires_at: i64 = rotated.try_get("expires_at")?;
+    sqlx::query("UPDATE demo_invitations SET session_id_hash = $1 WHERE id = $2")
+        .bind(&session_hash)
+        .bind(&invitation_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
+         VALUES ($1, $2, $3, 'DEMO_CLAIM', 'DEMO_INVITATION', $4, $5, CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&tenant_id)
+    .bind(&actor_id)
+    .bind(&invitation_id)
+    .bind(json!({ "detail": "claimed" }).to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(demo_exchange_response(
+        StatusCode::OK,
+        json!({
+            "status": "ok",
+            "tenant_id": tenant_id,
+            "scopes": ["read"],
+            "session_expires_at": session_expires_at,
+        }),
+        Some(demo_session_cookie(
+            &session_id,
+            (session_expires_at - now).max(0),
+        )),
+    ))
+}
+
+/// `POST /auth/demo/abort` (#164 tour 2) : le navigateur a détecté
+/// un changement multi-onglets après l'échange (session Google,
+/// configuration manuelle) ; il brûle le claim et révoque la
+/// session démo jamais déposée, sans toucher aux cookies Google/démo.
+/// Idempotent pour un claim déjà brûlé/expiré : refus générique.
+pub(crate) async fn demo_abort(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let (_demo, quota_key, claim) =
+        match demo_claim_precheck(&state, peer.map(|ConnectInfo(addr)| addr), &headers, &body) {
+            Ok(parts) => parts,
+            Err(response) => return Ok(response),
+        };
+    let now = unix_timestamp()?;
+    if demo_exchange_locked(&state, &quota_key, now).await? {
+        return Ok(demo_refusal(StatusCode::TOO_MANY_REQUESTS));
+    }
+    let claim_hash = hash_secret(&state.token_hash_key, "demo-claim", &claim)?;
+    let existed: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM demo_invitations \
+         WHERE claim_hash = $1 AND claim_expires_at > $2",
+    )
+    .bind(&claim_hash)
+    .bind(now)
+    .fetch_optional(&state.pool)
+    .await?;
+    if existed.is_none() {
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
+        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    }
+    burn_demo_claim(&state, &claim_hash, now).await?;
+    Ok(demo_exchange_response(
+        StatusCode::OK,
+        json!({ "status": "aborted" }),
+        None,
+    ))
+}
+
+/// Session Google active pour cette liaison navigateur, même si
+/// son cookie n'est plus présenté (tombé/expiré côté navigateur
+/// mais pas encore expiré côté serveur).
+async fn active_google_session_for_binding(
+    state: &AppState,
+    binding_hash: &str,
+) -> Result<bool, ApiError> {
+    let now = unix_timestamp()?;
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT s.id_hash FROM browser_sessions s \
+         JOIN browser_identities i ON i.id = s.identity_id \
+         WHERE s.browser_binding_hash = $1 AND s.revoked_at IS NULL \
+           AND s.expires_at > $2 AND i.issuer != $3 AND i.disabled_at IS NULL \
+         LIMIT 1",
+    )
+    .bind(binding_hash)
+    .bind(now)
+    .bind(DEMO_ISSUER)
+    .fetch_optional(&state.pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Une session Google ou démo valable est-elle présentée (cookies
+/// distincts #166 tour 3) ? Garde d'échange/claim démo : aucune
+/// des deux n'est jamais remplacée silencieusement.
+async fn any_session_active(state: &AppState, headers: &HeaderMap) -> Result<bool, ApiError> {
+    for cookie_name in [SESSION_COOKIE, DEMO_SESSION_COOKIE] {
+        if let Some(session_id) = cookie_value(headers, cookie_name) {
+            if session_is_valid(state, &session_id).await? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Session présentée encore valable (Google activé, non révoquée,
 /// non expirée, identité active) : décide si la garde CSRF s'applique
 /// ou si la requête doit aller jusqu'à `authenticate` pour un 401.
 pub(crate) async fn session_is_valid(state: &AppState, session_id: &str) -> Result<bool, ApiError> {
-    if !state.browser_auth.enabled() {
+    if !state.browser_auth.enabled() && !state.browser_auth.demo_enabled() {
         return Ok(false);
     }
     let session_hash = hash_secret(&state.token_hash_key, "browser-session", session_id)?;
     let now = unix_timestamp()?;
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM browser_sessions s \
+    let row = sqlx::query(
+        "SELECT i.issuer, i.tenant_id, i.scopes FROM browser_sessions s \
          JOIN browser_identities i ON i.id = s.identity_id \
          WHERE s.id_hash = $1 AND s.revoked_at IS NULL \
            AND s.expires_at > $2 AND i.disabled_at IS NULL",
     )
     .bind(&session_hash)
     .bind(now)
-    .fetch_one(&state.pool)
+    .fetch_optional(&state.pool)
     .await?;
-    Ok(count == 1)
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let issuer: String = row.try_get("issuer")?;
+    if issuer == DEMO_ISSUER {
+        let tenant_id: String = row.try_get("tenant_id")?;
+        let scopes: String = row.try_get("scopes")?;
+        return Ok(scopes == "read"
+            && state
+                .browser_auth
+                .demo_config()
+                .is_some_and(|demo| demo.tenant_allowed(&tenant_id)));
+    }
+    Ok(state.browser_auth.enabled())
 }
 
 #[cfg(test)]
@@ -1267,6 +2924,7 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         app2: axum::Router,
         pool: sqlx::AnyPool,
         db_path: std::path::PathBuf,
+        state: AppState,
     }
 
     async fn test_app(scopes: &str) -> TestApp {
@@ -1334,9 +2992,10 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         }
         TestApp {
             app: router(state.clone()),
-            app2: router(state),
+            app2: router(state.clone()),
             pool,
             db_path,
+            state,
         }
     }
 
@@ -1456,6 +3115,37 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
             "{cookies:?}"
         );
         session
+    }
+
+    async fn start_with_binding(
+        app: &axum::Router,
+        binding: Option<&str>,
+    ) -> (String, String, String) {
+        let headers: Vec<(&str, &str)> = match binding {
+            Some(binding) => vec![("cookie", binding)],
+            None => vec![],
+        };
+        let (status, headers, _) =
+            request(app.clone(), "GET", "/auth/google/start", &headers, "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let location = headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("location")
+            .to_owned();
+        let state = location
+            .split("state=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .expect("state")
+            .to_owned();
+        let cookies = set_cookies(&headers);
+        let tx = cookie_pair(&cookies, TRANSACTION_COOKIE).expect("tx cookie");
+        let binding = binding
+            .map(str::to_owned)
+            .or_else(|| cookie_pair(&cookies, BROWSER_BINDING_COOKIE))
+            .expect("binding cookie");
+        (state, tx, binding)
     }
 
     #[tokio::test]
@@ -1719,7 +3409,7 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
             app.clone(),
             "GET",
             "/me",
-            &[("authorization", "Bearer token-admin-a")],
+            &[("authorization", "Bearer token-admin-b")],
             "",
         )
         .await;
@@ -1732,6 +3422,1817 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         let (status, _, body) = request(app, "GET", "/auth/session-config", &[], "").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("\"google_enabled\":false"), "{body}");
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    // --- Lien de démo à usage unique (#164) ---
+
+    fn demo_config() -> DemoAuthConfig {
+        DemoAuthConfig {
+            public_origin: ORIGIN.to_owned(),
+            tenant_ids: vec!["tenant-a".to_owned()],
+            trust_x_forwarded_for: true,
+        }
+    }
+
+    fn demo_app(test: &TestApp) -> axum::Router {
+        router(
+            test.state
+                .clone()
+                .with_demo_auth(Some(demo_config()))
+                .expect("demo config"),
+        )
+    }
+
+    /// Émission fictive comme la procédure opérateur : identité
+    /// dédiée `read`, code stocké haché uniquement.
+    async fn issue_demo(
+        test: &TestApp,
+        tenant_id: &str,
+        code: &str,
+        expires_in: i64,
+        revoked: bool,
+    ) -> String {
+        let now = unix_timestamp().expect("now");
+        let invitation_id = Uuid::new_v4().to_string();
+        let identity_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO browser_identities \
+             (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+              disabled_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'demo-guest', NULL, 'read', NULL, $5, $5)",
+        )
+        .bind(&identity_id)
+        .bind(DEMO_ISSUER)
+        .bind(&invitation_id)
+        .bind(tenant_id)
+        .bind(now)
+        .execute(&test.pool)
+        .await
+        .expect("demo identity");
+        sqlx::query(
+            "INSERT INTO demo_invitations \
+             (id, code_hash, tenant_id, identity_id, created_at, expires_at, consumed_at, revoked_at, session_id_hash) \
+             VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, NULL)",
+        )
+        .bind(&invitation_id)
+        .bind(hash_secret(&[7u8; 32], "demo-code", code).expect("hash"))
+        .bind(tenant_id)
+        .bind(&identity_id)
+        .bind(now)
+        .bind(now + expires_in)
+        .bind(revoked.then_some(now))
+        .execute(&test.pool)
+        .await
+        .expect("demo invitation");
+        invitation_id
+    }
+
+    async fn exchange(
+        app: &axum::Router,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut headers: Vec<(&str, &str)> =
+            vec![("origin", ORIGIN), ("content-type", "application/json")];
+        headers.extend_from_slice(extra);
+        request(app.clone(), "POST", "/auth/demo/exchange", &headers, body).await
+    }
+
+    async fn claim(
+        app: &axum::Router,
+        claim: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut headers: Vec<(&str, &str)> =
+            vec![("origin", ORIGIN), ("content-type", "application/json")];
+        headers.extend_from_slice(extra);
+        request(
+            app.clone(),
+            "POST",
+            "/auth/demo/claim",
+            &headers,
+            &format!(r#"{{"claim":"{claim}"}}"#),
+        )
+        .await
+    }
+
+    /// Échange puis claim immédiat : rend la réponse du claim
+    /// (cookie déposé), comme le navigateur après revalidation.
+    async fn exchange_and_claim(
+        app: &axum::Router,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let (status, headers, response, _) =
+            exchange_and_claim_with_binding(app, body, extra).await;
+        (status, headers, response)
+    }
+
+    async fn exchange_and_claim_with_binding(
+        app: &axum::Router,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String, String) {
+        let (status, headers, response) = exchange(app, body, extra).await;
+        if status != StatusCode::OK {
+            return (status, headers, response, String::new());
+        }
+        let value: Value = serde_json::from_str(&response).expect("exchange json");
+        let claim_value = value["claim"].as_str().expect("claim").to_owned();
+        // Le navigateur conserve la liaison déposée à l'échange et
+        // la présente au claim, comme les autres cookies.
+        let binding = extra
+            .iter()
+            .find_map(|(name, value)| (*name == "cookie").then_some(*value))
+            .filter(|value| value.starts_with(BROWSER_BINDING_COOKIE))
+            .map(str::to_owned)
+            .or_else(|| cookie_pair(&set_cookies(&headers), BROWSER_BINDING_COOKIE))
+            .expect("binding cookie");
+        let mut claim_extra: Vec<(&str, &str)> = extra.to_vec();
+        if !extra
+            .iter()
+            .any(|(_, value)| value.starts_with(BROWSER_BINDING_COOKIE))
+        {
+            claim_extra.push(("cookie", &binding));
+        }
+        let (status, headers, response) = claim(app, &claim_value, &claim_extra).await;
+        (status, headers, response, binding)
+    }
+
+    async fn consumed_at(test: &TestApp, invitation_id: &str) -> Option<i64> {
+        sqlx::query_scalar("SELECT consumed_at FROM demo_invitations WHERE id = $1")
+            .bind(invitation_id)
+            .fetch_one(&test.pool)
+            .await
+            .expect("consumed_at")
+    }
+
+    #[test]
+    fn demo_config_disabled_by_default_and_strict_when_enabled() {
+        assert!(parse_demo_auth_config(|_| None)
+            .expect("disabled")
+            .is_none());
+        for get in [
+            |name: &str| (name == "OHADA_DEMO_LINK_ENABLED").then(|| "oui".to_owned()),
+            |name: &str| (name == "OHADA_DEMO_LINK_ENABLED").then(|| "true".to_owned()),
+        ] {
+            assert!(parse_demo_auth_config(get).is_err());
+        }
+        let full = |name: &str| match name {
+            "OHADA_DEMO_LINK_ENABLED" => Some("true".to_owned()),
+            "OHADA_PUBLIC_ORIGIN" => Some("https://app.example.test".to_owned()),
+            "OHADA_DEMO_TENANT_IDS" => Some("tenant-demo, tenant-demo-2".to_owned()),
+            _ => None,
+        };
+        let parsed = parse_demo_auth_config(full)
+            .expect("valid")
+            .expect("enabled");
+        assert!(
+            !parsed.trust_x_forwarded_for,
+            "confiance XFF fermée par défaut"
+        );
+        assert!(parsed.tenant_allowed("tenant-demo"));
+        let trusted = |name: &str| match name {
+            "OHADA_DEMO_TRUST_X_FORWARDED_FOR" => Some("true".to_owned()),
+            _ => full(name),
+        };
+        assert!(
+            parse_demo_auth_config(trusted)
+                .expect("valid")
+                .expect("enabled")
+                .trust_x_forwarded_for
+        );
+        let invalid_trust = |name: &str| match name {
+            "OHADA_DEMO_TRUST_X_FORWARDED_FOR" => Some("oui".to_owned()),
+            _ => full(name),
+        };
+        assert!(parse_demo_auth_config(invalid_trust).is_err());
+        assert!(!parsed.tenant_allowed("tenant-reel"));
+        for tenants in ["", " ", "tenant demo", "tenant-demo,,autre"] {
+            let get = |name: &str| match name {
+                "OHADA_DEMO_LINK_ENABLED" => Some("true".to_owned()),
+                "OHADA_PUBLIC_ORIGIN" => Some("https://app.example.test".to_owned()),
+                "OHADA_DEMO_TENANT_IDS" => Some(tenants.to_owned()),
+                _ => None,
+            };
+            assert!(parse_demo_auth_config(get).is_err(), "{tenants:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn demo_exchange_opens_read_only_session_once() {
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let app2 = demo_app(&test);
+        let code = "code-demo-fictif-164-aaaaaaaaaaaaaaaa";
+        let invitation = issue_demo(&test, "tenant-a", code, 900, false).await;
+        // GET (prévisualisation) ne consomme rien.
+        let (status, _, _) = request(app.clone(), "GET", "/auth/demo/exchange", &[], "").await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(consumed_at(&test, &invitation).await.is_none());
+        // Mauvaise origine : refus, rien consommé.
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            &[
+                ("origin", "https://evil.example.test"),
+                ("content-type", "application/json"),
+            ],
+            &format!(r#"{{"code":"{code}"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(consumed_at(&test, &invitation).await.is_none());
+        // POST valide : tenant/scopes du navigateur ignorés.
+        let (status, headers, body) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code}","tenant_id":"tenant-b","scopes":["admin"]}}"#),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            headers
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let value: Value = serde_json::from_str(&body).expect("exchange json");
+        assert_eq!(value["tenant_id"], "tenant-a");
+        assert_eq!(value["scopes"], json!(["read"]));
+        let now = unix_timestamp().expect("now");
+        let expires = value["session_expires_at"].as_i64().expect("expiry");
+        assert!(expires > now && expires <= now + DEMO_SESSION_TTL_SECONDS);
+        assert!(!body.contains(code));
+        // Tour 2/4 : aucun cookie de session déposé à l'échange,
+        // seule la liaison navigateur ; claim court rendu.
+        let exchange_cookies = set_cookies(&headers);
+        assert!(cookie_pair(&exchange_cookies, SESSION_COOKIE).is_none());
+        assert!(cookie_pair(&exchange_cookies, DEMO_SESSION_COOKIE).is_none());
+        let binding = cookie_pair(&exchange_cookies, BROWSER_BINDING_COOKIE).expect("binding");
+        let claim_value = value["claim"].as_str().expect("claim").to_owned();
+        assert!(!claim_value.is_empty());
+        let (status, headers, _) = claim(&app, &claim_value, &[("cookie", &binding)]).await;
+        assert_eq!(status, StatusCode::OK);
+        // Rejeu du claim : refus générique, aucun second cookie.
+        let (status, replay_headers, _) = claim(&app, &claim_value, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(set_cookies(&replay_headers).is_empty());
+        let cookies = set_cookies(&headers);
+        // #166 tour 3 : cookie démo distinct, jamais le cookie Google.
+        let session = cookie_pair(&cookies, DEMO_SESSION_COOKIE).expect("demo cookie");
+        assert!(
+            cookie_pair(&cookies, SESSION_COOKIE).is_none(),
+            "{cookies:?}"
+        );
+        assert!(cookies.iter().any(|c| c.starts_with(DEMO_SESSION_COOKIE)
+            && c.contains("HttpOnly")
+            && c.contains("Secure")
+            && c.contains("SameSite=Lax")
+            && c.contains("Max-Age=")));
+        assert!(consumed_at(&test, &invitation).await.is_some());
+        // /me sur la seconde instance : démo, read, bon tenant.
+        let (status, _, body) =
+            request(app2.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["tenant_id"], "tenant-a");
+        assert_eq!(me["auth_method"], "demo_session");
+        assert_eq!(me["scopes"], json!(["read"]));
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        // Lecture du tenant démo OK ; hors tenant, écritures, admin,
+        // HITL, réglages, upload et téléchargement refusés.
+        let (status, _, _) = request(
+            app.clone(),
+            "GET",
+            "/tenants/tenant-a/settings",
+            &[("cookie", &session)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (method, uri, req_body) in [
+            ("GET", "/tenants/tenant-b/settings", ""),
+            ("GET", "/tenants/tenant-a/documents/doc-1/file", ""),
+            ("PATCH", "/tenants/tenant-a/settings", "{}"),
+            (
+                "POST",
+                "/tenants",
+                r#"{"id":"tenant-c","name":"C","country_code":"CI"}"#,
+            ),
+            ("POST", "/auth/rotate", ""),
+            ("POST", "/hitl/task-1/approve", "{}"),
+            ("POST", "/documents", "x"),
+            (
+                "POST",
+                "/tenants/tenant-a/journal-entries",
+                r#"{"journal_code":"OD","entry_date":"2026-12-26","description":"demo","lines":[]}"#,
+            ),
+        ] {
+            let (status, _, _) = request(
+                app.clone(),
+                method,
+                uri,
+                &[
+                    ("cookie", &session),
+                    ("origin", ORIGIN),
+                    ("x-ohada-csrf", &csrf),
+                    ("content-type", "application/json"),
+                ],
+                req_body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        // Rejeu du même code : refus générique, aucune seconde session.
+        let (status, _, replay_body) =
+            exchange(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_sessions s JOIN browser_identities i \
+             ON i.id = s.identity_id WHERE i.issuer = $1",
+        )
+        .bind(DEMO_ISSUER)
+        .fetch_one(&test.pool)
+        .await
+        .expect("sessions");
+        assert_eq!(sessions, 1);
+        // Audit par identifiant non secret, code absent partout.
+        let audit: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action, entity_id FROM audit_log WHERE entity = 'DEMO_INVITATION'",
+        )
+        .fetch_all(&test.pool)
+        .await
+        .expect("audit");
+        assert!(audit.contains(&("DEMO_EXCHANGE".to_owned(), invitation.clone())));
+        let audit_dump: String = sqlx::query_scalar(
+            "SELECT COALESCE(GROUP_CONCAT(entity_id || detail_json), '') FROM audit_log",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("audit dump");
+        assert!(!audit_dump.contains(code));
+        assert!(replay_body.contains("demo link invalid or expired"));
+        // Expiration de session : /me refusé ensuite.
+        sqlx::query(
+            "UPDATE browser_sessions SET expires_at = 1 WHERE identity_id IN \
+                     (SELECT identity_id FROM demo_invitations WHERE id = $1)",
+        )
+        .bind(&invitation)
+        .execute(&test.pool)
+        .await
+        .expect("expire session");
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_refusals_are_generic_and_revocation_is_targeted() {
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let expired = issue_demo(
+            &test,
+            "tenant-a",
+            "code-expire-fictif-164-aaaaaaaaaaaa",
+            -10,
+            false,
+        )
+        .await;
+        let revoked = issue_demo(
+            &test,
+            "tenant-a",
+            "code-revoque-fictif-164-aaaaaaaaaaa",
+            900,
+            true,
+        )
+        .await;
+        let off_list = issue_demo(
+            &test,
+            "tenant-b",
+            "code-hors-liste-fictif-164-aaaaaaaa",
+            900,
+            false,
+        )
+        .await;
+        let mut bodies = Vec::new();
+        for body in [
+            r#"{"code":"code-expire-fictif-164-aaaaaaaaaaaa"}"#.to_owned(),
+            r#"{"code":"code-revoque-fictif-164-aaaaaaaaaaa"}"#.to_owned(),
+            r#"{"code":"code-hors-liste-fictif-164-aaaaaaaa"}"#.to_owned(),
+            r#"{"code":"code-inconnu-fictif-164-aaaaaaaaaaaa"}"#.to_owned(),
+            r#"{}"#.to_owned(),
+            "pas-du-json".to_owned(),
+        ] {
+            let (status, _, response) = exchange(&app, &body, &[]).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            bodies.push(response);
+        }
+        assert!(bodies.iter().all(|body| body == &bodies[0]), "{bodies:?}");
+        // Tenant hors liste : non consommé (l'opérateur peut corriger).
+        assert!(consumed_at(&test, &off_list).await.is_none());
+        assert!(consumed_at(&test, &expired).await.is_none());
+        assert!(consumed_at(&test, &revoked).await.is_none());
+        // Deux invitations valides + session Google + Bearer : révoquer
+        // la première après échange ne touche ni l'autre ni Google.
+        let code1 = "code-demo-un-fictif-164-aaaaaaaaaaaaa";
+        let code2 = "code-demo-deux-fictif-164-aaaaaaaaaaa";
+        let inv1 = issue_demo(&test, "tenant-a", code1, 900, false).await;
+        let _inv2 = issue_demo(&test, "tenant-a", code2, 900, false).await;
+        let google_session = login(&app, "good").await;
+        let (_, headers, _) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code1}"}}"#), &[]).await;
+        let demo_session = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo");
+        // Révocation opérateur ciblée (même SQL que scripts/demo_link.py).
+        let now = unix_timestamp().expect("now");
+        sqlx::query("UPDATE demo_invitations SET revoked_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(&inv1)
+            .execute(&test.pool)
+            .await
+            .expect("revoke inv");
+        sqlx::query(
+            "UPDATE browser_identities SET disabled_at = $1 WHERE id IN \
+                     (SELECT identity_id FROM demo_invitations WHERE id = $2)",
+        )
+        .bind(now)
+        .bind(&inv1)
+        .execute(&test.pool)
+        .await
+        .expect("disable");
+        sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = $1 WHERE identity_id IN \
+                     (SELECT identity_id FROM demo_invitations WHERE id = $2)",
+        )
+        .bind(now)
+        .bind(&inv1)
+        .execute(&test.pool)
+        .await
+        .expect("revoke session");
+        let (status, _, _) =
+            request(app.clone(), "GET", "/me", &[("cookie", &demo_session)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &google_session)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("authorization", "Bearer token-admin-a")],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // L'autre invitation reste échangeable.
+        let (status, _, _) = exchange(&app, &format!(r#"{{"code":"{code2}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_concurrent_exchange_single_winner_and_existing_session() {
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let app2 = demo_app(&test);
+        let code = "code-concurrent-fictif-164-aaaaaaaaaa";
+        let _inv = issue_demo(&test, "tenant-a", code, 900, false).await;
+        let body = format!(r#"{{"code":"{code}"}}"#);
+        let (first, second) = tokio::join!(exchange(&app, &body, &[]), exchange(&app2, &body, &[]));
+        let mut statuses = vec![first.0, second.0];
+        statuses.sort();
+        assert_eq!(statuses, vec![StatusCode::OK, StatusCode::UNAUTHORIZED]);
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_sessions s JOIN browser_identities i \
+             ON i.id = s.identity_id WHERE i.issuer = $1",
+        )
+        .bind(DEMO_ISSUER)
+        .fetch_one(&test.pool)
+        .await
+        .expect("sessions");
+        assert_eq!(sessions, 1);
+        // Session Google active : 409, code non consommé ; après
+        // déconnexion explicite, l'échange réussit.
+        let code2 = "code-session-active-fictif-164-aaaaaa";
+        let inv2 = issue_demo(&test, "tenant-a", code2, 900, false).await;
+        let google_session = login(&app, "good").await;
+        let (status, _, _) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code2}"}}"#),
+            &[("cookie", &google_session)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(consumed_at(&test, &inv2).await.is_none());
+        let (_, _, me_body) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &google_session)],
+            "",
+        )
+        .await;
+        let me: Value = serde_json::from_str(&me_body).expect("me");
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[
+                ("cookie", &google_session),
+                ("origin", ORIGIN),
+                ("x-ohada-csrf", &csrf),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = exchange(&app, &format!(r#"{{"code":"{code2}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_flag_off_quota_and_cleanup() {
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let code = "code-flag-fictif-164-aaaaaaaaaaaaaaaa";
+        let invitation = issue_demo(&test, "tenant-a", code, 900, false).await;
+        // Flag fermé (app Google seule) : échange arrêté, rien consommé.
+        let (status, _, _) = exchange(&test.app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(consumed_at(&test, &invitation).await.is_none());
+        let (status, _, body) =
+            request(test.app.clone(), "GET", "/auth/session-config", &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(r#""demo_enabled":false"#), "{body}");
+        // Quota d'échecs : verrouillage, code valide non consommé.
+        for _ in 0..DEMO_EXCHANGE_FAILURE_LIMIT {
+            let (status, _, _) = exchange(
+                &app,
+                r#"{"code":"code-inconnu-fictif-164-aaaaaaaaaaaa"}"#,
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = exchange(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(consumed_at(&test, &invitation).await.is_none());
+        sqlx::query("DELETE FROM api_auth_state WHERE token_hash = $1")
+            .bind(demo_quota_key(&test.state, "unknown").expect("quota key"))
+            .execute(&test.pool)
+            .await
+            .expect("reset quota");
+        // Enregistrement terminal ancien : l'échange public ne
+        // purge rien ; le nettoyage est hors chemin public.
+        let old_inv = issue_demo(
+            &test,
+            "tenant-a",
+            "code-ancien-fictif-164-aaaaaaaaaaaa",
+            900,
+            true,
+        )
+        .await;
+        let old = unix_timestamp().expect("now") - 3 * 24 * 3600;
+        sqlx::query("UPDATE demo_invitations SET created_at = $1, expires_at = $2, revoked_at = $1 WHERE id = $3")
+            .bind(old).bind(old + 900).bind(&old_inv)
+            .execute(&test.pool).await.expect("age invitation");
+        let (status, exchange_headers, exchange_body) =
+            exchange(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let binding =
+            cookie_pair(&set_cookies(&exchange_headers), BROWSER_BINDING_COOKIE).expect("binding");
+        let claim_value = serde_json::from_str::<Value>(&exchange_body).expect("json")["claim"]
+            .as_str()
+            .expect("claim")
+            .to_owned();
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM demo_invitations WHERE id = $1")
+                .bind(&old_inv)
+                .fetch_one(&test.pool)
+                .await
+                .expect("not purged by exchange");
+        assert_eq!(
+            remaining, 1,
+            "la purge ne doit pas être dans le chemin public"
+        );
+        assert!(purge_demo_records_once(&test.state).await);
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM demo_invitations WHERE id = $1")
+                .bind(&old_inv)
+                .fetch_one(&test.pool)
+                .await
+                .expect("purged");
+        assert_eq!(remaining, 0);
+        // Claim après purge : cookie déposé seulement maintenant.
+        let (status, headers, _) = claim(&app, &claim_value, &[("cookie", &binding)]).await;
+        assert_eq!(status, StatusCode::OK);
+        // Session démo refusée si le flag se referme (rollback), Google intact.
+        let demo_session = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo");
+        let (status, _, _) = request(
+            test.app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &demo_session)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let google_session = login(&test.app, "good").await;
+        let (status, _, _) = request(
+            test.app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &google_session)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn binding_lock_retention_purges_inactive_preserves_active_flag_off() {
+        // #166 tour 6 : purge des verrous même flag démo fermé
+        // (test_app sans démo), liaison active jamais effacée.
+        let test = test_app("read").await;
+        let now = unix_timestamp().expect("now");
+        let old = now - BROWSER_BINDING_LOCK_RETENTION_SECONDS - 60;
+        for (hash, updated_at) in [
+            ("vieux-inactif", old),
+            ("vieux-session-expiree", old),
+            ("vieux-actif", old),
+            ("vieux-transaction", old),
+            ("recent", now),
+        ] {
+            sqlx::query(
+                "INSERT INTO browser_binding_locks (binding_hash, generation, updated_at) \
+                 VALUES ($1, 7, $2)",
+            )
+            .bind(hash)
+            .bind(updated_at)
+            .execute(&test.pool)
+            .await
+            .expect("lock fixture");
+        }
+        for (id_hash, expires_at, binding) in [
+            ("hash-expire", now - 60, "vieux-session-expiree"),
+            ("hash-actif", now + 3600, "vieux-actif"),
+        ] {
+            sqlx::query(
+                "INSERT INTO browser_sessions \
+                 (id_hash, identity_id, created_at, expires_at, revoked_at, \
+                  last_seen_at, browser_binding_hash) \
+                 VALUES ($1, 'id-1', $2, $3, NULL, $2, $4)",
+            )
+            .bind(id_hash)
+            .bind(now)
+            .bind(expires_at)
+            .bind(binding)
+            .execute(&test.pool)
+            .await
+            .expect("session fixture");
+        }
+        sqlx::query(
+            "INSERT INTO oidc_transactions \
+             (id_hash, state_hash, nonce, pkce_verifier, created_at, expires_at, \
+              browser_binding_hash) \
+             VALUES ('tx-hash', 'state-hash', 'nonce', 'verifier', $1, $2, \
+                     'vieux-transaction')",
+        )
+        .bind(now)
+        .bind(now + 600)
+        .execute(&test.pool)
+        .await
+        .expect("tx fixture");
+        assert!(purge_demo_records_once(&test.state).await);
+        let locks: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT binding_hash, generation FROM browser_binding_locks \
+             ORDER BY binding_hash",
+        )
+        .fetch_all(&test.pool)
+        .await
+        .expect("locks after purge");
+        assert_eq!(
+            locks,
+            vec![
+                ("recent".to_owned(), 7),
+                ("vieux-actif".to_owned(), 7),
+                ("vieux-transaction".to_owned(), 7),
+            ],
+            "génération des liaisons actives préservée"
+        );
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    async fn binding_lock_count(test: &TestApp) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM browser_binding_locks")
+            .fetch_one(&test.pool)
+            .await
+            .expect("lock count")
+    }
+
+    async fn issued_binding(app: &axum::Router) -> String {
+        let (status, headers, _) =
+            request(app.clone(), "GET", "/auth/session-config", &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        cookie_pair(&set_cookies(&headers), BROWSER_BINDING_COOKIE).expect("binding issued")
+    }
+
+    #[tokio::test]
+    async fn unrecognized_binding_allocates_no_lock_row_flag_off_and_on() {
+        // #166 tour 7 : liaison forgée/altérée = non reconnue,
+        // aucune ligne de verrou, flag démo fermé comme ouvert.
+        let test = test_app("read").await;
+        let forged_unsigned = format!("{BROWSER_BINDING_COOKIE}={}", "a".repeat(64));
+        for app in [&test.app, &demo_app(&test)] {
+            let legit = issued_binding(app).await;
+            assert!(legit.contains('.'), "liaison signée : {legit}");
+            let mut tampered = legit.clone();
+            let last = tampered.pop().expect("signature");
+            tampered.push(if last == '0' { '1' } else { '0' });
+            for cookie in [
+                &forged_unsigned,
+                &tampered,
+                &format!("{BROWSER_BINDING_COOKIE}=nimporte-quoi"),
+            ] {
+                let (status, _, _) = request(
+                    app.clone(),
+                    "POST",
+                    "/auth/logout",
+                    &[("origin", ORIGIN), ("cookie", cookie)],
+                    "",
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "logout idempotent");
+                assert_eq!(binding_lock_count(&test).await, 0, "aucune allocation");
+            }
+            // Session-config remplace une liaison non reconnue par
+            // une liaison signée neuve.
+            let (status, headers, _) = request(
+                app.clone(),
+                "GET",
+                "/auth/session-config",
+                &[("cookie", &forged_unsigned)],
+                "",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let replaced =
+                cookie_pair(&set_cookies(&headers), BROWSER_BINDING_COOKIE).expect("replaced");
+            assert_ne!(replaced, forged_unsigned);
+            assert!(replaced.contains('.'));
+            assert_eq!(binding_lock_count(&test).await, 0);
+        }
+        // Départ Google avec liaison forgée : la transaction porte
+        // la liaison signée neuve, jamais la valeur forgée.
+        let (status, headers, _) = request(
+            test.app.clone(),
+            "GET",
+            "/auth/google/start",
+            &[("cookie", &forged_unsigned)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let issued =
+            cookie_pair(&set_cookies(&headers), BROWSER_BINDING_COOKIE).expect("binding issued");
+        let issued_value = issued.split('=').nth(1).expect("value");
+        let issued_part = issued_value.split('.').next().expect("binding");
+        let tx_hash: Option<String> =
+            sqlx::query_scalar("SELECT browser_binding_hash FROM oidc_transactions")
+                .fetch_one(&test.pool)
+                .await
+                .expect("tx binding");
+        assert_eq!(
+            tx_hash.as_deref(),
+            Some(
+                browser_binding_hash(&test.state, issued_part)
+                    .expect("hash")
+                    .as_str()
+            )
+        );
+        assert_ne!(
+            tx_hash.as_deref(),
+            Some(
+                browser_binding_hash(&test.state, &"a".repeat(64))
+                    .expect("hash")
+                    .as_str()
+            )
+        );
+        assert_eq!(binding_lock_count(&test).await, 0);
+        // Contrôle positif : liaison signée présentée à la
+        // déconnexion = une ligne, génération incrémentée ; rejeu
+        // même liaison = même ligne.
+        let legit = issued_binding(&test.app).await;
+        for expected_generation in [1, 2] {
+            let (status, _, _) = request(
+                test.app.clone(),
+                "POST",
+                "/auth/logout",
+                &[("origin", ORIGIN), ("cookie", &legit)],
+                "",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(binding_lock_count(&test).await, 1);
+            let generation: i64 =
+                sqlx::query_scalar("SELECT generation FROM browser_binding_locks")
+                    .fetch_one(&test.pool)
+                    .await
+                    .expect("generation");
+            assert_eq!(generation, expected_generation);
+        }
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn pure_binding_allocations_bounded_per_source_known_binding_exempt() {
+        // #166 tour 7 : émission signée répétée + déconnexion sans
+        // session = allocations pures bornées par source ; liaison
+        // adossée à une session = exemptée ; autre source intacte.
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let mut first_binding = String::new();
+        for _ in 0..BROWSER_BINDING_ALLOCATION_LIMIT {
+            let binding = issued_binding(&app).await;
+            if first_binding.is_empty() {
+                first_binding = binding.clone();
+            }
+            let (status, _, _) = request(
+                app.clone(),
+                "POST",
+                "/auth/logout",
+                &[("origin", ORIGIN), ("cookie", &binding)],
+                "",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert_eq!(
+            binding_lock_count(&test).await,
+            BROWSER_BINDING_ALLOCATION_LIMIT
+        );
+        // Au-delà : 429, aucune ligne supplémentaire.
+        let binding = issued_binding(&app).await;
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("origin", ORIGIN), ("cookie", &binding)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            binding_lock_count(&test).await,
+            BROWSER_BINDING_ALLOCATION_LIMIT
+        );
+        // #166 tour 9 : le refus n'a pas compté (rollback) et une
+        // liaison déjà connue se révoque quota plein, compteur
+        // inchangé — aucune nouvelle allocation, aucun comptage.
+        let counter: i64 = sqlx::query_scalar(
+            "SELECT request_count FROM api_auth_state \
+             WHERE token_hash LIKE 'binding-alloc:%'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("allocation counter");
+        assert_eq!(counter, BROWSER_BINDING_ALLOCATION_LIMIT);
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("origin", ORIGIN), ("cookie", &first_binding)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "liaison connue, quota plein");
+        let counter: i64 = sqlx::query_scalar(
+            "SELECT request_count FROM api_auth_state \
+             WHERE token_hash LIKE 'binding-alloc:%'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("allocation counter");
+        assert_eq!(counter, BROWSER_BINDING_ALLOCATION_LIMIT);
+        // Autre source (chaîne de confiance XFF du fixture démo) :
+        // allocation encore possible.
+        let binding = issued_binding(&app).await;
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[
+                ("origin", ORIGIN),
+                ("cookie", &binding),
+                ("x-forwarded-for", "203.0.113.99"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            binding_lock_count(&test).await,
+            BROWSER_BINDING_ALLOCATION_LIMIT + 1
+        );
+        // Liaison connue (session démo sur invitation) : ligne
+        // effacée en fixture, déconnexion avec session recrée la
+        // ligne malgré le quota de la source épuisé.
+        let code = "code-liaison-connue-fictif-164-aaaaaaaa";
+        let _inv = issue_demo(&test, "tenant-a", code, 900, false).await;
+        let (status, headers, _, binding) =
+            exchange_and_claim_with_binding(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo_session =
+            cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo session");
+        let binding_value = binding.split('=').nth(1).expect("value");
+        let binding_part = binding_value.split('.').next().expect("binding");
+        let binding_hash = browser_binding_hash(&test.state, binding_part).expect("hash");
+        sqlx::query("DELETE FROM browser_binding_locks WHERE binding_hash = $1")
+            .bind(&binding_hash)
+            .execute(&test.pool)
+            .await
+            .expect("delete lock fixture");
+        let (status, _, me_body) =
+            request(app.clone(), "GET", "/me", &[("cookie", &demo_session)], "").await;
+        assert_eq!(status, StatusCode::OK, "{me_body}");
+        let csrf = serde_json::from_str::<Value>(&me_body).expect("me")["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .to_owned();
+        let cookies = format!("{demo_session}; {binding}");
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[
+                ("origin", ORIGIN),
+                ("x-ohada-csrf", &csrf),
+                ("cookie", &cookies),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM browser_binding_locks WHERE binding_hash = $1",
+        )
+        .bind(&binding_hash)
+        .fetch_one(&test.pool)
+        .await
+        .expect("known binding reallocated");
+        assert_eq!(generation, 1);
+        // Session active + liaison pure présentée, quota épuisé :
+        // déconnexion jamais bloquée, liaison inconnue écartée
+        // sans allocation.
+        let google_session = login(&app, "good").await;
+        let (status, _, me_body) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &google_session)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{me_body}");
+        let csrf = serde_json::from_str::<Value>(&me_body).expect("me")["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .to_owned();
+        let pure_binding = issued_binding(&app).await;
+        let pure_value = pure_binding.split('=').nth(1).expect("value");
+        let pure_part = pure_value.split('.').next().expect("binding");
+        let pure_hash = browser_binding_hash(&test.state, pure_part).expect("hash");
+        let cookies = format!("{google_session}; {pure_binding}");
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[
+                ("origin", ORIGIN),
+                ("x-ohada-csrf", &csrf),
+                ("cookie", &cookies),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pure_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_binding_locks WHERE binding_hash = $1",
+        )
+        .bind(&pure_hash)
+        .fetch_one(&test.pool)
+        .await
+        .expect("pure rows");
+        assert_eq!(pure_rows, 0);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn logout_replay_revalidates_binding_became_known() {
+        // #166 tour 10 : au rejeu après refus de quota, la
+        // transaction finale revalide la liaison présentée. Devenue
+        // connue entre-temps (session associée, ligne purgée), elle
+        // est révoquée sans quota ni comptage ; toujours pure, elle
+        // est écartée sans ligne. L'ancien rejeu écartait la liaison
+        // sans revérifier : la session devenue connue survivait.
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let now = unix_timestamp().expect("now");
+        // Quota de la source épuisé (pair absent = source unknown).
+        let quota_key = format!(
+            "{BROWSER_BINDING_QUOTA_KEY_PREFIX}{}",
+            hash_secret(
+                &test.state.token_hash_key,
+                "browser-binding-allocation-source",
+                "unknown",
+            )
+            .expect("quota key")
+        );
+        sqlx::query(
+            "INSERT INTO api_auth_state \
+             (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+             VALUES ($1, 0, $2, NULL, $2, $3, $2)",
+        )
+        .bind(&quota_key)
+        .bind(now)
+        .bind(BROWSER_BINDING_ALLOCATION_LIMIT)
+        .execute(&test.pool)
+        .await
+        .expect("quota fixture");
+        let counter = |pool: sqlx::AnyPool, key: String| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT request_count FROM api_auth_state WHERE token_hash = $1",
+            )
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .expect("counter")
+        };
+        // Liaison devenue connue : session démo associée, ligne de
+        // verrou purgée avant le rejeu.
+        let code = "code-rejeu-connue-fictif-164-aaaaaaaaaa";
+        let _inv = issue_demo(&test, "tenant-a", code, 900, false).await;
+        let (status, headers, _, binding) =
+            exchange_and_claim_with_binding(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo_session =
+            cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo session");
+        let binding_part = binding
+            .split('=')
+            .nth(1)
+            .expect("value")
+            .split('.')
+            .next()
+            .expect("binding");
+        let binding_hash = browser_binding_hash(&test.state, binding_part).expect("hash");
+        sqlx::query("DELETE FROM browser_binding_locks WHERE binding_hash = $1")
+            .bind(&binding_hash)
+            .execute(&test.pool)
+            .await
+            .expect("purge fixture");
+        // Session active présentée (Google), rejeu direct de la
+        // transaction finale.
+        let google_session = login(&app, "good").await;
+        let google_id = google_session.split('=').nth(1).expect("session id");
+        let presented = vec![(
+            hash_secret(&test.state.token_hash_key, "browser-session", google_id)
+                .expect("session hash"),
+            "tenant-a".to_owned(),
+            "alice".to_owned(),
+            false,
+        )];
+        let committed = logout_transaction(
+            &test.state,
+            &presented,
+            std::slice::from_ref(&binding_hash),
+            Some(&binding_hash),
+            &HeaderMap::new(),
+            None,
+            now,
+            true,
+        )
+        .await
+        .expect("replay");
+        assert!(committed, "rejeu sans refus de quota");
+        let (status, _, _) =
+            request(app.clone(), "GET", "/me", &[("cookie", &demo_session)], "").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "liaison devenue connue révoquée au rejeu"
+        );
+        let (status, _, _) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &google_session)],
+            "",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "session présentée révoquée"
+        );
+        assert_eq!(
+            counter(test.pool.clone(), quota_key.clone()).await,
+            BROWSER_BINDING_ALLOCATION_LIMIT,
+            "rejeu liaison connue : aucun comptage"
+        );
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM browser_binding_locks WHERE binding_hash = $1",
+        )
+        .bind(&binding_hash)
+        .fetch_one(&test.pool)
+        .await
+        .expect("known binding row");
+        assert_eq!(generation, 1, "génération basculée au rejeu");
+        // Toujours pure au rejeu : écartée, aucune ligne, compteur
+        // inchangé, session présentée révoquée.
+        let google_session = login(&app, "good").await;
+        let google_id = google_session.split('=').nth(1).expect("session id");
+        let presented = vec![(
+            hash_secret(&test.state.token_hash_key, "browser-session", google_id)
+                .expect("session hash"),
+            "tenant-a".to_owned(),
+            "alice".to_owned(),
+            false,
+        )];
+        let pure_binding = issued_binding(&app).await;
+        let pure_part = pure_binding
+            .split('=')
+            .nth(1)
+            .expect("value")
+            .split('.')
+            .next()
+            .expect("binding");
+        let pure_hash = browser_binding_hash(&test.state, pure_part).expect("hash");
+        let committed = logout_transaction(
+            &test.state,
+            &presented,
+            std::slice::from_ref(&pure_hash),
+            Some(&pure_hash),
+            &HeaderMap::new(),
+            None,
+            now,
+            true,
+        )
+        .await
+        .expect("pure replay");
+        assert!(committed);
+        let pure_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_binding_locks WHERE binding_hash = $1",
+        )
+        .bind(&pure_hash)
+        .fetch_one(&test.pool)
+        .await
+        .expect("pure rows");
+        assert_eq!(pure_rows, 0, "liaison pure au rejeu : aucune ligne");
+        assert_eq!(
+            counter(test.pool.clone(), quota_key).await,
+            BROWSER_BINDING_ALLOCATION_LIMIT,
+            "rejeu liaison pure : aucun comptage"
+        );
+        let (status, _, _) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &google_session)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_claim_never_replaces_google_session_appeared_meanwhile() {
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let code = "code-claim-google-fictif-164-aaaaaaaa";
+        let _inv = issue_demo(&test, "tenant-a", code, 900, false).await;
+        // Échange sans session : aucun cookie de session déposé.
+        let (status, headers, body) = exchange(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).is_none());
+        let claim_value = serde_json::from_str::<Value>(&body).expect("json")["claim"]
+            .as_str()
+            .expect("claim")
+            .to_owned();
+        // Session Google ouverte entre-temps dans un autre onglet :
+        // le claim refuse (409), ne dépose aucun cookie, brûle le
+        // claim ; /me Google intact, même après « rechargement ».
+        let google_session = login(&app, "good").await;
+        let (status, headers, _) = claim(&app, &claim_value, &[("cookie", &google_session)]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(set_cookies(&headers).is_empty(), "cookie Google écrasé");
+        for _ in 0..2 {
+            let (status, _, me_body) = request(
+                app.clone(),
+                "GET",
+                "/me",
+                &[("cookie", &google_session)],
+                "",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let me: Value = serde_json::from_str(&me_body).expect("me");
+            assert_eq!(me["auth_method"], "browser_session");
+            assert_eq!(me["tenant_id"], "tenant-a");
+        }
+        // Claim brûlé : même sans cookie Google, plus réclamable.
+        let (status, headers, _) = claim(&app, &claim_value, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(set_cookies(&headers).is_empty());
+        // Abort navigateur : même protection, session démo révoquée.
+        let code2 = "code-abort-fictif-164-aaaaaaaaaaaaaaa";
+        let _inv2 = issue_demo(&test, "tenant-a", code2, 900, false).await;
+        let (status, _, body) = exchange(&app, &format!(r#"{{"code":"{code2}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let claim2 = serde_json::from_str::<Value>(&body).expect("json")["claim"]
+            .as_str()
+            .expect("claim")
+            .to_owned();
+        let (status, headers, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/demo/abort",
+            &[
+                ("origin", ORIGIN),
+                ("content-type", "application/json"),
+                ("cookie", &google_session),
+            ],
+            &format!(r#"{{"claim":"{claim2}"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(set_cookies(&headers).is_empty());
+        let (status, _, _) = claim(&app, &claim2, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let active_demo_sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_sessions s JOIN browser_identities i \
+             ON i.id = s.identity_id WHERE i.issuer = $1 AND s.revoked_at IS NULL",
+        )
+        .bind(DEMO_ISSUER)
+        .fetch_one(&test.pool)
+        .await
+        .expect("sessions");
+        assert_eq!(active_demo_sessions, 0);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_cookie_isolated_google_priority_until_logout_and_expiry() {
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        // Fin parallèle, ordre 1 : démo d'abord (cookie distinct),
+        // puis callback Google présentant le cookie démo — il est
+        // effacé, la session démo révoquée, /me Google des deux
+        // côtés, démo seule refusée ensuite.
+        let code = "code-parallele-un-fictif-164-aaaaaaaa";
+        let _inv = issue_demo(&test, "tenant-a", code, 900, false).await;
+        let (status, headers, _) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo_session =
+            cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo cookie");
+        assert!(cookie_pair(&set_cookies(&headers), SESSION_COOKIE).is_none());
+        let (state, tx) = start(&app).await;
+        let both_tx = format!("{tx}; {demo_session}");
+        let (status, headers, _) =
+            callback(&app, Some(&both_tx), &format!("code=good&state={state}")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let cookies = set_cookies(&headers);
+        let google_session = cookie_pair(&cookies, SESSION_COOKIE).expect("google cookie");
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with(DEMO_SESSION_COOKIE) && c.contains("Max-Age=0")),
+            "cookie démo non effacé au callback: {cookies:?}"
+        );
+        let both = format!("{google_session}; {demo_session}");
+        let (status, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &both)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["auth_method"], "browser_session");
+        let (status, _, _) =
+            request(app.clone(), "GET", "/me", &[("cookie", &demo_session)], "").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "démo révoquée au callback"
+        );
+
+        // Fin parallèle, ordre 2 : même liaison navigateur, le
+        // callback n'a jamais vu le cookie démo — la révocation
+        // par liaison est déjà définitive avant toute requête
+        // commune. Expiration puis chute du cookie Google dans le
+        // navigateur ne font pas réapparaître la démo.
+        let code2 = "code-parallele-deux-fictif-164-aaaaaa";
+        let _inv2 = issue_demo(&test, "tenant-a", code2, 900, false).await;
+        let (status, headers, _, binding2) =
+            exchange_and_claim_with_binding(&app, &format!(r#"{{"code":"{code2}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo2 = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo2");
+        let (state, tx, _) = start_with_binding(&app, Some(&binding2)).await;
+        let callback_cookies = format!("{tx}; {binding2}");
+        let (status, headers, _) = callback(
+            &app,
+            Some(&callback_cookies),
+            &format!("code=good&state={state}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let google2 = cookie_pair(&set_cookies(&headers), SESSION_COOKIE).expect("google2");
+        let both2 = format!("{google2}; {demo2}");
+        let (status, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &both2)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["auth_method"], "browser_session", "priorité Google");
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        // Expiration Google : les deux cookies = 401, aucun repli.
+        sqlx::query(
+            "UPDATE browser_sessions SET expires_at = 1 WHERE identity_id IN \
+             (SELECT id FROM browser_identities WHERE issuer != $1)",
+        )
+        .bind(DEMO_ISSUER)
+        .execute(&test.pool)
+        .await
+        .expect("expire google");
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &both2)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "pas de repli démo");
+        // Cookie Google tombé du navigateur : démo déjà révoquée.
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &demo2)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "pas de résurrection démo");
+        // Déconnexion possible malgré expiration Google + cookie
+        // démo résiduel (garde CSRF sur la session qui décide) :
+        // les deux cookies sont effacés.
+        let (status, headers, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("cookie", &both2), ("origin", ORIGIN)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookies = set_cookies(&headers);
+        for name in [SESSION_COOKIE, DEMO_SESSION_COOKIE] {
+            assert!(
+                cookies
+                    .iter()
+                    .any(|c| c.starts_with(name) && c.contains("Max-Age=0")),
+                "{name} non effacé: {cookies:?}"
+            );
+        }
+        let _ = csrf;
+
+        // Déconnexion Google valide avec cookie démo résiduel :
+        // les deux sessions sont révoquées, démo seule refusée.
+        let code3 = "code-parallele-trois-fictif-164-aaaaa";
+        let _inv3 = issue_demo(&test, "tenant-a", code3, 900, false).await;
+        let (status, headers, _) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code3}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo3 = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo3");
+        let google3 = login(&app, "good").await;
+        let both3 = format!("{google3}; {demo3}");
+        let (status, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &both3)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["auth_method"], "browser_session");
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        let (status, headers, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[
+                ("cookie", &both3),
+                ("origin", ORIGIN),
+                ("x-ohada-csrf", &csrf),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookies = set_cookies(&headers);
+        for name in [SESSION_COOKIE, DEMO_SESSION_COOKIE] {
+            assert!(
+                cookies
+                    .iter()
+                    .any(|c| c.starts_with(name) && c.contains("Max-Age=0")),
+                "{name} non effacé: {cookies:?}"
+            );
+        }
+        for cookie in [&google3, &demo3, &both3] {
+            let (status, _, _) =
+                request(app.clone(), "GET", "/me", &[("cookie", cookie)], "").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        // Isolation stricte : identifiant démo dans le cookie
+        // Google (et inverse) n'authentifie jamais.
+        let code4 = "code-isolation-fictif-164-aaaaaaaaaa";
+        let _inv4 = issue_demo(&test, "tenant-a", code4, 900, false).await;
+        let (status, headers, _) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code4}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo4 = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo4");
+        let demo4_id = demo4.split('=').nth(1).expect("id").to_owned();
+        let swapped = format!("{SESSION_COOKIE}={demo4_id}");
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &swapped)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &demo4)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_revoked_by_google_callback_and_logout_without_common_request() {
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        // Démo A (navigateur 1) et démo B (navigateur 2, autre liaison).
+        let code_a = "code-tour4-a-fictif-164-aaaaaaaaaaaa";
+        let _inv_a = issue_demo(&test, "tenant-a", code_a, 900, false).await;
+        let (status, headers, _, binding_a) =
+            exchange_and_claim_with_binding(&app, &format!(r#"{{"code":"{code_a}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo_a = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo A");
+        let code_b = "code-tour4-b-fictif-164-aaaaaaaaaaaa";
+        let _inv_b = issue_demo(&test, "tenant-a", code_b, 900, false).await;
+        let (status, headers, _, binding_b) =
+            exchange_and_claim_with_binding(&app, &format!(r#"{{"code":"{code_b}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo_b = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo B");
+        assert_ne!(binding_a, binding_b);
+
+        // Callback Google du navigateur 1 SANS cookie démo présenté
+        // et sans aucune requête commune préalable : la démo A est
+        // révoquée côté serveur dès le callback, la démo B intacte.
+        let (state, tx, _) = start_with_binding(&app, Some(&binding_a)).await;
+        let callback_cookies = format!("{tx}; {binding_a}");
+        let (status, headers, _) = callback(
+            &app,
+            Some(&callback_cookies),
+            &format!("code=good&state={state}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let google = cookie_pair(&set_cookies(&headers), SESSION_COOKIE).expect("google");
+        // Aucun /me commun : démo A seule déjà refusée.
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &demo_a)], "").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "démo A révoquée au callback"
+        );
+        let (status, _, body) =
+            request(app.clone(), "GET", "/me", &[("cookie", &demo_b)], "").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "démo autre navigateur intacte: {body}"
+        );
+        let (status, _, body) =
+            request(app.clone(), "GET", "/me", &[("cookie", &google)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // Expiration Google puis chute de son cookie : pas de retour A.
+        sqlx::query(
+            "UPDATE browser_sessions SET expires_at = 1 WHERE identity_id IN \
+             (SELECT id FROM browser_identities WHERE issuer != $1)",
+        )
+        .bind(DEMO_ISSUER)
+        .execute(&test.pool)
+        .await
+        .expect("expire google");
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &demo_a)], "").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "pas de résurrection démo A"
+        );
+
+        // Claim pas encore déposé, même liaison : callback Google
+        // (sans cookie démo) révoque la session non réclamée, le
+        // claim ensuite est brûlé même après déconnexion Google.
+        let code_c = "code-tour4-c-fictif-164-aaaaaaaaaaaa";
+        let _inv_c = issue_demo(&test, "tenant-a", code_c, 900, false).await;
+        let (status, headers, body) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code_c}"}}"#),
+            &[("cookie", &binding_a)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).is_none());
+        let claim_c = serde_json::from_str::<Value>(&body).expect("json")["claim"]
+            .as_str()
+            .expect("claim")
+            .to_owned();
+        let (state, tx, _) = start_with_binding(&app, Some(&binding_a)).await;
+        let callback_cookies = format!("{tx}; {binding_a}");
+        let (status, headers, _) = callback(
+            &app,
+            Some(&callback_cookies),
+            &format!("code=good&state={state}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let google2 = cookie_pair(&set_cookies(&headers), SESSION_COOKIE).expect("google2");
+        let (status, headers, _) = claim(&app, &claim_c, &[("cookie", &binding_a)]).await;
+        // Tour 5 : revérifié sous verrou de liaison, session
+        // Google active = 409 et claim brûlé (avant : rotation
+        // refusée 401 sur session déjà révoquée).
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "session révoquée au callback, claim brûlé"
+        );
+        assert!(cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).is_none());
+        // Déconnexion par la seule liaison (cookies de session
+        // tombés) + Origin exact : définitive, claim toujours mort.
+        let (status, headers, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("cookie", &binding_a), ("origin", ORIGIN)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookies = set_cookies(&headers);
+        for name in [SESSION_COOKIE, DEMO_SESSION_COOKIE, BROWSER_BINDING_COOKIE] {
+            assert!(
+                cookies
+                    .iter()
+                    .any(|c| c.starts_with(name) && c.contains("Max-Age=0")),
+                "{name} non effacé: {cookies:?}"
+            );
+        }
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &google2)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = claim(&app, &claim_c, &[("cookie", &binding_a)]).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "claim définitivement brûlé"
+        );
+        // Démo B toujours intacte après bascule/déconnexion du navigateur 1.
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &demo_b)], "").await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Échec de persistance au callback : erreur propagée,
+        // aucune session Google émise, démo B toujours active.
+        let demo_b_identity: String = sqlx::query_scalar(
+            "SELECT identity_id FROM demo_invitations WHERE tenant_id = 'tenant-a' \
+             AND session_id_hash IN (SELECT id_hash FROM browser_sessions \
+               WHERE revoked_at IS NULL) LIMIT 1",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("demo B identity");
+        sqlx::query(&format!(
+            "CREATE TRIGGER fail_demo_revoke BEFORE UPDATE OF revoked_at \
+             ON browser_sessions WHEN NEW.revoked_at IS NOT NULL \
+             AND OLD.identity_id = '{demo_b_identity}' \
+             BEGIN SELECT RAISE(ABORT, 'persistance fictive'); END"
+        ))
+        .execute(&test.pool)
+        .await
+        .expect("trigger");
+        let (state, tx, _) = start_with_binding(&app, Some(&binding_b)).await;
+        let callback_cookies = format!("{tx}; {binding_b}");
+        let (status, headers, _) = callback(
+            &app,
+            Some(&callback_cookies),
+            &format!("code=good&state={state}"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "erreur non ignorée"
+        );
+        assert!(
+            cookie_pair(&set_cookies(&headers), SESSION_COOKIE).is_none(),
+            "aucune session Google émise si la révocation échoue"
+        );
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &demo_b)], "").await;
+        assert_eq!(status, StatusCode::OK, "rollback : démo B intacte");
+        // Échec de persistance à la déconnexion par liaison : même
+        // verdict, démo B intacte, puis succès une fois levé.
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("cookie", &binding_b), ("origin", ORIGIN)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &demo_b)], "").await;
+        assert_eq!(status, StatusCode::OK);
+        sqlx::query("DROP TRIGGER fail_demo_revoke")
+            .execute(&test.pool)
+            .await
+            .expect("drop trigger");
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("cookie", &binding_b), ("origin", ORIGIN)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &demo_b)], "").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "logout par liaison définitif"
+        );
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_quota_per_source_and_foreign_origin_never_feeds_it() {
+        // Chaîne de confiance établie : toutes les occurrences XFF
+        // dans l'ordre, dernière entrée seule ; gauche falsifiée
+        // ignorée ; IPv6 regroupée /64.
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 198.51.100.9"),
+        );
+        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.10"));
+        assert_eq!(demo_source(&headers, None, true), "v4:203.0.113.10");
+        // Hors chaîne de confiance : XFF entièrement ignoré, pair
+        // TCP seul — un en-tête forgé ne change pas de compteur.
+        let peer: SocketAddr = "192.0.2.7:1234".parse().expect("peer");
+        assert_eq!(demo_source(&headers, Some(peer), false), "v4:192.0.2.7");
+        assert_eq!(demo_source(&headers, None, false), "unknown");
+        // Occurrences/entrées hors bornes en chaîne de confiance :
+        // en-tête ignoré, repli pair TCP.
+        let mut many = HeaderMap::new();
+        for _ in 0..(DEMO_XFF_MAX_VALUES + 1) {
+            many.append("x-forwarded-for", HeaderValue::from_static("203.0.113.10"));
+        }
+        assert_eq!(demo_source(&many, Some(peer), true), "v4:192.0.2.7");
+        let mut huge = HeaderMap::new();
+        huge.insert(
+            "x-forwarded-for",
+            HeaderValue::from_str(&"1.1.1.1, ".repeat(200)).expect("header"),
+        );
+        assert_eq!(demo_source(&huge, Some(peer), true), "v4:192.0.2.7");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("2001:db8:1:2:3:4:5:6"),
+        );
+        assert_eq!(demo_source(&headers, None, true), "v6:2001:db8:1:2::/64");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("2001:db8:1:2:ffff::99"),
+        );
+        assert_eq!(demo_source(&headers, None, true), "v6:2001:db8:1:2::/64");
+        assert_eq!(
+            demo_source(&HeaderMap::new(), Some(peer), true),
+            "v4:192.0.2.7"
+        );
+
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let code1 = "code-source-un-fictif-164-aaaaaaaaaaa";
+        let code2 = "code-source-deux-fictif-164-aaaaaaaaa";
+        let _inv1 = issue_demo(&test, "tenant-a", code1, 900, false).await;
+        let inv2 = issue_demo(&test, "tenant-a", code2, 900, false).await;
+        // Origine étrangère répétée : 403 avant base, aucun quota
+        // alimenté, l'invité légitime échange ensuite.
+        for _ in 0..(DEMO_EXCHANGE_FAILURE_LIMIT + 5) {
+            let (status, _, _) = request(
+                app.clone(),
+                "POST",
+                "/auth/demo/exchange",
+                &[
+                    ("origin", "https://evil.example.test"),
+                    ("content-type", "application/json"),
+                    ("x-forwarded-for", "203.0.113.10"),
+                ],
+                &format!(r#"{{"code":"{code1}"}}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (status, _, _) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code1}"}}"#),
+            &[("x-forwarded-for", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Échecs de la source A, occurrences XFF multiples (gauche
+        // falsifiée variée, même dernière entrée) : A verrouillée,
+        // B inchangée.
+        for i in 0..DEMO_EXCHANGE_FAILURE_LIMIT {
+            let spoofed = format!("198.51.100.{i}");
+            let (status, _, _) = exchange(
+                &app,
+                r#"{"code":"code-inconnu-fictif-164-aaaaaaaaaaaa"}"#,
+                &[
+                    ("x-forwarded-for", &spoofed),
+                    ("x-forwarded-for", "203.0.113.10"),
+                ],
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code2}"}}"#),
+            &[("x-forwarded-for", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(consumed_at(&test, &inv2).await.is_none());
+        let (status, _, _) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code2}"}}"#),
+            &[("x-forwarded-for", "203.0.113.11")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "autre invité non bloqué");
+        assert!(consumed_at(&test, &inv2).await.is_some());
+        // Rétention bornée des compteurs démo : vieux compteur démo
+        // purgé hors chemin public, compteur Bearer <redacted> intact,
+        // compteur démo récent/verrouillé conservé.
+        let now = unix_timestamp().expect("now");
+        let old = now - DEMO_QUOTA_RETENTION_SECONDS - 60;
+        for (key, updated_at, locked_until) in [
+            ("demo-exchange:vieux", old, None),
+            ("jeton-bearer-vieux", old, None),
+            ("demo-exchange:recent", now, None),
+            ("demo-exchange:verrouille", old, Some(now + 300)),
+            ("binding-alloc:vieux", old, None),
+            ("binding-alloc:recent", now, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_auth_state \
+                 (token_hash, failures, failure_window_start, locked_until, \
+                  rate_window_start, request_count, updated_at) \
+                 VALUES ($1, 1, $2, $3, $2, 0, $2)",
+            )
+            .bind(key)
+            .bind(updated_at)
+            .bind(locked_until)
+            .execute(&test.pool)
+            .await
+            .expect("quota fixture");
+        }
+        assert!(purge_demo_records_once(&test.state).await);
+        let keys: Vec<String> =
+            sqlx::query_scalar("SELECT token_hash FROM api_auth_state ORDER BY token_hash")
+                .fetch_all(&test.pool)
+                .await
+                .expect("quota keys");
+        assert!(
+            !keys.iter().any(|key| key == "demo-exchange:vieux"),
+            "{keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| key == "jeton-bearer-vieux"),
+            "{keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| key == "demo-exchange:recent"),
+            "{keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| key == "demo-exchange:verrouille"),
+            "{keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|key| key == "binding-alloc:vieux"),
+            "{keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| key == "binding-alloc:recent"),
+            "{keys:?}"
+        );
         let _ = std::fs::remove_file(&test.db_path);
     }
 

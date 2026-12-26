@@ -9,6 +9,7 @@ import SettingsPage from "@/features/settings/SettingsPage"
 import UploadPage from "@/features/upload/UploadPage"
 import DashboardPage from "@/features/dashboard/DashboardPage"
 import ConnexionPage from "@/features/auth/ConnexionPage"
+import DemoPage from "@/features/auth/DemoPage"
 import { logoutBrowserSession } from "@/api/client"
 import { activeCountryCode, countryName } from "@/features/dashboard/dashboard"
 import { loadTenantSettings, tenantSettingsKey } from "@/features/settings/settingsQuery"
@@ -218,7 +219,7 @@ export default function App() {
   const isLedger = location.pathname === "/ledger"
   const isReconciliation = location.pathname === "/reconciliation"
   const isSettings = location.pathname === "/settings"
-  const pineHeader = isHome || isLedger || isReconciliation || isSettings || location.pathname === "/connexion"
+  const pineHeader = isHome || isLedger || isReconciliation || isSettings || location.pathname === "/connexion" || location.pathname === "/connexion/demo"
   return (
     <div
       className={cn(
@@ -264,6 +265,7 @@ export default function App() {
       >
         <Routes>
           <Route path="/connexion" element={<ConnexionPage />} />
+          <Route path="/connexion/demo" element={<DemoPage />} />
           <Route path="/" element={<Protected><DashboardPage /></Protected>} />
           <Route path="/ledger" element={<Protected><LedgerPage /></Protected>} />
           <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />

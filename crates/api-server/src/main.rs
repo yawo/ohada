@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use api_server::{
-    connect_database, parse_cors_origins, parse_google_auth_config, parse_sn_enabled,
-    parse_tenant_credentials, resolve_bind_address, router, run_migrations, seed_accounts,
-    AppState,
+    connect_database, parse_cors_origins, parse_demo_auth_config, parse_google_auth_config,
+    parse_sn_enabled, parse_tenant_credentials, resolve_bind_address, router, run_migrations,
+    seed_accounts, AppState,
 };
 use std::env;
 
@@ -32,6 +32,15 @@ async fn main() -> Result<()> {
     // avant toute opération DB. Le secret vient de l'environnement
     // (Secret Manager en préprod), jamais du dépôt ni des logs.
     let google_auth = parse_google_auth_config(|name| match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => Some(String::new()),
+    })
+    .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
+    // #164 : lien de démo désactivé par défaut ; flag ouvert avec
+    // origine ou liste de tenants fictifs invalide = démarrage
+    // bloqué, avant toute opération DB.
+    let demo_auth = parse_demo_auth_config(|name| match env::var(name) {
         Ok(value) => Some(value),
         Err(env::VarError::NotPresent) => None,
         Err(_) => Some(String::new()),
@@ -67,7 +76,8 @@ async fn main() -> Result<()> {
     eprintln!("seeded {seeded} accounts from embedded SYSCOHADA catalog");
     let mut state = AppState::new(pool, token_hash_key)?
         .with_sn_enabled(sn_enabled)
-        .with_google_auth(google_auth)?;
+        .with_google_auth(google_auth)?
+        .with_demo_auth(demo_auth)?;
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
     }
@@ -134,7 +144,30 @@ async fn main() -> Result<()> {
             }
         });
     }
+    // Nettoyage démo + verrous de liaison (#164/#166) hors chemin
+    // public : démarrage puis chaque heure, flag démo ouvert ou
+    // fermé (callback Google et déconnexion créent des lignes de
+    // verrou même flag fermé). Plusieurs instances peuvent purger
+    // en parallèle (DELETE idempotents bornés à la rétention).
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                if !api_server::purge_demo_records_once(&state).await {
+                    eprintln!("warning: demo purge failed");
+                }
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(address).await?;
-    axum::serve(listener, router(state)).await?;
+    // ConnectInfo : adresse du pair pour le quota démo par source
+    // (repli quand X-Forwarded-For est inexploitable).
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

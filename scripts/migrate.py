@@ -34,6 +34,10 @@ MIGRATIONS = {
         ROOT / "migrations/0020_proposal_blocked_cases.sql",
         ROOT / "migrations/sqlite/0021_senegal_draft_tenant_config.sql",
         ROOT / "migrations/0022_browser_sessions.sql",
+        ROOT / "migrations/0023_demo_invitations.sql",
+        ROOT / "migrations/0024_demo_claim.sql",
+        ROOT / "migrations/0025_browser_binding.sql",
+        ROOT / "migrations/0026_browser_binding_locks.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -59,6 +63,10 @@ MIGRATIONS = {
         ROOT / "migrations/0020_proposal_blocked_cases.sql",
         ROOT / "migrations/pg/0021_senegal_draft_tenant_config.sql",
         ROOT / "migrations/0022_browser_sessions.sql",
+        ROOT / "migrations/0023_demo_invitations.sql",
+        ROOT / "migrations/0024_demo_claim.sql",
+        ROOT / "migrations/0025_browser_binding.sql",
+        ROOT / "migrations/0026_browser_binding_locks.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

@@ -248,16 +248,110 @@ export async function fetchMe(fetchImpl?: (input: Request) => Promise<Response>)
   // réveiller les autres onglets reverrouillés pendant
   // l'approbation (#165 tour 4). Sans marqueur de départ dans
   // cet onglet, aucun effet.
-  if (me.auth_method === "browser_session") {
+  if (me.auth_method === "browser_session" || me.auth_method === "demo_session") {
     announceConfirmedBrowserSession()
   }
   return me
 }
 
-/** GET /auth/session-config : bouton Google proposé ou non. */
-export async function fetchSessionConfig(): Promise<{ google_enabled: boolean }> {
+/** GET /auth/session-config : Google / lien de démo proposés ou non. */
+export async function fetchSessionConfig(): Promise<{
+  google_enabled: boolean
+  demo_enabled: boolean
+}> {
   const client = api()
   return callApi(client.GET("/auth/session-config", {}))
+}
+
+/**
+ * POST /auth/demo/exchange (#164) : le code ne part que dans le
+ * corps, même origine, sans suivre de redirection. Aucun cookie
+ * n'est déposé à l'échange : la réponse rend un claim court, en
+ * mémoire vive uniquement, à présenter après revalidation
+ * multi-onglets (voir claimDemoSession). Toute erreur générique.
+ */
+export async function exchangeDemoCode(code: string): Promise<string> {
+  let response: Response
+  try {
+    response = await fetch(`${window.location.origin}/auth/demo/exchange`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    })
+  } catch {
+    throw new ApiError("network", "Échange impossible, réessayez avec un nouveau lien")
+  }
+  if (!response.ok) {
+    throw toApiError(response.status, undefined)
+  }
+  const body = (await response.json().catch(() => null)) as {
+    claim?: unknown
+  } | null
+  if (typeof body?.claim !== "string" || body.claim === "") {
+    throw new ApiError("network", "Échange impossible, réessayez avec un nouveau lien")
+  }
+  return body.claim
+}
+
+async function postDemoClaim(path: string, claim: string): Promise<void> {
+  let response: Response
+  try {
+    response = await fetch(`${window.location.origin}${path}`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ claim }),
+    })
+  } catch {
+    throw new ApiError("network", "Échange impossible, réessayez avec un nouveau lien")
+  }
+  if (!response.ok) {
+    throw toApiError(response.status, undefined)
+  }
+}
+
+/**
+ * POST /auth/demo/claim (#164 tour 2) : second temps, après
+ * revalidation multi-onglets. C'est ici seulement que le serveur
+ * dépose le cookie de session démo ; il refuse (409) si une
+ * session est devenue active entre-temps, sans l'écraser.
+ */
+export async function claimDemoSession(claim: string): Promise<void> {
+  await postDemoClaim("/auth/demo/claim", claim)
+}
+
+/**
+ * POST /auth/demo/abort : changement multi-onglets détecté après
+ * l'échange, le claim est brûlé et la session démo jamais
+ * déposée est révoquée, sans toucher au cookie partagé.
+ */
+export async function abortDemoClaim(claim: string): Promise<void> {
+  await postDemoClaim("/auth/demo/abort", claim)
+}
+
+/**
+ * Sonde /me sans effet de bord (ni CSRF ni identité installés) :
+ * vrai si une session navigateur est active dans le cookie
+ * partagé au moment de l'appel. Sert la revalidation avant claim.
+ */
+export async function hasActiveBrowserSession(): Promise<boolean> {
+  try {
+    const response = await fetch(`${window.location.origin}/me`, {
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+    })
+    return response.ok
+  } catch {
+    // Réseau incertain : traiter comme session possible, le claim
+    // ne doit pas déposer le cookie dans le doute.
+    return true
+  }
 }
 
 /**

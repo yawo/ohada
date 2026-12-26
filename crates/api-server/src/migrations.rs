@@ -134,6 +134,22 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0022_browser_sessions.sql",
         include_str!("../../../migrations/0022_browser_sessions.sql"),
     ),
+    (
+        "0023_demo_invitations.sql",
+        include_str!("../../../migrations/0023_demo_invitations.sql"),
+    ),
+    (
+        "0024_demo_claim.sql",
+        include_str!("../../../migrations/0024_demo_claim.sql"),
+    ),
+    (
+        "0025_browser_binding.sql",
+        include_str!("../../../migrations/0025_browser_binding.sql"),
+    ),
+    (
+        "0026_browser_binding_locks.sql",
+        include_str!("../../../migrations/0026_browser_binding_locks.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -230,6 +246,22 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0022_browser_sessions.sql",
         include_str!("../../../migrations/0022_browser_sessions.sql"),
+    ),
+    (
+        "0023_demo_invitations.sql",
+        include_str!("../../../migrations/0023_demo_invitations.sql"),
+    ),
+    (
+        "0024_demo_claim.sql",
+        include_str!("../../../migrations/0024_demo_claim.sql"),
+    ),
+    (
+        "0025_browser_binding.sql",
+        include_str!("../../../migrations/0025_browser_binding.sql"),
+    ),
+    (
+        "0026_browser_binding_locks.sql",
+        include_str!("../../../migrations/0026_browser_binding_locks.sql"),
     ),
 ];
 

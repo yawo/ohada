@@ -12,12 +12,72 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Connexion Google activee ou non
-         * @description Public, sans cache. Indique seulement si le bouton Google doit etre propose ; aucune donnee sensible. Desactive par defaut (OHADA_GOOGLE_AUTH_ENABLED).
+         * Connexion Google / lien de demo actives ou non
+         * @description Public, sans cache. Indique seulement si le bouton Google et le lien de demo doivent etre proposes ; aucune donnee sensible. Pose la liaison navigateur opaque signee cote serveur __Secure-ohada_browser_binding si un mode est actif (jamais une authentification ; une valeur forgee ou alteree est non reconnue, remplacee, et n'alloue aucune ligne de verrou). Desactives par defaut (OHADA_GOOGLE_AUTH_ENABLED, OHADA_DEMO_LINK_ENABLED).
          */
         get: operations["getSessionConfig"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/demo/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Echanger un code de demo a usage unique contre un claim court (aucun cookie depose)
+         * @description POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Consommation atomique a usage unique et creation de la session navigateur (60 min max) dans la meme transaction, SANS deposer de cookie : la reponse rend un claim court (2 min, memoire navigateur uniquement, stocke hache) a presenter a POST /auth/demo/claim apres revalidation multi-onglets. Tenant fictif d'une liste explicite et scopes read seuls, jamais choisis par le navigateur. Refus generique indiscernable, quotas d'echecs par source, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Aucune route d'emission publique.
+         */
+        post: operations["exchangeDemoLink"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/demo/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Deposer le cookie de session demo apres revalidation
+         * @description POST meme origine exacte, claim dans le corps. Second temps de l'echange : le navigateur a revalide son etat multi-onglets (generation/configuration inchangees, /me sans session). Le serveur reverifie au moment du depot qu'aucune session Google ou demo n'est active : session ouverte entre-temps = 409, claim brule, aucun Set-Cookie, session intacte. Sinon claim consomme atomiquement, identifiant de session tourne, cookie demo distinct __Host-ohada_demo_session depose (jamais le cookie Google). Liaison navigateur signee de l'echange exigee (absente, non reconnue ou divergente = claim brule). Priorite Google cote serveur si les deux cookies coexistent ; le callback Google revoque definitivement les sessions demo de la meme liaison, sans requete commune ; expiration ou deconnexion Google ne font jamais reapparaitre l'identite demo concurrente. Claim expire/rejoue : refus generique.
+         */
+        post: operations["claimDemoSession"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/demo/abort": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bruler un claim demo sans deposer de cookie
+         * @description POST meme origine exacte, claim dans le corps. Changement multi-onglets detecte apres l'echange : claim brule et session demo jamais deposee revoquee, sans toucher au cookie partage.
+         */
+        post: operations["abortDemoClaim"];
         delete?: never;
         options?: never;
         head?: never;
@@ -75,7 +135,7 @@ export interface paths {
         put?: never;
         /**
          * Deconnexion de la session navigateur
-         * @description Revoque la session en base et efface le cookie. Sous cookie valide, exige Origin exact et en-tete X-OHADA-CSRF. Sans cookie, idempotent.
+         * @description Revoque dans une transaction les sessions presentees (Google et demo, cookies distincts) et toutes les sessions de la meme liaison navigateur, erreurs propagees, puis efface les cookies de session et de liaison : aucune identite demo concurrente ne reapparait apres deconnexion, meme cookies de session tombes (Origin exact alors exige). Sous session qui decide valide, exige Origin exact et en-tete X-OHADA-CSRF. Sans cookie, idempotent. Liaison signee seule sans session associee : allocation de sa ligne de verrou bornee par quota par source (30 / 5 min), au-dela 429 sans allocation ; liaison forgee non reconnue, aucune allocation.
          */
         post: operations["logoutBrowserSession"];
         delete?: never;
@@ -1351,7 +1411,7 @@ export interface components {
              * @description Mode d'authentification effectif de cette requete
              * @enum {string}
              */
-            auth_method: "bearer" | "browser_session";
+            auth_method: "bearer" | "browser_session" | "demo_session";
             /** @description Jeton CSRF propre a la session navigateur (en-tete X-OHADA-CSRF sur les ecritures), null en mode Bearer. Ne jamais stocker dans localStorage. */
             csrf_token: string | null;
             /**
@@ -1640,8 +1700,176 @@ export interface operations {
                 content: {
                     "application/json": {
                         google_enabled: boolean;
+                        demo_enabled: boolean;
                     };
                 };
+            };
+        };
+    };
+    exchangeDemoLink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Code d'invitation emis par l'operateur, jamais journalise */
+                    code: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Invitation consommee, claim court rendu, aucun cookie depose */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        status: "ok";
+                        tenant_id: string;
+                        scopes: "read"[];
+                        /** Format: int64 */
+                        session_expires_at: number;
+                        /** @description Claim court a presenter a /auth/demo/claim, jamais journalise ni stocke */
+                        claim: string;
+                        /** Format: int64 */
+                        claim_expires_at: number;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Lien de demo desactive */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session deja active, code non consomme */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Quota d'echecs d'echange atteint */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    claimDemoSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Claim court rendu par l'echange, jamais journalise */
+                    claim: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Session demo ouverte (cookie depose) */
+            200: {
+                headers: {
+                    "Set-Cookie"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        status: "ok";
+                        tenant_id: string;
+                        scopes: "read"[];
+                        /** Format: int64 */
+                        session_expires_at: number;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Lien de demo desactive */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session deja active, claim brule, aucun cookie depose */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Quota d'echecs atteint */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    abortDemoClaim: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Claim court rendu par l'echange, jamais journalise */
+                    claim: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Claim brule, session demo revoquee, aucun cookie depose */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Lien de demo desactive */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session deja active, claim brule, aucun cookie depose */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Quota d'echecs atteint */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -1725,6 +1953,13 @@ export interface operations {
                 };
             };
             403: components["responses"]["Forbidden"];
+            /** @description Quota d'allocation de liaison depasse */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     openapiSpec: {

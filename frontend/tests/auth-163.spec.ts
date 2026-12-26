@@ -9,6 +9,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import {
   createHash,
+  createHmac,
   createSign,
   generateKeyPairSync,
   randomUUID,
@@ -248,6 +249,8 @@ test.beforeAll(async () => {
       FRONTEND_DIST_DIR: path.join(repoRoot, "frontend", "dist"),
       STORAGE_DIR: path.join(workDir, "storage"),
       OHADA_GOOGLE_AUTH_ENABLED: "true",
+      OHADA_DEMO_LINK_ENABLED: "true",
+      OHADA_DEMO_TENANT_IDS: TENANT,
       GOOGLE_OIDC_ISSUER: ISSUER,
       GOOGLE_OIDC_CLIENT_ID: CLIENT_ID,
       GOOGLE_OIDC_CLIENT_SECRET: CLIENT_SECRET,
@@ -362,6 +365,108 @@ test("expiration de session : retour connexion sans ancien tenant", async ({
     page.getByRole("heading", { name: "Connexion à OHADA" }),
   ).toBeVisible()
   await expect(page.getByText(TENANT)).toHaveCount(0)
+})
+
+test("démo puis vrai callback Google : révocation définitive sans requête commune", async ({
+  page,
+  context,
+}) => {
+  // Invitation démo fictive, comme scripts/demo_link.py.
+  const code = "code-demo-callback-fictif-166-0123456789"
+  const invitationId = randomUUID()
+  const identityId = randomUUID()
+  const db = new DatabaseSync(dbPath)
+  try {
+    const now = Math.floor(Date.now() / 1000)
+    db.prepare(
+      `INSERT INTO browser_identities
+       (id, issuer, subject, tenant_id, actor_id, display_email, scopes,
+        disabled_at, created_at, updated_at)
+       VALUES (?, 'ohada-demo', ?, ?, 'demo', NULL, 'read', NULL, ?, ?)`,
+    ).run(identityId, invitationId, TENANT, now, now)
+    db.prepare(
+      `INSERT INTO demo_invitations
+       (id, code_hash, tenant_id, identity_id, created_at, expires_at,
+        consumed_at, revoked_at, session_id_hash)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)`,
+    ).run(
+      invitationId,
+      createHmac("sha256", "cle-fictive-163-0123456789abcdef")
+        .update(`demo-code:${code}`)
+        .digest("hex"),
+      TENANT,
+      identityId,
+      now,
+      now + 900,
+    )
+  } finally {
+    db.close()
+  }
+  await page.goto(`${APP}/connexion/demo#code=${code}`)
+  await page.getByRole("button", { name: "Ouvrir la démo" }).click()
+  await expect(page.getByText(TENANT).first()).toBeVisible()
+  let jar = await context.cookies(APP)
+  expect(jar.some((c) => c.name === "__Host-ohada_demo_session")).toBe(true)
+  expect(jar.some((c) => c.name === "__Secure-ohada_browser_binding")).toBe(true)
+  // Autre onglet, même navigateur : vrai parcours Google
+  // (start -> fournisseur fictif -> form_post callback).
+  const other = await context.newPage()
+  // Session démo active : /connexion redirige, on démarre le
+  // parcours Google par sa vraie route de départ.
+  await other.goto(`${APP}/auth/google/start`)
+  await other.getByRole("link", { name: "Approuver" }).click()
+  await expect(other.getByText(TENANT).first()).toBeVisible()
+  // Dès le callback, avant tout /me portant les deux cookies :
+  // cookie démo effacé et session démo révoquée en base.
+  jar = await context.cookies(APP)
+  expect(jar.some((c) => c.name === "__Host-ohada_demo_session")).toBe(false)
+  expect(jar.some((c) => c.name === "__Host-ohada_session")).toBe(true)
+  const check = new DatabaseSync(dbPath)
+  try {
+    const row = check
+      .prepare(
+        "SELECT revoked_at FROM browser_sessions WHERE identity_id = ?",
+      )
+      .get(identityId) as { revoked_at: unknown }
+    expect(row.revoked_at).not.toBeNull()
+  } finally {
+    check.close()
+  }
+  for (const tab of [page, other]) {
+    const me = await tab.evaluate(async () => {
+      const response = await fetch("/me", { credentials: "include" })
+      return { status: response.status, body: await response.json() }
+    })
+    expect(me.status).toBe(200)
+    expect(me.body.auth_method).toBe("browser_session")
+    expect(me.body.actor).toBe("alice")
+  }
+  // Expiration Google puis chute de son cookie : aucune
+  // résurrection démo.
+  const expire = new DatabaseSync(dbPath)
+  try {
+    expire
+      .prepare(
+        `UPDATE browser_sessions SET expires_at = 1
+         WHERE identity_id IN
+           (SELECT id FROM browser_identities WHERE issuer != 'ohada-demo')`,
+      )
+      .run()
+  } finally {
+    expire.close()
+  }
+  const meExpired = await page.evaluate(async () => {
+    const response = await fetch("/me", { credentials: "include" })
+    return response.status
+  })
+  expect(meExpired).toBe(401)
+  await context.clearCookies({ name: "__Host-ohada_session" })
+  const meAfterDrop = await page.evaluate(async () => {
+    const response = await fetch("/me", { credentials: "include" })
+    return response.status
+  })
+  expect(meAfterDrop).toBe(401)
+  await other.close()
 })
 
 test("jeton manuel dans Réglages, sans cookie de session", async ({
