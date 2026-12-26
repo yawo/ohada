@@ -97,6 +97,12 @@ pub(crate) const TRANSACTION_COOKIE: &str = "__Secure-ohada_oidc_tx";
 /// intersite ; seule sa valeur hachée est stockée.
 pub(crate) const BROWSER_BINDING_COOKIE: &str = "__Secure-ohada_browser_binding";
 const BROWSER_BINDING_TTL_SECONDS: i64 = 24 * 60 * 60;
+/// Rétention des lignes de verrou de liaison (#166 tour 6) :
+/// 48 h après la dernière transition, soit au-delà du cookie de
+/// liaison (24 h) et de la session navigateur maximale (24 h).
+/// Une liaison encore active (session, transaction OIDC ou claim
+/// non expirés) n'est jamais purgée, quelle que soit son ancienneté.
+const BROWSER_BINDING_LOCK_RETENTION_SECONDS: i64 = 48 * 60 * 60;
 pub(crate) const CSRF_HEADER: &str = "x-ohada-csrf";
 const TRANSACTION_TTL_SECONDS: i64 = 600;
 const DEFAULT_SESSION_TTL_SECONDS: i64 = 4 * 60 * 60;
@@ -798,6 +804,20 @@ async fn lock_binding(
     binding_hash: &str,
     now: i64,
 ) -> Result<i64, ApiError> {
+    // UPDATE d'abord : sur ligne existante, file d'attente FIFO du
+    // verrou de ligne PostgreSQL (l'insertion spéculative
+    // `ON CONFLICT` peut contourner la file, #166 tour 6).
+    let generation: Option<i64> = sqlx::query_scalar(
+        "UPDATE browser_binding_locks SET updated_at = $2 \
+         WHERE binding_hash = $1 RETURNING generation",
+    )
+    .bind(binding_hash)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(generation) = generation {
+        return Ok(generation);
+    }
     sqlx::query(
         "INSERT INTO browser_binding_locks (binding_hash, generation, updated_at) \
          VALUES ($1, 0, $2) ON CONFLICT (binding_hash) DO NOTHING",
@@ -1603,6 +1623,33 @@ async fn purge_demo_records(state: &AppState, now: i64) -> Result<(), ApiError> 
     )
     .bind(format!("{DEMO_QUOTA_KEY_PREFIX}%"))
     .bind(now - DEMO_QUOTA_RETENTION_SECONDS)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    // Verrous de liaison (#166 tour 6) : le callback Google et la
+    // déconnexion alimentent cette table même flag démo fermé, la
+    // purge tourne donc aussi flag fermé (tâche de fond du
+    // binaire). Suppression seulement au-delà de la rétention ET
+    // sans liaison active : aucune session non révoquée/non
+    // expirée, aucune transaction OIDC en cours, aucun claim démo
+    // en cours sur cette liaison. Une transition en vol tient le
+    // verrou de ligne (PostgreSQL) : le DELETE attend, puis
+    // réévalue `updated_at` rafraîchi et ne supprime pas.
+    sqlx::query(
+        "DELETE FROM browser_binding_locks \
+         WHERE updated_at < $1 \
+           AND NOT EXISTS (SELECT 1 FROM browser_sessions \
+             WHERE browser_binding_hash = browser_binding_locks.binding_hash \
+               AND revoked_at IS NULL AND expires_at > $2) \
+           AND NOT EXISTS (SELECT 1 FROM oidc_transactions \
+             WHERE browser_binding_hash = browser_binding_locks.binding_hash \
+               AND expires_at > $2) \
+           AND NOT EXISTS (SELECT 1 FROM demo_invitations d \
+             JOIN browser_sessions s ON s.id_hash = d.session_id_hash \
+             WHERE s.browser_binding_hash = browser_binding_locks.binding_hash \
+               AND d.claim_hash IS NOT NULL AND d.claim_expires_at > $2)",
+    )
+    .bind(now - BROWSER_BINDING_LOCK_RETENTION_SECONDS)
     .bind(now)
     .execute(&state.pool)
     .await?;
@@ -3798,6 +3845,80 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn binding_lock_retention_purges_inactive_preserves_active_flag_off() {
+        // #166 tour 6 : purge des verrous même flag démo fermé
+        // (test_app sans démo), liaison active jamais effacée.
+        let test = test_app("read").await;
+        let now = unix_timestamp().expect("now");
+        let old = now - BROWSER_BINDING_LOCK_RETENTION_SECONDS - 60;
+        for (hash, updated_at) in [
+            ("vieux-inactif", old),
+            ("vieux-session-expiree", old),
+            ("vieux-actif", old),
+            ("vieux-transaction", old),
+            ("recent", now),
+        ] {
+            sqlx::query(
+                "INSERT INTO browser_binding_locks (binding_hash, generation, updated_at) \
+                 VALUES ($1, 7, $2)",
+            )
+            .bind(hash)
+            .bind(updated_at)
+            .execute(&test.pool)
+            .await
+            .expect("lock fixture");
+        }
+        for (id_hash, expires_at, binding) in [
+            ("hash-expire", now - 60, "vieux-session-expiree"),
+            ("hash-actif", now + 3600, "vieux-actif"),
+        ] {
+            sqlx::query(
+                "INSERT INTO browser_sessions \
+                 (id_hash, identity_id, created_at, expires_at, revoked_at, \
+                  last_seen_at, browser_binding_hash) \
+                 VALUES ($1, 'id-1', $2, $3, NULL, $2, $4)",
+            )
+            .bind(id_hash)
+            .bind(now)
+            .bind(expires_at)
+            .bind(binding)
+            .execute(&test.pool)
+            .await
+            .expect("session fixture");
+        }
+        sqlx::query(
+            "INSERT INTO oidc_transactions \
+             (id_hash, state_hash, nonce, pkce_verifier, created_at, expires_at, \
+              browser_binding_hash) \
+             VALUES ('tx-hash', 'state-hash', 'nonce', 'verifier', $1, $2, \
+                     'vieux-transaction')",
+        )
+        .bind(now)
+        .bind(now + 600)
+        .execute(&test.pool)
+        .await
+        .expect("tx fixture");
+        assert!(purge_demo_records_once(&test.state).await);
+        let locks: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT binding_hash, generation FROM browser_binding_locks \
+             ORDER BY binding_hash",
+        )
+        .fetch_all(&test.pool)
+        .await
+        .expect("locks after purge");
+        assert_eq!(
+            locks,
+            vec![
+                ("recent".to_owned(), 7),
+                ("vieux-actif".to_owned(), 7),
+                ("vieux-transaction".to_owned(), 7),
+            ],
+            "génération des liaisons actives préservée"
+        );
         let _ = std::fs::remove_file(&test.db_path);
     }
 

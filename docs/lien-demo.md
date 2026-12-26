@@ -106,8 +106,11 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   identifiant d'invitation non secret. Enregistrements terminaux,
   claims expirés et compteurs de quota démo purgés après 24 h de
   rétention, hors chemin public : tâche de fond du serveur
-  (démarrage puis chaque heure, flag ouvert) ou `purge`
-  ci-dessous, jamais à l'échange.
+  (démarrage puis chaque heure) ou `purge` ci-dessous, jamais à
+  l'échange. Les lignes de verrou de liaison sont purgées après
+  48 h sans transition, y compris flag démo fermé (le callback
+  Google et la déconnexion les alimentent), sauf liaison encore
+  active (session, transaction OIDC ou claim non expirés).
 
 ## Configuration serveur
 

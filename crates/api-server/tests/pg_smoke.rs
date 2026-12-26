@@ -2353,8 +2353,6 @@ async fn pg_smoke_demo_link_exchange() -> Result<()> {
 #[tokio::test]
 #[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
 async fn pg_smoke_demo_google_concurrent_binding_serialized() -> Result<()> {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
     let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
         eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
         return Ok(());
@@ -2487,236 +2485,333 @@ async fn pg_smoke_demo_google_concurrent_binding_serialized() -> Result<()> {
         Ok(code)
     }
 
-    // Liaison du navigateur, posée par session-config.
-    let (status, headers, _) = raw(
-        app1.clone(),
-        "GET",
-        "/auth/session-config",
-        vec![],
-        String::new(),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    let binding = cookie_pair(&headers, "__Secure-ohada_browser_binding").expect("binding");
-    let binding_value = binding.split('=').nth(1).expect("binding value").to_owned();
-    let mut mac = Hmac::<Sha256>::new_from_slice(&[9u8; 32]).expect("hmac key");
-    mac.update(format!("browser-binding:{binding_value}").as_bytes());
-    let binding_hash = format!("{:x}", mac.finalize().into_bytes());
-
-    // Parcours Google prêt (transaction liée à la même liaison).
-    let (status, headers, _) = raw(
-        app1.clone(),
-        "GET",
-        "/auth/google/start",
-        vec![("cookie".into(), binding.clone())],
-        String::new(),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    let location = headers
-        .get(header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .expect("location")
-        .to_owned();
-    let state_param = location
-        .split("state=")
-        .nth(1)
-        .and_then(|rest| rest.split('&').next())
-        .expect("state")
-        .to_owned();
-    let tx_cookie = cookie_pair(&headers, "__Secure-ohada_oidc_tx").expect("tx cookie");
-
-    // Manche 1 : échange démo (instance 2) contre callback Google
-    // (instance 1), verrou de liaison tenu par une 3e connexion.
-    let code = issue_demo(&pool1, &tenant, &suffix, now).await?;
-    let mut hold = pool1.begin().await?;
-    sqlx::query(
-        "INSERT INTO browser_binding_locks (binding_hash, generation, updated_at) \
-         VALUES ($1, 0, $2) ON CONFLICT (binding_hash) DO NOTHING",
-    )
-    .bind(&binding_hash)
-    .bind(now)
-    .execute(&mut *hold)
-    .await?;
-    sqlx::query("UPDATE browser_binding_locks SET updated_at = $2 WHERE binding_hash = $1")
-        .bind(&binding_hash)
-        .bind(now)
-        .execute(&mut *hold)
+    // #166 tour 6 : deux ordres DÉTERMINISTES par transition.
+    // Un verrou externe tenu bloque les deux opérations ; l'ordre
+    // d'arrivée dans la file d'attente du verrou de ligne est
+    // imposé et vérifié via pg_stat_activity avant de libérer :
+    // la première spawnée prend le verrou en premier (file FIFO
+    // PostgreSQL), la seconde voit son effet. Aucune issue
+    // « 200 ou 409 » acceptée : chaque ordre a son résultat exact.
+    async fn new_binding(app: Router) -> Result<(String, String)> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let (status, headers, _) =
+            raw(app, "GET", "/auth/session-config", vec![], String::new()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let binding = cookie_pair(&headers, "__Secure-ohada_browser_binding").expect("binding");
+        let value = binding.split('=').nth(1).expect("binding value").to_owned();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&[9u8; 32]).expect("hmac key");
+        mac.update(format!("browser-binding:{value}").as_bytes());
+        Ok((binding, format!("{:x}", mac.finalize().into_bytes())))
+    }
+    async fn google_start(app: Router, binding: &str) -> Result<(String, String)> {
+        let (status, headers, _) = raw(
+            app,
+            "GET",
+            "/auth/google/start",
+            vec![("cookie".into(), binding.to_owned())],
+            String::new(),
+        )
         .await?;
-    let exchange = tokio::spawn(raw(
-        app2.clone(),
-        "POST",
-        "/auth/demo/exchange",
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let location = headers
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("location")
+            .to_owned();
+        let state_param = location
+            .split("state=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .expect("state")
+            .to_owned();
+        let tx_cookie = cookie_pair(&headers, "__Secure-ohada_oidc_tx").expect("tx cookie");
+        Ok((state_param, tx_cookie))
+    }
+    async fn hold_lock<'a>(
+        pool: &'a sqlx::AnyPool,
+        binding_hash: &str,
+        now: i64,
+    ) -> Result<sqlx::Transaction<'a, sqlx::Any>> {
+        // Ligne commitée d'abord : sinon le rollback du verrou
+        // tenu la supprime et les deux opérations se disputent
+        // l'insertion sans ordre. Sur ligne existante, la file du
+        // verrou de ligne est FIFO.
+        sqlx::query(
+            "INSERT INTO browser_binding_locks (binding_hash, generation, updated_at) \
+             VALUES ($1, 0, $2) ON CONFLICT (binding_hash) DO NOTHING",
+        )
+        .bind(binding_hash)
+        .bind(now)
+        .execute(pool)
+        .await?;
+        let mut hold = pool.begin().await?;
+        sqlx::query("UPDATE browser_binding_locks SET updated_at = $2 WHERE binding_hash = $1")
+            .bind(binding_hash)
+            .bind(now)
+            .execute(&mut *hold)
+            .await?;
+        Ok(hold)
+    }
+    async fn lock_waiters(pool: &sqlx::AnyPool) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND query LIKE '%browser_binding_locks%'",
+        )
+        .fetch_one(pool)
+        .await?)
+    }
+    async fn wait_lock_waiters(pool: &sqlx::AnyPool, baseline: i64, expected: i64) {
+        for _ in 0..100 {
+            if lock_waiters(pool).await.expect("waiters") >= baseline + expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{expected} opération(s) en file sur le verrou de liaison");
+    }
+    async fn active_demo(pool: &sqlx::AnyPool, binding_hash: &str, now: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM browser_sessions s \
+             JOIN browser_identities i ON i.id = s.identity_id \
+             WHERE s.browser_binding_hash = $1 AND s.revoked_at IS NULL \
+               AND s.expires_at > $2 AND i.issuer = 'ohada-demo'",
+        )
+        .bind(binding_hash)
+        .bind(now)
+        .fetch_one(pool)
+        .await?)
+    }
+    async fn invitation_consumed(pool: &sqlx::AnyPool, code: &str) -> Result<bool> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&[9u8; 32]).expect("hmac key");
+        mac.update(format!("demo-code:{code}").as_bytes());
+        let code_hash = format!("{:x}", mac.finalize().into_bytes());
+        let consumed: Option<i64> =
+            sqlx::query_scalar("SELECT consumed_at FROM demo_invitations WHERE code_hash = $1")
+                .bind(code_hash)
+                .fetch_one(pool)
+                .await?;
+        Ok(consumed.is_some())
+    }
+    fn exchange_headers(binding: &str, origin: &str) -> Vec<(String, String)> {
         vec![
             ("origin".into(), origin.into()),
             ("content-type".into(), "application/json".into()),
-            ("cookie".into(), binding.clone()),
-        ],
-        format!(r#"{{"code":"{code}"}}"#),
-    ));
-    let callback = tokio::spawn(raw(
-        app1.clone(),
-        "POST",
-        "/auth/google/callback",
-        vec![
-            (
-                "content-type".into(),
-                "application/x-www-form-urlencoded".into(),
-            ),
-            ("cookie".into(), format!("{tx_cookie}; {binding}")),
-        ],
-        format!("code=good&state={state_param}"),
-    ));
-    let mut exchange = exchange;
-    let mut callback = callback;
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(700), &mut exchange)
-            .await
-            .is_err(),
-        "échange sérialisé sur la liaison"
-    );
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), &mut callback)
-            .await
-            .is_err(),
-        "callback sérialisé sur la liaison"
-    );
-    hold.rollback().await?;
-    let (exchange_status, _, exchange_body) = exchange.await??;
-    let (callback_status, callback_headers, _) = callback.await??;
-    assert_eq!(callback_status, StatusCode::SEE_OTHER);
-    assert!(
-        exchange_status == StatusCode::OK || exchange_status == StatusCode::CONFLICT,
-        "échange {exchange_status} {exchange_body}"
-    );
-    if exchange_status == StatusCode::OK {
-        // Échange passé avant le callback : sa session a été
-        // révoquée par la bascule, le claim est mort.
+            ("cookie".into(), binding.into()),
+        ]
+    }
+    async fn claim_status(
+        app: Router,
+        claim: &str,
+        binding: &str,
+        origin: &str,
+    ) -> Result<StatusCode> {
+        let (status, _, _) = raw(
+            app,
+            "POST",
+            "/auth/demo/claim",
+            exchange_headers(binding, origin),
+            format!(r#"{{"claim":"{claim}"}}"#),
+        )
+        .await?;
+        Ok(status)
+    }
+
+    // Cas A — callback Google premier, échange second : refus 409
+    // exact, invitation non consommée, Google actif, démo aucune.
+    {
+        let (binding, binding_hash) = new_binding(app1.clone()).await?;
+        let (state_param, tx_cookie) = google_start(app1.clone(), &binding).await?;
+        let code = issue_demo(&pool1, &tenant, &suffix, now).await?;
+        let hold = hold_lock(&pool1, &binding_hash, now).await?;
+        let baseline = lock_waiters(&pool1).await?;
+        let callback = tokio::spawn(raw(
+            app1.clone(),
+            "POST",
+            "/auth/google/callback",
+            vec![
+                (
+                    "content-type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
+                ("cookie".into(), format!("{tx_cookie}; {binding}")),
+            ],
+            format!("code=good&state={state_param}"),
+        ));
+        wait_lock_waiters(&pool1, baseline, 1).await;
+        let exchange = tokio::spawn(raw(
+            app2.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            exchange_headers(&binding, origin),
+            format!(r#"{{"code":"{code}"}}"#),
+        ));
+        wait_lock_waiters(&pool1, baseline, 2).await;
+        hold.rollback().await?;
+        let (callback_status, callback_headers, _) = callback.await??;
+        let (exchange_status, _, exchange_body) = exchange.await??;
+        assert_eq!(callback_status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            exchange_status,
+            StatusCode::CONFLICT,
+            "transition première = refus exact : {exchange_body}"
+        );
+        assert!(
+            !invitation_consumed(&pool1, &code).await?,
+            "invitation non consommée"
+        );
+        assert_eq!(active_demo(&pool2, &binding_hash, now).await?, 0);
+        let google = cookie_pair(&callback_headers, "__Host-ohada_session").expect("google");
+        let (status, _, body) = raw(
+            app2.clone(),
+            "GET",
+            "/me",
+            vec![("cookie".into(), google)],
+            String::new(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    // Cas B — échange premier, callback second : échange 200,
+    // session démo révoquée par la bascule, claim inutilisable,
+    // sans premier /me commun.
+    {
+        let (binding, binding_hash) = new_binding(app1.clone()).await?;
+        let (state_param, tx_cookie) = google_start(app1.clone(), &binding).await?;
+        let code = issue_demo(&pool1, &tenant, &suffix, now).await?;
+        let hold = hold_lock(&pool1, &binding_hash, now).await?;
+        let baseline = lock_waiters(&pool1).await?;
+        let exchange = tokio::spawn(raw(
+            app2.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            exchange_headers(&binding, origin),
+            format!(r#"{{"code":"{code}"}}"#),
+        ));
+        wait_lock_waiters(&pool1, baseline, 1).await;
+        let callback = tokio::spawn(raw(
+            app1.clone(),
+            "POST",
+            "/auth/google/callback",
+            vec![
+                (
+                    "content-type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ),
+                ("cookie".into(), format!("{tx_cookie}; {binding}")),
+            ],
+            format!("code=good&state={state_param}"),
+        ));
+        wait_lock_waiters(&pool1, baseline, 2).await;
+        hold.rollback().await?;
+        let (exchange_status, _, exchange_body) = exchange.await??;
+        let (callback_status, _, _) = callback.await??;
+        assert_eq!(
+            exchange_status,
+            StatusCode::OK,
+            "échange premier = succès exact : {exchange_body}"
+        );
+        assert_eq!(callback_status, StatusCode::SEE_OTHER);
+        assert!(invitation_consumed(&pool1, &code).await?);
         let claim = serde_json::from_str::<Value>(&exchange_body)?["claim"]
             .as_str()
             .expect("claim")
             .to_owned();
-        let (status, _, _) = raw(
-            app2.clone(),
+        assert_eq!(
+            claim_status(app2.clone(), &claim, &binding, origin).await?,
+            StatusCode::CONFLICT,
+            "claim inutilisable après bascule"
+        );
+        assert_eq!(active_demo(&pool2, &binding_hash, now).await?, 0);
+    }
+
+    // Cas C — déconnexion première, échange second : refus 409
+    // exact, invitation non consommée.
+    {
+        let (binding, binding_hash) = new_binding(app1.clone()).await?;
+        let code = issue_demo(&pool1, &tenant, &suffix, now).await?;
+        let hold = hold_lock(&pool1, &binding_hash, now).await?;
+        let baseline = lock_waiters(&pool1).await?;
+        let logout = tokio::spawn(raw(
+            app1.clone(),
             "POST",
-            "/auth/demo/claim",
+            "/auth/logout",
             vec![
                 ("origin".into(), origin.into()),
-                ("content-type".into(), "application/json".into()),
                 ("cookie".into(), binding.clone()),
             ],
-            format!(r#"{{"claim":"{claim}"}}"#),
-        )
-        .await?;
-        assert_ne!(status, StatusCode::OK, "claim démo mort après bascule");
+            String::new(),
+        ));
+        wait_lock_waiters(&pool1, baseline, 1).await;
+        let exchange = tokio::spawn(raw(
+            app2.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            exchange_headers(&binding, origin),
+            format!(r#"{{"code":"{code}"}}"#),
+        ));
+        wait_lock_waiters(&pool1, baseline, 2).await;
+        hold.rollback().await?;
+        let (logout_status, _, _) = logout.await??;
+        let (exchange_status, _, exchange_body) = exchange.await??;
+        assert_eq!(logout_status, StatusCode::OK);
+        assert_eq!(
+            exchange_status,
+            StatusCode::CONFLICT,
+            "logout premier = refus exact : {exchange_body}"
+        );
+        assert!(!invitation_consumed(&pool1, &code).await?);
+        assert_eq!(active_demo(&pool2, &binding_hash, now).await?, 0);
     }
-    // Invariant en base, sans /me commun : Google actif, démo aucune.
-    let active_demo: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS BIGINT) FROM browser_sessions s \
-         JOIN browser_identities i ON i.id = s.identity_id \
-         WHERE s.browser_binding_hash = $1 AND s.revoked_at IS NULL \
-           AND s.expires_at > $2 AND i.issuer = 'ohada-demo'",
-    )
-    .bind(&binding_hash)
-    .bind(now)
-    .fetch_one(&pool2)
-    .await?;
-    assert_eq!(active_demo, 0, "aucune démo concurrente active");
-    let google = cookie_pair(&callback_headers, "__Host-ohada_session").expect("google cookie");
-    let (status, _, body) = raw(
-        app2.clone(),
-        "GET",
-        "/me",
-        vec![("cookie".into(), google)],
-        String::new(),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
 
-    // Manche 2 : échange démo contre déconnexion par liaison.
-    // Session Google expirée côté serveur : l'échange passe ses
-    // contrôles préalables et atteint le verrou (sinon 409 avant).
-    sqlx::query("UPDATE browser_sessions SET expires_at = 1 WHERE identity_id = $1")
-        .bind(format!("id-google-{suffix}"))
-        .execute(&pool1)
-        .await?;
-    let code2 = issue_demo(&pool1, &tenant, &suffix, now).await?;
-    let mut hold = pool1.begin().await?;
-    sqlx::query("UPDATE browser_binding_locks SET updated_at = $2 WHERE binding_hash = $1")
-        .bind(&binding_hash)
-        .bind(now)
-        .execute(&mut *hold)
-        .await?;
-    let mut exchange = tokio::spawn(raw(
-        app2.clone(),
-        "POST",
-        "/auth/demo/exchange",
-        vec![
-            ("origin".into(), origin.into()),
-            ("content-type".into(), "application/json".into()),
-            ("cookie".into(), binding.clone()),
-        ],
-        format!(r#"{{"code":"{code2}"}}"#),
-    ));
-    let mut logout = tokio::spawn(raw(
-        app1.clone(),
-        "POST",
-        "/auth/logout",
-        vec![
-            ("origin".into(), origin.into()),
-            ("cookie".into(), binding.clone()),
-        ],
-        String::new(),
-    ));
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(700), &mut exchange)
-            .await
-            .is_err(),
-        "échange sérialisé (logout)"
-    );
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), &mut logout)
-            .await
-            .is_err(),
-        "logout sérialisé"
-    );
-    hold.rollback().await?;
-    let (exchange_status, _, exchange_body) = exchange.await??;
-    let (logout_status, _, _) = logout.await??;
-    assert_eq!(logout_status, StatusCode::OK);
-    assert!(
-        exchange_status == StatusCode::OK || exchange_status == StatusCode::CONFLICT,
-        "échange {exchange_status} {exchange_body}"
-    );
-    if exchange_status == StatusCode::OK {
+    // Cas D — échange premier, déconnexion seconde : échange 200,
+    // session révoquée, claim inutilisable.
+    {
+        let (binding, binding_hash) = new_binding(app1.clone()).await?;
+        let code = issue_demo(&pool1, &tenant, &suffix, now).await?;
+        let hold = hold_lock(&pool1, &binding_hash, now).await?;
+        let baseline = lock_waiters(&pool1).await?;
+        let exchange = tokio::spawn(raw(
+            app2.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            exchange_headers(&binding, origin),
+            format!(r#"{{"code":"{code}"}}"#),
+        ));
+        wait_lock_waiters(&pool1, baseline, 1).await;
+        let logout = tokio::spawn(raw(
+            app1.clone(),
+            "POST",
+            "/auth/logout",
+            vec![
+                ("origin".into(), origin.into()),
+                ("cookie".into(), binding.clone()),
+            ],
+            String::new(),
+        ));
+        wait_lock_waiters(&pool1, baseline, 2).await;
+        hold.rollback().await?;
+        let (exchange_status, _, exchange_body) = exchange.await??;
+        let (logout_status, _, _) = logout.await??;
+        assert_eq!(
+            exchange_status,
+            StatusCode::OK,
+            "échange premier = succès exact : {exchange_body}"
+        );
+        assert_eq!(logout_status, StatusCode::OK);
         let claim = serde_json::from_str::<Value>(&exchange_body)?["claim"]
             .as_str()
             .expect("claim")
             .to_owned();
-        let (status, _, _) = raw(
-            app2.clone(),
-            "POST",
-            "/auth/demo/claim",
-            vec![
-                ("origin".into(), origin.into()),
-                ("content-type".into(), "application/json".into()),
-                ("cookie".into(), binding.clone()),
-            ],
-            format!(r#"{{"claim":"{claim}"}}"#),
-        )
-        .await?;
-        assert_ne!(status, StatusCode::OK, "claim démo mort après logout");
+        assert_eq!(
+            claim_status(app2.clone(), &claim, &binding, origin).await?,
+            StatusCode::UNAUTHORIZED,
+            "claim inutilisable après logout"
+        );
+        assert_eq!(active_demo(&pool2, &binding_hash, now).await?, 0);
     }
-    let active_demo: i64 = sqlx::query_scalar(
-        "SELECT CAST(COUNT(*) AS BIGINT) FROM browser_sessions s \
-         JOIN browser_identities i ON i.id = s.identity_id \
-         WHERE s.browser_binding_hash = $1 AND s.revoked_at IS NULL \
-           AND s.expires_at > $2 AND i.issuer = 'ohada-demo'",
-    )
-    .bind(&binding_hash)
-    .bind(now)
-    .fetch_one(&pool2)
-    .await?;
-    assert_eq!(active_demo, 0, "aucune démo active après logout concurrent");
     Ok(())
 }

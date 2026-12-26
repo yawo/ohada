@@ -369,6 +369,27 @@ def purge() -> None:
                 "AND updated_at < ? AND (locked_until IS NULL OR locked_until <= ?)",
                 ("demo-exchange:%", cutoff, int(time.time())),
             ),
+            # Verrous de liaison : rétention 48 h, liaison active
+            # (session/transaction/claim non expirés) jamais purgée.
+            (
+                "DELETE FROM browser_binding_locks WHERE updated_at < ? "
+                "AND NOT EXISTS (SELECT 1 FROM browser_sessions "
+                "WHERE browser_binding_hash = browser_binding_locks.binding_hash "
+                "AND revoked_at IS NULL AND expires_at > ?) "
+                "AND NOT EXISTS (SELECT 1 FROM oidc_transactions "
+                "WHERE browser_binding_hash = browser_binding_locks.binding_hash "
+                "AND expires_at > ?) "
+                "AND NOT EXISTS (SELECT 1 FROM demo_invitations d "
+                "JOIN browser_sessions s ON s.id_hash = d.session_id_hash "
+                "WHERE s.browser_binding_hash = browser_binding_locks.binding_hash "
+                "AND d.claim_hash IS NOT NULL AND d.claim_expires_at > ?)",
+                (
+                    int(time.time()) - 48 * 3600,
+                    int(time.time()),
+                    int(time.time()),
+                    int(time.time()),
+                ),
+            ),
         ]
     )
     print("nettoyage démo terminé (enregistrements terminaux > 24 h)")

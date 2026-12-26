@@ -45,6 +45,7 @@ class DemoLinkScriptTest(unittest.TestCase):
             "0023_demo_invitations.sql",
             "0024_demo_claim.sql",
             "0025_browser_binding.sql",
+            "0026_browser_binding_locks.sql",
         ):
             conn.executescript((ROOT / "migrations" / migration).read_text())
         conn.commit()
@@ -133,13 +134,37 @@ class DemoLinkScriptTest(unittest.TestCase):
         old = int(time.time()) - 3 * 24 * 3600
         conn = sqlite3.connect(self.db_path)
         conn.execute("UPDATE demo_invitations SET created_at = ?, expires_at = ?", (old, old + 900))
+        # Verrous : vieux inactif purgé, vieux actif et récent gardés.
+        now = int(time.time())
+        conn.execute(
+            "INSERT INTO browser_identities (id, issuer, subject, tenant_id, "
+            "actor_id, scopes, created_at, updated_at) VALUES "
+            "('id-google', 'https://issuer.example.test', 'sub', "
+            "'tenant-demo-fictif', 'alice', 'read', ?, ?)", (now, now))
+        identity_id = "id-google"
+        conn.executemany(
+            "INSERT INTO browser_binding_locks VALUES (?, 1, ?)",
+            [("vieux-inactif", old), ("vieux-actif", old), ("recent", now)],
+        )
+        conn.execute(
+            "INSERT INTO browser_sessions (id_hash, identity_id, created_at, "
+            "expires_at, revoked_at, last_seen_at, browser_binding_hash) "
+            "VALUES ('hash-active', ?, ?, ?, NULL, ?, 'vieux-actif')",
+            (identity_id, now, now + 3600, now),
+        )
         conn.commit()
         conn.close()
         result = self.run_script("purge")
         self.assertEqual(result.returncode, 0, result.stderr)
         conn = sqlite3.connect(self.db_path)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM demo_invitations").fetchone()[0], 0)
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM browser_identities").fetchone()[0], 0)
+        # Identité démo purgée, identité Google active conservée.
+        self.assertEqual(
+            [r[0] for r in conn.execute("SELECT id FROM browser_identities")],
+            ["id-google"])
+        locks = [r[0] for r in conn.execute(
+            "SELECT binding_hash FROM browser_binding_locks ORDER BY binding_hash")]
+        self.assertEqual(locks, ["recent", "vieux-actif"])
         conn.close()
 
     def test_origin_validation_matches_server(self) -> None:

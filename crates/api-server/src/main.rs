@@ -74,7 +74,6 @@ async fn main() -> Result<()> {
     // le démarrage plutôt que de servir un ledger inutilisable.
     let seeded = seed_accounts(&pool).await?;
     eprintln!("seeded {seeded} accounts from embedded SYSCOHADA catalog");
-    let demo_auth_enabled = demo_auth.is_some();
     let mut state = AppState::new(pool, token_hash_key)?
         .with_sn_enabled(sn_enabled)
         .with_google_auth(google_auth)?
@@ -145,11 +144,12 @@ async fn main() -> Result<()> {
             }
         });
     }
-    // Nettoyage démo (#164/#166) hors chemin public : démarrage
-    // puis chaque heure, seulement si le flag démo est ouvert.
-    // Plusieurs instances peuvent purger en parallèle (DELETE
-    // idempotents bornés à la rétention).
-    if demo_auth_enabled {
+    // Nettoyage démo + verrous de liaison (#164/#166) hors chemin
+    // public : démarrage puis chaque heure, flag démo ouvert ou
+    // fermé (callback Google et déconnexion créent des lignes de
+    // verrou même flag fermé). Plusieurs instances peuvent purger
+    // en parallèle (DELETE idempotents bornés à la rétention).
+    {
         let state = state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
