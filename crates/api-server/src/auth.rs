@@ -1523,45 +1523,35 @@ pub(crate) async fn logout(
             return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf check failed"));
         }
     }
-    // #166 tours 7-8 : allocation pure bornée par source, quota
-    // appliqué à l'allocation EFFECTIVE, dans la transaction.
-    // L'exemption « liaison connue » n'est jamais décidée hors
-    // transaction : si cette transaction crée la ligne de la
-    // liaison présentée sans session associée (ligne purgée
-    // entre-temps comprise), elle annule et rejoue en réservant
-    // le quota AVANT les verrous (même ordre compteur → verrous
-    // que la purge, pas d'interblocage). Au-delà du quota, sans
-    // session active présentée : 429 sans allocation ; avec
-    // session active, déconnexion jamais bloquée, liaison pure
-    // écartée sans allocation.
+    // #166 tours 7-9 : allocation pure bornée par source, quota
+    // compté uniquement sur une allocation réellement validée.
+    // La transaction verrouille d'abord les liaisons (triées) :
+    // si elle crée effectivement la ligne de la liaison présentée
+    // et qu'aucune session ne lui est associée, le compteur est
+    // incrémenté dans CETTE transaction, avant commit — allocation
+    // et comptage valident ou annulent ensemble. Liaison déjà
+    // connue (ligne existante) ou adossée à une session : aucun
+    // comptage, révocation indépendante du quota, cookie de
+    // session absent compris. Quota dépassé : rollback (compteur
+    // inchangé, aucune ligne) ; sans session active présentée
+    // 429, avec session active rejeu sans la liaison pure, la
+    // déconnexion n'est jamais bloquée. Ordre de verrous :
+    // liaisons triées puis compteur ; la purge supprime compteurs
+    // et verrous en requêtes séparées et le script opérateur ne
+    // touche pas les compteurs d'allocation, aucun cycle — deux
+    // allocations concurrentes de même source se sérialisent sur
+    // le compteur après leurs liaisons distinctes.
     binding_hashes.sort();
     binding_hashes.dedup();
-    let mut force_reserve = false;
+    let mut drop_presented = false;
     let tx = loop {
         let mut attempt_hashes = binding_hashes.clone();
-        let mut tx = state.pool.begin().await?;
-        if force_reserve {
+        if drop_presented {
             if let Some(binding_hash) = &presented_binding_hash {
-                if !reserve_binding_allocation(
-                    &mut tx,
-                    &state,
-                    &headers,
-                    peer.map(|ConnectInfo(addr)| addr),
-                    now,
-                )
-                .await?
-                {
-                    if presented.is_empty() {
-                        tx.rollback().await?;
-                        return Err(ApiError::new(
-                            StatusCode::TOO_MANY_REQUESTS,
-                            "rate limit exceeded",
-                        ));
-                    }
-                    attempt_hashes.retain(|hash| hash != binding_hash);
-                }
+                attempt_hashes.retain(|hash| hash != binding_hash);
             }
         }
+        let mut tx = state.pool.begin().await?;
         // #166 tour 5 : même sérialisation par liaison que le
         // callback (verrou trié + génération), avant révocation.
         let mut presented_created = false;
@@ -1572,7 +1562,7 @@ pub(crate) async fn logout(
             }
             bump_binding_generation(&mut tx, binding_hash).await?;
         }
-        if presented_created && !force_reserve {
+        if presented_created {
             let binding_hash = presented_binding_hash.as_ref().expect("presented");
             let sessions: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM browser_sessions \
@@ -1581,9 +1571,24 @@ pub(crate) async fn logout(
             .bind(binding_hash)
             .fetch_one(&mut *tx)
             .await?;
-            if sessions == 0 {
+            if sessions == 0
+                && !reserve_binding_allocation(
+                    &mut tx,
+                    &state,
+                    &headers,
+                    peer.map(|ConnectInfo(addr)| addr),
+                    now,
+                )
+                .await?
+            {
                 tx.rollback().await?;
-                force_reserve = true;
+                if presented.is_empty() {
+                    return Err(ApiError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate limit exceeded",
+                    ));
+                }
+                drop_presented = true;
                 continue;
             }
         }
@@ -4206,8 +4211,12 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         // adossée à une session = exemptée ; autre source intacte.
         let test = test_app("read").await;
         let app = demo_app(&test);
+        let mut first_binding = String::new();
         for _ in 0..BROWSER_BINDING_ALLOCATION_LIMIT {
             let binding = issued_binding(&app).await;
+            if first_binding.is_empty() {
+                first_binding = binding.clone();
+            }
             let (status, _, _) = request(
                 app.clone(),
                 "POST",
@@ -4237,6 +4246,34 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
             binding_lock_count(&test).await,
             BROWSER_BINDING_ALLOCATION_LIMIT
         );
+        // #166 tour 9 : le refus n'a pas compté (rollback) et une
+        // liaison déjà connue se révoque quota plein, compteur
+        // inchangé — aucune nouvelle allocation, aucun comptage.
+        let counter: i64 = sqlx::query_scalar(
+            "SELECT request_count FROM api_auth_state \
+             WHERE token_hash LIKE 'binding-alloc:%'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("allocation counter");
+        assert_eq!(counter, BROWSER_BINDING_ALLOCATION_LIMIT);
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("origin", ORIGIN), ("cookie", &first_binding)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "liaison connue, quota plein");
+        let counter: i64 = sqlx::query_scalar(
+            "SELECT request_count FROM api_auth_state \
+             WHERE token_hash LIKE 'binding-alloc:%'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("allocation counter");
+        assert_eq!(counter, BROWSER_BINDING_ALLOCATION_LIMIT);
         // Autre source (chaîne de confiance XFF du fixture démo) :
         // allocation encore possible.
         let binding = issued_binding(&app).await;

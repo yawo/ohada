@@ -2819,14 +2819,17 @@ async fn pg_smoke_demo_google_concurrent_binding_serialized() -> Result<()> {
     Ok(())
 }
 
-/// #166 tour 8 : invariant quota à l'allocation effective sur
+/// #166 tours 8-9 : invariant quota à l'allocation effective sur
 /// PostgreSQL, flag démo fermé. La purge tient la suppression de
 /// la ligne de verrou en transaction ; la déconnexion de la même
 /// liaison signée (sans session) attend en file, puis la purge
 /// commit : la ligne recréée sans session associée doit passer
 /// par le quota — épuisé, refus 429 et aucune ligne. Contrôle
-/// positif quota libéré, puis session Google active jamais
-/// bloquée par le quota épuisé.
+/// positif quota libéré, révocation d'une liaison connue quota
+/// plein sans cookie de session (compteur inchangé : aucune
+/// allocation, aucun comptage), puis session Google active
+/// jamais bloquée par le quota épuisé. L'observation de la
+/// contention du verrou est obligatoire : sans elle, échec.
 #[tokio::test]
 #[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
 async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
@@ -2929,6 +2932,15 @@ async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
         .await?)
     }
 
+    async fn quota_count(pool: &sqlx::AnyPool, quota_key: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT CAST(request_count AS BIGINT) FROM api_auth_state WHERE token_hash = $1",
+        )
+        .bind(quota_key)
+        .fetch_one(pool)
+        .await?)
+    }
+
     // Liaison signée émise, ligne créée par une première
     // déconnexion (quota consommé : 1), puis vieillie.
     let (status, headers, _) = raw(
@@ -3006,6 +3018,7 @@ async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
         logout_headers.clone(),
         String::new(),
     ));
+    let mut contention_observed = false;
     for _ in 0..100 {
         let waiters: i64 = sqlx::query_scalar(
             "SELECT CAST(COUNT(*) AS BIGINT) FROM pg_stat_activity \
@@ -3014,10 +3027,15 @@ async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
         .fetch_one(&pool1)
         .await?;
         if waiters > baseline {
+            contention_observed = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert!(
+        contention_observed,
+        "contention du verrou de liaison non observée : preuve invalide"
+    );
     purge.commit().await?;
     let (status, _, body) = logout.await??;
     assert_eq!(
@@ -3029,6 +3047,11 @@ async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
         lock_rows(&pool1, &binding_hash).await?,
         0,
         "aucune ligne recréée hors quota"
+    );
+    assert_eq!(
+        quota_count(&pool1, &quota_key).await?,
+        30,
+        "refus sans allocation : compteur inchangé"
     );
 
     // Contrôle positif : quota libéré, même liaison recrée sa ligne.
@@ -3046,9 +3069,110 @@ async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(lock_rows(&pool1, &binding_hash).await?, 1);
+    assert_eq!(
+        quota_count(&pool1, &quota_key).await?,
+        1,
+        "allocation validée comptée une fois"
+    );
 
     // Session Google active + liaison pure purgée, quota épuisé :
     // déconnexion jamais bloquée, session révoquée, pas de ligne pure.
+    let (status, headers, _) = raw(
+        app2.clone(),
+        "GET",
+        "/auth/google/start",
+        vec![],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("location")
+        .to_owned();
+    let state_param = location
+        .split("state=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("state")
+        .to_owned();
+    let tx_cookie = cookie_pair(&headers, "__Secure-ohada_oidc_tx").expect("tx cookie");
+    let google_binding =
+        cookie_pair(&headers, "__Secure-ohada_browser_binding").expect("google binding");
+    let (status, headers, _) = raw(
+        app2.clone(),
+        "POST",
+        "/auth/google/callback",
+        vec![
+            (
+                "content-type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ),
+            ("cookie".into(), format!("{tx_cookie}; {google_binding}")),
+        ],
+        format!("code=good&state={state_param}"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let google_session = cookie_pair(&headers, "__Host-ohada_session").expect("google session");
+    let (status, _, me_body) = raw(
+        app2.clone(),
+        "GET",
+        "/me",
+        vec![("cookie".into(), google_session.clone())],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{me_body}");
+    let _csrf = serde_json::from_str::<Value>(&me_body)?["csrf_token"]
+        .as_str()
+        .expect("csrf")
+        .to_owned();
+    // #166 tour 9 : liaison connue (session Google associée,
+    // ligne existante), quota plein, déconnexion par la seule
+    // liaison sans cookie de session : révocation indépendante
+    // du quota, compteur inchangé (aucune allocation).
+    sqlx::query("UPDATE api_auth_state SET request_count = 30, rate_window_start = $2 WHERE token_hash = $1")
+        .bind(&quota_key)
+        .bind(now)
+        .execute(&pool1)
+        .await?;
+    let (status, _, body) = raw(
+        app2.clone(),
+        "POST",
+        "/auth/logout",
+        vec![
+            ("origin".into(), origin.into()),
+            ("cookie".into(), google_binding.clone()),
+        ],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "révocation liaison connue quota plein : {body}"
+    );
+    assert_eq!(
+        quota_count(&pool1, &quota_key).await?,
+        30,
+        "liaison connue : aucun comptage"
+    );
+    let (status, _, _) = raw(
+        app2.clone(),
+        "GET",
+        "/me",
+        vec![("cookie".into(), google_session.clone())],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "session révoquée par liaison"
+    );
+    // Nouvelle session Google pour le scénario suivant.
     let (status, headers, _) = raw(
         app2.clone(),
         "GET",
@@ -3131,6 +3255,11 @@ async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
         lock_rows(&pool1, &binding_hash).await?,
         0,
         "liaison pure écartée sans allocation"
+    );
+    assert_eq!(
+        quota_count(&pool1, &quota_key).await?,
+        30,
+        "liaison pure écartée : compteur inchangé"
     );
     let (status, _, _) = raw(
         app2.clone(),
