@@ -2270,20 +2270,38 @@ async fn pg_smoke_demo_link_exchange() -> Result<()> {
     } else {
         &second
     };
-    // Tour 2/3 : l'échange ne dépose aucun cookie, claim court
-    // rendu ; le claim dépose le cookie démo distinct après
-    // revalidation.
-    assert!(winner.1.get_all(header::SET_COOKIE).iter().next().is_none());
+    // Tour 2/3/4 : l'échange ne dépose aucun cookie de session,
+    // seulement le binding navigateur ; le claim (avec ce binding)
+    // dépose le cookie démo distinct après revalidation.
+    let binding = winner
+        .1
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("__Secure-ohada_browser_binding="))
+        .expect("binding cookie")
+        .split(';')
+        .next()
+        .expect("binding pair")
+        .to_owned();
+    assert!(winner
+        .1
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .all(|value| !value.contains("ohada_session=") && !value.contains("ohada_demo_session=")));
     let claim_value = serde_json::from_str::<Value>(&winner.2)?["claim"]
         .as_str()
         .expect("claim")
         .to_owned();
     let claim_body = format!(r#"{{"claim":"{claim_value}"}}"#);
+    let mut claim_request_headers = headers.to_vec();
+    claim_request_headers.push(("cookie", binding.as_str()));
     let (status, claim_headers, _) = raw(
         app2.clone(),
         "POST",
         "/auth/demo/claim",
-        &headers,
+        &claim_request_headers,
         &claim_body,
     )
     .await?;
