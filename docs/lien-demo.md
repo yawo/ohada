@@ -127,9 +127,17 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   L'exemption est décidée **dans la transaction** de
   déconnexion, à l'allocation effective : si la purge a supprimé
   la ligne entre-temps et que la transaction la recrée sans
-  session associée, le quota s'applique (annulation puis rejeu
-  avec réservation), y compris flag démo fermé ; la révocation
-  d'une session active n'est jamais bloquée par ce quota.
+  session associée, le quota s'applique, y compris flag démo
+  fermé. Le compteur n'est incrémenté que dans la transaction
+  qui valide effectivement l'allocation ; un refus annule tout
+  (compteur inchangé, aucune ligne) et rend 429 sans session
+  active. Avec session active, la déconnexion rejoue : la
+  transaction finale revalide la liaison présentée sous verrou
+  — devenue connue entre-temps (ligne créée ou session
+  associée), elle est révoquée sans quota ni comptage ;
+  toujours pure, elle est écartée sans ligne ni comptage. La
+  révocation d'une session active n'est jamais bloquée par ce
+  quota.
 
 ## Cycle de vie de la liaison signée et rotation de la clé
 

@@ -1445,6 +1445,100 @@ async fn reserve_binding_allocation(
     Ok(allocations <= BROWSER_BINDING_ALLOCATION_LIMIT)
 }
 
+/// Une tentative de transaction de déconnexion. Rend `false`
+/// uniquement sur refus de quota d'allocation pure (rollback,
+/// compteur inchangé, aucune ligne) ; `true` après commit des
+/// révocations. Au rejeu (`replay`, après un refus de quota avec
+/// session active présentée, #166 tour 10), la liaison présentée
+/// est revalidée sous verrou dans cette transaction finale :
+/// devenue connue entre-temps (ligne créée ou session associée),
+/// elle est révoquée sans quota ni comptage ; toujours pure, la
+/// ligne transitoirement verrouillée est supprimée dans la même
+/// transaction — aucune ligne créée hors quota, compteur
+/// inchangé. Le rejeu ne réserve donc jamais de quota.
+#[allow(clippy::too_many_arguments)]
+async fn logout_transaction(
+    state: &AppState,
+    presented: &[(String, String, String, bool)],
+    binding_hashes: &[String],
+    presented_binding_hash: Option<&str>,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    now: i64,
+    replay: bool,
+) -> Result<bool, ApiError> {
+    let mut tx = state.pool.begin().await?;
+    // #166 tour 5 : même sérialisation par liaison que le
+    // callback (verrou trié + génération), avant révocation.
+    let mut presented_created = false;
+    for binding_hash in binding_hashes {
+        let (_, created) = lock_binding(&mut tx, binding_hash, now).await?;
+        if created && presented_binding_hash == Some(binding_hash.as_str()) {
+            presented_created = true;
+        }
+    }
+    let mut discard_presented = false;
+    if presented_created {
+        let binding_hash = presented_binding_hash.expect("presented");
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_sessions \
+             WHERE browser_binding_hash = $1",
+        )
+        .bind(binding_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        if sessions == 0 {
+            if replay {
+                // Toujours pure au rejeu : écartée, ligne
+                // supprimée dans cette transaction, aucun
+                // comptage.
+                sqlx::query("DELETE FROM browser_binding_locks WHERE binding_hash = $1")
+                    .bind(binding_hash)
+                    .execute(&mut *tx)
+                    .await?;
+                discard_presented = true;
+            } else if !reserve_binding_allocation(&mut tx, state, headers, peer, now).await? {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+    }
+    for binding_hash in binding_hashes {
+        if discard_presented && presented_binding_hash == Some(binding_hash.as_str()) {
+            continue;
+        }
+        bump_binding_generation(&mut tx, binding_hash).await?;
+    }
+    for (session_hash, _, _, _) in presented {
+        sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = $1 \
+             WHERE id_hash = $2 AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(session_hash)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for binding_hash in binding_hashes {
+        if discard_presented && presented_binding_hash == Some(binding_hash.as_str()) {
+            continue;
+        }
+        // Toutes les sessions de la liaison (Google et démo) :
+        // la déconnexion est définitive même cookies de session
+        // tombés, sans toucher aux autres navigateurs.
+        sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = $1 \
+             WHERE browser_binding_hash = $2 AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(binding_hash)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// `POST /auth/logout` : déconnexion définitive côté serveur
 /// (#166 tour 4). Révoque, dans une seule transaction et erreurs
 /// propagées, les sessions présentées (Google et démo, cookies
@@ -1523,7 +1617,7 @@ pub(crate) async fn logout(
             return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf check failed"));
         }
     }
-    // #166 tours 7-9 : allocation pure bornée par source, quota
+    // #166 tours 7-10 : allocation pure bornée par source, quota
     // compté uniquement sur une allocation réellement validée.
     // La transaction verrouille d'abord les liaisons (triées) :
     // si elle crée effectivement la ligne de la liaison présentée
@@ -1534,90 +1628,53 @@ pub(crate) async fn logout(
     // comptage, révocation indépendante du quota, cookie de
     // session absent compris. Quota dépassé : rollback (compteur
     // inchangé, aucune ligne) ; sans session active présentée
-    // 429, avec session active rejeu sans la liaison pure, la
-    // déconnexion n'est jamais bloquée. Ordre de verrous :
-    // liaisons triées puis compteur ; la purge supprime compteurs
-    // et verrous en requêtes séparées et le script opérateur ne
-    // touche pas les compteurs d'allocation, aucun cycle — deux
-    // allocations concurrentes de même source se sérialisent sur
-    // le compteur après leurs liaisons distinctes.
+    // 429, avec session active rejeu : la transaction finale
+    // revalide la liaison présentée sous verrou — devenue connue
+    // entre-temps, elle est révoquée sans quota ; toujours pure,
+    // elle est écartée sans ligne ni comptage. La déconnexion
+    // n'est jamais bloquée. Ordre de verrous : liaisons triées
+    // puis compteur ; la purge supprime compteurs et verrous en
+    // requêtes séparées et le script opérateur ne touche pas les
+    // compteurs d'allocation, aucun cycle — deux allocations
+    // concurrentes de même source se sérialisent sur le compteur
+    // après leurs liaisons distinctes.
     binding_hashes.sort();
     binding_hashes.dedup();
-    let mut drop_presented = false;
-    let tx = loop {
-        let mut attempt_hashes = binding_hashes.clone();
-        if drop_presented {
-            if let Some(binding_hash) = &presented_binding_hash {
-                attempt_hashes.retain(|hash| hash != binding_hash);
-            }
+    let peer_addr = peer.map(|ConnectInfo(addr)| addr);
+    if !logout_transaction(
+        &state,
+        &presented,
+        &binding_hashes,
+        presented_binding_hash.as_deref(),
+        &headers,
+        peer_addr,
+        now,
+        false,
+    )
+    .await?
+    {
+        if presented.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate limit exceeded",
+            ));
         }
-        let mut tx = state.pool.begin().await?;
-        // #166 tour 5 : même sérialisation par liaison que le
-        // callback (verrou trié + génération), avant révocation.
-        let mut presented_created = false;
-        for binding_hash in &attempt_hashes {
-            let (_, created) = lock_binding(&mut tx, binding_hash, now).await?;
-            if created && presented_binding_hash.as_ref() == Some(binding_hash) {
-                presented_created = true;
-            }
-            bump_binding_generation(&mut tx, binding_hash).await?;
-        }
-        if presented_created {
-            let binding_hash = presented_binding_hash.as_ref().expect("presented");
-            let sessions: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM browser_sessions \
-                 WHERE browser_binding_hash = $1",
-            )
-            .bind(binding_hash)
-            .fetch_one(&mut *tx)
-            .await?;
-            if sessions == 0
-                && !reserve_binding_allocation(
-                    &mut tx,
-                    &state,
-                    &headers,
-                    peer.map(|ConnectInfo(addr)| addr),
-                    now,
-                )
-                .await?
-            {
-                tx.rollback().await?;
-                if presented.is_empty() {
-                    return Err(ApiError::new(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "rate limit exceeded",
-                    ));
-                }
-                drop_presented = true;
-                continue;
-            }
-        }
-        for (session_hash, _, _, _) in &presented {
-            sqlx::query(
-                "UPDATE browser_sessions SET revoked_at = $1 \
-                 WHERE id_hash = $2 AND revoked_at IS NULL",
-            )
-            .bind(now)
-            .bind(session_hash)
-            .execute(&mut *tx)
-            .await?;
-        }
-        for binding_hash in &attempt_hashes {
-            // Toutes les sessions de la liaison (Google et démo) :
-            // la déconnexion est définitive même cookies de session
-            // tombés, sans toucher aux autres navigateurs.
-            sqlx::query(
-                "UPDATE browser_sessions SET revoked_at = $1 \
-                 WHERE browser_binding_hash = $2 AND revoked_at IS NULL",
-            )
-            .bind(now)
-            .bind(binding_hash)
-            .execute(&mut *tx)
-            .await?;
-        }
-        break tx;
-    };
-    tx.commit().await?;
+        // Rejeu après refus de quota : revalidation finale, voir
+        // `logout_transaction`. Il ne peut pas refuser à nouveau
+        // (aucun comptage au rejeu).
+        let committed = logout_transaction(
+            &state,
+            &presented,
+            &binding_hashes,
+            presented_binding_hash.as_deref(),
+            &headers,
+            peer_addr,
+            now,
+            true,
+        )
+        .await?;
+        debug_assert!(committed, "rejeu de déconnexion sans refus de quota");
+    }
     for (session_hash, tenant_id, actor_id, _) in &presented {
         audit_browser_event(
             &state.pool,
@@ -4384,6 +4441,184 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         .await
         .expect("pure rows");
         assert_eq!(pure_rows, 0);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn logout_replay_revalidates_binding_became_known() {
+        // #166 tour 10 : au rejeu après refus de quota, la
+        // transaction finale revalide la liaison présentée. Devenue
+        // connue entre-temps (session associée, ligne purgée), elle
+        // est révoquée sans quota ni comptage ; toujours pure, elle
+        // est écartée sans ligne. L'ancien rejeu écartait la liaison
+        // sans revérifier : la session devenue connue survivait.
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let now = unix_timestamp().expect("now");
+        // Quota de la source épuisé (pair absent = source unknown).
+        let quota_key = format!(
+            "{BROWSER_BINDING_QUOTA_KEY_PREFIX}{}",
+            hash_secret(
+                &test.state.token_hash_key,
+                "browser-binding-allocation-source",
+                "unknown",
+            )
+            .expect("quota key")
+        );
+        sqlx::query(
+            "INSERT INTO api_auth_state \
+             (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+             VALUES ($1, 0, $2, NULL, $2, $3, $2)",
+        )
+        .bind(&quota_key)
+        .bind(now)
+        .bind(BROWSER_BINDING_ALLOCATION_LIMIT)
+        .execute(&test.pool)
+        .await
+        .expect("quota fixture");
+        let counter = |pool: sqlx::AnyPool, key: String| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT request_count FROM api_auth_state WHERE token_hash = $1",
+            )
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .expect("counter")
+        };
+        // Liaison devenue connue : session démo associée, ligne de
+        // verrou purgée avant le rejeu.
+        let code = "code-rejeu-connue-fictif-164-aaaaaaaaaa";
+        let _inv = issue_demo(&test, "tenant-a", code, 900, false).await;
+        let (status, headers, _, binding) =
+            exchange_and_claim_with_binding(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo_session =
+            cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo session");
+        let binding_part = binding
+            .split('=')
+            .nth(1)
+            .expect("value")
+            .split('.')
+            .next()
+            .expect("binding");
+        let binding_hash = browser_binding_hash(&test.state, binding_part).expect("hash");
+        sqlx::query("DELETE FROM browser_binding_locks WHERE binding_hash = $1")
+            .bind(&binding_hash)
+            .execute(&test.pool)
+            .await
+            .expect("purge fixture");
+        // Session active présentée (Google), rejeu direct de la
+        // transaction finale.
+        let google_session = login(&app, "good").await;
+        let google_id = google_session.split('=').nth(1).expect("session id");
+        let presented = vec![(
+            hash_secret(&test.state.token_hash_key, "browser-session", google_id)
+                .expect("session hash"),
+            "tenant-a".to_owned(),
+            "alice".to_owned(),
+            false,
+        )];
+        let committed = logout_transaction(
+            &test.state,
+            &presented,
+            std::slice::from_ref(&binding_hash),
+            Some(&binding_hash),
+            &HeaderMap::new(),
+            None,
+            now,
+            true,
+        )
+        .await
+        .expect("replay");
+        assert!(committed, "rejeu sans refus de quota");
+        let (status, _, _) =
+            request(app.clone(), "GET", "/me", &[("cookie", &demo_session)], "").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "liaison devenue connue révoquée au rejeu"
+        );
+        let (status, _, _) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &google_session)],
+            "",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "session présentée révoquée"
+        );
+        assert_eq!(
+            counter(test.pool.clone(), quota_key.clone()).await,
+            BROWSER_BINDING_ALLOCATION_LIMIT,
+            "rejeu liaison connue : aucun comptage"
+        );
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM browser_binding_locks WHERE binding_hash = $1",
+        )
+        .bind(&binding_hash)
+        .fetch_one(&test.pool)
+        .await
+        .expect("known binding row");
+        assert_eq!(generation, 1, "génération basculée au rejeu");
+        // Toujours pure au rejeu : écartée, aucune ligne, compteur
+        // inchangé, session présentée révoquée.
+        let google_session = login(&app, "good").await;
+        let google_id = google_session.split('=').nth(1).expect("session id");
+        let presented = vec![(
+            hash_secret(&test.state.token_hash_key, "browser-session", google_id)
+                .expect("session hash"),
+            "tenant-a".to_owned(),
+            "alice".to_owned(),
+            false,
+        )];
+        let pure_binding = issued_binding(&app).await;
+        let pure_part = pure_binding
+            .split('=')
+            .nth(1)
+            .expect("value")
+            .split('.')
+            .next()
+            .expect("binding");
+        let pure_hash = browser_binding_hash(&test.state, pure_part).expect("hash");
+        let committed = logout_transaction(
+            &test.state,
+            &presented,
+            std::slice::from_ref(&pure_hash),
+            Some(&pure_hash),
+            &HeaderMap::new(),
+            None,
+            now,
+            true,
+        )
+        .await
+        .expect("pure replay");
+        assert!(committed);
+        let pure_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_binding_locks WHERE binding_hash = $1",
+        )
+        .bind(&pure_hash)
+        .fetch_one(&test.pool)
+        .await
+        .expect("pure rows");
+        assert_eq!(pure_rows, 0, "liaison pure au rejeu : aucune ligne");
+        assert_eq!(
+            counter(test.pool.clone(), quota_key).await,
+            BROWSER_BINDING_ALLOCATION_LIMIT,
+            "rejeu liaison pure : aucun comptage"
+        );
+        let (status, _, _) = request(
+            app.clone(),
+            "GET",
+            "/me",
+            &[("cookie", &google_session)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_file(&test.db_path);
     }
 
