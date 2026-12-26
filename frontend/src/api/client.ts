@@ -248,16 +248,44 @@ export async function fetchMe(fetchImpl?: (input: Request) => Promise<Response>)
   // réveiller les autres onglets reverrouillés pendant
   // l'approbation (#165 tour 4). Sans marqueur de départ dans
   // cet onglet, aucun effet.
-  if (me.auth_method === "browser_session") {
+  if (me.auth_method === "browser_session" || me.auth_method === "demo_session") {
     announceConfirmedBrowserSession()
   }
   return me
 }
 
-/** GET /auth/session-config : bouton Google proposé ou non. */
-export async function fetchSessionConfig(): Promise<{ google_enabled: boolean }> {
+/** GET /auth/session-config : Google / lien de démo proposés ou non. */
+export async function fetchSessionConfig(): Promise<{
+  google_enabled: boolean
+  demo_enabled: boolean
+}> {
   const client = api()
   return callApi(client.GET("/auth/session-config", {}))
+}
+
+/**
+ * POST /auth/demo/exchange (#164) : le code ne part que dans le
+ * corps, même origine, sans suivre de redirection. La session
+ * revient en cookie protégé, jamais en Bearer lisible par le JS.
+ * Toute erreur est générique (aucun détail sur le code).
+ */
+export async function exchangeDemoCode(code: string): Promise<void> {
+  let response: Response
+  try {
+    response = await fetch(`${window.location.origin}/auth/demo/exchange`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+    })
+  } catch {
+    throw new ApiError("network", "Échange impossible, réessayez avec un nouveau lien")
+  }
+  if (!response.ok) {
+    throw toApiError(response.status, undefined)
+  }
 }
 
 /**

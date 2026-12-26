@@ -7,6 +7,12 @@ import "./index.css"
 import App from "./App.tsx"
 
 import { getSessionVersion, subscribeToSession } from "./api/config.ts"
+import { captureDemoCode } from "./features/auth/demoCode.ts"
+
+// Lien de démo (#164) : fragment lu et retiré de l'URL avant
+// tout rendu et toute requête, code en mémoire uniquement.
+captureDemoCode()
+window.addEventListener("hashchange", () => captureDemoCode(true))
 
 function SessionRoot() {
   const version = useSyncExternalStore(subscribeToSession, getSessionVersion)

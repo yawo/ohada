@@ -24,7 +24,7 @@ export type TenantContext = {
   /** Mode d'authentification local effectif. */
   authMode: AuthMode
   /** Mode effectif confirmé par /me, null avant réponse. */
-  authMethod: "bearer" | "browser_session" | null
+  authMethod: "bearer" | "browser_session" | "demo_session" | null
   /** Vrai si /me peut être tenté (navigateur, ou jeton manuel). */
   isConfigured: boolean
   /** Vrai pendant l'appel GET /me initial. */

@@ -46,7 +46,9 @@ mod suggestions;
 pub mod test_support;
 pub use suggestions::build_vertex_catalog_snapshot;
 
-pub use auth::{parse_google_auth_config, GoogleAuthConfig};
+pub use auth::{
+    parse_demo_auth_config, parse_google_auth_config, DemoAuthConfig, GoogleAuthConfig,
+};
 pub use migrations::run_migrations;
 
 #[derive(Clone)]
@@ -99,6 +101,9 @@ pub fn parse_sn_enabled(value: Option<&str>) -> Result<bool> {
 pub(crate) enum AuthKind {
     Bearer,
     BrowserSession,
+    /// Session démo à usage unique (#164) : lecture seule, tenant
+    /// fictif, téléchargements refusés.
+    DemoSession,
 }
 
 #[derive(Clone)]
@@ -222,10 +227,21 @@ impl AppState {
     /// fournie (`parse_google_auth_config`) ; `None` = désactivée,
     /// sessions navigateur refusées, Bearer inchangé.
     pub fn with_google_auth(mut self, config: Option<GoogleAuthConfig>) -> Result<Self> {
+        let demo = self.browser_auth.demo_config().cloned();
         self.browser_auth = match config {
             Some(config) => auth::BrowserAuth::google(config)?,
             None => auth::BrowserAuth::disabled(),
-        };
+        }
+        .with_demo(demo)?;
+        Ok(self)
+    }
+
+    /// Active le lien de démo à usage unique (#164) si une
+    /// configuration est fournie (`parse_demo_auth_config`) ;
+    /// `None` = désactivé, échange arrêté et sessions démo
+    /// refusées, Google et Bearer inchangés.
+    pub fn with_demo_auth(mut self, config: Option<DemoAuthConfig>) -> Result<Self> {
+        self.browser_auth = self.browser_auth.with_demo(config)?;
         Ok(self)
     }
 
@@ -812,6 +828,26 @@ pub(crate) async fn audit_browser_event(
     .await
 }
 
+pub(crate) async fn audit_demo_event(
+    pool: &AnyPool,
+    tenant_id: Option<&str>,
+    actor: &str,
+    action: &str,
+    entity_id: &str,
+    detail: &str,
+) -> Result<(), ApiError> {
+    audit_auth_event_entity(
+        pool,
+        tenant_id,
+        actor,
+        action,
+        "DEMO_INVITATION",
+        entity_id,
+        detail,
+    )
+    .await
+}
+
 async fn audit_auth_event_entity(
     pool: &AnyPool,
     tenant_id: Option<&str>,
@@ -1011,6 +1047,7 @@ pub const API_ROUTES: &[&str] = &[
     "/auth/google/callback",
     "/auth/logout",
     "/auth/session-config",
+    "/auth/demo/exchange",
     "/auth/rotate",
     "/documents",
     "/documents/:id",
@@ -2006,6 +2043,10 @@ async fn csrf_guard(
     let logout = request.uri().path() == "/auth/logout";
     if unsafe_method
         && request.uri().path() != "/auth/google/callback"
+        // Échange démo (#164) exempté de la garde CSRF de session :
+        // le handler exige Origin exact et refuse toute session
+        // déjà active sans consommer le code.
+        && request.uri().path() != "/auth/demo/exchange"
         && (logout || request.headers().get(header::AUTHORIZATION).is_none())
     {
         if let Some(session_id) = auth::cookie_value(request.headers(), auth::SESSION_COOKIE) {
@@ -2038,6 +2079,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/google/callback", post(auth::google_callback))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/session-config", get(auth::session_config))
+        .route("/auth/demo/exchange", post(auth::demo_exchange))
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))
@@ -2184,6 +2226,15 @@ async fn serve_frontend(dist: PathBuf, request: Request) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    if path == "/connexion/demo" {
+        // Atterrissage du lien de démo (#164) : aucun referrer ne
+        // doit fuiter, le fragment est nettoyé côté page avant
+        // toute requête.
+        response.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    }
     response
 }
 

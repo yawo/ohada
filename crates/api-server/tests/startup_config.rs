@@ -158,3 +158,41 @@ fn google_auth_disabled_or_valid_passes_config_control() {
         );
     }
 }
+
+#[test]
+fn demo_link_invalid_config_refused_before_database() {
+    // #164 : flag illisible, flag ouvert incomplet, origine non
+    // exacte et liste de tenants vide bloquent le démarrage.
+    for envs in [
+        vec![("OHADA_DEMO_LINK_ENABLED", "oui")],
+        vec![("OHADA_DEMO_LINK_ENABLED", "true")],
+        vec![
+            ("OHADA_DEMO_LINK_ENABLED", "true"),
+            ("OHADA_PUBLIC_ORIGIN", "http://app.example.test"),
+            ("OHADA_DEMO_TENANT_IDS", "tenant-demo"),
+        ],
+        vec![
+            ("OHADA_DEMO_LINK_ENABLED", "true"),
+            ("OHADA_PUBLIC_ORIGIN", "https://app.example.test"),
+            ("OHADA_DEMO_TENANT_IDS", " , "),
+        ],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+    }
+    // Désactivé : les autres variables sont ignorées (rollback).
+    let output = run(&[
+        ("OHADA_DEMO_LINK_ENABLED", "false"),
+        ("OHADA_DEMO_TENANT_IDS", "pas une liste"),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("invalid startup configuration"),
+        "stderr : {stderr}"
+    );
+}

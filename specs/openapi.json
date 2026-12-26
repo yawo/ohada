@@ -15,8 +15,8 @@
     "/auth/session-config": {
       "get": {
         "operationId": "getSessionConfig",
-        "summary": "Connexion Google activee ou non",
-        "description": "Public, sans cache. Indique seulement si le bouton Google doit etre propose ; aucune donnee sensible. Desactive par defaut (OHADA_GOOGLE_AUTH_ENABLED).",
+        "summary": "Connexion Google / lien de demo actives ou non",
+        "description": "Public, sans cache. Indique seulement si le bouton Google et le lien de demo doivent etre proposes ; aucune donnee sensible. Desactives par defaut (OHADA_GOOGLE_AUTH_ENABLED, OHADA_DEMO_LINK_ENABLED).",
         "responses": {
           "200": {
             "description": "Configuration de session",
@@ -25,16 +25,110 @@
                 "schema": {
                   "type": "object",
                   "required": [
-                    "google_enabled"
+                    "google_enabled",
+                    "demo_enabled"
                   ],
                   "properties": {
                     "google_enabled": {
+                      "type": "boolean"
+                    },
+                    "demo_enabled": {
                       "type": "boolean"
                     }
                   }
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/auth/demo/exchange": {
+      "post": {
+        "operationId": "exchangeDemoLink",
+        "summary": "Echanger un code de demo a usage unique contre une session lecture seule",
+        "description": "POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Consommation atomique a usage unique et creation de la session navigateur (cookie __Host-ohada_session, 60 min max) dans la meme transaction ; tenant fictif d'une liste explicite et scopes read seuls, jamais choisis par le navigateur. Refus generique indiscernable (absent, invalide, expire, revoque, deja consomme, tenant non autorise), quotas d'echecs, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Aucune route d'emission publique.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "Code d'invitation emis par l'operateur, jamais journalise"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Session demo ouverte (cookie pose)",
+            "headers": {
+              "Set-Cookie": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "tenant_id",
+                    "scopes",
+                    "session_expires_at"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok"
+                      ]
+                    },
+                    "tenant_id": {
+                      "type": "string"
+                    },
+                    "scopes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "read"
+                        ]
+                      }
+                    },
+                    "session_expires_at": {
+                      "type": "integer",
+                      "format": "int64"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Lien de demo desactive"
+          },
+          "409": {
+            "description": "Session deja active, code non consomme"
+          },
+          "429": {
+            "description": "Quota d'echecs d'echange atteint"
           }
         }
       }
@@ -4349,7 +4443,8 @@
             "type": "string",
             "enum": [
               "bearer",
-              "browser_session"
+              "browser_session",
+              "demo_session"
             ],
             "description": "Mode d'authentification effectif de cette requete"
           },

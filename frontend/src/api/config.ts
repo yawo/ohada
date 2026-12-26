@@ -397,6 +397,16 @@ export function hasToken(): boolean {
 }
 
 /**
+ * Configuration manuelle gardée par Réglages (jeton ou URL API
+ * personnalisée). Le lien de démo (#164) ne doit jamais la
+ * modifier ni la remplacer silencieusement.
+ */
+export function hasManualConfig(): boolean {
+  const config = readConfig()
+  return config.token !== null || config.baseUrl !== null
+}
+
+/**
  * Bascule en mode navigateur : efface le jeton manuel de ce
  * navigateur, même origine imposée, caches invalidés.
  */
