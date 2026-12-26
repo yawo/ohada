@@ -61,9 +61,11 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   finissent en parallèle et que les deux cookies coexistent,
   **Google a priorité côté serveur** : `/me` rend l'identité
   Google dans les deux onglets. Surtout, une **liaison
-  navigateur** opaque (`__Secure-ohada_browser_binding`, posée
-  dès la page de connexion/démo, stockée hachée, jamais une
-  authentification) relie les deux parcours du même navigateur :
+  navigateur** opaque signée côté serveur
+  (`__Secure-ohada_browser_binding`, posée dès la page de
+  connexion/démo, stockée hachée, jamais une authentification ;
+  une valeur forgée ou altérée est non reconnue, remplacée, et
+  n'alloue aucune ligne de verrou) relie les deux parcours du même navigateur :
   le callback Google révoque définitivement, dans sa transaction
   et erreurs propagées, les sessions démo de cette liaison —
   cookie démo présenté ou non, claim pas encore déposé compris,
@@ -111,6 +113,17 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   48 h sans transition, y compris flag démo fermé (le callback
   Google et la déconnexion les alimentent), sauf liaison encore
   active (session, transaction OIDC ou claim non expirés).
+  L'allocation elle-même est bornée : seule une liaison signée
+  émise par le serveur est reconnue, et une liaison signée sans
+  session associée présentée à la déconnexion sans session active
+  (allocation « pure », émission non authentifiée répétée) ne
+  crée sa ligne que dans un quota par source de 30 allocations /
+  5 min (compteur en base partagé, clé hachée, même source que le
+  quota d'échange ; au-delà, 429 sans allocation). Une liaison
+  adossée à une session — Google authentifiée ou démo sur
+  invitation à usage unique — ou déjà pourvue d'une ligne n'est
+  pas soumise à ce quota, sa création étant bornée en amont ;
+  une transaction OIDC seule ne rend pas la liaison connue.
 
 ## Configuration serveur
 
