@@ -66,6 +66,7 @@ pub(crate) async fn get_me(
         "auth_method": match principal.auth_kind {
             crate::AuthKind::Bearer => "bearer",
             crate::AuthKind::BrowserSession => "browser_session",
+            crate::AuthKind::DemoSession => "demo_session",
         },
         "csrf_token": principal.csrf_token,
         "session_expires_at": principal.session_expires_at,
@@ -82,6 +83,14 @@ pub(crate) async fn get_document_file(
 ) -> Result<impl IntoResponse, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     require_tenant_path(&principal, &tenant_id)?;
+    // #164 : la session démo est en lecture d'écran uniquement,
+    // aucun téléchargement de pièce.
+    if principal.auth_kind == crate::AuthKind::DemoSession {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "downloads are not available in demo session",
+        ));
+    }
     let row = sqlx::query(
         "SELECT storage_uri, sha256, mime_type FROM source_documents \
          WHERE tenant_id = $1 AND id = $2",

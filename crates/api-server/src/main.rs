@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use api_server::{
-    connect_database, parse_cors_origins, parse_google_auth_config, parse_sn_enabled,
-    parse_tenant_credentials, resolve_bind_address, router, run_migrations, seed_accounts,
-    AppState,
+    connect_database, parse_cors_origins, parse_demo_auth_config, parse_google_auth_config,
+    parse_sn_enabled, parse_tenant_credentials, resolve_bind_address, router, run_migrations,
+    seed_accounts, AppState,
 };
 use std::env;
 
@@ -32,6 +32,15 @@ async fn main() -> Result<()> {
     // avant toute opération DB. Le secret vient de l'environnement
     // (Secret Manager en préprod), jamais du dépôt ni des logs.
     let google_auth = parse_google_auth_config(|name| match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => Some(String::new()),
+    })
+    .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
+    // #164 : lien de démo désactivé par défaut ; flag ouvert avec
+    // origine ou liste de tenants fictifs invalide = démarrage
+    // bloqué, avant toute opération DB.
+    let demo_auth = parse_demo_auth_config(|name| match env::var(name) {
         Ok(value) => Some(value),
         Err(env::VarError::NotPresent) => None,
         Err(_) => Some(String::new()),
@@ -67,7 +76,8 @@ async fn main() -> Result<()> {
     eprintln!("seeded {seeded} accounts from embedded SYSCOHADA catalog");
     let mut state = AppState::new(pool, token_hash_key)?
         .with_sn_enabled(sn_enabled)
-        .with_google_auth(google_auth)?;
+        .with_google_auth(google_auth)?
+        .with_demo_auth(demo_auth)?;
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
     }

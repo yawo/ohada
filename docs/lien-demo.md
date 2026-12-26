@@ -1,0 +1,105 @@
+# Lien de démo à usage unique (#164)
+
+Permettre à un invité d'ouvrir une démo OHADA sans compte Google ni
+saisie de jeton : accès **lecture seule** à un tenant fictif approuvé,
+pour une courte durée. **Désactivé par défaut** : rien ne se met en
+service sans les étapes opérateur ci-dessous et un feu vert explicite
+séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
+
+> **« Usage unique » ne signifie pas « nominatif ».** Toute personne
+> qui reçoit le lien peut le consommer en premier. N'envoyer un lien
+> qu'à des destinataires validés, pour une démonstration fictive.
+> Pour un collaborateur, un expert ou des données réelles, passer par
+> la [connexion Google](connexion-google.md) avec une association
+> approuvée.
+
+## Principe
+
+- Lien `<origine>/connexion/demo#code=…` : le code d'invitation est
+  dans le **fragment**, jamais envoyé en HTTP ni en `Referer`, jamais
+  un jeton API `ohada_…`, jamais une URL d'API contrôlée par le lien.
+  La messagerie, le presse-papiers, une extension ou une capture
+  peuvent néanmoins conserver le lien complet : le traiter comme un
+  secret éphémère.
+- Page d'atterrissage minimale, sans tiers ni télémétrie : le
+  fragment est lu une fois et retiré immédiatement via
+  `history.replaceState`, **avant** tout rendu et toute requête ;
+  le code ne vit qu'en mémoire jusqu'à « Ouvrir la démo ». Aucun
+  stockage navigateur, aucun écho du code (DOM, console, traces,
+  journaux, erreurs, captures). Rechargement avant confirmation :
+  rouvrir le lien. Un `GET` (aperçu de messagerie) ne consomme rien.
+  Réponse d'atterrissage `Referrer-Policy: no-referrer`, échange en
+  `Cache-Control: no-store`.
+- À la confirmation, `POST /auth/demo/exchange` même origine, code
+  dans le corps, aucune redirection suivie. Consommation **atomique
+  en base** (`UPDATE … WHERE consumed_at IS NULL`) et création de la
+  session dans la même transaction : deux POST concurrents, deux
+  instances, un seul obtient une session. Code absent, invalide,
+  expiré, révoqué ou déjà utilisé : refus générique, aucun détail.
+- La session réutilise le socle #163 : cookie protégé
+  `__Host-ohada_session` (jamais un Bearer lisible par le JS),
+  `/me` (`auth_method: "demo_session"`), gardes de tenant, audit,
+  politique CSRF, logout. Scope **`read` seul**, tenant fictif de la
+  liste explicite vérifié à l'échange **et à chaque requête** ;
+  téléchargements, admin, HITL et mise à jour de Réglages refusés.
+- Une session Google ou manuelle active n'est jamais remplacée
+  silencieusement : la page invite à se déconnecter ou à utiliser
+  une fenêtre privée, sans modifier l'URL API ni le jeton gardé par
+  Réglages. Le serveur refuse aussi l'échange si une session
+  navigateur est déjà active, sans consommer le code.
+- TTL : **15 min** pour le code, **60 min maximum** pour la session
+  démo. Quota d'échange : 30 échecs / 5 min verrouillent l'échange
+  5 min (compteur en base, partagé entre instances). Aucun secret
+  journalisé ; audit émission/échange/révocation par identifiant
+  d'invitation non secret. Enregistrements terminaux purgés après
+  24 h de rétention (à l'échange, ou `purge` ci-dessous).
+
+## Configuration serveur
+
+| Variable | Rôle |
+|---|---|
+| `OHADA_DEMO_LINK_ENABLED` | `true`/`1` pour activer ; absent/`false`/`0` = désactivé (défaut). Autre valeur = démarrage bloqué. |
+| `OHADA_PUBLIC_ORIGIN` | Origine HTTPS exacte de préprod (même variable que Google). |
+| `OHADA_DEMO_TENANT_IDS` | Liste explicite, séparée par des virgules, des tenants **fictifs** autorisés. Le navigateur ne choisit jamais tenant ni scopes. |
+
+Flag ouvert avec origine ou liste invalide/absente = démarrage
+bloqué avant toute opération DB. Flag fermé = échange arrêté et
+sessions démo refusées, Google et Bearer inchangés (rollback).
+
+## Émission et révocation (opérateur uniquement)
+
+Aucune route publique d'émission, aucun bouton de partage dans le
+produit. Procédure reproductible : `scripts/demo_link.py`
+(CSPRNG `secrets`, stockage HMAC uniquement, même clé que le
+serveur). Environnement requis, hors dépôt : `DATABASE_URL`,
+`API_TOKEN_HASH_KEY` (≥ 32 octets), `OHADA_PUBLIC_ORIGIN`,
+`OHADA_DEMO_TENANT_IDS`.
+
+```bash
+# Émettre (lien imprimé une fois, sur le terminal opérateur)
+python3 scripts/demo_link.py issue --tenant <tenant-fictif>
+
+# Révoquer une invitation et sa session éventuelle, sans toucher
+# aux autres invitations, sessions Google ni jetons du tenant
+python3 scripts/demo_link.py revoke --invitation <id>
+
+# Purger les enregistrements terminaux au-delà de la rétention
+python3 scripts/demo_link.py purge
+```
+
+Ne jamais mettre un lien réel dans le dépôt, une issue, la CI ou un
+journal partagé. Ne pas utiliser `/auth/rotate` pour fabriquer ou
+révoquer une invitation.
+
+## Rollback
+
+Fermer `OHADA_DEMO_LINK_ENABLED` et redéployer : l'échange répond
+« désactivé », les sessions démo existantes sont refusées à la
+requête suivante, Google et le Bearer manuel sont inchangés. Les
+invitations en base deviennent inertes (purge possible ensuite).
+
+## Captures
+
+Atterrissage avec fixture, URL déjà nettoyée :
+`docs/demo-164/atterrissage-{1440,390,320}.png` (générées par
+`frontend/tests/demo-164.spec.ts`).

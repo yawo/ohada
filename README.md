@@ -4,6 +4,7 @@
 
 - [Guide expert-comptable](docs/expert-comptable.md) — flux de travail, contrôles HITL, rapprochement banque / Mobile Money, craintes et FAQ.
 - [Connexion Google](docs/connexion-google.md) — OIDC serveur, sessions navigateur, enrôlement et rollback (#163), désactivé par défaut.
+- [Lien de démo](docs/lien-demo.md) — invitation à usage unique, lecture seule sur tenant fictif, émission/révocation opérateur (#164), désactivé par défaut.
 - [Validation fiscale](docs/fiscal-validation.md) — règles fiscales CI/TG et leur état de vérification.
 - [Dossier sourcé tg-2026-v1 vs OTR](docs/country-packs/tg-2026-v1-vs-otr.md) — confrontation du pack draft Togo aux sources officielles, photographie datée du 22 décembre 2026, note de mise à jour du 23 décembre ; ce dossier ne valide aucune règle par lui-même.
 
@@ -442,6 +443,7 @@ curl http://127.0.0.1:8080/healthz
 | `OHADA_SN_ENABLED` | `false` | Flag Sénégal (#112), fermé par défaut ; SN accepté seulement flag ouvert et pack affecté `sn-2026-v1-2` (1.2.0, published, e-facture hors périmètre) effectivement publié, aucun repli CI/TG. Absent = `false`, valeur invalide = démarrage refusé. Ouverture du flag = décision de déploiement séparée. |
 | `OHADA_GOOGLE_AUTH_ENABLED` | `false` | Connexion Google OIDC (#163), fermée par défaut ; ouverte, exige `GOOGLE_OIDC_ISSUER`, `GOOGLE_OIDC_CLIENT_ID`, `GOOGLE_OIDC_CLIENT_SECRET` (Secret Manager) et `OHADA_PUBLIC_ORIGIN` (origine HTTPS exacte), sinon démarrage refusé. Cf. `docs/connexion-google.md`. |
 | `OHADA_BROWSER_SESSION_TTL_SECONDS` | `14400` | Expiration absolue des sessions navigateur (300 à 86400). |
+| `OHADA_DEMO_LINK_ENABLED` | `false` | Lien de démo à usage unique (#164), fermé par défaut ; ouvert, exige `OHADA_PUBLIC_ORIGIN` et `OHADA_DEMO_TENANT_IDS` (tenants fictifs explicites), sinon démarrage refusé. Cf. `docs/lien-demo.md`. |
 | `GOOGLE_CLOUD_PROJECT` | — | Projet Vertex en mode `vertex`. |
 | `OHADA_VERTEX_CATALOG_PATH`, `OHADA_VERTEX_INDEX_PATH` | — | Catalogue JSON validé et snapshot Gemini requis en mode `vertex`. |
 | `OHADA_VERTEX_GENERATION_MODEL` | `gemini-3.8-flash` | Modèle Vertex pour la génération structurée (triage et extraction). |

@@ -6,6 +6,9 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/auth/demo/exchange": [
+      "post"
+    ],
     "/auth/google/callback": [
       "post"
     ],
@@ -199,5 +202,5 @@
     "ThirdPartyView",
     "XofAmount"
   ],
-  "sha256_canonical": "3c9c359478024ce6de95c1189982e6ed43a51808d99ddccffde2b5752c19741b"
+  "sha256_canonical": "4185b57a162991652e1dced98ad61a02037423b8ef37cea1032f785627778b2d"
 }

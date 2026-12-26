@@ -12,12 +12,32 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Connexion Google activee ou non
-         * @description Public, sans cache. Indique seulement si le bouton Google doit etre propose ; aucune donnee sensible. Desactive par defaut (OHADA_GOOGLE_AUTH_ENABLED).
+         * Connexion Google / lien de demo actives ou non
+         * @description Public, sans cache. Indique seulement si le bouton Google et le lien de demo doivent etre proposes ; aucune donnee sensible. Desactives par defaut (OHADA_GOOGLE_AUTH_ENABLED, OHADA_DEMO_LINK_ENABLED).
          */
         get: operations["getSessionConfig"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/demo/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Echanger un code de demo a usage unique contre une session lecture seule
+         * @description POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Consommation atomique a usage unique et creation de la session navigateur (cookie __Host-ohada_session, 60 min max) dans la meme transaction ; tenant fictif d'une liste explicite et scopes read seuls, jamais choisis par le navigateur. Refus generique indiscernable (absent, invalide, expire, revoque, deja consomme, tenant non autorise), quotas d'echecs, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Aucune route d'emission publique.
+         */
+        post: operations["exchangeDemoLink"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1351,7 +1371,7 @@ export interface components {
              * @description Mode d'authentification effectif de cette requete
              * @enum {string}
              */
-            auth_method: "bearer" | "browser_session";
+            auth_method: "bearer" | "browser_session" | "demo_session";
             /** @description Jeton CSRF propre a la session navigateur (en-tete X-OHADA-CSRF sur les ecritures), null en mode Bearer. Ne jamais stocker dans localStorage. */
             csrf_token: string | null;
             /**
@@ -1640,8 +1660,67 @@ export interface operations {
                 content: {
                     "application/json": {
                         google_enabled: boolean;
+                        demo_enabled: boolean;
                     };
                 };
+            };
+        };
+    };
+    exchangeDemoLink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Code d'invitation emis par l'operateur, jamais journalise */
+                    code: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Session demo ouverte (cookie pose) */
+            200: {
+                headers: {
+                    "Set-Cookie"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        status: "ok";
+                        tenant_id: string;
+                        scopes: "read"[];
+                        /** Format: int64 */
+                        session_expires_at: number;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Lien de demo desactive */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session deja active, code non consomme */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Quota d'echecs d'echange atteint */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

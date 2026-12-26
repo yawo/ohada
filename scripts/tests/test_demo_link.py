@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Procédure opérateur lien de démo (#164) sur SQLite jetable.
+
+Rejeu : `python3 -m unittest scripts.tests.test_demo_link` ou
+`python3 scripts/tests/test_demo_link.py`. Fixtures uniquement,
+aucun lien réel : le code émis ici ne vaut que pour la base jetable.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+KEY = "cle-fictive-demo-link-0123456789abcdef"
+
+
+class DemoLinkScriptTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "demo.db"
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE tenants (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO tenants VALUES ('tenant-demo-fictif'), ('tenant-reel')")
+        conn.execute(
+            "CREATE TABLE audit_log (id TEXT PRIMARY KEY, tenant_id TEXT, actor TEXT, "
+            "action TEXT, entity TEXT, entity_id TEXT, detail_json TEXT, at TEXT)"
+        )
+        for migration in ("0022_browser_sessions.sql", "0023_demo_invitations.sql"):
+            conn.executescript((ROOT / "migrations" / migration).read_text())
+        conn.commit()
+        conn.close()
+        self.env = {
+            **os.environ,
+            "DATABASE_URL": f"sqlite:{self.db_path}",
+            "API_TOKEN_HASH_KEY": KEY,
+            "OHADA_PUBLIC_ORIGIN": "https://demo.example.test",
+            "OHADA_DEMO_TENANT_IDS": "tenant-demo-fictif",
+        }
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_script(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts/demo_link.py"), *args],
+            env=env or self.env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_issue_stores_only_hash_and_revoke_closes_session(self) -> None:
+        result = self.run_script("issue", "--tenant", "tenant-demo-fictif")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        link = result.stdout.strip().splitlines()[-1]
+        self.assertTrue(link.startswith("https://demo.example.test/connexion/demo#code="))
+        code = link.split("#code=", 1)[1]
+        invitation_id = result.stdout.split("invitation_id: ")[1].splitlines()[0]
+        self.assertNotIn(KEY, result.stdout + result.stderr)
+
+        conn = sqlite3.connect(self.db_path)
+        code_hash, tenant_id, identity_id, expires_at, created_at = conn.execute(
+            "SELECT code_hash, tenant_id, identity_id, expires_at, created_at FROM demo_invitations"
+        ).fetchone()
+        self.assertEqual(tenant_id, "tenant-demo-fictif")
+        self.assertEqual(expires_at - created_at, 900)
+        self.assertNotEqual(code_hash, code)
+        self.assertEqual(
+            code_hash,
+            hmac.new(KEY.encode(), f"demo-code:{code}".encode(), hashlib.sha256).hexdigest(),
+        )
+        scopes, issuer = conn.execute(
+            "SELECT scopes, issuer FROM browser_identities WHERE id = ?", (identity_id,)
+        ).fetchone()
+        self.assertEqual((scopes, issuer), ("read", "ohada-demo"))
+        actions = [row[0] for row in conn.execute("SELECT action FROM audit_log")]
+        self.assertEqual(actions, ["DEMO_ISSUED"])
+        # Session fictive ouverte, puis révocation ciblée.
+        now = int(time.time())
+        conn.execute(
+            "INSERT INTO browser_sessions VALUES ('hash-session', ?, ?, ?, NULL, ?)",
+            (identity_id, now, now + 3600, now),
+        )
+        conn.commit()
+        conn.close()
+
+        result = self.run_script("revoke", "--invitation", invitation_id)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        conn = sqlite3.connect(self.db_path)
+        revoked_at = conn.execute("SELECT revoked_at FROM demo_invitations").fetchone()[0]
+        disabled_at = conn.execute("SELECT disabled_at FROM browser_identities").fetchone()[0]
+        session_revoked = conn.execute("SELECT revoked_at FROM browser_sessions").fetchone()[0]
+        actions = [row[0] for row in conn.execute("SELECT action FROM audit_log ORDER BY rowid")]
+        conn.close()
+        self.assertIsNotNone(revoked_at)
+        self.assertIsNotNone(disabled_at)
+        self.assertIsNotNone(session_revoked)
+        self.assertEqual(actions, ["DEMO_ISSUED", "DEMO_REVOKED"])
+        # Seconde révocation : refus explicite côté opérateur.
+        self.assertNotEqual(self.run_script("revoke", "--invitation", invitation_id).returncode, 0)
+
+    def test_issue_refuses_tenant_outside_allowlist(self) -> None:
+        result = self.run_script("issue", "--tenant", "tenant-reel")
+        self.assertNotEqual(result.returncode, 0)
+        conn = sqlite3.connect(self.db_path)
+        count = conn.execute("SELECT COUNT(*) FROM demo_invitations").fetchone()[0]
+        conn.close()
+        self.assertEqual(count, 0)
+
+    def test_purge_removes_old_terminal_records_only(self) -> None:
+        result = self.run_script("issue", "--tenant", "tenant-demo-fictif")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        old = int(time.time()) - 3 * 24 * 3600
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE demo_invitations SET created_at = ?, expires_at = ?", (old, old + 900))
+        conn.commit()
+        conn.close()
+        result = self.run_script("purge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        conn = sqlite3.connect(self.db_path)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM demo_invitations").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM browser_identities").fetchone()[0], 0)
+        conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

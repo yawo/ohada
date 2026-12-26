@@ -2153,3 +2153,157 @@ async fn pg_smoke_browser_session() -> Result<()> {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     Ok(())
 }
+
+/// #164 : échange démo sur PostgreSQL réel — consommation atomique
+/// concurrente entre deux instances, session `read` partagée,
+/// rejeu refusé, révocation ciblée.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_demo_link_exchange() -> Result<()> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let tenant = format!("tenant-demo-{suffix}");
+    let origin = "https://app.example.test";
+    let demo = api_server::parse_demo_auth_config(|name| match name {
+        "OHADA_DEMO_LINK_ENABLED" => Some("true".to_owned()),
+        "OHADA_PUBLIC_ORIGIN" => Some(origin.to_owned()),
+        "OHADA_DEMO_TENANT_IDS" => Some(tenant.clone()),
+        _ => None,
+    })?;
+    let state = AppState::new(pool.clone(), vec![9u8; 32])?.with_demo_auth(demo)?;
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "admin".to_owned(),
+            token: format!("token-admin-{suffix}"),
+            scopes: vec![ApiScope::Admin],
+            country_code: Some(core_accounting::CountryCode::Ci),
+        }])
+        .await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let invitation_id = Uuid::new_v4().to_string();
+    let identity_id = Uuid::new_v4().to_string();
+    let code = format!("code-demo-pg-fictif-{suffix}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(&[9u8; 32]).expect("hmac key");
+    mac.update(format!("demo-code:{code}").as_bytes());
+    let code_hash = format!("{:x}", mac.finalize().into_bytes());
+    sqlx::query(
+        "INSERT INTO browser_identities \
+         (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+          disabled_at, created_at, updated_at) \
+         VALUES ($1, 'ohada-demo', $2, $3, 'demo-guest', NULL, 'read', NULL, $4, $4)",
+    )
+    .bind(&identity_id)
+    .bind(&invitation_id)
+    .bind(&tenant)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO demo_invitations \
+         (id, code_hash, tenant_id, identity_id, created_at, expires_at, consumed_at, revoked_at, session_id_hash) \
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, NULL)",
+    )
+    .bind(&invitation_id)
+    .bind(&code_hash)
+    .bind(&tenant)
+    .bind(&identity_id)
+    .bind(now)
+    .bind(now + 900)
+    .execute(&pool)
+    .await?;
+    let app = router(state.clone());
+    let app2 = router(state);
+
+    async fn raw(
+        app: Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Result<(StatusCode, axum::http::HeaderMap, String)> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::from(body.to_owned()))?)
+            .await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        Ok((
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    }
+
+    // GET ne consomme pas ; deux POST concurrents, un seul gagne.
+    let (status, _, _) = raw(app.clone(), "GET", "/auth/demo/exchange", &[], "").await?;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let body = format!(r#"{{"code":"{code}"}}"#);
+    let headers = [("origin", origin), ("content-type", "application/json")];
+    let (first, second) = tokio::join!(
+        raw(app.clone(), "POST", "/auth/demo/exchange", &headers, &body),
+        raw(app2.clone(), "POST", "/auth/demo/exchange", &headers, &body)
+    );
+    let (first, second) = (first?, second?);
+    let mut statuses = vec![first.0, second.0];
+    statuses.sort();
+    assert_eq!(statuses, vec![StatusCode::OK, StatusCode::UNAUTHORIZED]);
+    let winner = if first.0 == StatusCode::OK {
+        &first
+    } else {
+        &second
+    };
+    let session = winner
+        .1
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|cookie| {
+            let pair = cookie.split(';').next()?.trim();
+            pair.starts_with("__Host-ohada_session=")
+                .then(|| pair.to_owned())
+        })
+        .expect("session cookie");
+    let (status, _, body) = raw(app2.clone(), "GET", "/me", &[("cookie", &session)], "").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let me: Value = serde_json::from_str(&body)?;
+    assert_eq!(me["tenant_id"], tenant);
+    assert_eq!(me["auth_method"], "demo_session");
+    assert_eq!(me["scopes"], serde_json::json!(["read"]));
+    // Révocation ciblée : session fermée sur les deux instances.
+    sqlx::query("UPDATE demo_invitations SET revoked_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(&invitation_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE browser_identities SET disabled_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(&identity_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE browser_sessions SET revoked_at = $1 WHERE identity_id = $2")
+        .bind(now)
+        .bind(&identity_id)
+        .execute(&pool)
+        .await?;
+    let (status, _, _) = raw(app, "GET", "/me", &[("cookie", &session)], "").await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    Ok(())
+}

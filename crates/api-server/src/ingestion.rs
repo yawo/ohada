@@ -4192,6 +4192,9 @@ pub(crate) async fn upload_document(
     Query(query): Query<UploadQuery>,
     request: axum::http::Request<Body>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Authentification d'abord (#164) : une session lecture seule
+    // est refusée 403 même si l'ingestion n'est pas configurée.
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let ingestion = match state.ingestion() {
         Some(ingestion) => ingestion,
         None => {
@@ -4201,7 +4204,6 @@ pub(crate) async fn upload_document(
             ));
         }
     };
-    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let uploaded = parse_upload(&headers, query, request).await?;
     if uploaded.bytes.is_empty() {
         return Err(bad_request("uploaded file is empty"));
@@ -5682,6 +5684,9 @@ pub(crate) async fn resume_document(
     Path(document_id): Path<String>,
     Query(query): Query<ResumeQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Authentification d'abord (#164) : une session lecture seule
+    // est refusée 403 même si l'ingestion n'est pas configurée.
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let ingestion = match state.ingestion() {
         Some(ingestion) => ingestion,
         None => {
@@ -5691,7 +5696,6 @@ pub(crate) async fn resume_document(
             ));
         }
     };
-    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let tenant_id = principal.tenant_id.clone();
     if load_document_view(
         &state.pool,
