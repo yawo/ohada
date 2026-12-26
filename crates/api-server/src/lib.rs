@@ -114,6 +114,10 @@ struct TenantPrincipal {
     token_id: String,
     scopes: Vec<ApiScope>,
     auth_kind: AuthKind,
+    /// Identité navigateur (#167) : `Some` en session navigateur
+    /// (Google ou démo), `None` en Bearer. Jamais exposée par
+    /// `/me` ; sert au droit dédié d'émission de liens de démo.
+    identity_id: Option<String>,
     /// Jeton CSRF propre à la session navigateur, exposé par `/me`
     /// uniquement ; `None` en mode Bearer.
     csrf_token: Option<String>,
@@ -770,6 +774,7 @@ async fn authenticate(
         token_id,
         scopes,
         auth_kind: AuthKind::Bearer,
+        identity_id: None,
         csrf_token: None,
         session_expires_at: None,
     })
@@ -1051,6 +1056,8 @@ pub const API_ROUTES: &[&str] = &[
     "/auth/demo/exchange",
     "/auth/demo/claim",
     "/auth/demo/abort",
+    "/settings/demo-links",
+    "/settings/demo-links/:invitation_id/revoke",
     "/auth/rotate",
     "/documents",
     "/documents/:id",
@@ -2095,6 +2102,14 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/demo/exchange", post(auth::demo_exchange))
         .route("/auth/demo/claim", post(auth::demo_claim))
         .route("/auth/demo/abort", post(auth::demo_abort))
+        .route(
+            "/settings/demo-links",
+            get(auth::list_demo_links).post(auth::issue_demo_link),
+        )
+        .route(
+            "/settings/demo-links/:invitation_id/revoke",
+            post(auth::revoke_demo_link),
+        )
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))
@@ -2194,6 +2209,8 @@ const API_PREFIXES: &[&str] = &[
     "/me",
     "/hitl",
     "/entries",
+    // #167 : seul le sous-chemin API est réservé, /settings reste la route SPA Réglages.
+    "/settings/demo-links",
     "/health",
     "/healthz",
     "/openapi.json",
@@ -19593,6 +19610,16 @@ rules:
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await?;
         assert!(String::from_utf8_lossy(&body).contains("ok"));
+        // #167 : /settings est la page Réglages (SPA), seul
+        // /settings/demo-links est un préfixe API.
+        let response = get("/settings").await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(String::from_utf8_lossy(&body).contains("spa"));
+        assert_eq!(
+            get("/settings/demo-links/inconnu").await?.status(),
+            StatusCode::NOT_FOUND
+        );
         let response = get("/tenants/inconnu/route").await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = to_bytes(response.into_body(), usize::MAX).await?;

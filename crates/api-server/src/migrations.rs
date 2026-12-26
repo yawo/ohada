@@ -150,6 +150,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0026_browser_binding_locks.sql",
         include_str!("../../../migrations/0026_browser_binding_locks.sql"),
     ),
+    (
+        "0027_demo_link_operators.sql",
+        include_str!("../../../migrations/0027_demo_link_operators.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -262,6 +266,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0026_browser_binding_locks.sql",
         include_str!("../../../migrations/0026_browser_binding_locks.sql"),
+    ),
+    (
+        "0027_demo_link_operators.sql",
+        include_str!("../../../migrations/0027_demo_link_operators.sql"),
     ),
 ];
 
@@ -847,6 +855,142 @@ mod tests {
             (1, 1, 1, 0),
             "historique intact, aucun dossier rétroactif"
         );
+        pool.close().await;
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
+    /// #167 : 0027 s'applique sur une base migrée jusqu'à 0026
+    /// avec invitations démo #164 préexistantes (active et
+    /// consommée) et leur audit, sans les réécrire : `kind`
+    /// jetable par défaut, code/expiration/consommation intacts,
+    /// aucune habilitation opérateur rétroactive ; relance
+    /// idempotente.
+    #[tokio::test]
+    async fn migration_0027_applies_over_0026_demo_history() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("ohada-migration-0027-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        sqlx::query(&format!(
+            "CREATE TABLE {MIGRATION_TABLE} (version TEXT PRIMARY KEY)"
+        ))
+        .execute(&pool)
+        .await?;
+        for (version, sql) in SQLITE_MIGRATIONS {
+            if *version == SQLITE_VEC_MIGRATION || *version == "0027_demo_link_operators.sql" {
+                continue;
+            }
+            let rebuild = TABLE_REBUILD_MIGRATIONS.contains(version);
+            if rebuild {
+                sqlx::query("PRAGMA foreign_keys=OFF")
+                    .execute(&pool)
+                    .await?;
+            }
+            sqlx::raw_sql(&migration_sql(version, sql))
+                .execute(&pool)
+                .await
+                .with_context(|| format!("applying migration {version}"))?;
+            if rebuild {
+                sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
+            }
+        }
+        // Historique fictif #164 : une invitation encore active,
+        // une consommée, audit d'émission sans secret.
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-demo-hist', 'Démo fictive', 'TG', 'now');
+             INSERT INTO browser_identities
+               (id, issuer, subject, tenant_id, actor_id, display_email, scopes,
+                disabled_at, created_at, updated_at)
+             VALUES ('ident-hist-1', 'ohada-demo', 'inv-hist-1', 'tenant-demo-hist',
+                     'demo-guest', NULL, 'read', NULL, 1000, 1000),
+                    ('ident-hist-2', 'ohada-demo', 'inv-hist-2', 'tenant-demo-hist',
+                     'demo-guest', NULL, 'read', NULL, 1000, 1000);
+             INSERT INTO demo_invitations
+               (id, code_hash, tenant_id, identity_id, created_at, expires_at,
+                consumed_at, revoked_at, session_id_hash, claim_hash, claim_expires_at)
+             VALUES ('inv-hist-1', 'hash-hist-1', 'tenant-demo-hist', 'ident-hist-1',
+                     1000, 1900, NULL, NULL, NULL, NULL, NULL),
+                    ('inv-hist-2', 'hash-hist-2', 'tenant-demo-hist', 'ident-hist-2',
+                     1000, 1900, 1200, NULL, 'session-hist', NULL, NULL);
+             INSERT INTO audit_log
+               (id, tenant_id, actor, action, entity, entity_id, detail_json, at)
+             VALUES ('audit-hist-1', 'tenant-demo-hist', 'operator', 'DEMO_ISSUED',
+                     'DEMO_INVITATION', 'inv-hist-1', '{\"detail\":\"issued\"}', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        pool.close().await;
+
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let applied = applied_versions(&file_url).await?;
+        assert!(applied.contains("0026_browser_binding_locks.sql"));
+        assert!(applied.contains("0027_demo_link_operators.sql"));
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        assert_eq!(applied, applied_versions(&file_url).await?);
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        type HistoryRow = (
+            String,
+            String,
+            i64,
+            i64,
+            Option<i64>,
+            String,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<HistoryRow> = sqlx::query_as(
+            "SELECT id, code_hash, created_at, expires_at, consumed_at, kind, \
+                    parent_invitation_id, issued_by_actor \
+             FROM demo_invitations ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "inv-hist-1".to_owned(),
+                    "hash-hist-1".to_owned(),
+                    1000,
+                    1900,
+                    None,
+                    "disposable".to_owned(),
+                    None,
+                    None,
+                ),
+                (
+                    "inv-hist-2".to_owned(),
+                    "hash-hist-2".to_owned(),
+                    1000,
+                    1900,
+                    Some(1200),
+                    "disposable".to_owned(),
+                    None,
+                    None,
+                ),
+            ],
+            "historique #164 intact, jetable par défaut"
+        );
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM demo_link_operators), \
+                    (SELECT COUNT(*) FROM demo_link_operator_targets), \
+                    (SELECT COUNT(*) FROM audit_log WHERE id = 'audit-hist-1')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (0, 0, 1), "aucune habilitation rétroactive");
         pool.close().await;
         let _ = std::fs::remove_file(&dir);
         Ok(())

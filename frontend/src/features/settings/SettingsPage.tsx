@@ -21,6 +21,7 @@ import {
 import { useTenant } from "@/api/tenant"
 import { cn } from "@/lib/utils"
 import { TenantCountryCard, TenantSettingsCard } from "./TenantSettingsPanel"
+import { DemoLinksCard } from "./DemoLinksCard"
 
 const inputClassName =
   "w-full min-w-0 rounded-lg border border-[#ddd3ca] bg-white px-3.5 py-2.5 text-[15px] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]"
@@ -280,6 +281,7 @@ function ConnectionCard() {
 }
 
 export default function SettingsPage() {
+  const sessionVersion = useSyncExternalStore(subscribeToSession, getSessionVersion)
   return (
     <div className="hitl-review space-y-[18px] !rounded-none !bg-transparent !p-0">
       <section>
@@ -301,6 +303,10 @@ export default function SettingsPage() {
         <TenantSettingsCard />
         <ConnectionCard />
       </div>
+
+      {/* #167 : remontée à chaque génération de session, un lien
+          affiché ne survit ni déconnexion ni changement d'identité. */}
+      <DemoLinksCard key={sessionVersion} />
 
       <p className="flex items-center gap-2 text-[13px] text-[var(--review-dim)]">
         <Lock className="size-3.5 flex-none" aria-hidden />

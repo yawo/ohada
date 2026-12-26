@@ -46,8 +46,8 @@
     "/auth/demo/exchange": {
       "post": {
         "operationId": "exchangeDemoLink",
-        "summary": "Echanger un code de demo a usage unique contre un claim court (aucun cookie depose)",
-        "description": "POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Consommation atomique a usage unique et creation de la session navigateur (60 min max) dans la meme transaction, SANS deposer de cookie : la reponse rend un claim court (2 min, memoire navigateur uniquement, stocke hache) a presenter a POST /auth/demo/claim apres revalidation multi-onglets. Tenant fictif d'une liste explicite et scopes read seuls, jamais choisis par le navigateur. Refus generique indiscernable, quotas d'echecs par source, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Aucune route d'emission publique.",
+        "summary": "Echanger un code de demo (jetable ou durable) contre un claim court (aucun cookie depose)",
+        "description": "POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Jetable : consommation atomique a usage unique (code 15 min), deux confirmations concurrentes n'ouvrent qu'une session. Durable : reutilisable sans expiration courte jusqu'a revocation manuelle, chaque echange cree une session distincte. Creation de la session navigateur (60 min max, read seul, tenant fictif de la liste explicite, jamais choisis par le navigateur) dans la meme transaction, SANS deposer de cookie : la reponse rend un claim court (2 min, memoire navigateur uniquement, stocke hache) a presenter a POST /auth/demo/claim apres revalidation multi-onglets. GET ne consomme rien. Refus generique indiscernable (invalide, expire, revoque, deja consomme), quotas d'echecs par source, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Emission reservee a l'operateur habilite (POST /settings/demo-links) ou au script operateur.",
         "requestBody": {
           "required": true,
           "content": {
@@ -69,7 +69,7 @@
         },
         "responses": {
           "200": {
-            "description": "Invitation consommee, claim court rendu, aucun cookie depose",
+            "description": "Code accepte, claim court rendu, aucun cookie depose",
             "content": {
               "application/json": {
                 "schema": {
@@ -268,6 +268,164 @@
           },
           "429": {
             "description": "Quota d'echecs atteint"
+          }
+        }
+      }
+    },
+    "/settings/demo-links": {
+      "get": {
+        "operationId": "listDemoLinks",
+        "summary": "Cibles de demo accordees et liens durables actifs (operateur habilite)",
+        "description": "Session navigateur Google seule avec droit operateur dedie en base (distinct de read/hitl/settings, jamais admin) ; Bearer, session demo et scopes ordinaires seuls refuses (403), session absente/expiree 401, fonctionnalite fermee (OHADA_DEMO_LINK_ENABLED) 404. Rend uniquement les tenants fictifs accordes a cet operateur et presents dans OHADA_DEMO_TENANT_IDS, et les liens durables actifs de ces cibles (identifiant non secret, tenant, dates, emetteur ; jamais code ni lien). Ne consomme rien, reponse private no-store.",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cibles accordees et liens durables actifs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemoLinkListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "issueDemoLink",
+        "summary": "Emettre un lien de demo jetable ou durable (operateur habilite)",
+        "description": "POST meme origine exacte avec Origin et X-OHADA-CSRF de la session Google d'un operateur au droit dedie, cible limitee aux tenants fictifs accordes a cet operateur parmi OHADA_DEMO_TENANT_IDS (cible modifiee/hors liste/non accordee 403, aucune creation). Code genere cote serveur, stocke hache HMAC, lien construit depuis OHADA_PUBLIC_ORIGIN uniquement. Jetable : code 15 min a usage unique a la confirmation. Durable : reutilisable sans expiration courte jusqu'a revocation manuelle. Dans les deux cas session invite read de 60 min maximum sur le tenant choisi, lien non nominatif. Quota d'emission par operateur partage entre instances (20 / heure, 429 au-dela, sans creation), sans effet sur le quota d'echange invite. Invitation et audit sans secret dans la meme transaction ; le lien complet n'existe que dans cette reponse private no-store. Generer ne change ni le tenant actif ni la session operateur. Ferme par defaut (OHADA_DEMO_LINK_ENABLED) : 404.",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Jeton CSRF de la session navigateur, renvoye par GET /me ; Origin exact egalement exige"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DemoLinkIssueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Lien emis, a copier en prive (jamais journalise ni stocke)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemoLinkIssueResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "description": "Quota d'emission par operateur atteint, aucune creation"
+          }
+        }
+      }
+    },
+    "/settings/demo-links/{invitation_id}/revoke": {
+      "post": {
+        "operationId": "revokeDemoLink",
+        "summary": "Revoquer manuellement un lien de demo (operateur habilite)",
+        "description": "POST meme origine exacte avec Origin et X-OHADA-CSRF, session Google d'un operateur au droit dedie accorde pour le tenant du lien. Revoque le lien (durable liste dans Reglages ; jetable aussi accepte par identifiant), ses enfants d'echange, leurs identites et toutes les sessions ouvertes par ce lien, dans la meme transaction, avec audit sans secret. Repetee : idempotente (already_revoked), audit seulement si quelque chose se ferme effectivement. Droit ou cible retire : 403 sans effet. Ferme par defaut (OHADA_DEMO_LINK_ENABLED) : 404.",
+        "security": [
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "invitation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant non secret de l'invitation"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Jeton CSRF de la session navigateur, renvoye par GET /me ; Origin exact egalement exige"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Lien revoque ou deja revoque",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemoLinkRevokeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -5357,6 +5515,149 @@
             "items": {
               "$ref": "#/components/schemas/TaxRuleView"
             }
+          }
+        }
+      },
+      "DemoLinkKind": {
+        "type": "string",
+        "enum": [
+          "disposable",
+          "durable"
+        ],
+        "description": "disposable : 15 min, usage unique ; durable : reutilisable sans expiration courte, revocation manuelle"
+      },
+      "DurableDemoLink": {
+        "type": "object",
+        "required": [
+          "invitation_id",
+          "tenant_id",
+          "created_at",
+          "last_used_at",
+          "issued_by_actor"
+        ],
+        "properties": {
+          "invitation_id": {
+            "type": "string",
+            "description": "Identifiant non secret"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_used_at": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "issued_by_actor": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "DemoLinkListResponse": {
+        "type": "object",
+        "required": [
+          "tenant_ids",
+          "durable_links"
+        ],
+        "properties": {
+          "tenant_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "durable_links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DurableDemoLink"
+            }
+          }
+        }
+      },
+      "DemoLinkIssueRequest": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "kind"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "tenant_id": {
+            "type": "string",
+            "description": "Tenant fictif accorde a l'operateur, parmi OHADA_DEMO_TENANT_IDS"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DemoLinkKind"
+          }
+        }
+      },
+      "DemoLinkIssueResponse": {
+        "type": "object",
+        "required": [
+          "invitation_id",
+          "tenant_id",
+          "kind",
+          "link",
+          "expires_at",
+          "session_ttl_seconds"
+        ],
+        "properties": {
+          "invitation_id": {
+            "type": "string",
+            "description": "Identifiant non secret"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DemoLinkKind"
+          },
+          "link": {
+            "type": "string",
+            "description": "Lien complet depuis OHADA_PUBLIC_ORIGIN, secret ephemere : memoire navigateur uniquement, jamais stocke ni journalise"
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "description": "Echeance du code jetable ; null pour un lien durable"
+          },
+          "session_ttl_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Duree maximale de la session invite read (3600)"
+          }
+        }
+      },
+      "DemoLinkRevokeResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "invitation_id",
+          "tenant_id",
+          "kind"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "revoked",
+              "already_revoked"
+            ]
+          },
+          "invitation_id": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DemoLinkKind"
           }
         }
       }
