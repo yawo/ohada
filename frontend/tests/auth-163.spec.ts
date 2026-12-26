@@ -431,7 +431,9 @@ test("expiration onglet ouvert : ancien espace vidé sans rechargement", async (
   page,
 }) => {
   const expiresAt = Math.floor(Date.now() / 1000) + 4
+  let meCalls = 0
   await page.route(`${APP}/me`, async (route) => {
+    meCalls++
     const response = await route.fetch()
     const body = (await response.json()) as Record<string, unknown>
     body.session_expires_at = expiresAt
@@ -439,10 +441,25 @@ test("expiration onglet ouvert : ancien espace vidé sans rechargement", async (
   })
   await login(page)
   await expect(page.getByText(TENANT).first()).toBeVisible()
+  const meCallsBeforeExpiry = meCalls
   // Aucun reload, aucune requête déclenchée par le test : le
   // minuteur session_expires_at vide l'identité à l'échéance.
+  // Le serveur répond toujours 200 avec la même échéance, passée
+  // côté navigateur après l'échéance (écart d'horloge simulé) :
+  // l'expiration est traitée une fois, sans boucle de lectures
+  // /me ni rotations enchaînées à chaque remontage (#165 tour 2).
   await expect(
     page.getByRole("heading", { name: "Connexion à OHADA" }),
   ).toBeVisible({ timeout: 15_000 })
   await expect(page.getByText(TENANT)).toHaveCount(0)
+  await page.waitForTimeout(2_500)
+  expect(meCalls).toBeLessThanOrEqual(meCallsBeforeExpiry + 1)
+  // Écran stable : toujours la connexion, notice d'expiration
+  // toujours affichée, aucun retour de l'ancien tenant.
+  await expect(
+    page.getByRole("heading", { name: "Connexion à OHADA" }),
+  ).toBeVisible()
+  await expect(page.getByText("Session expirée")).toBeVisible()
+  await expect(page.getByText(TENANT)).toHaveCount(0)
+  expect(meCalls).toBeLessThanOrEqual(meCallsBeforeExpiry + 1)
 })

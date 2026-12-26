@@ -9,6 +9,7 @@ import {
   getAuthMode,
   getSessionVersion,
   hasToken,
+  isSessionExpiredLocally,
   subscribeToSession,
   type AuthMode,
 } from "./config.ts"
@@ -40,10 +41,14 @@ export function useTenant(): TenantContext {
   const version = useSyncExternalStore(subscribeToSession, getSessionVersion)
   const authMode = getAuthMode()
   const configured = authMode === "browser" || hasToken()
+  // Expiration traitée localement : ne pas relire /me au remontage
+  // (boucle si le serveur répond encore 200, écart d'horloge).
+  // L'écran de connexion reste stable jusqu'à reconnexion explicite.
+  const expiredLocally = isSessionExpiredLocally()
   const query = useQuery({
     queryKey: meQueryKey(version),
     queryFn: () => fetchMe(),
-    enabled: configured,
+    enabled: configured && !expiredLocally,
     retry: false,
     // Revalidation au retour sur l'onglet : déconnexion ou
     // expiration dans un autre onglet ne laisse pas l'ancien tenant.
@@ -63,7 +68,7 @@ export function useTenant(): TenantContext {
     authMode,
     authMethod: identity?.auth_method ?? null,
     isConfigured: configured,
-    isLoading: configured && query.isPending,
+    isLoading: configured && !expiredLocally && query.isPending,
     error,
     refetch: () => void query.refetch(),
   }

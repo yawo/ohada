@@ -14,6 +14,7 @@
 import createClient from "openapi-fetch"
 import type { paths } from "./schema.d.ts"
 import {
+  expireSessionLocally,
   getAuthMode,
   getBaseUrl,
   getCsrfToken,
@@ -21,6 +22,7 @@ import {
   getToken,
   isAuthenticated,
   isCurrentSession,
+  isSessionExpiredLocally,
   scheduleSessionExpiry,
   rotateAuthSession,
   setAuthenticated,
@@ -204,6 +206,16 @@ export async function callApi<Data, ErrorBody extends { error?: string }>(
 
 /** GET /me : acteur, tenant et droits résolus côté serveur. */
 export async function fetchMe(fetchImpl?: (input: Request) => Promise<Response>) {
+  // Expiration déjà traitée localement : aucune relecture /me,
+  // même sur refetch manuel, jusqu'à une action explicite de
+  // reconnexion qui lève le verrou (voir config.ts).
+  if (isSessionExpiredLocally()) {
+    throw new ApiError(
+      "unauthorized",
+      "Session ou jeton absent, invalide, expiré ou verrouillé",
+      401,
+    )
+  }
   const version = getSessionVersion()
   const client = fetchImpl !== undefined ? createApiClient(fetchImpl) : api()
   const me = await callApi(client.GET("/me", {}))
@@ -211,6 +223,22 @@ export async function fetchMe(fetchImpl?: (input: Request) => Promise<Response>)
   // après bascule/déconnexion ne réinstalle ni CSRF ni identité.
   if (!isCurrentSession(version)) {
     throw new ApiError("unauthorized", "La session API a changé", 401)
+  }
+  // /me 200 mais échéance déjà passée côté navigateur : écart
+  // d'horloge navigateur/serveur. Session traitée expirée
+  // localement, une fois, sans installer identité ni CSRF et
+  // sans enchaîner rotation ni relecture à chaque remontage.
+  if (
+    me.session_expires_at !== null &&
+    me.session_expires_at !== undefined &&
+    me.session_expires_at * 1000 <= Date.now()
+  ) {
+    expireSessionLocally()
+    throw new ApiError(
+      "unauthorized",
+      "Session ou jeton absent, invalide, expiré ou verrouillé",
+      401,
+    )
   }
   setCsrfToken(me.csrf_token ?? null, version)
   setAuthenticated(true, version)

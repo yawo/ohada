@@ -77,6 +77,20 @@ const listeners = new Set<() => void>()
 let csrfToken: string | null = null
 let authenticated = false
 let expiryTimer: ReturnType<typeof setTimeout> | undefined
+// Verrou d'expiration locale (#165 tour 2) : une échéance déjà
+// passée côté navigateur est traitée une seule fois. Sans lui,
+// chaque remontage relisait /me, recevait 200 avec la même
+// échéance passée (horloge navigateur en avance sur le serveur,
+// qui juge encore la session valide) et relançait une rotation :
+// boucle de lectures /me et écran de connexion instable. Le
+// verrou supprime toute relecture /me jusqu'à une action
+// explicite (reconnexion Google, jeton manuel, autre onglet).
+let sessionExpiredLocally = false
+
+/** Vrai si l'expiration a déjà été traitée localement (verrou). */
+export function isSessionExpiredLocally(): boolean {
+  return sessionExpiredLocally
+}
 
 export function getSessionVersion(): number {
   return sessionVersion
@@ -118,7 +132,11 @@ export function scheduleSessionExpiry(
   if (expiresAtEpochSeconds === null || expiresAtEpochSeconds === undefined) return
   const delayMs = expiresAtEpochSeconds * 1000 - Date.now()
   if (delayMs <= 0) {
-    rotateAuthSession("expiree")
+    // Échéance déjà passée à la lecture de /me : écart d'horloge
+    // navigateur/serveur possible (le serveur vient de répondre
+    // 200). On tranche localement, une fois : session expirée,
+    // écran de connexion stable, aucune relecture en boucle.
+    expireSessionLocally()
     return
   }
   // setTimeout déborde au-delà de ~24,8 jours ; le TTL serveur est
@@ -127,16 +145,32 @@ export function scheduleSessionExpiry(
   expiryTimer = setTimeout(() => {
     if (!isCurrentSession(version)) return
     if (chunk < delayMs) scheduleSessionExpiry(expiresAtEpochSeconds, version)
-    else rotateAuthSession("expiree")
+    else expireSessionLocally()
   }, chunk)
+}
+
+/**
+ * Expiration traitée localement, une seule fois : pose le verrou
+ * avant la rotation pour que le remontage ne relise pas /me.
+ * Un second appel (même échéance passée relue, minuteur tardif)
+ * ne relance ni rotation ni lecture.
+ */
+export function expireSessionLocally(): void {
+  if (sessionExpiredLocally) return
+  sessionExpiredLocally = true
+  rotateAuthSession("expiree")
 }
 
 /**
  * Rotation explicite (login, logout, expiration, changement de
  * mode) + ping inter-onglets sans secret : les autres onglets
  * rotatent et revalident /me, sans partager ni jeton ni cookie.
+ * Toute rotation autre qu'une expiration lève le verrou
+ * d'expiration locale : c'est une action explicite de reconnexion
+ * ou de déconnexion, /me peut être relu une fois.
  */
 export function rotateAuthSession(notice?: string): void {
+  sessionExpiredLocally = notice === "expiree"
   try {
     storage().setItem(AUTH_EPOCH_KEY, `${Date.now()}-${Math.random()}`)
     if (notice && typeof sessionStorage !== "undefined") {
@@ -166,6 +200,10 @@ if (typeof window !== "undefined") {
         (event.key === CONFIG_KEY || event.key === TOKEN_KEY ||
          event.key === BASE_URL_KEY || event.key === AUTH_EPOCH_KEY ||
          event.key === null)) {
+      // Autre onglet : reconnexion, déconnexion ou expiration là-bas.
+      // Lever le verrou et revalider /me une fois ; si l'échéance
+      // relue est encore passée, le verrou se repose sans boucle.
+      sessionExpiredLocally = false
       rotateSession()
     }
   })
@@ -210,6 +248,9 @@ function updateConfig(next: StoredConfig): void {
   target.setItem(CONFIG_KEY, JSON.stringify(next))
   target.removeItem(TOKEN_KEY)
   target.removeItem(BASE_URL_KEY)
+  // Changement explicite de configuration (jeton manuel, mode) :
+  // lever le verrou d'expiration locale avant le remontage.
+  sessionExpiredLocally = false
   rotateSession()
 }
 
