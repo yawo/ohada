@@ -35,6 +35,7 @@ MIGRATIONS = {
         ROOT / "migrations/sqlite/0021_senegal_draft_tenant_config.sql",
         ROOT / "migrations/0022_browser_sessions.sql",
         ROOT / "migrations/0023_demo_invitations.sql",
+        ROOT / "migrations/0024_demo_claim.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -61,6 +62,7 @@ MIGRATIONS = {
         ROOT / "migrations/pg/0021_senegal_draft_tenant_config.sql",
         ROOT / "migrations/0022_browser_sessions.sql",
         ROOT / "migrations/0023_demo_invitations.sql",
+        ROOT / "migrations/0024_demo_claim.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

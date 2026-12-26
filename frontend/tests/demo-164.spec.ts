@@ -75,6 +75,51 @@ function issueInvitation(code: string): string {
   }
 }
 
+function issueGoogleSession(): { sessionId: string; identityId: string } {
+  const db = new DatabaseSync(dbPath)
+  try {
+    const now = Math.floor(Date.now() / 1000)
+    const identityId = randomUUID()
+    const sessionId = `session-google-fictive-${randomUUID()}`
+    const sessionHash = createHmac("sha256", HASH_KEY)
+      .update(`browser-session:${sessionId}`)
+      .digest("hex")
+    db.prepare(
+      `INSERT INTO browser_identities
+       (id, issuer, subject, tenant_id, actor_id, display_email, scopes,
+        disabled_at, created_at, updated_at)
+       VALUES (?, 'https://accounts.example.test', 'google-fictif', ?,
+               'google-fictif', NULL, 'read', NULL, ?, ?)`,
+    ).run(identityId, TENANT, now, now)
+    db.prepare(
+      `INSERT INTO browser_sessions
+       (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at)
+       VALUES (?, ?, ?, ?, NULL, ?)`,
+    ).run(sessionHash, identityId, now, now + 3600, now)
+    return { sessionId, identityId }
+  } finally {
+    db.close()
+  }
+}
+
+function expireSession(identityId: string) {
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare(
+      "UPDATE browser_sessions SET expires_at = 1 WHERE identity_id = ?",
+    ).run(identityId)
+  } finally {
+    db.close()
+  }
+}
+
+async function meOf(page: import("@playwright/test").Page) {
+  return page.evaluate(async () => {
+    const response = await fetch("/me", { credentials: "include" })
+    return { status: response.status, body: await response.json().catch(() => null) }
+  })
+}
+
 function consumedAt(invitationId: string): unknown {
   const db = new DatabaseSync(dbPath)
   try {
@@ -115,6 +160,10 @@ test.beforeAll(async () => {
       FRONTEND_DIST_DIR: path.join(repoRoot, "frontend", "dist"),
       STORAGE_DIR: path.join(workDir, "storage"),
       OHADA_DEMO_LINK_ENABLED: "true",
+      OHADA_GOOGLE_AUTH_ENABLED: "true",
+      GOOGLE_OIDC_ISSUER: "https://accounts.example.test",
+      GOOGLE_OIDC_CLIENT_ID: "client-fictif-164",
+      GOOGLE_OIDC_CLIENT_SECRET: "secret-fictif-164",
       OHADA_DEMO_TENANT_IDS: TENANT,
       OHADA_PUBLIC_ORIGIN: APP,
     },
@@ -296,5 +345,84 @@ test("deux onglets : config manuelle pendant l'échange jamais effacée", async 
   // par la session/configuration conservée.
   expect(page.url()).toBe(`${APP}/connexion/demo`)
   expect(consumedAt(invitationId)).not.toBeNull()
+  // Aucun cookie démo déposé : /me sans Bearer reste refusé.
+  expect((await meOf(page)).status).toBe(401)
+  await other.close()
+})
+
+test("deux onglets : session Google pendant l'échange jamais écrasée", async ({
+  page,
+  context,
+}) => {
+  const invitationId = issueInvitation(`${CODE}-google-onglets`)
+  let releaseExchange!: () => void
+  const exchangeHeld = new Promise<void>((resolve) => {
+    releaseExchange = resolve
+  })
+  let exchangeStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    exchangeStarted = resolve
+  })
+  await page.route("**/auth/demo/exchange", async (route) => {
+    // Serveur a traité l'échange (claim émis, aucun cookie), seule
+    // la réponse est retenue pendant que Google se connecte.
+    const response = await route.fetch()
+    exchangeStarted()
+    await exchangeHeld
+    await route.fulfill({ response })
+  })
+  await page.goto(`${APP}/connexion/demo#code=${CODE}-google-onglets`)
+  await page.getByRole("button", { name: "Ouvrir la démo" }).click()
+  await started
+  // Autre onglet : connexion Google terminée pendant l'échange
+  // (cookie partagé + mode navigateur), /me Google confirmé là-bas.
+  const other = await context.newPage()
+  await other.goto(`${APP}/connexion`)
+  const google = issueGoogleSession()
+  await context.addCookies([
+    {
+      name: "__Host-ohada_session",
+      value: google.sessionId,
+      domain: "localhost",
+      path: "/",
+      secure: true,
+      httpOnly: true,
+      sameSite: "Lax",
+    },
+  ])
+  await other.evaluate(() =>
+    localStorage.setItem(
+      "ohada.apiConfig",
+      JSON.stringify({ token: null, baseUrl: "", mode: "browser" }),
+    ),
+  )
+  const meOtherBefore = await meOf(other)
+  expect(meOtherBefore.status).toBe(200)
+  expect(meOtherBefore.body.auth_method).toBe("browser_session")
+  expect(meOtherBefore.body.actor).toBe("google-fictif")
+  releaseExchange()
+  // Garde avant dépôt : message explicite, pas de redirection démo.
+  // Remontage SessionRoot : identité Google affichée en en-tête.
+  await expect(page.getByText(TENANT).first()).toBeVisible()
+  expect(page.url()).toBe(`${APP}/connexion/demo`)
+  expect(consumedAt(invitationId)).not.toBeNull()
+  // /me Google intact dans les deux onglets, identité affichée.
+  for (const tab of [page, other]) {
+    const me = await meOf(tab)
+    expect(me.status).toBe(200)
+    expect(me.body.auth_method).toBe("browser_session")
+    expect(me.body.actor).toBe("google-fictif")
+    expect(me.body.tenant_id).toBe(TENANT)
+  }
+  await other.reload()
+  await expect(other.getByText(TENANT).first()).toBeVisible()
+  expect((await meOf(other)).body.actor).toBe("google-fictif")
+  await page.reload()
+  expect((await meOf(page)).body.actor).toBe("google-fictif")
+  // Expiration de la session Google : refusée des deux côtés,
+  // aucune résurrection démo.
+  expireSession(google.identityId)
+  expect((await meOf(page)).status).toBe(401)
+  expect((await meOf(other)).status).toBe(401)
   await other.close()
 })

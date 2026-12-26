@@ -35,7 +35,16 @@ class DemoLinkScriptTest(unittest.TestCase):
             "CREATE TABLE audit_log (id TEXT PRIMARY KEY, tenant_id TEXT, actor TEXT, "
             "action TEXT, entity TEXT, entity_id TEXT, detail_json TEXT, at TEXT)"
         )
-        for migration in ("0022_browser_sessions.sql", "0023_demo_invitations.sql"):
+        conn.execute(
+            "CREATE TABLE api_auth_state (token_hash TEXT PRIMARY KEY, failures INTEGER, "
+            "failure_window_start INTEGER, locked_until INTEGER, rate_window_start INTEGER, "
+            "request_count INTEGER, updated_at INTEGER)"
+        )
+        for migration in (
+            "0022_browser_sessions.sql",
+            "0023_demo_invitations.sql",
+            "0024_demo_claim.sql",
+        ):
             conn.executescript((ROOT / "migrations" / migration).read_text())
         conn.commit()
         conn.close()
@@ -144,10 +153,26 @@ class DemoLinkScriptTest(unittest.TestCase):
             demo_link.validate_public_origin("http://localhost:3000"),
             "http://localhost:3000",
         )
+        # Parité serveur : port par défaut normalisé, autre port gardé.
+        self.assertEqual(
+            demo_link.validate_public_origin("https://demo.example.test:443"),
+            "https://demo.example.test",
+        )
+        self.assertEqual(
+            demo_link.validate_public_origin("https://demo.example.test:8443"),
+            "https://demo.example.test:8443",
+        )
+        self.assertEqual(
+            demo_link.validate_public_origin("http://localhost:80"),
+            "http://localhost",
+        )
         for bad in (
             "https://user:secret@demo.example.test",
             "https://demo.example.test/chemin",
             "https://demo.example.test?x=1",
+            "https://demo.example.test?",
+            "https://demo.example.test#",
+            "https://demo.example.test/#",
             "https:///sans-hote",
             "http://demo.example.test",
             "demo.example.test",
@@ -187,6 +212,55 @@ class DemoLinkScriptTest(unittest.TestCase):
         self.assertNotIn(dsn, str(ctx.exception))
         self.assertTrue(all("motdepasse" not in arg for arg in captured["argv"]))
         self.assertEqual(captured["env"]["PGPASSWORD"], "motdepasse-fictif")
+
+    def test_pg_env_isolated_from_ambient_libpq(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import demo_link
+
+        ambient = {
+            "PGSERVICE": "service-ailleurs",
+            "PGSERVICEFILE": "/tmp/services-fictif",
+            "PGHOSTADDR": "203.0.113.99",
+            "PGHOST": "ailleurs.example.test",
+            "PGPORT": "9999",
+            "PGDATABASE": "autre-base",
+            "PGUSER": "autre-user",
+            "PGPASSWORD": "autre-motdepasse",
+            "PGPASSFILE": "/tmp/pgpass-fictif",
+            "PGOPTIONS": "-c search_path=ailleurs",
+            "PGSSLMODE": "disable",
+            "PGSSLCERT": "/tmp/cert-fictif",
+            "DATABASE_URL": "postgres://ailleurs/ailleurs",
+        }
+        dsn = "postgres://ohada:motdepasse-fictif@localhost:5432/ohada?host=/cloudsql/fictif"
+        with mock.patch.dict(os.environ, ambient):
+            env = demo_link.pg_env(dsn)
+        # Destination du seul DSN, aucun réglage ambiant redirigeant.
+        self.assertEqual(env["PGHOST"], "/cloudsql/fictif")
+        self.assertEqual(env["PGPORT"], "5432")
+        self.assertEqual(env["PGDATABASE"], "ohada")
+        self.assertEqual(env["PGUSER"], "ohada")
+        self.assertEqual(env["PGPASSWORD"], "motdepasse-fictif")
+        for leaked in ("PGSERVICE", "PGHOSTADDR", "PGOPTIONS", "PGSSLCERT", "PGSSLMODE"):
+            self.assertNotIn(leaked, env, leaked)
+        self.assertEqual(env["PGSERVICEFILE"], os.devnull)
+        self.assertEqual(env["PGPASSFILE"], os.devnull)
+        self.assertNotIn("DATABASE_URL", env)
+        # DSN incomplet ou mal formé : erreur masquée, destination
+        # jamais complétée par l'ambiant, secret jamais réémis.
+        for bad in (
+            "postgres://ohada:motdepasse-fictif@/ohada",
+            "postgres://ohada:motdepasse-fictif@localhost",
+            "postgres:///ohada?host=/cloudsql/fictif",
+            "postgres://ohada:motdepasse-fictif@localhost:99999/ohada",
+            "postgres://ohada:motdepasse-fictif@localhost/ohada?service=ailleurs",
+            "postgres://ohada:motdepasse-fictif@localhost/ohada?host=/a&host=/b",
+        ):
+            with mock.patch.dict(os.environ, ambient):
+                with self.assertRaises(SystemExit, msg=bad) as ctx:
+                    demo_link.pg_env(bad)
+            self.assertNotIn("motdepasse-fictif", str(ctx.exception))
+            self.assertNotIn(bad, str(ctx.exception))
 
 
 if __name__ == "__main__":

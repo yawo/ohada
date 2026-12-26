@@ -46,8 +46,8 @@
     "/auth/demo/exchange": {
       "post": {
         "operationId": "exchangeDemoLink",
-        "summary": "Echanger un code de demo a usage unique contre une session lecture seule",
-        "description": "POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Consommation atomique a usage unique et creation de la session navigateur (cookie __Host-ohada_session, 60 min max) dans la meme transaction ; tenant fictif d'une liste explicite et scopes read seuls, jamais choisis par le navigateur. Refus generique indiscernable (absent, invalide, expire, revoque, deja consomme, tenant non autorise), quotas d'echecs, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Aucune route d'emission publique.",
+        "summary": "Echanger un code de demo a usage unique contre un claim court (aucun cookie depose)",
+        "description": "POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Consommation atomique a usage unique et creation de la session navigateur (60 min max) dans la meme transaction, SANS deposer de cookie : la reponse rend un claim court (2 min, memoire navigateur uniquement, stocke hache) a presenter a POST /auth/demo/claim apres revalidation multi-onglets. Tenant fictif d'une liste explicite et scopes read seuls, jamais choisis par le navigateur. Refus generique indiscernable, quotas d'echecs par source, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Aucune route d'emission publique.",
         "requestBody": {
           "required": true,
           "content": {
@@ -69,7 +69,100 @@
         },
         "responses": {
           "200": {
-            "description": "Session demo ouverte (cookie pose)",
+            "description": "Invitation consommee, claim court rendu, aucun cookie depose",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "tenant_id",
+                    "scopes",
+                    "session_expires_at",
+                    "claim",
+                    "claim_expires_at"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok"
+                      ]
+                    },
+                    "tenant_id": {
+                      "type": "string"
+                    },
+                    "scopes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "read"
+                        ]
+                      }
+                    },
+                    "session_expires_at": {
+                      "type": "integer",
+                      "format": "int64"
+                    },
+                    "claim": {
+                      "type": "string",
+                      "description": "Claim court a presenter a /auth/demo/claim, jamais journalise ni stocke"
+                    },
+                    "claim_expires_at": {
+                      "type": "integer",
+                      "format": "int64"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Lien de demo desactive"
+          },
+          "409": {
+            "description": "Session deja active, code non consomme"
+          },
+          "429": {
+            "description": "Quota d'echecs d'echange atteint"
+          }
+        }
+      }
+    },
+    "/auth/demo/claim": {
+      "post": {
+        "operationId": "claimDemoSession",
+        "summary": "Deposer le cookie de session demo apres revalidation",
+        "description": "POST meme origine exacte, claim dans le corps. Second temps de l'echange : le navigateur a revalide son etat multi-onglets (generation/configuration inchangees, /me sans session). Le serveur revérifie au moment du depot qu'aucune session n'est active dans le cookie partage : session Google ouverte entre-temps = 409, claim brule, aucun Set-Cookie, session intacte. Sinon claim consomme atomiquement, identifiant de session tourne, cookie __Host-ohada_session depose. Claim expire/rejoue : refus generique.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "claim"
+                ],
+                "properties": {
+                  "claim": {
+                    "type": "string",
+                    "description": "Claim court rendu par l'echange, jamais journalise"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Session demo ouverte (cookie depose)",
             "headers": {
               "Set-Cookie": {
                 "schema": {
@@ -125,10 +218,56 @@
             "description": "Lien de demo desactive"
           },
           "409": {
-            "description": "Session deja active, code non consomme"
+            "description": "Session deja active, claim brule, aucun cookie depose"
           },
           "429": {
-            "description": "Quota d'echecs d'echange atteint"
+            "description": "Quota d'echecs atteint"
+          }
+        }
+      }
+    },
+    "/auth/demo/abort": {
+      "post": {
+        "operationId": "abortDemoClaim",
+        "summary": "Bruler un claim demo sans deposer de cookie",
+        "description": "POST meme origine exacte, claim dans le corps. Changement multi-onglets detecte apres l'echange : claim brule et session demo jamais deposee revoquee, sans toucher au cookie partage.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "claim"
+                ],
+                "properties": {
+                  "claim": {
+                    "type": "string",
+                    "description": "Claim court rendu par l'echange, jamais journalise"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Claim brule, session demo revoquee, aucun cookie depose"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Lien de demo desactive"
+          },
+          "409": {
+            "description": "Session deja active, claim brule, aucun cookie depose"
+          },
+          "429": {
+            "description": "Quota d'echecs atteint"
           }
         }
       }

@@ -176,6 +176,12 @@ fn demo_link_invalid_config_refused_before_database() {
             ("OHADA_PUBLIC_ORIGIN", "https://app.example.test"),
             ("OHADA_DEMO_TENANT_IDS", " , "),
         ],
+        vec![
+            ("OHADA_DEMO_LINK_ENABLED", "true"),
+            ("OHADA_PUBLIC_ORIGIN", "https://app.example.test"),
+            ("OHADA_DEMO_TENANT_IDS", "tenant-demo"),
+            ("OHADA_DEMO_TRUST_X_FORWARDED_FOR", "oui"),
+        ],
     ] {
         let output = run(&envs);
         assert!(!output.status.success(), "{envs:?}");

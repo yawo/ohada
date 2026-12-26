@@ -15,7 +15,13 @@ import {
   isCurrentSession,
   snapshotStoredConfig,
 } from "@/api/config"
-import { exchangeDemoCode, fetchSessionConfig } from "@/api/client"
+import {
+  abortDemoClaim,
+  claimDemoSession,
+  exchangeDemoCode,
+  fetchSessionConfig,
+  hasActiveBrowserSession,
+} from "@/api/client"
 import { useTenant } from "@/api/tenant"
 import { hasDemoCode, takeDemoCode } from "./demoCode"
 
@@ -56,15 +62,18 @@ export default function DemoPage() {
       return
     }
     setExchanging(true)
-    // Garde multi-onglets : instantané de la configuration et
-    // génération de session avant l'échange asynchrone. Une
-    // config manuelle enregistrée entre-temps dans un autre
-    // onglet (ou une rotation de session) ne doit pas être
-    // effacée par le basculement qui suit l'échange.
+    // Garde multi-onglets AVANT dépôt du cookie (#166 tour 2) :
+    // instantané de la configuration et génération de session
+    // avant l'échange. L'échange ne dépose aucun cookie, il rend
+    // un claim court en mémoire. Le cookie partagé — session
+    // Google ouverte entre-temps dans un autre onglet comprise —
+    // reste intact tant que la revalidation ci-dessous n'a pas
+    // confirmé l'état inchangé et /me sans session.
     const configSnapshot = snapshotStoredConfig()
     const sessionVersion = getSessionVersion()
+    let claim: string
     try {
-      await exchangeDemoCode(code)
+      claim = await exchangeDemoCode(code)
     } catch {
       // Générique : invalide, expiré, révoqué, déjà utilisé ou
       // réseau, sans révéler lequel. Le code est consommé côté
@@ -73,17 +82,30 @@ export default function DemoPage() {
       setFailed(true)
       return
     }
-    // Session démo posée en cookie : bascule navigateur gardée
-    // (configuration inchangée depuis l'instantané, même
-    // génération de session) puis accueil, /me confirmera
-    // l'identité démo. Si un autre onglet a enregistré une
-    // configuration manuelle ou fait tourner la session pendant
-    // l'échange, elle est conservée telle quelle : pas de
-    // basculement, pas de redirection, message explicite.
-    if (
-      !isCurrentSession(sessionVersion) ||
-      !activateBrowserModeIfUnchanged(configSnapshot)
-    ) {
+    const unchanged = () =>
+      isCurrentSession(sessionVersion) &&
+      snapshotStoredConfig() === configSnapshot &&
+      !hasManualConfig()
+    if (!unchanged() || (await hasActiveBrowserSession()) || !unchanged()) {
+      // Changement pendant l'échange : brûler le claim côté
+      // serveur, ne rien déposer, conserver session/configuration
+      // de l'autre onglet telles quelles.
+      await abortDemoClaim(claim).catch(() => undefined)
+      setExchanging(false)
+      setConfigPreserved(true)
+      return
+    }
+    try {
+      // Dépôt du cookie seulement ici ; le serveur revérifie
+      // qu'aucune session n'est active au moment du claim (409
+      // sinon, claim brûlé, cookie partagé intact).
+      await claimDemoSession(claim)
+    } catch {
+      setExchanging(false)
+      setConfigPreserved(true)
+      return
+    }
+    if (!activateBrowserModeIfUnchanged(configSnapshot)) {
       setExchanging(false)
       setConfigPreserved(true)
       return

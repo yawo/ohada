@@ -34,8 +34,17 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   dans le corps, aucune redirection suivie. Consommation **atomique
   en base** (`UPDATE … WHERE consumed_at IS NULL`) et création de la
   session dans la même transaction : deux POST concurrents, deux
-  instances, un seul obtient une session. Code absent, invalide,
-  expiré, révoqué ou déjà utilisé : refus générique, aucun détail.
+  instances, un seul gagne. **Aucun cookie n'est déposé à
+  l'échange** : la réponse rend un claim court (2 min, mémoire
+  navigateur uniquement, stocké haché). La page revalide son état
+  multi-onglets (génération/configuration inchangées, `/me` sans
+  session) puis présente le claim à `POST /auth/demo/claim` ; le
+  serveur revérifie au moment du dépôt qu'aucune session n'est
+  active, fait tourner l'identifiant de session et dépose alors
+  seulement le cookie. Changement détecté : `POST
+  /auth/demo/abort` brûle le claim, session démo révoquée, cookie
+  partagé intact. Code absent, invalide, expiré, révoqué ou déjà
+  utilisé : refus générique, aucun détail.
 - La session réutilise le socle #163 : cookie protégé
   `__Host-ohada_session` (jamais un Bearer lisible par le JS),
   `/me` (`auth_method: "demo_session"`), gardes de tenant, audit,
@@ -43,22 +52,31 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   liste explicite vérifié à l'échange **et à chaque requête** ;
   téléchargements, admin, HITL et mise à jour de Réglages refusés.
 - Une session Google ou manuelle active n'est jamais remplacée
-  silencieusement : la page invite à se déconnecter ou à utiliser
-  une fenêtre privée, sans modifier l'URL API ni le jeton gardé par
-  Réglages. Le serveur refuse aussi l'échange si une session
-  navigateur est déjà active, sans consommer le code.
+  silencieusement, y compris ouverte dans un autre onglet pendant
+  l'échange : la garde intervient **avant** le dépôt du cookie
+  (claim ci-dessus), le serveur refuse l'échange (409, code non
+  consommé) comme le claim (409, claim brûlé, aucun `Set-Cookie`)
+  si une session navigateur est active. La page invite à se
+  déconnecter ou à utiliser une fenêtre privée, sans modifier
+  l'URL API ni le jeton gardé par Réglages.
 - TTL : **15 min** pour le code, **60 min maximum** pour la session
   démo. Quota d'échange **par source** : 30 échecs / 5 min
   verrouillent cette source seule 5 min (compteur en base, partagé
-  entre instances, clé hachée). Source fiable en déploiement
-  Cloud Run direct (`run.app`) : dernière entrée de
-  `X-Forwarded-For`, ajoutée par le front-end Google (les entrées
-  à gauche, fournies par le client, sont ignorées) ; repli adresse
-  du pair TCP, IPv6 regroupée par /64. L'origine est validée
-  avant tout accès base : une origine étrangère n'alimente aucun
-  quota. Aucun secret journalisé ; audit
-  émission/échange/révocation par identifiant d'invitation non
-  secret. Enregistrements terminaux purgés après 24 h de
+  entre instances, clé hachée préfixée). Par défaut, la source est
+  l'adresse du pair TCP et `X-Forwarded-For` est entièrement
+  ignoré. L'opérateur ne pose `OHADA_DEMO_TRUST_X_FORWARDED_FOR`
+  que si la chaîne de confiance est établie (ex. Cloud Run direct
+  `run.app`, aucun load balancer devant, front-end Google qui
+  ajoute l'adresse du client en dernière entrée) : toutes les
+  occurrences de l'en-tête sont alors lues dans l'ordre, bornées
+  (8 occurrences, 1 Kio, 32 entrées), seule la dernière entrée
+  compte, les entrées à gauche fournies par le client sont
+  ignorées ; en-tête inexploitable ou hors bornes, repli pair TCP.
+  IPv6 regroupée par /64. L'origine est validée avant tout accès
+  base : une origine étrangère n'alimente aucun quota. Aucun
+  secret journalisé ; audit émission/échange/claim/révocation par
+  identifiant d'invitation non secret. Enregistrements terminaux,
+  claims expirés et compteurs de quota démo purgés après 24 h de
   rétention, hors chemin public : tâche de fond du serveur
   (démarrage puis chaque heure, flag ouvert) ou `purge`
   ci-dessous, jamais à l'échange.
@@ -70,6 +88,7 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
 | `OHADA_DEMO_LINK_ENABLED` | `true`/`1` pour activer ; absent/`false`/`0` = désactivé (défaut). Autre valeur = démarrage bloqué. |
 | `OHADA_PUBLIC_ORIGIN` | Origine HTTPS exacte de préprod (même variable que Google). |
 | `OHADA_DEMO_TENANT_IDS` | Liste explicite, séparée par des virgules, des tenants **fictifs** autorisés. Le navigateur ne choisit jamais tenant ni scopes. |
+| `OHADA_DEMO_TRUST_X_FORWARDED_FOR` | `true`/`1` seulement si la chaîne de confiance proxy est établie (voir quota ci-dessus) ; absent/`false`/`0` = pair TCP seul (défaut). Autre valeur = démarrage bloqué. |
 
 Flag ouvert avec origine ou liste invalide/absente = démarrage
 bloqué avant toute opération DB. Flag fermé = échange arrêté et
@@ -85,9 +104,14 @@ serveur). Environnement requis, hors dépôt : `DATABASE_URL`,
 `OHADA_DEMO_TENANT_IDS`. Le DSN PostgreSQL, potentiellement
 secret, n'est jamais passé en argument de `psql` ni réémis dans
 une erreur : connexion par variables d'environnement libpq
-(`PGHOST`/`PGDATABASE`/`PGUSER`/`PGPASSWORD`…), erreurs masquées.
+dérivées du seul DSN (hôte, base et utilisateur explicites
+exigés), erreurs de parsing et d'exécution masquées. Aucun
+réglage libpq ambiant ne survit (`PGSERVICE`, `PGHOSTADDR`,
+`PGPASSFILE`, `PGOPTIONS`, certificats…) : la destination ne
+peut pas être redirigée par l'environnement de l'opérateur.
 L'origine opérateur est validée comme côté serveur : hôte
-obligatoire, aucun identifiant intégré à l'URL.
+obligatoire, aucun identifiant intégré, séparateurs
+query/fragment rejetés même vides, port par défaut normalisé.
 
 ```bash
 # Émettre (lien imprimé une fois, sur le terminal opérateur)

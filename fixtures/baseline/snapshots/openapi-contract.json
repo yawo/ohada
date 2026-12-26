@@ -6,6 +6,12 @@
   },
   "openapi": "3.0.3",
   "paths": {
+    "/auth/demo/abort": [
+      "post"
+    ],
+    "/auth/demo/claim": [
+      "post"
+    ],
     "/auth/demo/exchange": [
       "post"
     ],
@@ -202,5 +208,5 @@
     "ThirdPartyView",
     "XofAmount"
   ],
-  "sha256_canonical": "4185b57a162991652e1dced98ad61a02037423b8ef37cea1032f785627778b2d"
+  "sha256_canonical": "75ca59eed6614eafaa66184469e98fe59774c0767425ffd4d410297d7423b681"
 }

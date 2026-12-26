@@ -1049,6 +1049,8 @@ pub const API_ROUTES: &[&str] = &[
     "/auth/logout",
     "/auth/session-config",
     "/auth/demo/exchange",
+    "/auth/demo/claim",
+    "/auth/demo/abort",
     "/auth/rotate",
     "/documents",
     "/documents/:id",
@@ -2048,6 +2050,8 @@ async fn csrf_guard(
         // le handler exige Origin exact et refuse toute session
         // déjà active sans consommer le code.
         && request.uri().path() != "/auth/demo/exchange"
+        && request.uri().path() != "/auth/demo/claim"
+        && request.uri().path() != "/auth/demo/abort"
         && (logout || request.headers().get(header::AUTHORIZATION).is_none())
     {
         if let Some(session_id) = auth::cookie_value(request.headers(), auth::SESSION_COOKIE) {
@@ -2081,6 +2085,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/session-config", get(auth::session_config))
         .route("/auth/demo/exchange", post(auth::demo_exchange))
+        .route("/auth/demo/claim", post(auth::demo_claim))
+        .route("/auth/demo/abort", post(auth::demo_abort))
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))

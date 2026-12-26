@@ -105,26 +105,65 @@ def pg_env(url: str) -> dict[str, str]:
     """DSN PostgreSQL -> variables libpq (PG*) pour l'environnement
     du processus psql. Le DSN, potentiellement secret (mot de
     passe), ne passe jamais en argument visible (`ps`, historique)
-    et n'est jamais réémis dans une erreur."""
-    parsed = urlparse(url)
-    env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
-    query = dict(parse_qsl(parsed.query))
-    host = query.pop("host", None) or parsed.hostname
-    if host:
-        env["PGHOST"] = host
-    if parsed.port:
-        env["PGPORT"] = str(parsed.port)
-    database = unquote(parsed.path.lstrip("/"))
-    if database:
-        env["PGDATABASE"] = database
-    if parsed.username:
-        env["PGUSER"] = unquote(parsed.username)
-    if parsed.password:
-        env["PGPASSWORD"] = unquote(parsed.password)
-    if "sslmode" in query:
-        env["PGSSLMODE"] = query.pop("sslmode")
-    if query:
-        raise fail("DATABASE_URL PostgreSQL : paramètres non pris en charge")
+    et n'est jamais réémis dans une erreur.
+
+    Isolation des réglages ambiants (#166 tour 2) : aucune variable
+    `PG*` héritée ne survit (PGSERVICE, PGHOSTADDR, PGPASSFILE,
+    PGOPTIONS, certificats SSL…) — la destination vient du seul
+    DSN, hôte/base/utilisateur explicites exigés, fichiers de
+    service/mot de passe neutralisés. Toute erreur de parsing est
+    masquée : ni DSN ni mot de passe dans le message."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("postgres", "postgresql") or parsed.fragment:
+            raise ValueError("scheme")
+        query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        query: dict[str, str] = {}
+        for key, value in query_pairs:
+            if key in query:
+                raise ValueError("duplicate")
+            query[key] = value
+        host = query.pop("host", None) or parsed.hostname
+        database = unquote(parsed.path.lstrip("/"))
+        user = unquote(parsed.username) if parsed.username else None
+        password = unquote(parsed.password) if parsed.password else None
+        port = parsed.port
+        sslmode = query.pop("sslmode", None)
+        if query or not host or not database or not user:
+            raise ValueError("destination")
+        if sslmode is not None and sslmode not in (
+            "disable", "allow", "prefer", "require", "verify-ca", "verify-full",
+        ):
+            raise ValueError("sslmode")
+        if any(
+            char.isspace() or ord(char) < 32
+            for value in (host, database, user)
+            for char in value
+        ):
+            raise ValueError("destination")
+    except (ValueError, UnicodeError):
+        raise fail(
+            "DATABASE_URL PostgreSQL invalide (détails masqués : "
+            "hôte, base et utilisateur explicites exigés)"
+        ) from None
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "DATABASE_URL" and not key.startswith("PG")
+    }
+    env["PGHOST"] = host
+    env["PGDATABASE"] = database
+    env["PGUSER"] = user
+    if port:
+        env["PGPORT"] = str(port)
+    if password:
+        env["PGPASSWORD"] = password
+    if sslmode:
+        env["PGSSLMODE"] = sslmode
+    # Fichiers ambiants neutralisés même si libpq les cherche.
+    env["PGSERVICEFILE"] = os.devnull
+    env["PGPASSFILE"] = os.devnull
+    env["PGCONNECT_TIMEOUT"] = "10"
     return env
 
 
@@ -192,6 +231,10 @@ def validate_public_origin(value: str) -> str:
     fragment, aucun blanc. Retourne l'origine normalisée."""
     if any(char.isspace() or ord(char) < 32 for char in value):
         raise fail("OHADA_PUBLIC_ORIGIN doit être une origine https exacte")
+    # Parité serveur (url::Url) : les séparateurs query/fragment
+    # sont rejetés même sans contenu (« https://hôte? », « …# »).
+    if "?" in value or "#" in value:
+        raise fail("OHADA_PUBLIC_ORIGIN doit être une origine https exacte")
     parsed = urlparse(value)
     host = parsed.hostname
     loopback = host in ("localhost", "127.0.0.1", "::1")
@@ -211,7 +254,11 @@ def validate_public_origin(value: str) -> str:
     except ValueError:
         raise fail("OHADA_PUBLIC_ORIGIN doit être une origine https exacte") from None
     host_part = f"[{host}]" if ":" in host else host
-    return f"{parsed.scheme}://{host_part}" + (f":{port}" if port else "")
+    # Port par défaut normalisé comme url::Url::origin (443/80 omis).
+    default_port = 443 if parsed.scheme == "https" else 80
+    return f"{parsed.scheme}://{host_part}" + (
+        f":{port}" if port and port != default_port else ""
+    )
 
 
 def issue(tenant_id: str, actor: str) -> None:
@@ -301,6 +348,26 @@ def purge() -> None:
                 "DELETE FROM browser_identities WHERE issuer = ? "
                 "AND id NOT IN (SELECT identity_id FROM demo_invitations)",
                 (DEMO_ISSUER,),
+            ),
+            # Claims expirés non présentés : session jamais déposée révoquée.
+            (
+                "UPDATE browser_sessions SET revoked_at = ? "
+                "WHERE revoked_at IS NULL AND id_hash IN "
+                "(SELECT session_id_hash FROM demo_invitations "
+                "WHERE claim_hash IS NOT NULL AND claim_expires_at <= ?)",
+                (int(time.time()), int(time.time())),
+            ),
+            (
+                "UPDATE demo_invitations SET claim_hash = NULL, claim_expires_at = NULL "
+                "WHERE claim_hash IS NOT NULL AND claim_expires_at <= ?",
+                (int(time.time()),),
+            ),
+            # Compteurs de quota démo par source : rétention 24 h bornée,
+            # seuls les compteurs préfixés démo sont touchés.
+            (
+                "DELETE FROM api_auth_state WHERE token_hash LIKE ? "
+                "AND updated_at < ? AND (locked_until IS NULL OR locked_until <= ?)",
+                ("demo-exchange:%", cutoff, int(time.time())),
             ),
         ]
     )

@@ -2270,8 +2270,24 @@ async fn pg_smoke_demo_link_exchange() -> Result<()> {
     } else {
         &second
     };
-    let session = winner
-        .1
+    // Tour 2 : l'échange ne dépose aucun cookie, claim court rendu ;
+    // le claim dépose le cookie après revalidation.
+    assert!(winner.1.get_all(header::SET_COOKIE).iter().next().is_none());
+    let claim_value = serde_json::from_str::<Value>(&winner.2)?["claim"]
+        .as_str()
+        .expect("claim")
+        .to_owned();
+    let claim_body = format!(r#"{{"claim":"{claim_value}"}}"#);
+    let (status, claim_headers, _) = raw(
+        app2.clone(),
+        "POST",
+        "/auth/demo/claim",
+        &headers,
+        &claim_body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let session = claim_headers
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
