@@ -44,7 +44,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use axum::{
-    extract::{Form, State},
+    extract::{ConnectInfo, Form, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -63,6 +63,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use std::{
     future::Future,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -83,8 +84,9 @@ pub(crate) const DEMO_CODE_TTL_SECONDS: i64 = 15 * 60;
 pub(crate) const DEMO_SESSION_TTL_SECONDS: i64 = 60 * 60;
 /// Rétention des enregistrements démo terminaux avant nettoyage.
 const DEMO_RETENTION_SECONDS: i64 = 24 * 60 * 60;
-/// Quota d'échecs d'échange démo (global, partagé entre instances
-/// via `api_auth_state`) : au-delà, échange verrouillé temporairement.
+/// Quota d'échecs d'échange démo par source (partagé entre
+/// instances via `api_auth_state`, clé hachée par source) : un
+/// invité ou des requêtes rejetées ne verrouillent pas les autres.
 const DEMO_EXCHANGE_FAILURE_LIMIT: i64 = 30;
 const DEMO_EXCHANGE_FAILURE_WINDOW_SECONDS: i64 = 300;
 const DEMO_EXCHANGE_LOCK_SECONDS: i64 = 300;
@@ -1164,6 +1166,16 @@ fn demo_refusal(status: StatusCode) -> Response {
 /// leurs sessions et leur identité dédiée. L'audit reste. Ne touche
 /// ni aux invitations récentes, ni aux sessions Google, ni aux
 /// jetons tenant.
+/// Nettoyage hors chemin public : tâche de fond du binaire
+/// (démarrage puis périodique) et commande opérateur `purge`.
+/// Jamais déclenché par une requête d'échange.
+pub async fn purge_demo_records_once(state: &AppState) -> bool {
+    match unix_timestamp() {
+        Ok(now) => purge_demo_records(state, now).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 async fn purge_demo_records(state: &AppState, now: i64) -> Result<(), ApiError> {
     let cutoff = now - DEMO_RETENTION_SECONDS;
     let terminal = "COALESCE(revoked_at, consumed_at, expires_at) < $1";
@@ -1188,23 +1200,61 @@ async fn purge_demo_records(state: &AppState, now: i64) -> Result<(), ApiError> 
     Ok(())
 }
 
-fn demo_quota_key(state: &AppState) -> Result<String, ApiError> {
-    hash_secret(&state.token_hash_key, "demo-exchange-global", "v1")
+/// Source fiable de la requête pour le quota d'échange.
+/// Déploiement cible : Cloud Run direct (`run.app`, aucun load
+/// balancer devant) — le front-end Google ajoute l'adresse du
+/// client comme DERNIÈRE entrée de `X-Forwarded-For` ; les entrées
+/// à gauche, fournies par le client, sont ignorées (rien ne peut
+/// être ajouté à droite de celle de la plateforme). Sans en-tête
+/// exploitable : adresse du pair TCP. IPv6 regroupée par préfixe
+/// /64 (rotation dans le préfixe sans effet). Aucune adresse
+/// stockée en clair : seule sa clé hachée l'est.
+fn demo_source(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let forwarded = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .map(str::trim)
+        .and_then(|entry| entry.parse::<IpAddr>().ok());
+    let ip = forwarded.or_else(|| peer.map(|addr| addr.ip()));
+    match ip {
+        Some(IpAddr::V4(v4)) => format!("v4:{v4}"),
+        Some(IpAddr::V6(v6)) => {
+            let segments = v6.segments();
+            format!(
+                "v6:{:x}:{:x}:{:x}:{:x}::/64",
+                segments[0], segments[1], segments[2], segments[3]
+            )
+        }
+        None => "unknown".to_owned(),
+    }
 }
 
-async fn demo_exchange_locked(state: &AppState, now: i64) -> Result<bool, ApiError> {
+fn demo_quota_key(state: &AppState, source: &str) -> Result<String, ApiError> {
+    hash_secret(&state.token_hash_key, "demo-exchange-source", source)
+}
+
+async fn demo_exchange_locked(
+    state: &AppState,
+    quota_key: &str,
+    now: i64,
+) -> Result<bool, ApiError> {
     let locked_until: Option<i64> =
         sqlx::query_scalar("SELECT locked_until FROM api_auth_state WHERE token_hash = $1")
-            .bind(demo_quota_key(state)?)
+            .bind(quota_key)
             .fetch_optional(&state.pool)
             .await?
             .flatten();
     Ok(locked_until.is_some_and(|until| until > now))
 }
 
-/// Enregistre un échec d'échange dans le quota global partagé entre
-/// instances ; verrouille temporairement au-delà du seuil.
-async fn record_demo_exchange_failure(state: &AppState, now: i64) -> Result<(), ApiError> {
+/// Enregistre un échec d'échange dans le quota de la source,
+/// partagé entre instances ; verrouille cette source seule.
+async fn record_demo_exchange_failure(
+    state: &AppState,
+    quota_key: &str,
+    now: i64,
+) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO api_auth_state \
          (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
@@ -1220,7 +1270,7 @@ async fn record_demo_exchange_failure(state: &AppState, now: i64) -> Result<(), 
              THEN $2 + $5 ELSE NULL END, \
            updated_at = $2",
     )
-    .bind(demo_quota_key(state)?)
+    .bind(quota_key)
     .bind(now)
     .bind(DEMO_EXCHANGE_FAILURE_WINDOW_SECONDS)
     .bind(DEMO_EXCHANGE_FAILURE_LIMIT)
@@ -1245,6 +1295,7 @@ struct DemoExchangeRequest {
 /// et de la liste explicite, jamais du navigateur.
 pub(crate) async fn demo_exchange(
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
@@ -1252,9 +1303,9 @@ pub(crate) async fn demo_exchange(
         // Flag fermé : arrêt complet, rien n'est consommé.
         return Ok(demo_refusal(StatusCode::NOT_FOUND));
     };
-    let now = unix_timestamp()?;
-    purge_demo_records(&state, now).await?;
-    // Même origine exacte exigée (le POST du navigateur envoie
+    // Validation AVANT tout accès base : une origine étrangère
+    // ne consomme rien, n'alimente aucun quota, ne déclenche
+    // aucun nettoyage. Même origine exacte exigée (le POST du navigateur envoie
     // Origin) ; un Bearer présent ne se mélange jamais à l'échange.
     let origin = headers
         .get(header::ORIGIN)
@@ -1268,10 +1319,14 @@ pub(crate) async fn demo_exchange(
         || !content_type.starts_with("application/json")
         || headers.get(header::AUTHORIZATION).is_some()
     {
-        record_demo_exchange_failure(&state, now).await?;
         return Ok(demo_refusal(StatusCode::FORBIDDEN));
     }
-    if demo_exchange_locked(&state, now).await? {
+    let now = unix_timestamp()?;
+    let quota_key = demo_quota_key(
+        &state,
+        &demo_source(&headers, peer.map(|ConnectInfo(addr)| addr)),
+    )?;
+    if demo_exchange_locked(&state, &quota_key, now).await? {
         return Ok(demo_refusal(StatusCode::TOO_MANY_REQUESTS));
     }
     // Session déjà active (Google, démo ou manuelle navigateur) :
@@ -1295,7 +1350,7 @@ pub(crate) async fn demo_exchange(
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         });
     let Some(code) = code else {
-        record_demo_exchange_failure(&state, now).await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
         audit_demo_event(
             &state.pool,
             None,
@@ -1336,7 +1391,7 @@ pub(crate) async fn demo_exchange(
     let consumed = query.fetch_optional(&mut *tx).await?;
     let Some(consumed) = consumed else {
         tx.rollback().await?;
-        record_demo_exchange_failure(&state, now).await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
         audit_demo_event(
             &state.pool,
             None,
@@ -1373,7 +1428,7 @@ pub(crate) async fn demo_exchange(
     });
     if !identity_ok {
         tx.rollback().await?;
-        record_demo_exchange_failure(&state, now).await?;
+        record_demo_exchange_failure(&state, &quota_key, now).await?;
         audit_demo_event(
             &state.pool,
             None,
@@ -2658,11 +2713,12 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(consumed_at(&test, &invitation).await.is_none());
         sqlx::query("DELETE FROM api_auth_state WHERE token_hash = $1")
-            .bind(demo_quota_key(&test.state).expect("quota key"))
+            .bind(demo_quota_key(&test.state, "unknown").expect("quota key"))
             .execute(&test.pool)
             .await
             .expect("reset quota");
-        // Enregistrement terminal ancien : nettoyé à l'échange suivant.
+        // Enregistrement terminal ancien : l'échange public ne
+        // purge rien ; le nettoyage est hors chemin public.
         let old_inv = issue_demo(
             &test,
             "tenant-a",
@@ -2677,6 +2733,17 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
             .execute(&test.pool).await.expect("age invitation");
         let (status, headers, _) = exchange(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
         assert_eq!(status, StatusCode::OK);
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM demo_invitations WHERE id = $1")
+                .bind(&old_inv)
+                .fetch_one(&test.pool)
+                .await
+                .expect("not purged by exchange");
+        assert_eq!(
+            remaining, 1,
+            "la purge ne doit pas être dans le chemin public"
+        );
+        assert!(purge_demo_records_once(&test.state).await);
         let remaining: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM demo_invitations WHERE id = $1")
                 .bind(&old_inv)
@@ -2705,6 +2772,95 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_quota_per_source_and_foreign_origin_never_feeds_it() {
+        // Source fiable : dernière entrée XFF (plateforme), gauche
+        // falsifiée ignorée ; IPv6 regroupée /64 ; repli pair TCP.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.10"),
+        );
+        assert_eq!(demo_source(&headers, None), "v4:203.0.113.10");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("2001:db8:1:2:3:4:5:6"),
+        );
+        assert_eq!(demo_source(&headers, None), "v6:2001:db8:1:2::/64");
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("2001:db8:1:2:ffff::99"),
+        );
+        assert_eq!(demo_source(&headers, None), "v6:2001:db8:1:2::/64");
+        assert_eq!(
+            demo_source(
+                &HeaderMap::new(),
+                Some("192.0.2.7:1234".parse().expect("peer"))
+            ),
+            "v4:192.0.2.7"
+        );
+
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        let code1 = "code-source-un-fictif-164-aaaaaaaaaaa";
+        let code2 = "code-source-deux-fictif-164-aaaaaaaaa";
+        let _inv1 = issue_demo(&test, "tenant-a", code1, 900, false).await;
+        let inv2 = issue_demo(&test, "tenant-a", code2, 900, false).await;
+        // Origine étrangère répétée : 403 avant base, aucun quota
+        // alimenté, l'invité légitime échange ensuite.
+        for _ in 0..(DEMO_EXCHANGE_FAILURE_LIMIT + 5) {
+            let (status, _, _) = request(
+                app.clone(),
+                "POST",
+                "/auth/demo/exchange",
+                &[
+                    ("origin", "https://evil.example.test"),
+                    ("content-type", "application/json"),
+                    ("x-forwarded-for", "203.0.113.10"),
+                ],
+                &format!(r#"{{"code":"{code1}"}}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (status, _, _) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code1}"}}"#),
+            &[("x-forwarded-for", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Échecs de la source A (gauche XFF falsifiée variée, même
+        // dernière entrée) : A verrouillée, B inchangée.
+        for i in 0..DEMO_EXCHANGE_FAILURE_LIMIT {
+            let spoofed = format!("198.51.100.{i}, 203.0.113.10");
+            let (status, _, _) = exchange(
+                &app,
+                r#"{"code":"code-inconnu-fictif-164-aaaaaaaaaaaa"}"#,
+                &[("x-forwarded-for", &spoofed)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code2}"}}"#),
+            &[("x-forwarded-for", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(consumed_at(&test, &inv2).await.is_none());
+        let (status, _, _) = exchange(
+            &app,
+            &format!(r#"{{"code":"{code2}"}}"#),
+            &[("x-forwarded-for", "203.0.113.11")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "autre invité non bloqué");
+        assert!(consumed_at(&test, &inv2).await.is_some());
         let _ = std::fs::remove_file(&test.db_path);
     }
 

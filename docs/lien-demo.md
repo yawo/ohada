@@ -48,11 +48,20 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   Réglages. Le serveur refuse aussi l'échange si une session
   navigateur est déjà active, sans consommer le code.
 - TTL : **15 min** pour le code, **60 min maximum** pour la session
-  démo. Quota d'échange : 30 échecs / 5 min verrouillent l'échange
-  5 min (compteur en base, partagé entre instances). Aucun secret
-  journalisé ; audit émission/échange/révocation par identifiant
-  d'invitation non secret. Enregistrements terminaux purgés après
-  24 h de rétention (à l'échange, ou `purge` ci-dessous).
+  démo. Quota d'échange **par source** : 30 échecs / 5 min
+  verrouillent cette source seule 5 min (compteur en base, partagé
+  entre instances, clé hachée). Source fiable en déploiement
+  Cloud Run direct (`run.app`) : dernière entrée de
+  `X-Forwarded-For`, ajoutée par le front-end Google (les entrées
+  à gauche, fournies par le client, sont ignorées) ; repli adresse
+  du pair TCP, IPv6 regroupée par /64. L'origine est validée
+  avant tout accès base : une origine étrangère n'alimente aucun
+  quota. Aucun secret journalisé ; audit
+  émission/échange/révocation par identifiant d'invitation non
+  secret. Enregistrements terminaux purgés après 24 h de
+  rétention, hors chemin public : tâche de fond du serveur
+  (démarrage puis chaque heure, flag ouvert) ou `purge`
+  ci-dessous, jamais à l'échange.
 
 ## Configuration serveur
 
@@ -73,7 +82,12 @@ produit. Procédure reproductible : `scripts/demo_link.py`
 (CSPRNG `secrets`, stockage HMAC uniquement, même clé que le
 serveur). Environnement requis, hors dépôt : `DATABASE_URL`,
 `API_TOKEN_HASH_KEY` (≥ 32 octets), `OHADA_PUBLIC_ORIGIN`,
-`OHADA_DEMO_TENANT_IDS`.
+`OHADA_DEMO_TENANT_IDS`. Le DSN PostgreSQL, potentiellement
+secret, n'est jamais passé en argument de `psql` ni réémis dans
+une erreur : connexion par variables d'environnement libpq
+(`PGHOST`/`PGDATABASE`/`PGUSER`/`PGPASSWORD`…), erreurs masquées.
+L'origine opérateur est validée comme côté serveur : hôte
+obligatoire, aucun identifiant intégré à l'URL.
 
 ```bash
 # Émettre (lien imprimé une fois, sur le terminal opérateur)

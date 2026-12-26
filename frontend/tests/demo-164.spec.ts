@@ -226,3 +226,75 @@ test("lien mal formé et rechargement avant confirmation", async ({ page }) => {
   await expect(page.getByText("Lien incomplet ou déjà ouvert")).toBeVisible()
   expect(consumedAt(invitationId)).toBeNull()
 })
+
+test("retour Google déconnecté : URL vide navigateur ne bloque pas la démo", async ({
+  page,
+}) => {
+  const invitationId = issueInvitation(`${CODE}-google`)
+  await page.goto(`${APP}/connexion`)
+  // État laissé par activateBrowserMode + déconnexion : mode
+  // navigateur, URL vide interne, aucun jeton, aucune session.
+  await page.evaluate(() =>
+    localStorage.setItem(
+      "ohada.apiConfig",
+      JSON.stringify({ token: null, baseUrl: "", mode: "browser" }),
+    ),
+  )
+  await page.goto(`${APP}/connexion/demo#code=${CODE}-google`)
+  const button = page.getByRole("button", { name: "Ouvrir la démo" })
+  await expect(button).toBeEnabled()
+  await button.click()
+  await expect(page.getByText(TENANT).first()).toBeVisible()
+  expect(consumedAt(invitationId)).not.toBeNull()
+})
+
+test("deux onglets : config manuelle pendant l'échange jamais effacée", async ({
+  page,
+  context,
+}) => {
+  const invitationId = issueInvitation(`${CODE}-onglets`)
+  let releaseExchange!: () => void
+  const exchangeHeld = new Promise<void>((resolve) => {
+    releaseExchange = resolve
+  })
+  let exchangeStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    exchangeStarted = resolve
+  })
+  await page.route("**/auth/demo/exchange", async (route) => {
+    exchangeStarted()
+    await exchangeHeld
+    await route.continue()
+  })
+  await page.goto(`${APP}/connexion/demo#code=${CODE}-onglets`)
+  await page.getByRole("button", { name: "Ouvrir la démo" }).click()
+  await started
+  // Autre onglet, même contexte : enregistrement manuel pendant
+  // que l'échange est en vol.
+  const other = await context.newPage()
+  await other.goto(`${APP}/connexion`)
+  await other.evaluate(() =>
+    localStorage.setItem(
+      "ohada.apiConfig",
+      JSON.stringify({
+        token: "jeton-manuel-autre-onglet",
+        baseUrl: "https://api.example.test",
+        mode: "manual",
+      }),
+    ),
+  )
+  releaseExchange()
+  // Laisser la réponse revenir et le basculement gardé décider.
+  await page.waitForTimeout(1500)
+  const stored = await page.evaluate(() =>
+    localStorage.getItem("ohada.apiConfig"),
+  )
+  expect(stored).toContain("jeton-manuel-autre-onglet")
+  expect(stored).toContain("https://api.example.test")
+  // Pas de redirection accueil sous identité démo, pas de cache
+  // de l'ancienne identité : l'onglet reste sur la démo bloquée
+  // par la session/configuration conservée.
+  expect(page.url()).toBe(`${APP}/connexion/demo`)
+  expect(consumedAt(invitationId)).not.toBeNull()
+  await other.close()
+})

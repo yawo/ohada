@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -130,6 +131,62 @@ class DemoLinkScriptTest(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM demo_invitations").fetchone()[0], 0)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM browser_identities").fetchone()[0], 0)
         conn.close()
+
+    def test_origin_validation_matches_server(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import demo_link
+
+        self.assertEqual(
+            demo_link.validate_public_origin("https://demo.example.test/"),
+            "https://demo.example.test",
+        )
+        self.assertEqual(
+            demo_link.validate_public_origin("http://localhost:3000"),
+            "http://localhost:3000",
+        )
+        for bad in (
+            "https://user:secret@demo.example.test",
+            "https://demo.example.test/chemin",
+            "https://demo.example.test?x=1",
+            "https:///sans-hote",
+            "http://demo.example.test",
+            "demo.example.test",
+        ):
+            with self.assertRaises(SystemExit, msg=bad):
+                demo_link.validate_public_origin(bad)
+        # Émission refusée avant tout accès base si identifiants intégrés.
+        env = {**self.env, "OHADA_PUBLIC_ORIGIN": "https://user:secret@demo.example.test"}
+        result = self.run_script("issue", "--tenant", "tenant-demo-fictif", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("secret", result.stdout + result.stderr)
+
+    def test_pg_dsn_never_in_argv_or_errors(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import demo_link
+
+        dsn = "postgres://ohada:motdepasse-fictif@localhost:5432/ohada?host=/cloudsql/fictif"
+        env = demo_link.pg_env(dsn)
+        self.assertEqual(env["PGPASSWORD"], "motdepasse-fictif")
+        self.assertEqual(env["PGHOST"], "/cloudsql/fictif")
+        self.assertNotIn("DATABASE_URL", env)
+        with mock.patch.object(demo_link.shutil, "which", return_value="/usr/bin/psql"):
+            db = demo_link.PgDb(dsn)
+        captured = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = argv
+            captured["env"] = kwargs["env"]
+            raise demo_link.subprocess.CalledProcessError(
+                1, argv, output="", stderr=f"connexion refusée pour {dsn}"
+            )
+
+        with mock.patch.object(demo_link.subprocess, "run", fake_run):
+            with self.assertRaises(SystemExit) as ctx:
+                db.scalar("SELECT 1", ())
+        self.assertNotIn("motdepasse-fictif", str(ctx.exception))
+        self.assertNotIn(dsn, str(ctx.exception))
+        self.assertTrue(all("motdepasse" not in arg for arg in captured["argv"]))
+        self.assertEqual(captured["env"]["PGPASSWORD"], "motdepasse-fictif")
 
 
 if __name__ == "__main__":

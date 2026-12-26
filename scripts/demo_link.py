@@ -38,7 +38,7 @@ import subprocess
 import sys
 import time
 import uuid
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 CODE_TTL_SECONDS = 15 * 60
 RETENTION_SECONDS = 24 * 60 * 60
@@ -101,23 +101,60 @@ def pg_literal(value: object) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
+def pg_env(url: str) -> dict[str, str]:
+    """DSN PostgreSQL -> variables libpq (PG*) pour l'environnement
+    du processus psql. Le DSN, potentiellement secret (mot de
+    passe), ne passe jamais en argument visible (`ps`, historique)
+    et n'est jamais réémis dans une erreur."""
+    parsed = urlparse(url)
+    env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
+    query = dict(parse_qsl(parsed.query))
+    host = query.pop("host", None) or parsed.hostname
+    if host:
+        env["PGHOST"] = host
+    if parsed.port:
+        env["PGPORT"] = str(parsed.port)
+    database = unquote(parsed.path.lstrip("/"))
+    if database:
+        env["PGDATABASE"] = database
+    if parsed.username:
+        env["PGUSER"] = unquote(parsed.username)
+    if parsed.password:
+        env["PGPASSWORD"] = unquote(parsed.password)
+    if "sslmode" in query:
+        env["PGSSLMODE"] = query.pop("sslmode")
+    if query:
+        raise fail("DATABASE_URL PostgreSQL : paramètres non pris en charge")
+    return env
+
+
 class PgDb:
-    """PostgreSQL via psql (même approche que scripts/migrate.py)."""
+    """PostgreSQL via psql, connexion par environnement libpq."""
 
     def __init__(self, url: str) -> None:
-        self.url = url
+        self.env = pg_env(url)
         self.psql = shutil.which("psql")
         if not self.psql:
             raise fail("psql requis pour PostgreSQL")
 
     def _exec(self, sql: str) -> str:
-        result = subprocess.run(
-            [self.psql, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "--dbname", self.url],
-            input=sql,
-            text=True,
-            check=True,
-            capture_output=True,
-        )
+        try:
+            result = subprocess.run(
+                [self.psql, "-X", "-qAt", "-v", "ON_ERROR_STOP=1"],
+                input=sql,
+                text=True,
+                check=True,
+                capture_output=True,
+                env=self.env,
+            )
+        except (subprocess.CalledProcessError, OSError):
+            # stderr psql peut contenir le DSN ou le mot de passe :
+            # jamais réémis. L'opérateur vérifie DATABASE_URL et
+            # la connectivité hors de ce script.
+            raise fail(
+                "échec psql (détails masqués : vérifier DATABASE_URL "
+                "et la connectivité PostgreSQL)"
+            ) from None
         return result.stdout
 
     @staticmethod
@@ -148,13 +185,39 @@ def open_db() -> SqliteDb | PgDb:
     raise fail("DATABASE_URL doit commencer par sqlite: ou postgres://")
 
 
+def validate_public_origin(value: str) -> str:
+    """Même validation que le serveur (parse_public_origin) :
+    origine exacte https (http réservé aux hôtes loopback), hôte
+    obligatoire, aucun identifiant intégré, aucun chemin/query/
+    fragment, aucun blanc. Retourne l'origine normalisée."""
+    if any(char.isspace() or ord(char) < 32 for char in value):
+        raise fail("OHADA_PUBLIC_ORIGIN doit être une origine https exacte")
+    parsed = urlparse(value)
+    host = parsed.hostname
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    scheme_ok = parsed.scheme == "https" or (parsed.scheme == "http" and loopback)
+    if (
+        not scheme_ok
+        or not host
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise fail("OHADA_PUBLIC_ORIGIN doit être une origine https exacte")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise fail("OHADA_PUBLIC_ORIGIN doit être une origine https exacte") from None
+    host_part = f"[{host}]" if ":" in host else host
+    return f"{parsed.scheme}://{host_part}" + (f":{port}" if port else "")
+
+
 def issue(tenant_id: str, actor: str) -> None:
     if not SAFE_ID.fullmatch(tenant_id) or not SAFE_ID.fullmatch(actor):
         raise fail("tenant/acteur invalide")
-    origin = env_required("OHADA_PUBLIC_ORIGIN").rstrip("/")
-    parsed = urlparse(origin)
-    if parsed.scheme != "https" or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-        raise fail("OHADA_PUBLIC_ORIGIN doit être une origine https exacte")
+    origin = validate_public_origin(env_required("OHADA_PUBLIC_ORIGIN"))
     allowlist = [part.strip() for part in env_required("OHADA_DEMO_TENANT_IDS").split(",")]
     if tenant_id not in allowlist:
         raise fail("tenant hors liste explicite OHADA_DEMO_TENANT_IDS")

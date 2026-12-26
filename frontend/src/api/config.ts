@@ -403,7 +403,36 @@ export function hasToken(): boolean {
  */
 export function hasManualConfig(): boolean {
   const config = readConfig()
-  return config.token !== null || config.baseUrl !== null
+  // L'URL vide interne au mode navigateur (même origine, posée
+  // par activateBrowserMode) n'est pas une configuration
+  // manuelle : après retour de Google puis déconnexion, la démo
+  // reste accessible sans fenêtre privée. Vraie config manuelle :
+  // un jeton, ou une URL non vide.
+  return config.token !== null || (config.baseUrl !== null && config.baseUrl !== "")
+}
+
+/** Instantané opaque de la configuration stockée (aucun secret exposé). */
+export type StoredConfigSnapshot = string
+
+export function snapshotStoredConfig(): StoredConfigSnapshot {
+  const config = readConfig()
+  return JSON.stringify([config.token, config.baseUrl, config.mode])
+}
+
+/**
+ * Bascule navigateur gardée multi-onglets (#166) : n'écrase la
+ * configuration que si elle est toujours celle de l'instantané
+ * pris avant l'échange asynchrone. Un jeton ou une URL enregistré
+ * entre-temps dans un autre onglet est conservé ; retourne false
+ * sans rien modifier dans ce cas.
+ */
+export function activateBrowserModeIfUnchanged(
+  snapshot: StoredConfigSnapshot,
+): boolean {
+  if (snapshotStoredConfig() !== snapshot) return false
+  if (hasManualConfig()) return false
+  activateBrowserMode()
+  return true
 }
 
 /**

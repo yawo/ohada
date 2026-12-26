@@ -47,7 +47,8 @@ pub mod test_support;
 pub use suggestions::build_vertex_catalog_snapshot;
 
 pub use auth::{
-    parse_demo_auth_config, parse_google_auth_config, DemoAuthConfig, GoogleAuthConfig,
+    parse_demo_auth_config, parse_google_auth_config, purge_demo_records_once, DemoAuthConfig,
+    GoogleAuthConfig,
 };
 pub use migrations::run_migrations;
 

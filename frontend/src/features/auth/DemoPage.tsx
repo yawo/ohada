@@ -8,7 +8,13 @@ import { useEffect, useRef, useState } from "react"
 import { Link } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import { Landmark, TriangleAlert } from "lucide-react"
-import { activateBrowserMode, hasManualConfig } from "@/api/config"
+import {
+  activateBrowserModeIfUnchanged,
+  getSessionVersion,
+  hasManualConfig,
+  isCurrentSession,
+  snapshotStoredConfig,
+} from "@/api/config"
 import { exchangeDemoCode, fetchSessionConfig } from "@/api/client"
 import { useTenant } from "@/api/tenant"
 import { hasDemoCode, takeDemoCode } from "./demoCode"
@@ -18,6 +24,7 @@ export default function DemoPage() {
   const [codePresent, setCodePresent] = useState(() => hasDemoCode())
   const [exchanging, setExchanging] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [configPreserved, setConfigPreserved] = useState(false)
   const started = useRef(false)
   useEffect(() => {
     const onCode = () => {
@@ -49,6 +56,13 @@ export default function DemoPage() {
       return
     }
     setExchanging(true)
+    // Garde multi-onglets : instantané de la configuration et
+    // génération de session avant l'échange asynchrone. Une
+    // config manuelle enregistrée entre-temps dans un autre
+    // onglet (ou une rotation de session) ne doit pas être
+    // effacée par le basculement qui suit l'échange.
+    const configSnapshot = snapshotStoredConfig()
+    const sessionVersion = getSessionVersion()
     try {
       await exchangeDemoCode(code)
     } catch {
@@ -59,10 +73,21 @@ export default function DemoPage() {
       setFailed(true)
       return
     }
-    // Session démo posée en cookie : bascule navigateur (aucune
-    // configuration manuelle ici, garde ci-dessus) puis accueil,
-    // /me confirmera l'identité démo.
-    activateBrowserMode()
+    // Session démo posée en cookie : bascule navigateur gardée
+    // (configuration inchangée depuis l'instantané, même
+    // génération de session) puis accueil, /me confirmera
+    // l'identité démo. Si un autre onglet a enregistré une
+    // configuration manuelle ou fait tourner la session pendant
+    // l'échange, elle est conservée telle quelle : pas de
+    // basculement, pas de redirection, message explicite.
+    if (
+      !isCurrentSession(sessionVersion) ||
+      !activateBrowserModeIfUnchanged(configSnapshot)
+    ) {
+      setExchanging(false)
+      setConfigPreserved(true)
+      return
+    }
     window.location.replace("/")
   }
 
@@ -92,6 +117,20 @@ export default function DemoPage() {
             <p className="mt-0.5 text-[13px] text-muted-foreground">
               Rouvrez le lien de démonstration reçu, sans le modifier.
               Si la page a été rechargée, le lien doit être rouvert.
+            </p>
+          </div>
+        ) : null}
+
+        {configPreserved ? (
+          <div role="alert" className="mt-5 rounded-lg bg-[#faf6f2] px-4 py-3.5 text-sm">
+            <p className="flex items-center gap-2 font-bold">
+              <TriangleAlert className="size-4 flex-none" aria-hidden />
+              Configuration conservée
+            </p>
+            <p className="mt-0.5 text-[13px] text-muted-foreground">
+              Une configuration a été enregistrée dans un autre
+              onglet pendant l'ouverture de la démo. Elle n'a pas
+              été modifiée. Demandez un nouveau lien si besoin.
             </p>
           </div>
         ) : null}
