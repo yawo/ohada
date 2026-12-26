@@ -42,8 +42,8 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   serveur revérifie au moment du dépôt qu'aucune session n'est
   active, fait tourner l'identifiant de session et dépose alors
   seulement le cookie. Changement détecté : `POST
-  /auth/demo/abort` brûle le claim, session démo révoquée, cookie
-  partagé intact. Code absent, invalide, expiré, révoqué ou déjà
+  /auth/demo/abort` brûle le claim, session démo révoquée, cookies
+  Google/démo intacts. Code absent, invalide, expiré, révoqué ou déjà
   utilisé : refus générique, aucun détail.
 - La session réutilise le socle #163 : cookie protégé
   `__Host-ohada_session` (jamais un Bearer lisible par le JS),
@@ -56,7 +56,15 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   l'échange : la garde intervient **avant** le dépôt du cookie
   (claim ci-dessus), le serveur refuse l'échange (409, code non
   consommé) comme le claim (409, claim brûlé, aucun `Set-Cookie`)
-  si une session navigateur est active. La page invite à se
+  si une session navigateur est active. Si les deux connexions
+  finissent en parallèle et que les deux cookies coexistent,
+  **Google a priorité côté serveur** : `/me` rend l'identité
+  Google dans les deux onglets et la session démo présentée est
+  révoquée ; le callback Google efface aussi le cookie démo.
+  Expiration Google (cookie présent mais invalide = 401, aucun
+  repli) et déconnexion (révocation + effacement des deux
+  cookies) ne font jamais réapparaître l'identité démo. La page
+  invite à se
   déconnecter ou à utiliser une fenêtre privée, sans modifier
   l'URL API ni le jeton gardé par Réglages.
 - TTL : **15 min** pour le code, **60 min maximum** pour la session

@@ -2026,8 +2026,9 @@ async fn list_statement_line_allocations(
     })))
 }
 
-/// Garde CSRF (#163) : toute écriture portant un cookie de session
-/// valide sans Bearer exige Origin exact + en-tête CSRF propre à la
+/// Garde CSRF (#163) : toute écriture portant le cookie de la
+/// session qui décide (Google prioritaire, démo isolée) valide
+/// sans Bearer exige Origin exact + en-tête CSRF propre à la
 /// session, formulaires multipart et déconnexion compris. Le
 /// callback Google `form_post` est exempté (POST intersite lié par
 /// le cookie de transaction à usage unique). Une session invalide
@@ -2054,7 +2055,14 @@ async fn csrf_guard(
         && request.uri().path() != "/auth/demo/abort"
         && (logout || request.headers().get(header::AUTHORIZATION).is_none())
     {
-        if let Some(session_id) = auth::cookie_value(request.headers(), auth::SESSION_COOKIE) {
+        // #166 tour 3 : la garde suit la session qui décide
+        // (priorité Google, cookies distincts) — un cookie démo
+        // résiduel ne bloque ni n'autorise une écriture Google,
+        // et la déconnexion reste possible après expiration
+        // Google malgré un cookie démo encore présent.
+        if let Some((session_id, _expect_demo)) =
+            auth::selected_session_cookie(request.headers(), &state)
+        {
             if auth::session_is_valid(&state, &session_id).await? {
                 auth::verify_csrf(request.headers(), &state, &session_id)?;
             }

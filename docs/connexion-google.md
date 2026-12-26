@@ -25,7 +25,12 @@ opérateur ci-dessous et un feu vert explicite.
   et PostgreSQL, partagée entre instances), cookie
   `__Host-ohada_session` `Path=/; Secure; HttpOnly; SameSite=Lax`,
   expiration absolue 4 h par défaut, nouvel identifiant à chaque
-  connexion, révocation en base à la déconnexion.
+  connexion, révocation en base à la déconnexion. La session démo
+  (#164) a son propre cookie `__Host-ohada_demo_session` : si les
+  deux coexistent (fins parallèles), Google décide seul côté
+  serveur, la session démo présentée est révoquée, et
+  expiration/déconnexion Google ne la font pas réapparaître
+  (logout révoque et efface les deux cookies).
 - Écritures sous cookie protégées CSRF : `Origin` exact +
   en-tête `X-OHADA-CSRF` propre à la session (reçu de `GET /me`,
   mémoire vive uniquement), formulaires multipart et déconnexion

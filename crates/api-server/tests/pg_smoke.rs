@@ -2270,8 +2270,9 @@ async fn pg_smoke_demo_link_exchange() -> Result<()> {
     } else {
         &second
     };
-    // Tour 2 : l'échange ne dépose aucun cookie, claim court rendu ;
-    // le claim dépose le cookie après revalidation.
+    // Tour 2/3 : l'échange ne dépose aucun cookie, claim court
+    // rendu ; le claim dépose le cookie démo distinct après
+    // revalidation.
     assert!(winner.1.get_all(header::SET_COOKIE).iter().next().is_none());
     let claim_value = serde_json::from_str::<Value>(&winner.2)?["claim"]
         .as_str()
@@ -2293,10 +2294,10 @@ async fn pg_smoke_demo_link_exchange() -> Result<()> {
         .filter_map(|value| value.to_str().ok())
         .find_map(|cookie| {
             let pair = cookie.split(';').next()?.trim();
-            pair.starts_with("__Host-ohada_session=")
+            pair.starts_with("__Host-ohada_demo_session=")
                 .then(|| pair.to_owned())
         })
-        .expect("session cookie");
+        .expect("demo cookie");
     let (status, _, body) = raw(app2.clone(), "GET", "/me", &[("cookie", &session)], "").await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     let me: Value = serde_json::from_str(&body)?;

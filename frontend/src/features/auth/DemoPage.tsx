@@ -65,9 +65,10 @@ export default function DemoPage() {
     // Garde multi-onglets AVANT dépôt du cookie (#166 tour 2) :
     // instantané de la configuration et génération de session
     // avant l'échange. L'échange ne dépose aucun cookie, il rend
-    // un claim court en mémoire. Le cookie partagé — session
-    // Google ouverte entre-temps dans un autre onglet comprise —
-    // reste intact tant que la revalidation ci-dessous n'a pas
+    // un claim court en mémoire. Les cookies Google/démo
+    // distincts — session Google ouverte entre-temps dans un
+    // autre onglet comprise — restent intacts tant que la
+    // revalidation ci-dessous n'a pas
     // confirmé l'état inchangé et /me sans session.
     const configSnapshot = snapshotStoredConfig()
     const sessionVersion = getSessionVersion()
@@ -96,9 +97,10 @@ export default function DemoPage() {
       return
     }
     try {
-      // Dépôt du cookie seulement ici ; le serveur revérifie
-      // qu'aucune session n'est active au moment du claim (409
-      // sinon, claim brûlé, cookie partagé intact).
+      // Dépôt du cookie démo distinct seulement ici ; le serveur
+      // revérifie qu'aucune session n'est active au moment du
+      // claim (409 sinon, claim brûlé, cookies intacts). Même en
+      // fin parallèle, Google garde priorité côté serveur.
       await claimDemoSession(claim)
     } catch {
       setExchanging(false)

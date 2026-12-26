@@ -50,6 +50,7 @@ async function waitFor(url: string) {
 
 function issueInvitation(code: string): string {
   const db = new DatabaseSync(dbPath)
+  db.exec("PRAGMA busy_timeout = 5000")
   try {
     const now = Math.floor(Date.now() / 1000)
     const invitationId = randomUUID()
@@ -77,6 +78,7 @@ function issueInvitation(code: string): string {
 
 function issueGoogleSession(): { sessionId: string; identityId: string } {
   const db = new DatabaseSync(dbPath)
+  db.exec("PRAGMA busy_timeout = 5000")
   try {
     const now = Math.floor(Date.now() / 1000)
     const identityId = randomUUID()
@@ -88,9 +90,9 @@ function issueGoogleSession(): { sessionId: string; identityId: string } {
       `INSERT INTO browser_identities
        (id, issuer, subject, tenant_id, actor_id, display_email, scopes,
         disabled_at, created_at, updated_at)
-       VALUES (?, 'https://accounts.example.test', 'google-fictif', ?,
+       VALUES (?, 'https://accounts.example.test', ?, ?,
                'google-fictif', NULL, 'read', NULL, ?, ?)`,
-    ).run(identityId, TENANT, now, now)
+    ).run(identityId, `google-fictif-${identityId}`, TENANT, now, now)
     db.prepare(
       `INSERT INTO browser_sessions
        (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at)
@@ -104,6 +106,7 @@ function issueGoogleSession(): { sessionId: string; identityId: string } {
 
 function expireSession(identityId: string) {
   const db = new DatabaseSync(dbPath)
+  db.exec("PRAGMA busy_timeout = 5000")
   try {
     db.prepare(
       "UPDATE browser_sessions SET expires_at = 1 WHERE identity_id = ?",
@@ -122,6 +125,7 @@ async function meOf(page: import("@playwright/test").Page) {
 
 function consumedAt(invitationId: string): unknown {
   const db = new DatabaseSync(dbPath)
+  db.exec("PRAGMA busy_timeout = 5000")
   try {
     const row = db
       .prepare("SELECT consumed_at FROM demo_invitations WHERE id = ?")
@@ -422,6 +426,75 @@ test("deux onglets : session Google pendant l'échange jamais écrasée", async 
   // Expiration de la session Google : refusée des deux côtés,
   // aucune résurrection démo.
   expireSession(google.identityId)
+  expect((await meOf(page)).status).toBe(401)
+  expect((await meOf(other)).status).toBe(401)
+  await other.close()
+})
+
+test("fin parallèle : cookie démo distinct, priorité Google, expiration et logout sans retour démo", async ({
+  page,
+  context,
+}) => {
+  const invitationId = issueInvitation(`${CODE}-parallele`)
+  await page.goto(`${APP}/connexion/demo#code=${CODE}-parallele`)
+  await page.getByRole("button", { name: "Ouvrir la démo" }).click()
+  await expect(page.getByText(TENANT).first()).toBeVisible()
+  expect(consumedAt(invitationId)).not.toBeNull()
+  // Cookie démo distinct déposé, aucun cookie Google.
+  let jar = await context.cookies()
+  expect(jar.some((c) => c.name === "__Host-ohada_demo_session")).toBe(true)
+  expect(jar.some((c) => c.name === "__Host-ohada_session")).toBe(false)
+  expect((await meOf(page)).body.auth_method).toBe("demo_session")
+  // Autre onglet : connexion Google terminée en parallèle, les
+  // deux cookies coexistent dans le navigateur partagé.
+  const other = await context.newPage()
+  await other.goto(`${APP}/connexion`)
+  const google = issueGoogleSession()
+  await context.addCookies([
+    {
+      name: "__Host-ohada_session",
+      value: google.sessionId,
+      domain: "localhost",
+      path: "/",
+      secure: true,
+      httpOnly: true,
+      sameSite: "Lax",
+    },
+  ])
+  await other.evaluate(() =>
+    localStorage.setItem(
+      "ohada.apiConfig",
+      JSON.stringify({ token: null, baseUrl: "", mode: "browser" }),
+    ),
+  )
+  // /me Google dans les deux onglets, même après rechargement.
+  for (const tab of [page, other]) {
+    const me = await meOf(tab)
+    expect(me.status).toBe(200)
+    expect(me.body.auth_method).toBe("browser_session")
+    expect(me.body.actor).toBe("google-fictif")
+  }
+  await page.reload()
+  await other.reload()
+  expect((await meOf(page)).body.actor).toBe("google-fictif")
+  expect((await meOf(other)).body.actor).toBe("google-fictif")
+  // Expiration Google : 401 des deux côtés, aucune résurrection
+  // démo malgré le cookie démo encore dans le navigateur.
+  expireSession(google.identityId)
+  expect((await meOf(page)).status).toBe(401)
+  expect((await meOf(other)).status).toBe(401)
+  // Déconnexion : les deux cookies sont effacés, /me reste 401.
+  const logoutStatus = await other.evaluate(async () => {
+    const response = await fetch("/auth/logout", {
+      method: "POST",
+      credentials: "include",
+    })
+    return response.status
+  })
+  expect(logoutStatus).toBe(200)
+  jar = await context.cookies()
+  expect(jar.some((c) => c.name === "__Host-ohada_session")).toBe(false)
+  expect(jar.some((c) => c.name === "__Host-ohada_demo_session")).toBe(false)
   expect((await meOf(page)).status).toBe(401)
   expect((await meOf(other)).status).toBe(401)
   await other.close()

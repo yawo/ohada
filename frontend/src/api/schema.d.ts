@@ -55,7 +55,7 @@ export interface paths {
         put?: never;
         /**
          * Deposer le cookie de session demo apres revalidation
-         * @description POST meme origine exacte, claim dans le corps. Second temps de l'echange : le navigateur a revalide son etat multi-onglets (generation/configuration inchangees, /me sans session). Le serveur revérifie au moment du depot qu'aucune session n'est active dans le cookie partage : session Google ouverte entre-temps = 409, claim brule, aucun Set-Cookie, session intacte. Sinon claim consomme atomiquement, identifiant de session tourne, cookie __Host-ohada_session depose. Claim expire/rejoue : refus generique.
+         * @description POST meme origine exacte, claim dans le corps. Second temps de l'echange : le navigateur a revalide son etat multi-onglets (generation/configuration inchangees, /me sans session). Le serveur reverifie au moment du depot qu'aucune session Google ou demo n'est active : session ouverte entre-temps = 409, claim brule, aucun Set-Cookie, session intacte. Sinon claim consomme atomiquement, identifiant de session tourne, cookie demo distinct __Host-ohada_demo_session depose (jamais le cookie Google). Priorite Google cote serveur si les deux cookies coexistent, meme en fin parallele des deux connexions ; expiration ou deconnexion Google ne font jamais reapparaitre l'identite demo. Claim expire/rejoue : refus generique.
          */
         post: operations["claimDemoSession"];
         delete?: never;
@@ -135,7 +135,7 @@ export interface paths {
         put?: never;
         /**
          * Deconnexion de la session navigateur
-         * @description Revoque la session en base et efface le cookie. Sous cookie valide, exige Origin exact et en-tete X-OHADA-CSRF. Sans cookie, idempotent.
+         * @description Revoque les sessions presentees (Google et demo, cookies distincts) et efface les deux cookies : aucune identite demo ne reapparait apres deconnexion Google. Sous session qui decide valide, exige Origin exact et en-tete X-OHADA-CSRF. Sans cookie, idempotent.
          */
         post: operations["logoutBrowserSession"];
         delete?: never;

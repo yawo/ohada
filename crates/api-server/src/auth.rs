@@ -37,6 +37,12 @@
 //!   navigateur, présenté après revalidation multi-onglets,
 //!   fait tourner l'identifiant de session et dépose le cookie
 //!   seulement si aucune session n'est devenue active ;
+//! - cookie démo distinct du cookie Google (#166 tour 3) :
+//!   Google a priorité côté serveur quand les deux cookies sont
+//!   présents, même si les deux connexions finissent en
+//!   parallèle ; déconnexion et expiration Google ne font jamais
+//!   réapparaître l'identité démo (logout révoque/efface les
+//!   deux, cookie Google présent mais invalide = 401 sans repli) ;
 //! - jamais de remplacement silencieux d'une session active ;
 //! - désactivé par défaut (`OHADA_DEMO_LINK_ENABLED`) : flag fermé
 //!   = échange arrêté et sessions démo refusées (rollback), sans
@@ -76,6 +82,11 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub(crate) const SESSION_COOKIE: &str = "__Host-ohada_session";
+/// #166 tour 3 : cookie de session démo distinct du cookie
+/// Google, pour qu'aucune des deux connexions ne puisse écraser
+/// l'autre dans le navigateur. La priorité Google est décidée
+/// côté serveur (voir `authenticate_browser_session`).
+pub(crate) const DEMO_SESSION_COOKIE: &str = "__Host-ohada_demo_session";
 pub(crate) const TRANSACTION_COOKIE: &str = "__Secure-ohada_oidc_tx";
 pub(crate) const CSRF_HEADER: &str = "x-ohada-csrf";
 const TRANSACTION_TTL_SECONDS: i64 = 600;
@@ -689,13 +700,48 @@ pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn session_cookie(session_id: &str, max_age: i64) -> String {
-    format!(
-        "{SESSION_COOKIE}={session_id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"
-    )
+    named_session_cookie(SESSION_COOKIE, session_id, max_age)
+}
+
+fn demo_session_cookie(session_id: &str, max_age: i64) -> String {
+    named_session_cookie(DEMO_SESSION_COOKIE, session_id, max_age)
+}
+
+fn named_session_cookie(name: &str, session_id: &str, max_age: i64) -> String {
+    format!("{name}={session_id}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}")
 }
 
 fn clear_session_cookie() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+    clear_named_session_cookie(SESSION_COOKIE)
+}
+
+fn clear_demo_session_cookie() -> String {
+    clear_named_session_cookie(DEMO_SESSION_COOKIE)
+}
+
+fn clear_named_session_cookie(name: &str) -> String {
+    format!("{name}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+/// Cookie de session qui décide, priorité Google (#166 tour 3) :
+/// cookie Google présent et mode Google ouvert = Google décide
+/// seul, même invalide/expiré (aucun repli démo implicite) ;
+/// sinon le cookie démo décide. Rend `(identifiant, est_démo)`.
+pub(crate) fn selected_session_cookie(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Option<(String, bool)> {
+    if state.browser_auth.enabled() {
+        if let Some(session_id) = cookie_value(headers, SESSION_COOKIE) {
+            return Some((session_id, false));
+        }
+    }
+    if let Some(session_id) = cookie_value(headers, DEMO_SESSION_COOKIE) {
+        return Some((session_id, true));
+    }
+    // Google fermé mais cookie Google résiduel sans cookie démo :
+    // il décide encore (et échouera), pas de session fantôme.
+    cookie_value(headers, SESSION_COOKIE).map(|session_id| (session_id, false))
 }
 
 fn transaction_cookie(transaction_id: &str, max_age: i64) -> String {
@@ -963,6 +1009,23 @@ pub(crate) async fn google_callback(
     .bind(now + config.session_ttl_seconds)
     .execute(&mut *tx)
     .await?;
+    // #166 tour 3 : la connexion Google termine le parcours démo
+    // du même navigateur — session démo présentée révoquée et
+    // cookie démo effacé dans la même réponse, pour qu'aucune
+    // identité démo ne réapparaisse après expiration/déconnexion.
+    if let Some(demo_session_id) = cookie_value(&headers, DEMO_SESSION_COOKIE) {
+        let demo_hash = hash_secret(&state.token_hash_key, "browser-session", &demo_session_id)?;
+        sqlx::query(
+            "UPDATE browser_sessions SET revoked_at = $1 \
+             WHERE id_hash = $2 AND revoked_at IS NULL \
+               AND identity_id IN (SELECT id FROM browser_identities WHERE issuer = $3)",
+        )
+        .bind(now)
+        .bind(&demo_hash)
+        .bind(DEMO_ISSUER)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     audit_browser_event(
         &state.pool,
@@ -978,6 +1041,7 @@ pub(crate) async fn google_callback(
         &[
             clear_transaction_cookie(),
             session_cookie(&session_id, config.session_ttl_seconds),
+            clear_demo_session_cookie(),
         ],
     ))
 }
@@ -991,7 +1055,65 @@ pub(crate) async fn authenticate_browser_session(
     state: &AppState,
     required_scope: ApiScope,
 ) -> Result<Option<TenantPrincipal>, ApiError> {
-    let Some(session_id) = cookie_value(headers, SESSION_COOKIE) else {
+    // #166 tour 3, garantie jusqu'en fin de parcours : dès qu'une
+    // requête présente le cookie Google (qui décide) et un cookie
+    // démo résiduel — fin parallèle des deux connexions, réponse
+    // démo appliquée après le callback Google — la session démo
+    // est révoquée côté serveur, que Google soit encore valide,
+    // expirée ou révoquée. Même si le navigateur laisse ensuite
+    // tomber le cookie Google expiré, l'identité démo ne peut
+    // pas réapparaître. Le parcours réel présente toujours les
+    // deux cookies au premier `/me` après la fin parallèle.
+    let google_decides = matches!(selected_session_cookie(headers, state), Some((_, false)));
+    let demo_presented = cookie_value(headers, DEMO_SESSION_COOKIE);
+    let result = authenticate_selected_session(headers, state, required_scope).await;
+    if google_decides {
+        if let Some(demo_session_id) = demo_presented {
+            if let Ok(demo_hash) =
+                hash_secret(&state.token_hash_key, "browser-session", &demo_session_id)
+            {
+                // Lecture d'abord : pas d'écriture (ni verrou) sur
+                // les requêtes suivantes une fois la démo révoquée.
+                let active: Option<String> = sqlx::query_scalar(
+                    "SELECT s.id_hash FROM browser_sessions s \
+                     JOIN browser_identities i ON i.id = s.identity_id \
+                     WHERE s.id_hash = $1 AND s.revoked_at IS NULL AND i.issuer = $2",
+                )
+                .bind(&demo_hash)
+                .bind(DEMO_ISSUER)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten();
+                if active.is_some() {
+                    if let Ok(now) = unix_timestamp() {
+                        let _ = sqlx::query(
+                            "UPDATE browser_sessions SET revoked_at = $1 \
+                             WHERE id_hash = $2 AND revoked_at IS NULL",
+                        )
+                        .bind(now)
+                        .bind(&demo_hash)
+                        .execute(&state.pool)
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+async fn authenticate_selected_session(
+    headers: &HeaderMap,
+    state: &AppState,
+    required_scope: ApiScope,
+) -> Result<Option<TenantPrincipal>, ApiError> {
+    // #166 tour 3 : cookies Google et démo distincts, priorité
+    // Google côté serveur — cookie Google présent (mode ouvert)
+    // décide seul, même expiré/révoqué : aucun retour implicite
+    // sous identité démo, quelle que soit l'ordre d'arrivée des
+    // deux réponses de connexion dans le navigateur.
+    let Some((session_id, expect_demo)) = selected_session_cookie(headers, state) else {
         return Ok(None);
     };
     if !state.browser_auth.enabled() && !state.browser_auth.demo_enabled() {
@@ -1034,6 +1156,11 @@ pub(crate) async fn authenticate_browser_session(
     // Google ouvert. Fermer un flag ne laisse jamais l'autre mode
     // authentifier ses sessions (rollback complet par mode).
     let is_demo = issuer == DEMO_ISSUER;
+    // Isolation des cookies : une session démo présentée dans le
+    // cookie Google (ou l'inverse) n'authentifie jamais.
+    if is_demo != expect_demo {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
     if is_demo {
         let allowed = state
             .browser_auth
@@ -1078,24 +1205,40 @@ pub(crate) async fn authenticate_browser_session(
     }))
 }
 
-/// `POST /auth/logout` : révoque la session en base et efface le
-/// cookie. Protégé CSRF par le middleware (Origin + en-tête) quand
-/// un cookie de session est présent ; sans cookie, idempotent.
+/// `POST /auth/logout` : révoque les sessions présentées (Google
+/// et démo, cookies distincts #166 tour 3) et efface les deux
+/// cookies — une déconnexion Google ne laisse jamais réapparaître
+/// une identité démo encore présente dans le navigateur, et
+/// inversement. Protégé CSRF par le middleware (Origin + en-tête)
+/// quand la session qui décide est valide ; sans cookie,
+/// idempotent.
 pub(crate) async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
+    for (cookie_name, expect_demo) in [(SESSION_COOKIE, false), (DEMO_SESSION_COOKIE, true)] {
+        let Some(session_id) = cookie_value(&headers, cookie_name) else {
+            continue;
+        };
         let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
         let now = unix_timestamp()?;
         let row = sqlx::query(
-            "SELECT i.tenant_id, i.actor_id FROM browser_sessions s \
+            "SELECT i.tenant_id, i.actor_id, i.issuer FROM browser_sessions s \
              JOIN browser_identities i ON i.id = s.identity_id \
              WHERE s.id_hash = $1 AND s.revoked_at IS NULL",
         )
         .bind(&session_hash)
         .fetch_optional(&state.pool)
         .await?;
+        // Isolation : chaque cookie ne révoque que son type de
+        // session (démo dans le cookie Google = ignoré ici aussi).
+        let Some(row) = row.filter(|row| {
+            row.try_get::<String, _>("issuer")
+                .map(|issuer| (issuer == DEMO_ISSUER) == expect_demo)
+                .unwrap_or(false)
+        }) else {
+            continue;
+        };
         sqlx::query(
             "UPDATE browser_sessions SET revoked_at = $1 \
              WHERE id_hash = $2 AND revoked_at IS NULL",
@@ -1104,23 +1247,23 @@ pub(crate) async fn logout(
         .bind(&session_hash)
         .execute(&state.pool)
         .await?;
-        if let Some(row) = row {
-            let tenant_id: String = row.try_get("tenant_id")?;
-            let actor_id: String = row.try_get("actor_id")?;
-            audit_browser_event(
-                &state.pool,
-                Some(&tenant_id),
-                &actor_id,
-                "BROWSER_LOGOUT",
-                &session_hash,
-                "logout",
-            )
-            .await?;
-        }
+        let tenant_id: String = row.try_get("tenant_id")?;
+        let actor_id: String = row.try_get("actor_id")?;
+        audit_browser_event(
+            &state.pool,
+            Some(&tenant_id),
+            &actor_id,
+            "BROWSER_LOGOUT",
+            &session_hash,
+            "logout",
+        )
+        .await?;
     }
     let mut response = no_store_json(json!({ "status": "logged_out" }));
-    if let Ok(value) = HeaderValue::from_str(&clear_session_cookie()) {
-        response.headers_mut().append(header::SET_COOKIE, value);
+    for cookie in [clear_session_cookie(), clear_demo_session_cookie()] {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
     }
     Ok(response)
 }
@@ -1435,16 +1578,14 @@ pub(crate) async fn demo_exchange(
     if demo_exchange_locked(&state, &quota_key, now).await? {
         return Ok(demo_refusal(StatusCode::TOO_MANY_REQUESTS));
     }
-    // Session déjà active (Google, démo ou manuelle navigateur) :
+    // Session déjà active (Google ou démo, cookies distincts) :
     // jamais remplacée silencieusement, code non consommé.
-    if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
-        if session_is_valid(&state, &session_id).await? {
-            return Ok(demo_exchange_response(
-                StatusCode::CONFLICT,
-                json!({ "error": "session already active" }),
-                None,
-            ));
-        }
+    if any_session_active(&state, &headers).await? {
+        return Ok(demo_exchange_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "session already active" }),
+            None,
+        ));
     }
     let code = serde_json::from_slice::<DemoExchangeRequest>(&body)
         .ok()
@@ -1583,7 +1724,7 @@ pub(crate) async fn demo_exchange(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    // Aucun Set-Cookie à ce stade : le cookie partagé du navigateur
+    // Aucun Set-Cookie à ce stade : les cookies du navigateur
     // (session Google d'un autre onglet comprise) est intact tant
     // que le claim n'a pas été présenté après revalidation.
     Ok(demo_exchange_response(
@@ -1688,11 +1829,11 @@ async fn burn_demo_claim(state: &AppState, claim_hash: &str, now: i64) -> Result
 /// l'échange. Le navigateur a revalidé son état multi-onglets
 /// (génération/configuration inchangées, `/me` sans session) ;
 /// le serveur revérifie ici, au moment du dépôt, qu'aucune
-/// session n'est active dans le cookie partagé — une session
-/// Google ouverte entre-temps dans un autre onglet n'est jamais
-/// écrasée (409, claim brûlé, aucun Set-Cookie). Sinon le claim
-/// est consommé atomiquement, l'identifiant de session tourne
-/// et le cookie est déposé, dans la même transaction.
+/// session Google/démo n'est active — une session Google ouverte
+/// entre-temps dans un autre onglet n'est jamais écrasée (409,
+/// claim brûlé, aucun Set-Cookie). Sinon le claim est consommé
+/// atomiquement, l'identifiant de session tourne et le cookie
+/// démo distinct est déposé, dans la même transaction.
 pub(crate) async fn demo_claim(
     State(state): State<AppState>,
     peer: Option<ConnectInfo<SocketAddr>>,
@@ -1709,15 +1850,13 @@ pub(crate) async fn demo_claim(
         return Ok(demo_refusal(StatusCode::TOO_MANY_REQUESTS));
     }
     let claim_hash = hash_secret(&state.token_hash_key, "demo-claim", &claim)?;
-    if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
-        if session_is_valid(&state, &session_id).await? {
-            burn_demo_claim(&state, &claim_hash, now).await?;
-            return Ok(demo_exchange_response(
-                StatusCode::CONFLICT,
-                json!({ "error": "session already active" }),
-                None,
-            ));
-        }
+    if any_session_active(&state, &headers).await? {
+        burn_demo_claim(&state, &claim_hash, now).await?;
+        return Ok(demo_exchange_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "session already active" }),
+            None,
+        ));
     }
     let placeholders = (0..demo.tenant_ids.len())
         .map(|index| format!("${}", index + 3))
@@ -1822,7 +1961,7 @@ pub(crate) async fn demo_claim(
             "scopes": ["read"],
             "session_expires_at": session_expires_at,
         }),
-        Some(session_cookie(
+        Some(demo_session_cookie(
             &session_id,
             (session_expires_at - now).max(0),
         )),
@@ -1832,7 +1971,7 @@ pub(crate) async fn demo_claim(
 /// `POST /auth/demo/abort` (#164 tour 2) : le navigateur a détecté
 /// un changement multi-onglets après l'échange (session Google,
 /// configuration manuelle) ; il brûle le claim et révoque la
-/// session démo jamais déposée, sans toucher au cookie partagé.
+/// session démo jamais déposée, sans toucher aux cookies Google/démo.
 /// Idempotent pour un claim déjà brûlé/expiré : refus générique.
 pub(crate) async fn demo_abort(
     State(state): State<AppState>,
@@ -1868,6 +2007,20 @@ pub(crate) async fn demo_abort(
         json!({ "status": "aborted" }),
         None,
     ))
+}
+
+/// Une session Google ou démo valable est-elle présentée (cookies
+/// distincts #166 tour 3) ? Garde d'échange/claim démo : aucune
+/// des deux n'est jamais remplacée silencieusement.
+async fn any_session_active(state: &AppState, headers: &HeaderMap) -> Result<bool, ApiError> {
+    for cookie_name in [SESSION_COOKIE, DEMO_SESSION_COOKIE] {
+        if let Some(session_id) = cookie_value(headers, cookie_name) {
+            if session_is_valid(state, &session_id).await? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Session présentée encore valable (Google activé, non révoquée,
@@ -2869,8 +3022,13 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(set_cookies(&replay_headers).is_empty());
         let cookies = set_cookies(&headers);
-        let session = cookie_pair(&cookies, SESSION_COOKIE).expect("session cookie");
-        assert!(cookies.iter().any(|c| c.starts_with(SESSION_COOKIE)
+        // #166 tour 3 : cookie démo distinct, jamais le cookie Google.
+        let session = cookie_pair(&cookies, DEMO_SESSION_COOKIE).expect("demo cookie");
+        assert!(
+            cookie_pair(&cookies, SESSION_COOKIE).is_none(),
+            "{cookies:?}"
+        );
+        assert!(cookies.iter().any(|c| c.starts_with(DEMO_SESSION_COOKIE)
             && c.contains("HttpOnly")
             && c.contains("Secure")
             && c.contains("SameSite=Lax")
@@ -3027,7 +3185,7 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         let google_session = login(&app, "good").await;
         let (_, headers, _) =
             exchange_and_claim(&app, &format!(r#"{{"code":"{code1}"}}"#), &[]).await;
-        let demo_session = cookie_pair(&set_cookies(&headers), SESSION_COOKIE).expect("demo");
+        let demo_session = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo");
         // Révocation opérateur ciblée (même SQL que scripts/demo_link.py).
         let now = unix_timestamp().expect("now");
         sqlx::query("UPDATE demo_invitations SET revoked_at = $1 WHERE id = $2")
@@ -3218,7 +3376,7 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         let (status, headers, _) = claim(&app, &claim_value, &[]).await;
         assert_eq!(status, StatusCode::OK);
         // Session démo refusée si le flag se referme (rollback), Google intact.
-        let demo_session = cookie_pair(&set_cookies(&headers), SESSION_COOKIE).expect("demo");
+        let demo_session = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo");
         let (status, _, _) = request(
             test.app.clone(),
             "GET",
@@ -3314,6 +3472,163 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         .await
         .expect("sessions");
         assert_eq!(active_demo_sessions, 0);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_cookie_isolated_google_priority_until_logout_and_expiry() {
+        let test = test_app("read").await;
+        let app = demo_app(&test);
+        // Fin parallèle, ordre 1 : démo d'abord (cookie distinct),
+        // puis callback Google présentant le cookie démo — il est
+        // effacé, la session démo révoquée, /me Google des deux
+        // côtés, démo seule refusée ensuite.
+        let code = "code-parallele-un-fictif-164-aaaaaaaa";
+        let _inv = issue_demo(&test, "tenant-a", code, 900, false).await;
+        let (status, headers, _) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo_session =
+            cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo cookie");
+        assert!(cookie_pair(&set_cookies(&headers), SESSION_COOKIE).is_none());
+        let (state, tx) = start(&app).await;
+        let both_tx = format!("{tx}; {demo_session}");
+        let (status, headers, _) =
+            callback(&app, Some(&both_tx), &format!("code=good&state={state}")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let cookies = set_cookies(&headers);
+        let google_session = cookie_pair(&cookies, SESSION_COOKIE).expect("google cookie");
+        assert!(
+            cookies
+                .iter()
+                .any(|c| c.starts_with(DEMO_SESSION_COOKIE) && c.contains("Max-Age=0")),
+            "cookie démo non effacé au callback: {cookies:?}"
+        );
+        let both = format!("{google_session}; {demo_session}");
+        let (status, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &both)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["auth_method"], "browser_session");
+        let (status, _, _) =
+            request(app.clone(), "GET", "/me", &[("cookie", &demo_session)], "").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "démo révoquée au callback"
+        );
+
+        // Fin parallèle, ordre 2 : réponse démo appliquée après le
+        // callback (le callback n'a jamais vu le cookie démo).
+        // Les deux cookies coexistent : /me = Google, et cette
+        // première requête commune révoque la session démo côté
+        // serveur — expiration puis chute du cookie Google dans
+        // le navigateur ne font pas réapparaître la démo.
+        let code2 = "code-parallele-deux-fictif-164-aaaaaa";
+        let _inv2 = issue_demo(&test, "tenant-a", code2, 900, false).await;
+        let (status, headers, _) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code2}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo2 = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo2");
+        let google2 = login(&app, "good").await;
+        let both2 = format!("{google2}; {demo2}");
+        let (status, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &both2)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["auth_method"], "browser_session", "priorité Google");
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        // Expiration Google : les deux cookies = 401, aucun repli.
+        sqlx::query(
+            "UPDATE browser_sessions SET expires_at = 1 WHERE identity_id IN \
+             (SELECT id FROM browser_identities WHERE issuer != $1)",
+        )
+        .bind(DEMO_ISSUER)
+        .execute(&test.pool)
+        .await
+        .expect("expire google");
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &both2)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "pas de repli démo");
+        // Cookie Google tombé du navigateur : démo déjà révoquée.
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &demo2)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "pas de résurrection démo");
+        // Déconnexion possible malgré expiration Google + cookie
+        // démo résiduel (garde CSRF sur la session qui décide) :
+        // les deux cookies sont effacés.
+        let (status, headers, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[("cookie", &both2), ("origin", ORIGIN)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookies = set_cookies(&headers);
+        for name in [SESSION_COOKIE, DEMO_SESSION_COOKIE] {
+            assert!(
+                cookies
+                    .iter()
+                    .any(|c| c.starts_with(name) && c.contains("Max-Age=0")),
+                "{name} non effacé: {cookies:?}"
+            );
+        }
+        let _ = csrf;
+
+        // Déconnexion Google valide avec cookie démo résiduel :
+        // les deux sessions sont révoquées, démo seule refusée.
+        let code3 = "code-parallele-trois-fictif-164-aaaaa";
+        let _inv3 = issue_demo(&test, "tenant-a", code3, 900, false).await;
+        let (status, headers, _) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code3}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo3 = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo3");
+        let google3 = login(&app, "good").await;
+        let both3 = format!("{google3}; {demo3}");
+        let (status, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &both3)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["auth_method"], "browser_session");
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        let (status, headers, _) = request(
+            app.clone(),
+            "POST",
+            "/auth/logout",
+            &[
+                ("cookie", &both3),
+                ("origin", ORIGIN),
+                ("x-ohada-csrf", &csrf),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookies = set_cookies(&headers);
+        for name in [SESSION_COOKIE, DEMO_SESSION_COOKIE] {
+            assert!(
+                cookies
+                    .iter()
+                    .any(|c| c.starts_with(name) && c.contains("Max-Age=0")),
+                "{name} non effacé: {cookies:?}"
+            );
+        }
+        for cookie in [&google3, &demo3, &both3] {
+            let (status, _, _) =
+                request(app.clone(), "GET", "/me", &[("cookie", cookie)], "").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        // Isolation stricte : identifiant démo dans le cookie
+        // Google (et inverse) n'authentifie jamais.
+        let code4 = "code-isolation-fictif-164-aaaaaaaaaa";
+        let _inv4 = issue_demo(&test, "tenant-a", code4, 900, false).await;
+        let (status, headers, _) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code4}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let demo4 = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("demo4");
+        let demo4_id = demo4.split('=').nth(1).expect("id").to_owned();
+        let swapped = format!("{SESSION_COOKIE}={demo4_id}");
+        let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", &swapped)], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &demo4)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         let _ = std::fs::remove_file(&test.db_path);
     }
 
