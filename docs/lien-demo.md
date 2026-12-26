@@ -45,8 +45,9 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   /auth/demo/abort` brûle le claim, session démo révoquée, cookies
   Google/démo intacts. Code absent, invalide, expiré, révoqué ou déjà
   utilisé : refus générique, aucun détail.
-- La session réutilise le socle #163 : cookie protégé
-  `__Host-ohada_session` (jamais un Bearer lisible par le JS),
+- La session réutilise le socle #163 : cookie démo distinct
+  protégé `__Host-ohada_demo_session` (jamais le cookie Google
+  `__Host-ohada_session`, jamais un Bearer lisible par le JS),
   `/me` (`auth_method: "demo_session"`), gardes de tenant, audit,
   politique CSRF, logout. Scope **`read` seul**, tenant fictif de la
   liste explicite vérifié à l'échange **et à chaque requête** ;
@@ -59,11 +60,20 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   si une session navigateur est active. Si les deux connexions
   finissent en parallèle et que les deux cookies coexistent,
   **Google a priorité côté serveur** : `/me` rend l'identité
-  Google dans les deux onglets et la session démo présentée est
-  révoquée ; le callback Google efface aussi le cookie démo.
+  Google dans les deux onglets. Surtout, une **liaison
+  navigateur** opaque (`__Secure-ohada_browser_binding`, posée
+  dès la page de connexion/démo, stockée hachée, jamais une
+  authentification) relie les deux parcours du même navigateur :
+  le callback Google révoque définitivement, dans sa transaction
+  et erreurs propagées, les sessions démo de cette liaison —
+  cookie démo présenté ou non, claim pas encore déposé compris,
+  sans attendre une requête commune — et efface le cookie démo.
+  La déconnexion fait de même pour toutes les sessions de la
+  liaison, même cookies de session tombés (Origin exact exigé).
+  Les démos d'autres navigateurs ne sont pas touchées.
   Expiration Google (cookie présent mais invalide = 401, aucun
-  repli) et déconnexion (révocation + effacement des deux
-  cookies) ne font jamais réapparaître l'identité démo. La page
+  repli) et déconnexion ne font jamais réapparaître l'identité
+  démo concurrente. La page
   invite à se
   déconnecter ou à utiliser une fenêtre privée, sans modifier
   l'URL API ni le jeton gardé par Réglages.

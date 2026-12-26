@@ -16,7 +16,7 @@
       "get": {
         "operationId": "getSessionConfig",
         "summary": "Connexion Google / lien de demo actives ou non",
-        "description": "Public, sans cache. Indique seulement si le bouton Google et le lien de demo doivent etre proposes ; aucune donnee sensible. Desactives par defaut (OHADA_GOOGLE_AUTH_ENABLED, OHADA_DEMO_LINK_ENABLED).",
+        "description": "Public, sans cache. Indique seulement si le bouton Google et le lien de demo doivent etre proposes ; aucune donnee sensible. Pose la liaison navigateur opaque __Secure-ohada_browser_binding si un mode est actif (jamais une authentification). Desactives par defaut (OHADA_GOOGLE_AUTH_ENABLED, OHADA_DEMO_LINK_ENABLED).",
         "responses": {
           "200": {
             "description": "Configuration de session",
@@ -140,7 +140,7 @@
       "post": {
         "operationId": "claimDemoSession",
         "summary": "Deposer le cookie de session demo apres revalidation",
-        "description": "POST meme origine exacte, claim dans le corps. Second temps de l'echange : le navigateur a revalide son etat multi-onglets (generation/configuration inchangees, /me sans session). Le serveur reverifie au moment du depot qu'aucune session Google ou demo n'est active : session ouverte entre-temps = 409, claim brule, aucun Set-Cookie, session intacte. Sinon claim consomme atomiquement, identifiant de session tourne, cookie demo distinct __Host-ohada_demo_session depose (jamais le cookie Google). Priorite Google cote serveur si les deux cookies coexistent, meme en fin parallele des deux connexions ; expiration ou deconnexion Google ne font jamais reapparaitre l'identite demo. Claim expire/rejoue : refus generique.",
+        "description": "POST meme origine exacte, claim dans le corps. Second temps de l'echange : le navigateur a revalide son etat multi-onglets (generation/configuration inchangees, /me sans session). Le serveur reverifie au moment du depot qu'aucune session Google ou demo n'est active : session ouverte entre-temps = 409, claim brule, aucun Set-Cookie, session intacte. Sinon claim consomme atomiquement, identifiant de session tourne, cookie demo distinct __Host-ohada_demo_session depose (jamais le cookie Google). Liaison navigateur de l'echange exigee (absente/divergente = claim brule). Priorite Google cote serveur si les deux cookies coexistent ; le callback Google revoque definitivement les sessions demo de la meme liaison, sans requete commune ; expiration ou deconnexion Google ne font jamais reapparaitre l'identite demo concurrente. Claim expire/rejoue : refus generique.",
         "requestBody": {
           "required": true,
           "content": {
@@ -348,7 +348,7 @@
       "post": {
         "operationId": "logoutBrowserSession",
         "summary": "Deconnexion de la session navigateur",
-        "description": "Revoque les sessions presentees (Google et demo, cookies distincts) et efface les deux cookies : aucune identite demo ne reapparait apres deconnexion Google. Sous session qui decide valide, exige Origin exact et en-tete X-OHADA-CSRF. Sans cookie, idempotent.",
+        "description": "Revoque dans une transaction les sessions presentees (Google et demo, cookies distincts) et toutes les sessions de la meme liaison navigateur, erreurs propagees, puis efface les cookies de session et de liaison : aucune identite demo concurrente ne reapparait apres deconnexion, meme cookies de session tombes (Origin exact alors exige). Sous session qui decide valide, exige Origin exact et en-tete X-OHADA-CSRF. Sans cookie, idempotent.",
         "security": [
           {
             "cookieAuth": []

@@ -44,6 +44,7 @@ class DemoLinkScriptTest(unittest.TestCase):
             "0022_browser_sessions.sql",
             "0023_demo_invitations.sql",
             "0024_demo_claim.sql",
+            "0025_browser_binding.sql",
         ):
             conn.executescript((ROOT / "migrations" / migration).read_text())
         conn.commit()
@@ -97,7 +98,7 @@ class DemoLinkScriptTest(unittest.TestCase):
         # Session fictive ouverte, puis révocation ciblée.
         now = int(time.time())
         conn.execute(
-            "INSERT INTO browser_sessions VALUES ('hash-session', ?, ?, ?, NULL, ?)",
+            "INSERT INTO browser_sessions (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at) VALUES ('hash-session', ?, ?, ?, NULL, ?)",
             (identity_id, now, now + 3600, now),
         )
         conn.commit()
