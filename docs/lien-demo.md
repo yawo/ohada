@@ -124,6 +124,51 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   invitation à usage unique — ou déjà pourvue d'une ligne n'est
   pas soumise à ce quota, sa création étant bornée en amont ;
   une transaction OIDC seule ne rend pas la liaison connue.
+  L'exemption est décidée **dans la transaction** de
+  déconnexion, à l'allocation effective : si la purge a supprimé
+  la ligne entre-temps et que la transaction la recrée sans
+  session associée, le quota s'applique (annulation puis rejeu
+  avec réservation), y compris flag démo fermé ; la révocation
+  d'une session active n'est jamais bloquée par ce quota.
+
+## Cycle de vie de la liaison signée et rotation de la clé
+
+- Émission : valeur aléatoire signée HMAC par le serveur
+  (`liaison.signature`, domaine `browser-binding-signature`,
+  clé `API_TOKEN_HASH_KEY`), posée dès la page de connexion/démo,
+  au départ Google et à l'échange démo ; stockée uniquement
+  hachée (domaine `browser-binding`). Une valeur forgée, altérée
+  ou d'un format antérieur est non reconnue et remplacée.
+- Le `Max-Age` de 24 h du cookie est une **consigne au
+  navigateur, pas une échéance vérifiée par le serveur** : la
+  valeur signée ne porte aucune date, le serveur reconnaît donc
+  une liaison signée présentée après 24 h tant que la clé n'a
+  pas changé. C'est assumé parce que la liaison n'est **jamais
+  une authentification** : elle ne sert qu'à corréler les
+  parcours Google/démo d'un même navigateur pour la révocation
+  définitive et la sérialisation. Sa ligne de verrou est purgée
+  après 48 h sans transition si aucune session, transaction
+  OIDC ou claim actif ne s'y rattache (génération alors
+  réinitialisée à la recréation, quota d'allocation applicable
+  si aucune session n'y est associée).
+- `API_TOKEN_HASH_KEY` est une clé **partagée** : signature et
+  hash de liaison, hash des sessions navigateur (Google et
+  démo), jetons CSRF, hash des jetons API tenant, codes et
+  claims démo, clés de quota. Il n'y a **pas de double clé** :
+  changer la clé invalide d'un coup sessions navigateur,
+  jetons API (à réémettre), invitations/claims démo en cours
+  (à réémettre) et liaisons signées (non reconnues, remplacées) ;
+  les compteurs de quota deviennent orphelins et sont purgés.
+- Rotation = événement cassant planifié, jamais un réglage
+  par instance : ne **jamais** changer la clé indépendamment
+  sur plusieurs instances ni en déploiement progressif à clés
+  mixtes (échecs d'authentification intermittents selon
+  l'instance qui répond). Procédure : fenêtre de maintenance,
+  nouvelle valeur dans le gestionnaire de secrets, redéploiement
+  de **toutes** les instances sur la même version, vérification
+  `/health` + reconnexion Google, réémission des jetons API et
+  des liens démo, puis seulement révocation de l'ancienne
+  version du secret.
 
 ## Configuration serveur
 

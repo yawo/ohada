@@ -2818,3 +2818,328 @@ async fn pg_smoke_demo_google_concurrent_binding_serialized() -> Result<()> {
     }
     Ok(())
 }
+
+/// #166 tour 8 : invariant quota à l'allocation effective sur
+/// PostgreSQL, flag démo fermé. La purge tient la suppression de
+/// la ligne de verrou en transaction ; la déconnexion de la même
+/// liaison signée (sans session) attend en file, puis la purge
+/// commit : la ligne recréée sans session associée doit passer
+/// par le quota — épuisé, refus 429 et aucune ligne. Contrôle
+/// positif quota libéré, puis session Google active jamais
+/// bloquée par le quota épuisé.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"));
+    run_migrations(&database_url).await?;
+    let pool1 = connect_database(&database_url).await?;
+    let pool2 = connect_database(&database_url).await?;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let tenant = format!("tenant-quota-{suffix}");
+    let issuer = "https://issuer.example.test";
+    let origin = "https://app.example.test";
+    // Flag démo fermé : aucun with_demo_auth.
+    let make_state = |pool: sqlx::AnyPool| -> Result<AppState> {
+        Ok(api_server::test_support::with_fake_google_auth(
+            AppState::new(pool, vec![9u8; 32])?,
+            issuer,
+            &format!("sub-{suffix}"),
+            "alice@example.test",
+            origin,
+        ))
+    };
+    let state1 = make_state(pool1.clone())?;
+    state1
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "admin".to_owned(),
+            token: format!("ohada_test_{suffix}"),
+            scopes: vec![ApiScope::Admin],
+            country_code: Some(core_accounting::CountryCode::Ci),
+        }])
+        .await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    sqlx::query(
+        "INSERT INTO browser_identities \
+         (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+          disabled_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'alice', NULL, 'read', NULL, $5, $5)",
+    )
+    .bind(format!("id-quota-{suffix}"))
+    .bind(issuer)
+    .bind(format!("sub-{suffix}"))
+    .bind(&tenant)
+    .bind(now)
+    .execute(&pool1)
+    .await?;
+    let app1 = router(state1);
+    let app2 = router(make_state(pool2.clone())?);
+
+    async fn raw(
+        app: Router,
+        method: &'static str,
+        uri: &'static str,
+        headers: Vec<(String, String)>,
+        body: String,
+    ) -> Result<(StatusCode, axum::http::HeaderMap, String)> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in &headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let response = app.oneshot(builder.body(Body::from(body))?).await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        Ok((
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    }
+    fn cookie_pair(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+        headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find_map(|cookie| {
+                let pair = cookie.split(';').next()?.trim();
+                pair.starts_with(&format!("{name}="))
+                    .then(|| pair.to_owned())
+            })
+    }
+    fn hmac_hex(domain: &str, value: &str) -> String {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&[9u8; 32]).expect("hmac key");
+        mac.update(format!("{domain}:{value}").as_bytes());
+        format!("{:x}", mac.finalize().into_bytes())
+    }
+    async fn lock_rows(pool: &sqlx::AnyPool, binding_hash: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM browser_binding_locks WHERE binding_hash = $1",
+        )
+        .bind(binding_hash)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    // Liaison signée émise, ligne créée par une première
+    // déconnexion (quota consommé : 1), puis vieillie.
+    let (status, headers, _) = raw(
+        app1.clone(),
+        "GET",
+        "/auth/session-config",
+        vec![],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let binding = cookie_pair(&headers, "__Secure-ohada_browser_binding").expect("binding");
+    let binding_part = binding
+        .split('=')
+        .nth(1)
+        .expect("value")
+        .split('.')
+        .next()
+        .expect("part")
+        .to_owned();
+    let binding_hash = hmac_hex("browser-binding", &binding_part);
+    let logout_headers = vec![
+        ("origin".to_owned(), origin.to_owned()),
+        ("cookie".to_owned(), binding.clone()),
+    ];
+    let (status, _, _) = raw(
+        app1.clone(),
+        "POST",
+        "/auth/logout",
+        logout_headers.clone(),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lock_rows(&pool1, &binding_hash).await?, 1);
+    sqlx::query("UPDATE browser_binding_locks SET updated_at = $2 WHERE binding_hash = $1")
+        .bind(&binding_hash)
+        .bind(now - 49 * 3600)
+        .execute(&pool1)
+        .await?;
+    // Quota de la source épuisé (pair absent = source unknown).
+    let quota_key = format!(
+        "binding-alloc:{}",
+        hmac_hex("browser-binding-allocation-source", "unknown")
+    );
+    sqlx::query(
+        "INSERT INTO api_auth_state \
+         (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+         VALUES ($1, 0, $2, NULL, $2, 30, $2) \
+         ON CONFLICT (token_hash) DO UPDATE SET request_count = 30, rate_window_start = $2, updated_at = $2",
+    )
+    .bind(&quota_key)
+    .bind(now)
+    .execute(&pool1)
+    .await?;
+
+    // Purge concurrente : suppression tenue en transaction,
+    // déconnexion en file sur le verrou de ligne, puis commit.
+    let mut purge = pool2.begin().await?;
+    sqlx::query("DELETE FROM browser_binding_locks WHERE binding_hash = $1 AND updated_at < $2")
+        .bind(&binding_hash)
+        .bind(now - 48 * 3600)
+        .execute(&mut *purge)
+        .await?;
+    let baseline: i64 = sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM pg_stat_activity \
+         WHERE wait_event_type = 'Lock' AND query LIKE '%browser_binding_locks%'",
+    )
+    .fetch_one(&pool1)
+    .await?;
+    let logout = tokio::spawn(raw(
+        app1.clone(),
+        "POST",
+        "/auth/logout",
+        logout_headers.clone(),
+        String::new(),
+    ));
+    for _ in 0..100 {
+        let waiters: i64 = sqlx::query_scalar(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND query LIKE '%browser_binding_locks%'",
+        )
+        .fetch_one(&pool1)
+        .await?;
+        if waiters > baseline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    purge.commit().await?;
+    let (status, _, body) = logout.await??;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "quota à l'allocation effective : {body}"
+    );
+    assert_eq!(
+        lock_rows(&pool1, &binding_hash).await?,
+        0,
+        "aucune ligne recréée hors quota"
+    );
+
+    // Contrôle positif : quota libéré, même liaison recrée sa ligne.
+    sqlx::query("UPDATE api_auth_state SET request_count = 0 WHERE token_hash = $1")
+        .bind(&quota_key)
+        .execute(&pool1)
+        .await?;
+    let (status, _, _) = raw(
+        app1.clone(),
+        "POST",
+        "/auth/logout",
+        logout_headers.clone(),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lock_rows(&pool1, &binding_hash).await?, 1);
+
+    // Session Google active + liaison pure purgée, quota épuisé :
+    // déconnexion jamais bloquée, session révoquée, pas de ligne pure.
+    let (status, headers, _) = raw(
+        app2.clone(),
+        "GET",
+        "/auth/google/start",
+        vec![],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("location")
+        .to_owned();
+    let state_param = location
+        .split("state=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("state")
+        .to_owned();
+    let tx_cookie = cookie_pair(&headers, "__Secure-ohada_oidc_tx").expect("tx cookie");
+    let google_binding =
+        cookie_pair(&headers, "__Secure-ohada_browser_binding").expect("google binding");
+    let (status, headers, _) = raw(
+        app2.clone(),
+        "POST",
+        "/auth/google/callback",
+        vec![
+            (
+                "content-type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ),
+            ("cookie".into(), format!("{tx_cookie}; {google_binding}")),
+        ],
+        format!("code=good&state={state_param}"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let google_session = cookie_pair(&headers, "__Host-ohada_session").expect("google session");
+    let (status, _, me_body) = raw(
+        app2.clone(),
+        "GET",
+        "/me",
+        vec![("cookie".into(), google_session.clone())],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{me_body}");
+    let csrf = serde_json::from_str::<Value>(&me_body)?["csrf_token"]
+        .as_str()
+        .expect("csrf")
+        .to_owned();
+    sqlx::query("DELETE FROM browser_binding_locks WHERE binding_hash = $1")
+        .bind(&binding_hash)
+        .execute(&pool1)
+        .await?;
+    sqlx::query("UPDATE api_auth_state SET request_count = 30, rate_window_start = $2 WHERE token_hash = $1")
+        .bind(&quota_key)
+        .bind(now)
+        .execute(&pool1)
+        .await?;
+    let (status, _, body) = raw(
+        app2.clone(),
+        "POST",
+        "/auth/logout",
+        vec![
+            ("origin".into(), origin.into()),
+            ("x-ohada-csrf".into(), csrf),
+            ("cookie".into(), format!("{google_session}; {binding}")),
+        ],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "session active jamais bloquée : {body}"
+    );
+    assert_eq!(
+        lock_rows(&pool1, &binding_hash).await?,
+        0,
+        "liaison pure écartée sans allocation"
+    );
+    let (status, _, _) = raw(
+        app2.clone(),
+        "GET",
+        "/me",
+        vec![("cookie".into(), google_session)],
+        String::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "session révoquée");
+    Ok(())
+}

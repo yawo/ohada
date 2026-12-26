@@ -834,7 +834,7 @@ async fn lock_binding(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     binding_hash: &str,
     now: i64,
-) -> Result<i64, ApiError> {
+) -> Result<(i64, bool), ApiError> {
     // UPDATE d'abord : sur ligne existante, file d'attente FIFO du
     // verrou de ligne PostgreSQL (l'insertion spéculative
     // `ON CONFLICT` peut contourner la file, #166 tour 6).
@@ -847,16 +847,21 @@ async fn lock_binding(
     .fetch_optional(&mut **tx)
     .await?;
     if let Some(generation) = generation {
-        return Ok(generation);
+        return Ok((generation, false));
     }
-    sqlx::query(
+    // `created` (#166 tour 8) : vrai seulement si CETTE transaction
+    // alloue la ligne. Une insertion concurrente commitée pendant
+    // l'attente spéculative donne 0 ligne affectée : pas une
+    // allocation de cette transaction.
+    let inserted = sqlx::query(
         "INSERT INTO browser_binding_locks (binding_hash, generation, updated_at) \
          VALUES ($1, 0, $2) ON CONFLICT (binding_hash) DO NOTHING",
     )
     .bind(binding_hash)
     .bind(now)
     .execute(&mut **tx)
-    .await?;
+    .await?
+    .rows_affected();
     let generation: i64 = sqlx::query_scalar(
         "UPDATE browser_binding_locks SET updated_at = $2 \
          WHERE binding_hash = $1 RETURNING generation",
@@ -865,7 +870,7 @@ async fn lock_binding(
     .bind(now)
     .fetch_one(&mut **tx)
     .await?;
-    Ok(generation)
+    Ok((generation, inserted == 1))
 }
 
 /// Bascule définitive (callback Google, déconnexion) : incrémente
@@ -1396,30 +1401,13 @@ async fn authenticate_selected_session(
     }))
 }
 
-/// Allocation « pure » (#166 tour 7) : ni ligne de verrou ni
-/// session associée en base. Une transaction OIDC seule ne rend
-/// pas la liaison connue : son émission est non authentifiée,
-/// elle ne doit pas contourner le quota d'allocation.
-async fn binding_allocation_is_pure(
-    state: &AppState,
-    binding_hash: &str,
-) -> Result<bool, ApiError> {
-    let known: i64 = sqlx::query_scalar(
-        "SELECT (SELECT COUNT(*) FROM browser_binding_locks WHERE binding_hash = $1) \
-              + (SELECT COUNT(*) FROM browser_sessions WHERE browser_binding_hash = $1)",
-    )
-    .bind(binding_hash)
-    .fetch_one(&state.pool)
-    .await?;
-    Ok(known == 0)
-}
-
 /// Réserve une allocation pure dans le quota par source (compteur
 /// en base partagé entre instances, clé hachée préfixée, même
 /// source que le quota démo : pair TCP, XFF seulement en chaîne de
 /// confiance établie par l'opérateur). Rend `false` au-delà de la
 /// limite : aucune ligne de verrou n'est alors allouée.
 async fn reserve_binding_allocation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     state: &AppState,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -1452,7 +1440,7 @@ async fn reserve_binding_allocation(
     .bind(&quota_key)
     .bind(now)
     .bind(BROWSER_BINDING_ALLOCATION_WINDOW_SECONDS)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut **tx)
     .await?;
     Ok(allocations <= BROWSER_BINDING_ALLOCATION_LIMIT)
 }
@@ -1535,65 +1523,95 @@ pub(crate) async fn logout(
             return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf check failed"));
         }
     }
-    // #166 tour 7 : allocation pure bornée par source. La liaison
-    // présentée signée sans session associée ni ligne existante
-    // (émission non authentifiée répétée puis déconnexion) ne
-    // crée sa ligne de verrou que dans le quota ; au-delà, sans
-    // session active présentée, refus 429 sans allocation. Avec
-    // session active, la déconnexion n'est jamais bloquée : la
-    // liaison inconnue présentée est simplement écartée (aucune
-    // session ne peut lui être associée, par définition pure).
-    if let Some(binding_hash) = &presented_binding_hash {
-        if binding_allocation_is_pure(&state, binding_hash).await?
-            && !reserve_binding_allocation(
-                &state,
-                &headers,
-                peer.map(|ConnectInfo(addr)| addr),
-                now,
-            )
-            .await?
-        {
-            if presented.is_empty() {
-                return Err(ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate limit exceeded",
-                ));
-            }
-            binding_hashes.retain(|hash| hash != binding_hash);
-        }
-    }
-    // #166 tour 5 : même sérialisation par liaison que le
-    // callback (verrou trié + génération), avant toute révocation.
+    // #166 tours 7-8 : allocation pure bornée par source, quota
+    // appliqué à l'allocation EFFECTIVE, dans la transaction.
+    // L'exemption « liaison connue » n'est jamais décidée hors
+    // transaction : si cette transaction crée la ligne de la
+    // liaison présentée sans session associée (ligne purgée
+    // entre-temps comprise), elle annule et rejoue en réservant
+    // le quota AVANT les verrous (même ordre compteur → verrous
+    // que la purge, pas d'interblocage). Au-delà du quota, sans
+    // session active présentée : 429 sans allocation ; avec
+    // session active, déconnexion jamais bloquée, liaison pure
+    // écartée sans allocation.
     binding_hashes.sort();
     binding_hashes.dedup();
-    let mut tx = state.pool.begin().await?;
-    for binding_hash in &binding_hashes {
-        lock_binding(&mut tx, binding_hash, now).await?;
-        bump_binding_generation(&mut tx, binding_hash).await?;
-    }
-    for (session_hash, _, _, _) in &presented {
-        sqlx::query(
-            "UPDATE browser_sessions SET revoked_at = $1 \
-             WHERE id_hash = $2 AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(session_hash)
-        .execute(&mut *tx)
-        .await?;
-    }
-    for binding_hash in &binding_hashes {
-        // Toutes les sessions de la liaison (Google et démo) :
-        // la déconnexion est définitive même cookies de session
-        // tombés, sans toucher aux autres navigateurs.
-        sqlx::query(
-            "UPDATE browser_sessions SET revoked_at = $1 \
-             WHERE browser_binding_hash = $2 AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(binding_hash)
-        .execute(&mut *tx)
-        .await?;
-    }
+    let mut force_reserve = false;
+    let tx = loop {
+        let mut attempt_hashes = binding_hashes.clone();
+        let mut tx = state.pool.begin().await?;
+        if force_reserve {
+            if let Some(binding_hash) = &presented_binding_hash {
+                if !reserve_binding_allocation(
+                    &mut tx,
+                    &state,
+                    &headers,
+                    peer.map(|ConnectInfo(addr)| addr),
+                    now,
+                )
+                .await?
+                {
+                    if presented.is_empty() {
+                        tx.rollback().await?;
+                        return Err(ApiError::new(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "rate limit exceeded",
+                        ));
+                    }
+                    attempt_hashes.retain(|hash| hash != binding_hash);
+                }
+            }
+        }
+        // #166 tour 5 : même sérialisation par liaison que le
+        // callback (verrou trié + génération), avant révocation.
+        let mut presented_created = false;
+        for binding_hash in &attempt_hashes {
+            let (_, created) = lock_binding(&mut tx, binding_hash, now).await?;
+            if created && presented_binding_hash.as_ref() == Some(binding_hash) {
+                presented_created = true;
+            }
+            bump_binding_generation(&mut tx, binding_hash).await?;
+        }
+        if presented_created && !force_reserve {
+            let binding_hash = presented_binding_hash.as_ref().expect("presented");
+            let sessions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM browser_sessions \
+                 WHERE browser_binding_hash = $1",
+            )
+            .bind(binding_hash)
+            .fetch_one(&mut *tx)
+            .await?;
+            if sessions == 0 {
+                tx.rollback().await?;
+                force_reserve = true;
+                continue;
+            }
+        }
+        for (session_hash, _, _, _) in &presented {
+            sqlx::query(
+                "UPDATE browser_sessions SET revoked_at = $1 \
+                 WHERE id_hash = $2 AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(session_hash)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for binding_hash in &attempt_hashes {
+            // Toutes les sessions de la liaison (Google et démo) :
+            // la déconnexion est définitive même cookies de session
+            // tombés, sans toucher aux autres navigateurs.
+            sqlx::query(
+                "UPDATE browser_sessions SET revoked_at = $1 \
+                 WHERE browser_binding_hash = $2 AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(binding_hash)
+            .execute(&mut *tx)
+            .await?;
+        }
+        break tx;
+    };
     tx.commit().await?;
     for (session_hash, tenant_id, actor_id, _) in &presented {
         audit_browser_event(
@@ -2038,7 +2056,7 @@ pub(crate) async fn demo_exchange(
     // depuis le début de la requête : refus 409, code non
     // consommé. Session (Google ou démo) de la liaison devenue
     // active entre-temps : même refus, revérifié sous verrou.
-    let generation_locked = lock_binding(&mut tx, &binding_hash, now).await?;
+    let (generation_locked, _) = lock_binding(&mut tx, &binding_hash, now).await?;
     let active_for_binding: Option<String> = sqlx::query_scalar(
         "SELECT s.id_hash FROM browser_sessions s \
          JOIN browser_identities i ON i.id = s.identity_id \
@@ -2346,7 +2364,7 @@ pub(crate) async fn demo_claim(
     if let (Some(binding_hash), Some(generation_at_start)) =
         (&presented_binding_hash, generation_at_start)
     {
-        let generation_locked = lock_binding(&mut tx, binding_hash, now).await?;
+        let (generation_locked, _) = lock_binding(&mut tx, binding_hash, now).await?;
         // Session Google de la liaison devenue active entre-temps
         // (cookie Google tombé inclus) : même verdict que la
         // génération changée, revérifié sous verrou.
