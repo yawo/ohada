@@ -14,6 +14,7 @@
 import createClient from "openapi-fetch"
 import type { paths } from "./schema.d.ts"
 import {
+  announceConfirmedBrowserSession,
   expireSessionLocally,
   getAuthMode,
   getBaseUrl,
@@ -243,6 +244,13 @@ export async function fetchMe(fetchImpl?: (input: Request) => Promise<Response>)
   setCsrfToken(me.csrf_token ?? null, version)
   setAuthenticated(true, version)
   scheduleSessionExpiry(me.session_expires_at, version)
+  // Session navigateur confirmée après retour du fournisseur :
+  // réveiller les autres onglets reverrouillés pendant
+  // l'approbation (#165 tour 4). Sans marqueur de départ dans
+  // cet onglet, aucun effet.
+  if (me.auth_method === "browser_session") {
+    announceConfirmedBrowserSession()
+  }
   return me
 }
 

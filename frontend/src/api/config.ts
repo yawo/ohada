@@ -14,6 +14,7 @@ const CONFIG_KEY = "ohada.apiConfig"
 const TOKEN_KEY = "ohada.apiToken"
 const BASE_URL_KEY = "ohada.apiBaseUrl"
 const AUTH_EPOCH_KEY = "ohada.authEpoch"
+const LOGIN_PENDING_KEY = "ohada.authLoginPending"
 
 export type AuthMode = "browser" | "manual"
 
@@ -210,6 +211,49 @@ export function rotateAuthSession(notice?: string): void {
     // Stockage refusé : la rotation locale reste effective.
   }
   rotateSession()
+}
+
+/**
+ * Départ vers le fournisseur (#165 tour 4) : marqueur propre à
+ * cet onglet (sessionStorage, survit à l'aller-retour chez le
+ * fournisseur, aucun secret). La notice explicite du clic fait
+ * relire /me aux autres onglets avant que la nouvelle session
+ * existe : ils retrouvent l'ancienne échéance passée et se
+ * reverrouillent. Il faut donc une seconde notice, après
+ * confirmation de la nouvelle session au retour.
+ */
+export function markBrowserLoginPending(): void {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(LOGIN_PENDING_KEY, "1")
+    }
+  } catch {
+    // Stockage refusé : la reconnexion locale reste effective.
+  }
+}
+
+/**
+ * Nouvelle session navigateur confirmée par /me après retour du
+ * fournisseur (#165 tour 4) : si cet onglet avait marqué son
+ * départ, publier la notice explicite (sans secret, sans
+ * rotation locale : cet onglet a déjà son identité) pour que
+ * les autres onglets reverrouillés relisent /me une fois et
+ * retrouvent le tenant sans rechargement manuel. Le marqueur
+ * est consommé : l'onglet réveillé, qui n'a pas de marqueur, ne
+ * republie rien à sa propre confirmation, donc pas de boucle
+ * inter-onglets. Une notice d'expiration retardée, plus
+ * ancienne que cette publication, reste ignorée par la garde
+ * d'horodatage de réception.
+ */
+export function announceConfirmedBrowserSession(): void {
+  try {
+    if (typeof sessionStorage === "undefined") return
+    if (sessionStorage.getItem(LOGIN_PENDING_KEY) === null) return
+    sessionStorage.removeItem(LOGIN_PENDING_KEY)
+  } catch {
+    return
+  }
+  publishAuthEpoch("explicite")
 }
 
 /** Notice d'authentification à afficher une fois (expiration). */

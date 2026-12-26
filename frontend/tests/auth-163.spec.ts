@@ -475,12 +475,28 @@ test("expiration deux onglets : pas de boucle inter-onglets, reconnexion explici
   // par onglet en 3 s avant correction).
   let expiresAt = Math.floor(Date.now() / 1000) + 8
   const meCalls = [0, 0]
+  // Nouvelle échéance installée seulement au retour réussi
+  // (#165 tour 4) : le premier /me portant un nouveau jeton CSRF
+  // est celui de la nouvelle session confirmée par le serveur.
+  // Pendant tout le parcours fournisseur, l'ancien /me (échéance
+  // passée) reste inchangé, donc le second onglet se reverrouille
+  // sur la notice du clic et ne doit se réveiller qu'après
+  // confirmation de la nouvelle session.
+  let knownCsrf: string | null = null
+  let reconnected = false
   const countMe = (index: number) => async (
     route: import("@playwright/test").Route,
   ) => {
     meCalls[index]++
     const response = await route.fetch()
     const body = (await response.json()) as Record<string, unknown>
+    if (typeof body.csrf_token === "string") {
+      if (knownCsrf === null) knownCsrf = body.csrf_token
+      else if (body.csrf_token !== knownCsrf && !reconnected) {
+        reconnected = true
+        expiresAt = Math.floor(Date.now() / 1000) + 3600
+      }
+    }
     body.session_expires_at = expiresAt
     await route.fulfill({ response, json: body })
   }
@@ -511,14 +527,36 @@ test("expiration deux onglets : pas de boucle inter-onglets, reconnexion explici
     await expect(tab.getByText(TENANT)).toHaveCount(0)
   }
   // Reconnexion explicite depuis l'écran déjà ouvert (sans
-  // rechargement, qui perdrait le verrou en mémoire) : échéance
-  // future, le premier onglet se reconnecte et le second suit
-  // par la notice explicite.
-  expiresAt = Math.floor(Date.now() / 1000) + 3600
+  // rechargement, qui perdrait le verrou en mémoire), ancien /me
+  // inchangé pendant le parcours fournisseur : la notice du clic
+  // fait relire /me une fois au second onglet, qui retrouve
+  // l'échéance passée et se reverrouille. Après le retour réussi
+  // (nouvelle échéance installée à la confirmation, voir countMe),
+  // les deux onglets retrouvent le tenant sans rechargement
+  // manuel (#165 tour 4).
+  const meCallsBeforeReconnect = [...meCalls]
   await page.getByRole("button", { name: /Se connecter avec Google/ }).click()
+  await expect(page.getByRole("link", { name: "Approuver" })).toBeVisible()
+  await expect
+    .poll(() => meCalls[1], { timeout: 15_000 })
+    .toBeGreaterThan(meCallsBeforeReconnect[1])
+  await expect(second.getByText("Session expirée")).toBeVisible()
+  await expect(second.getByText(TENANT)).toHaveCount(0)
+  expect(reconnected).toBe(false)
   await page.getByRole("link", { name: "Approuver" }).click()
   await expect(page.getByText(TENANT).first()).toBeVisible()
   await expect(second.getByText(TENANT).first()).toBeVisible({
     timeout: 15_000,
   })
+  expect(reconnected).toBe(true)
+  // Pas de boucle après réveil : lectures /me bornées dans
+  // chaque onglet, tenant stable des deux côtés.
+  const meCallsAfterReconnect = [...meCalls]
+  await page.waitForTimeout(3_000)
+  expect(meCalls[0]).toBeLessThanOrEqual(meCallsAfterReconnect[0] + 1)
+  expect(meCalls[1]).toBeLessThanOrEqual(meCallsAfterReconnect[1] + 1)
+  for (const tab of [page, second]) {
+    await expect(tab.getByText(TENANT).first()).toBeVisible()
+    await expect(tab.getByText("Session expirée")).toHaveCount(0)
+  }
 })

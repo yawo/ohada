@@ -7,7 +7,11 @@ import { useState } from "react"
 import { Link, Navigate, useSearchParams } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import { Landmark, TriangleAlert } from "lucide-react"
-import { activateBrowserMode, takeAuthNotice } from "@/api/config"
+import {
+  activateBrowserMode,
+  markBrowserLoginPending,
+  takeAuthNotice,
+} from "@/api/config"
 import { fetchSessionConfig } from "@/api/client"
 import { useTenant } from "@/api/tenant"
 
@@ -61,6 +65,9 @@ export default function ConnexionPage() {
   function startGoogle() {
     setStarting(true)
     activateBrowserMode()
+    // Marquer le départ : au retour, la confirmation /me publiera
+    // la notice qui réveille les autres onglets (#165 tour 4).
+    markBrowserLoginPending()
     window.location.assign("/auth/google/start")
   }
 
