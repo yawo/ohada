@@ -146,6 +146,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0025_browser_binding.sql",
         include_str!("../../../migrations/0025_browser_binding.sql"),
     ),
+    (
+        "0026_browser_binding_locks.sql",
+        include_str!("../../../migrations/0026_browser_binding_locks.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -254,6 +258,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0025_browser_binding.sql",
         include_str!("../../../migrations/0025_browser_binding.sql"),
+    ),
+    (
+        "0026_browser_binding_locks.sql",
+        include_str!("../../../migrations/0026_browser_binding_locks.sql"),
     ),
 ];
 

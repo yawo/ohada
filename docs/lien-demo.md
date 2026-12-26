@@ -71,6 +71,16 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   La déconnexion fait de même pour toutes les sessions de la
   liaison, même cookies de session tombés (Origin exact exigé).
   Les démos d'autres navigateurs ne sont pas touchées.
+  Ces transitions sont **sérialisées par liaison** (migration
+  0026, ligne de verrou `browser_binding_locks` mise à jour en
+  tête de transaction : verrou de ligne PostgreSQL, verrou
+  d'écriture SQLite) : échange/claim démo, callback Google et
+  déconnexion du même navigateur ne s'entrelacent jamais, y
+  compris entre instances. Le callback et la déconnexion
+  incrémentent la génération de la liaison ; un échange ou un
+  claim commencé avant la bascule et débloqué après la voit
+  changer et refuse (409, code non consommé / claim brûlé) au
+  lieu de laisser une démo concurrente active.
   Expiration Google (cookie présent mais invalide = 401, aucun
   repli) et déconnexion ne font jamais réapparaître l'identité
   démo concurrente. La page

@@ -37,6 +37,7 @@ MIGRATIONS = {
         ROOT / "migrations/0023_demo_invitations.sql",
         ROOT / "migrations/0024_demo_claim.sql",
         ROOT / "migrations/0025_browser_binding.sql",
+        ROOT / "migrations/0026_browser_binding_locks.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -65,6 +66,7 @@ MIGRATIONS = {
         ROOT / "migrations/0023_demo_invitations.sql",
         ROOT / "migrations/0024_demo_claim.sql",
         ROOT / "migrations/0025_browser_binding.sql",
+        ROOT / "migrations/0026_browser_binding_locks.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

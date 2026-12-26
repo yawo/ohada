@@ -770,6 +770,70 @@ fn browser_binding_hash(state: &AppState, binding: &str) -> Result<String, ApiEr
     hash_secret(&state.token_hash_key, "browser-binding", binding)
 }
 
+/// #166 tour 5 : génération courante de la liaison (0 si aucune
+/// transition n'a encore créé sa ligne de verrou). Lue hors
+/// transaction au début d'un échange/claim démo, comparée sous
+/// verrou : tout changement entre les deux lectures signifie
+/// qu'une bascule Google ou une déconnexion s'est intercalée.
+async fn binding_generation(state: &AppState, binding_hash: &str) -> Result<i64, ApiError> {
+    let generation: Option<i64> =
+        sqlx::query_scalar("SELECT generation FROM browser_binding_locks WHERE binding_hash = $1")
+            .bind(binding_hash)
+            .fetch_optional(&state.pool)
+            .await?;
+    Ok(generation.unwrap_or(0))
+}
+
+/// Verrouille la liaison pour la durée de la transaction et rend
+/// sa génération. L'insertion puis la mise à jour de la ligne
+/// prennent un verrou de ligne PostgreSQL (une insertion
+/// concurrente de la même clé attend, puis `ON CONFLICT` passe) ;
+/// sur SQLite, l'écriture prend le verrou d'écriture de la base.
+/// Portable sqlx Any, aucun SQL spécifique moteur. À appeler en
+/// premier dans la transaction, liaisons triées si plusieurs,
+/// avant toute autre écriture : ordre unique, pas d'interblocage
+/// entre transitions.
+async fn lock_binding(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    binding_hash: &str,
+    now: i64,
+) -> Result<i64, ApiError> {
+    sqlx::query(
+        "INSERT INTO browser_binding_locks (binding_hash, generation, updated_at) \
+         VALUES ($1, 0, $2) ON CONFLICT (binding_hash) DO NOTHING",
+    )
+    .bind(binding_hash)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    let generation: i64 = sqlx::query_scalar(
+        "UPDATE browser_binding_locks SET updated_at = $2 \
+         WHERE binding_hash = $1 RETURNING generation",
+    )
+    .bind(binding_hash)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(generation)
+}
+
+/// Bascule définitive (callback Google, déconnexion) : incrémente
+/// la génération sous verrou, pour qu'un échange/claim démo
+/// commencé avant et débloqué après refuse au lieu de survivre.
+async fn bump_binding_generation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    binding_hash: &str,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE browser_binding_locks SET generation = generation + 1 \
+         WHERE binding_hash = $1",
+    )
+    .bind(binding_hash)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Cookie de session qui décide, priorité Google (#166 tour 3) :
 /// cookie Google présent et mode Google ouvert = Google décide
 /// seul, même invalide/expiré (aucun repli démo implicite) ;
@@ -1055,7 +1119,38 @@ pub(crate) async fn google_callback(
     // la même identité sont révoquées (renouvellement d'identifiant).
     let session_id = random_secret();
     let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
+    // #166 tour 5 : liaisons concernées (parcours Google et, le
+    // cas échéant, session démo présentée d'un parcours antérieur)
+    // verrouillées triées en tête de transaction, génération
+    // incrémentée : création démo concurrente sérialisée, jamais
+    // active après la bascule.
+    let mut lock_hashes: Vec<String> = Vec::new();
+    if let Some(binding_hash) = &tx_binding_hash {
+        lock_hashes.push(binding_hash.clone());
+    }
+    if let Some(demo_session_id) = cookie_value(&headers, DEMO_SESSION_COOKIE) {
+        let demo_hash = hash_secret(&state.token_hash_key, "browser-session", &demo_session_id)?;
+        let presented_binding: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT s.browser_binding_hash FROM browser_sessions s \
+             JOIN browser_identities i ON i.id = s.identity_id \
+             WHERE s.id_hash = $1 AND i.issuer = $2",
+        )
+        .bind(&demo_hash)
+        .bind(DEMO_ISSUER)
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some(Some(binding_hash)) = presented_binding {
+            if !lock_hashes.contains(&binding_hash) {
+                lock_hashes.push(binding_hash);
+            }
+        }
+    }
+    lock_hashes.sort();
     let mut tx = state.pool.begin().await?;
+    for binding_hash in &lock_hashes {
+        lock_binding(&mut tx, binding_hash, now).await?;
+        bump_binding_generation(&mut tx, binding_hash).await?;
+    }
     sqlx::query(
         "UPDATE browser_sessions SET revoked_at = $1 \
          WHERE identity_id = $2 AND revoked_at IS NULL",
@@ -1321,7 +1416,15 @@ pub(crate) async fn logout(
             return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf check failed"));
         }
     }
+    // #166 tour 5 : même sérialisation par liaison que le
+    // callback (verrou trié + génération), avant toute révocation.
+    binding_hashes.sort();
+    binding_hashes.dedup();
     let mut tx = state.pool.begin().await?;
+    for binding_hash in &binding_hashes {
+        lock_binding(&mut tx, binding_hash, now).await?;
+        bump_binding_generation(&mut tx, binding_hash).await?;
+    }
     for (session_hash, _, _, _) in &presented {
         sqlx::query(
             "UPDATE browser_sessions SET revoked_at = $1 \
@@ -1682,6 +1785,9 @@ pub(crate) async fn demo_exchange(
     }
     let (binding, binding_cookie) = browser_binding(&headers);
     let binding_hash = browser_binding_hash(&state, &binding)?;
+    // #166 tour 5 : génération lue dès la liaison connue, avant
+    // tout contrôle ; comparée sous verrou dans la transaction.
+    let generation_at_start = binding_generation(&state, &binding_hash).await?;
     // Session déjà active (Google ou démo, cookies distincts) :
     // jamais remplacée silencieusement, code non consommé. Même
     // verdict si le cookie Google est tombé mais qu'une session
@@ -1742,6 +1848,31 @@ pub(crate) async fn demo_exchange(
          RETURNING id, tenant_id, identity_id"
     );
     let mut tx = state.pool.begin().await?;
+    // Sérialisation par liaison : verrou tenu jusqu'au commit.
+    // Génération changée = bascule Google/déconnexion intercalée
+    // depuis le début de la requête : refus 409, code non
+    // consommé. Session (Google ou démo) de la liaison devenue
+    // active entre-temps : même refus, revérifié sous verrou.
+    let generation_locked = lock_binding(&mut tx, &binding_hash, now).await?;
+    let active_for_binding: Option<String> = sqlx::query_scalar(
+        "SELECT s.id_hash FROM browser_sessions s \
+         JOIN browser_identities i ON i.id = s.identity_id \
+         WHERE s.browser_binding_hash = $1 AND s.revoked_at IS NULL \
+           AND s.expires_at > $2 AND i.disabled_at IS NULL \
+         LIMIT 1",
+    )
+    .bind(&binding_hash)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if generation_locked != generation_at_start || active_for_binding.is_some() {
+        tx.rollback().await?;
+        return Ok(demo_exchange_response(
+            StatusCode::CONFLICT,
+            json!({ "error": "session already active" }),
+            None,
+        ));
+    }
     let mut query = sqlx::query(&consume_sql)
         .bind(&code_hash)
         .bind(now)
@@ -1909,7 +2040,20 @@ fn demo_claim_precheck(
 /// la session déjà active (Google notamment) gagne, le claim ne
 /// pourra pas être présenté plus tard après une déconnexion.
 async fn burn_demo_claim(state: &AppState, claim_hash: &str, now: i64) -> Result<(), ApiError> {
+    // #166 tour 5 : liaison de la session du claim verrouillée
+    // comme toute transition (ordre unique : verrou d'abord).
+    let binding_hash: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT s.browser_binding_hash FROM demo_invitations d \
+         JOIN browser_sessions s ON s.id_hash = d.session_id_hash \
+         WHERE d.claim_hash = $1",
+    )
+    .bind(claim_hash)
+    .fetch_optional(&state.pool)
+    .await?;
     let mut tx = state.pool.begin().await?;
+    if let Some(Some(binding_hash)) = &binding_hash {
+        lock_binding(&mut tx, binding_hash, now).await?;
+    }
     let row = sqlx::query(
         "UPDATE demo_invitations SET claim_hash = NULL, claim_expires_at = NULL \
          WHERE claim_hash = $1 AND claim_expires_at > $2 \
@@ -1978,6 +2122,12 @@ pub(crate) async fn demo_claim(
         Some(binding) => Some(browser_binding_hash(&state, &binding)?),
         None => None,
     };
+    // #166 tour 5 : génération au début du claim, comparée sous
+    // verrou (bascule Google/déconnexion intercalée = claim brûlé).
+    let generation_at_start = match &presented_binding_hash {
+        Some(binding_hash) => Some(binding_generation(&state, binding_hash).await?),
+        None => None,
+    };
     let stored_binding_hash: Option<Option<String>> = sqlx::query_scalar(
         "SELECT s.browser_binding_hash FROM demo_invitations d \
          JOIN browser_sessions s ON s.id_hash = d.session_id_hash \
@@ -2008,6 +2158,35 @@ pub(crate) async fn demo_claim(
          RETURNING id, tenant_id, identity_id, session_id_hash"
     );
     let mut tx = state.pool.begin().await?;
+    if let (Some(binding_hash), Some(generation_at_start)) =
+        (&presented_binding_hash, generation_at_start)
+    {
+        let generation_locked = lock_binding(&mut tx, binding_hash, now).await?;
+        // Session Google de la liaison devenue active entre-temps
+        // (cookie Google tombé inclus) : même verdict que la
+        // génération changée, revérifié sous verrou.
+        let google_active: Option<String> = sqlx::query_scalar(
+            "SELECT s.id_hash FROM browser_sessions s \
+             JOIN browser_identities i ON i.id = s.identity_id \
+             WHERE s.browser_binding_hash = $1 AND s.revoked_at IS NULL \
+               AND s.expires_at > $2 AND i.issuer != $3 AND i.disabled_at IS NULL \
+             LIMIT 1",
+        )
+        .bind(binding_hash)
+        .bind(now)
+        .bind(DEMO_ISSUER)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if generation_locked != generation_at_start || google_active.is_some() {
+            tx.rollback().await?;
+            burn_demo_claim(&state, &claim_hash, now).await?;
+            return Ok(demo_exchange_response(
+                StatusCode::CONFLICT,
+                json!({ "error": "session already active" }),
+                None,
+            ));
+        }
+    }
     let mut query = sqlx::query(&claim_sql).bind(&claim_hash).bind(now);
     for tenant_id in &demo.tenant_ids {
         query = query.bind(tenant_id);
@@ -3956,10 +4135,13 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         assert_eq!(status, StatusCode::SEE_OTHER);
         let google2 = cookie_pair(&set_cookies(&headers), SESSION_COOKIE).expect("google2");
         let (status, headers, _) = claim(&app, &claim_c, &[("cookie", &binding_a)]).await;
+        // Tour 5 : revérifié sous verrou de liaison, session
+        // Google active = 409 et claim brûlé (avant : rotation
+        // refusée 401 sur session déjà révoquée).
         assert_eq!(
             status,
-            StatusCode::UNAUTHORIZED,
-            "session révoquée au callback"
+            StatusCode::CONFLICT,
+            "session révoquée au callback, claim brûlé"
         );
         assert!(cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).is_none());
         // Déconnexion par la seule liaison (cookies de session
