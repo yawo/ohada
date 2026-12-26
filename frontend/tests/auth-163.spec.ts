@@ -463,3 +463,62 @@ test("expiration onglet ouvert : ancien espace vidé sans rechargement", async (
   await expect(page.getByText(TENANT)).toHaveCount(0)
   expect(meCalls).toBeLessThanOrEqual(meCallsBeforeExpiry + 1)
 })
+
+test("expiration deux onglets : pas de boucle inter-onglets, reconnexion explicite", async ({
+  page,
+  context,
+}) => {
+  // Même session, deux onglets, échéance passée côté navigateur
+  // avec /me encore à 200 (écart d'horloge simulé) : la notice
+  // d'expiration d'un onglet vide l'autre sans lever son verrou
+  // ni republier l'événement (#165 tour 3 : 119 relectures /me
+  // par onglet en 3 s avant correction).
+  let expiresAt = Math.floor(Date.now() / 1000) + 8
+  const meCalls = [0, 0]
+  const countMe = (index: number) => async (
+    route: import("@playwright/test").Route,
+  ) => {
+    meCalls[index]++
+    const response = await route.fetch()
+    const body = (await response.json()) as Record<string, unknown>
+    body.session_expires_at = expiresAt
+    await route.fulfill({ response, json: body })
+  }
+  await page.route(`${APP}/me`, countMe(0))
+  await login(page)
+  const second = await context.newPage()
+  await second.route(`${APP}/me`, countMe(1))
+  await second.goto(`${APP}/`)
+  await expect(second.getByText(TENANT).first()).toBeVisible()
+  const meCallsBeforeExpiry = [...meCalls]
+  for (const tab of [page, second]) {
+    await expect(
+      tab.getByRole("heading", { name: "Connexion à OHADA" }),
+    ).toBeVisible({ timeout: 20_000 })
+    await expect(tab.getByText("Session expirée")).toBeVisible()
+    await expect(tab.getByText(TENANT)).toHaveCount(0)
+  }
+  await page.waitForTimeout(3_000)
+  // Lectures /me bornées dans chaque onglet, écran et notice
+  // stables, ancien tenant absent des deux côtés.
+  expect(meCalls[0]).toBeLessThanOrEqual(meCallsBeforeExpiry[0] + 1)
+  expect(meCalls[1]).toBeLessThanOrEqual(meCallsBeforeExpiry[1] + 1)
+  for (const tab of [page, second]) {
+    await expect(
+      tab.getByRole("heading", { name: "Connexion à OHADA" }),
+    ).toBeVisible()
+    await expect(tab.getByText("Session expirée")).toBeVisible()
+    await expect(tab.getByText(TENANT)).toHaveCount(0)
+  }
+  // Reconnexion explicite depuis l'écran déjà ouvert (sans
+  // rechargement, qui perdrait le verrou en mémoire) : échéance
+  // future, le premier onglet se reconnecte et le second suit
+  // par la notice explicite.
+  expiresAt = Math.floor(Date.now() / 1000) + 3600
+  await page.getByRole("button", { name: /Se connecter avec Google/ }).click()
+  await page.getByRole("link", { name: "Approuver" }).click()
+  await expect(page.getByText(TENANT).first()).toBeVisible()
+  await expect(second.getByText(TENANT).first()).toBeVisible({
+    timeout: 15_000,
+  })
+})

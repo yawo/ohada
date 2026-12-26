@@ -84,8 +84,15 @@ let expiryTimer: ReturnType<typeof setTimeout> | undefined
 // qui juge encore la session valide) et relançait une rotation :
 // boucle de lectures /me et écran de connexion instable. Le
 // verrou supprime toute relecture /me jusqu'à une action
-// explicite (reconnexion Google, jeton manuel, autre onglet).
+// explicite (reconnexion Google, jeton manuel, action explicite
+// dans un autre onglet — pas sa notice d'expiration, tour 3).
 let sessionExpiredLocally = false
+// Dernier changement d'authentification appliqué localement
+// (epoch ms, même horloge pour tous les onglets) : une notice
+// inter-onglets plus ancienne est périmée et ignorée, pour
+// qu'une expiration retardée ne vide pas une reconnexion
+// explicite plus récente (#165 tour 3).
+let lastAuthChangeAt = 0
 
 /** Vrai si l'expiration a déjà été traitée localement (verrou). */
 export function isSessionExpiredLocally(): boolean {
@@ -157,22 +164,45 @@ export function scheduleSessionExpiry(
  */
 export function expireSessionLocally(): void {
   if (sessionExpiredLocally) return
-  sessionExpiredLocally = true
+  // rotateAuthSession pose le verrou avant la rotation : le
+  // remontage ne relit pas /me.
   rotateAuthSession("expiree")
 }
 
 /**
+ * Ping inter-onglets sans secret, typé (#165 tour 3) : le type
+ * distingue l'expiration d'une action explicite (reconnexion,
+ * déconnexion, changement de mode). Sans lui, la notice
+ * d'expiration d'un onglet levait le verrou de l'autre, qui
+ * relisait /me, réexpirait et republiait : boucle mutuelle de
+ * relectures /me entre onglets.
+ */
+function publishAuthEpoch(kind: "expiree" | "explicite"): void {
+  lastAuthChangeAt = Date.now()
+  try {
+    storage().setItem(
+      AUTH_EPOCH_KEY,
+      `${kind}:${lastAuthChangeAt}-${Math.random()}`,
+    )
+  } catch {
+    // Stockage refusé : la rotation locale reste effective.
+  }
+}
+
+/**
  * Rotation explicite (login, logout, expiration, changement de
- * mode) + ping inter-onglets sans secret : les autres onglets
- * rotatent et revalident /me, sans partager ni jeton ni cookie.
- * Toute rotation autre qu'une expiration lève le verrou
- * d'expiration locale : c'est une action explicite de reconnexion
- * ou de déconnexion, /me peut être relu une fois.
+ * mode) + ping inter-onglets typé sans secret, sans partager ni
+ * jeton ni cookie. Une expiration vide les autres onglets sans
+ * lever leur verrou ni être republiée ; toute autre rotation
+ * lève le verrou d'expiration locale : c'est une action
+ * explicite de reconnexion ou de déconnexion, /me peut être
+ * relu une fois. Une expiration déjà traitée ne republie rien.
  */
 export function rotateAuthSession(notice?: string): void {
+  if (notice === "expiree" && sessionExpiredLocally) return
   sessionExpiredLocally = notice === "expiree"
+  publishAuthEpoch(notice === "expiree" ? "expiree" : "explicite")
   try {
-    storage().setItem(AUTH_EPOCH_KEY, `${Date.now()}-${Math.random()}`)
     if (notice && typeof sessionStorage !== "undefined") {
       sessionStorage.setItem("ohada.authNotice", notice)
     }
@@ -196,14 +226,50 @@ export function takeAuthNotice(): string | null {
 
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
-    if (event.storageArea === storage() &&
-        (event.key === CONFIG_KEY || event.key === TOKEN_KEY ||
-         event.key === BASE_URL_KEY || event.key === AUTH_EPOCH_KEY ||
-         event.key === null)) {
-      // Autre onglet : reconnexion, déconnexion ou expiration là-bas.
-      // Lever le verrou et revalider /me une fois ; si l'échéance
-      // relue est encore passée, le verrou se repose sans boucle.
+    if (event.storageArea !== storage()) return
+    if (event.key === AUTH_EPOCH_KEY) {
+      // Notice typée d'un autre onglet (#165 tour 3). Ancien
+      // format sans type (onglet d'une version précédente) :
+      // traité comme action explicite, comportement historique.
+      const match = /^(expiree|explicite):(\d+)-/.exec(event.newValue ?? "")
+      const kind = match?.[1] ?? "explicite"
+      const noticeAt = match ? Number(match[2]) : lastAuthChangeAt
+      // Notice plus ancienne que le dernier changement appliqué
+      // ici (ex. expiration retardée après une reconnexion
+      // explicite) : périmée, aucun effet.
+      if (noticeAt < lastAuthChangeAt) return
+      if (kind === "expiree") {
+        // Expiration là-bas : vider cet onglet sans lever le
+        // verrou et sans republier l'événement, sinon les deux
+        // onglets se relancent mutuellement en relectures /me.
+        // Déjà expiré ici, ou mode manuel (pas de session
+        // navigateur) : rien à vider, aucun effet.
+        if (sessionExpiredLocally || getAuthMode() !== "browser") return
+        sessionExpiredLocally = true
+        lastAuthChangeAt = noticeAt
+        try {
+          sessionStorage.setItem("ohada.authNotice", "expiree")
+        } catch {
+          // Notice best-effort, le vidage reste effectif.
+        }
+        rotateSession()
+        return
+      }
+      // Action explicite là-bas (reconnexion, déconnexion) :
+      // lever le verrou et revalider /me une fois ; si
+      // l'échéance relue est encore passée, le verrou se
+      // repose sans boucle.
       sessionExpiredLocally = false
+      lastAuthChangeAt = noticeAt
+      rotateSession()
+      return
+    }
+    if (event.key === CONFIG_KEY || event.key === TOKEN_KEY ||
+        event.key === BASE_URL_KEY || event.key === null) {
+      // Configuration explicite dans un autre onglet : lever le
+      // verrou et revalider /me une fois.
+      sessionExpiredLocally = false
+      lastAuthChangeAt = Date.now()
       rotateSession()
     }
   })
@@ -251,6 +317,7 @@ function updateConfig(next: StoredConfig): void {
   // Changement explicite de configuration (jeton manuel, mode) :
   // lever le verrou d'expiration locale avant le remontage.
   sessionExpiredLocally = false
+  lastAuthChangeAt = Date.now()
   rotateSession()
 }
 
@@ -296,11 +363,7 @@ export function activateBrowserMode(): void {
     return
   }
   updateConfig({ token: null, baseUrl: "", mode: "browser" })
-  try {
-    storage().setItem(AUTH_EPOCH_KEY, `${Date.now()}-${Math.random()}`)
-  } catch {
-    // Voir rotateAuthSession.
-  }
+  publishAuthEpoch("explicite")
 }
 
 export function getBaseUrl(): string {
