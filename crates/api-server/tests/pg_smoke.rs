@@ -3936,18 +3936,29 @@ async fn pg_smoke_wave_sync_route() -> Result<()> {
     let pool = connect_database(&database_url).await?;
     seed_accounts(&pool).await?;
 
-    // Faux serveur Wave : une page, crédit + frais.
+    // Faux serveur Wave : une page, crédit + frais ; le premier
+    // appel du 2026-01-16 est lent (#178, annulation).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
+    let slow_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
+            let slow_calls = slow_calls.clone();
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 4096];
-                let _ = socket.read(&mut buffer).await;
-                let body = "{\"items\":[{\"timestamp\":\"2026-01-15T09:00:00Z\",\"transaction_id\":\"tx-pg-route\",\"amount\":\"9900\",\"fee\":\"100\",\"currency\":\"XOF\",\"balance\":\"19900\"}],\"page_info\":{\"has_next_page\":false,\"end_cursor\":null}}";
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let body = if text.contains("date=2026-01-16") {
+                    if slow_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                    "{\"items\":[],\"page_info\":{\"has_next_page\":false,\"end_cursor\":null}}"
+                } else {
+                    "{\"items\":[{\"timestamp\":\"2026-01-15T09:00:00Z\",\"transaction_id\":\"tx-pg-route\",\"amount\":\"9900\",\"fee\":\"100\",\"currency\":\"XOF\",\"balance\":\"19900\"}],\"page_info\":{\"has_next_page\":false,\"end_cursor\":null}}"
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -4032,12 +4043,82 @@ async fn pg_smoke_wave_sync_route() -> Result<()> {
             .await?;
     assert_eq!(claims, 0, "revendication libérée après la synchro");
 
+    // #178 : requête coupée pendant l'appel lent. La garde
+    // d'annulation libère la revendication du jour, sans toucher
+    // celle d'un autre jeton, et le relancement passe.
+    sqlx::query(
+        "INSERT INTO statement_sync_claims \
+         (tenant_id, financial_account_id, operator, operator_date, claim_token, claimed_at, expires_at) \
+         VALUES ($1, $2, 'WAVE', '2026-01-17', 'jeton-autre-jour', 0, 9999999999)",
+    )
+    .bind(&tenant)
+    .bind(&account)
+    .execute(&pool)
+    .await?;
+    let body16 = r#"{"from_date":"2026-01-16","to_date":"2026-01-16"}"#;
+    let first = {
+        let app = app.clone();
+        let hitl = hitl.clone();
+        let uri = uri.clone();
+        tokio::spawn(async move { request(app, &hitl, "POST", &uri, body16).await })
+    };
+    let mut claimed = 0;
+    for _ in 0..200 {
+        claimed = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statement_sync_claims \
+             WHERE tenant_id = $1 AND operator_date = '2026-01-16'",
+        )
+        .bind(&tenant)
+        .fetch_one(&pool)
+        .await?;
+        if claimed == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(claimed, 1, "revendication en vol");
+    let (status, value) = request(app.clone(), &hitl, "POST", &uri, body16).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["error"], "SYNC_IN_PROGRESS");
+    first.abort();
+    assert!(first.await.expect_err("requête annulée").is_cancelled());
+    for _ in 0..200 {
+        claimed = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statement_sync_claims \
+             WHERE tenant_id = $1 AND operator_date = '2026-01-16'",
+        )
+        .bind(&tenant)
+        .fetch_one(&pool)
+        .await?;
+        if claimed == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(claimed, 0, "revendication libérée après annulation");
+    let other: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statement_sync_claims \
+         WHERE tenant_id = $1 AND claim_token = 'jeton-autre-jour'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(other, 1, "ligne d'un autre jeton intacte");
+    let (status, value) = request(app.clone(), &hitl, "POST", &uri, body16).await?;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["imported"], 0);
+
     // Lots en lecture scope read ; scope hitl seul refusé.
     let batches_uri = format!("{uri}/batches");
     let (status, value) = request(app.clone(), &read, "GET", &batches_uri, "").await?;
     assert_eq!(status, StatusCode::OK, "{value}");
-    assert_eq!(value["batches"][0]["operator_date"], "2026-01-15");
+    // Du plus récent au plus ancien : le lot vide du 16 (#178,
+    // relancement après annulation) précède celui du 15.
+    assert_eq!(value["batches"].as_array().map(Vec::len), Some(2));
+    assert_eq!(value["batches"][0]["operator_date"], "2026-01-16");
     assert_eq!(value["batches"][0]["status"], "COMPLETED");
+    assert_eq!(value["batches"][1]["operator_date"], "2026-01-15");
+    assert_eq!(value["batches"][1]["status"], "COMPLETED");
     let (status, _) = request(app.clone(), &hitl, "GET", &batches_uri, "").await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
     server.abort();

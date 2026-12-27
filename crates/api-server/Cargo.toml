@@ -32,3 +32,4 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 api-server = { path = ".", features = ["test-support"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tower = { version = "=0.5.2", features = ["util"] }
+tokio = { version = "=1.43.0", features = ["test-util"] }
