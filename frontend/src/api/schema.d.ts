@@ -35,7 +35,7 @@ export interface paths {
         put?: never;
         /**
          * Echanger un code de demo (jetable ou durable) contre un claim court (aucun cookie depose)
-         * @description POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Jetable : consommation atomique a usage unique (code 15 min), deux confirmations concurrentes n'ouvrent qu'une session. Durable : reutilisable sans expiration courte jusqu'a revocation manuelle, chaque echange cree une session distincte. Creation de la session navigateur (60 min max, read seul, tenant fictif de la liste explicite, jamais choisis par le navigateur) dans la meme transaction, SANS deposer de cookie : la reponse rend un claim court (2 min, memoire navigateur uniquement, stocke hache) a presenter a POST /auth/demo/claim apres revalidation multi-onglets. GET ne consomme rien. Refus generique indiscernable (invalide, expire, revoque, deja consomme), quotas d'echecs par source, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Emission reservee a l'operateur habilite (POST /settings/demo-links) ou au script operateur.
+         * @description POST meme origine exacte (Origin exige), code dans le corps JSON uniquement, jamais dans l'URL. Jetable : consommation atomique a usage unique (code 15 min), deux confirmations concurrentes n'ouvrent qu'une session. Durable : reutilisable sans expiration courte jusqu'a revocation manuelle, chaque echange cree une session distincte, quota d'echanges reussis par lien partage entre instances (60 / heure, 429 au-dela sans enfant, session ni audit). Creation de la session navigateur (60 min max, read seul, tenant fictif de la liste explicite, jamais choisis par le navigateur) dans la meme transaction, SANS deposer de cookie : la reponse rend un claim court (2 min, memoire navigateur uniquement, stocke hache) a presenter a POST /auth/demo/claim apres revalidation multi-onglets. GET ne consomme rien. Refus generique indiscernable (invalide, expire, revoque, deja consomme), quotas d'echecs par source, reponse sans cache ni referrer. Session deja active : 409 sans consommer le code. Lien desactive par defaut (OHADA_DEMO_LINK_ENABLED) : 404. Emission reservee a l'operateur habilite (POST /settings/demo-links) ou au script operateur.
          */
         post: operations["exchangeDemoLink"];
         delete?: never;
@@ -93,7 +93,7 @@ export interface paths {
         };
         /**
          * Cibles de demo accordees et liens durables actifs (operateur habilite)
-         * @description Session navigateur Google seule avec droit operateur dedie en base (distinct de read/hitl/settings, jamais admin) ; Bearer, session demo et scopes ordinaires seuls refuses (403), session absente/expiree 401, fonctionnalite fermee (OHADA_DEMO_LINK_ENABLED) 404. Rend uniquement les tenants fictifs accordes a cet operateur et presents dans OHADA_DEMO_TENANT_IDS, et les liens durables actifs de ces cibles (identifiant non secret, tenant, dates, emetteur ; jamais code ni lien). Ne consomme rien, reponse private no-store.
+         * @description Session navigateur Google seule avec droit operateur dedie en base (distinct de read/hitl/settings, jamais admin) ; Bearer, session demo et scopes ordinaires seuls refuses (403), session absente/expiree 401, fonctionnalite fermee (OHADA_DEMO_LINK_ENABLED) 404. Rend les tenants fictifs emissibles (accordes a cet operateur et presents dans OHADA_DEMO_TENANT_IDS) et les liens durables actifs de toutes les cibles accordees, y compris retirees de OHADA_DEMO_TENANT_IDS pour rester revocables (identifiant non secret, tenant, dates, emetteur ; jamais code ni lien). Ne consomme rien, reponse private no-store.
          */
         get: operations["listDemoLinks"];
         put?: never;
@@ -119,7 +119,7 @@ export interface paths {
         put?: never;
         /**
          * Revoquer manuellement un lien de demo (operateur habilite)
-         * @description POST meme origine exacte avec Origin et X-OHADA-CSRF, session Google d'un operateur au droit dedie accorde pour le tenant du lien. Revoque le lien (durable liste dans Reglages ; jetable aussi accepte par identifiant), ses enfants d'echange, leurs identites et toutes les sessions ouvertes par ce lien, dans la meme transaction, avec audit sans secret. Repetee : idempotente (already_revoked), audit seulement si quelque chose se ferme effectivement. Droit ou cible retire : 403 sans effet. Ferme par defaut (OHADA_DEMO_LINK_ENABLED) : 404.
+         * @description POST meme origine exacte avec Origin et X-OHADA-CSRF, session Google d'un operateur au droit dedie accorde pour le tenant du lien. Revoque le lien (durable liste dans Reglages ; jetable aussi accepte par identifiant), ses enfants d'echange, leurs identites et toutes les sessions ouvertes par ce lien, dans la meme transaction, avec audit sans secret. Repetee : idempotente (already_revoked), audit seulement si quelque chose se ferme effectivement. Cible accordee requise, meme si le tenant a ete retire de OHADA_DEMO_TENANT_IDS ; droit ou cible retire en base : 403 sans effet. Ferme par defaut (OHADA_DEMO_LINK_ENABLED) : 404.
          */
         post: operations["revokeDemoLink"];
         delete?: never;

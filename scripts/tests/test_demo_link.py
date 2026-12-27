@@ -47,6 +47,7 @@ class DemoLinkScriptTest(unittest.TestCase):
             "0025_browser_binding.sql",
             "0026_browser_binding_locks.sql",
             "0027_demo_link_operators.sql",
+            "sqlite/0028_demo_link_operator_targets_cascade.sql",
         ):
             conn.executescript((ROOT / "migrations" / migration).read_text())
         conn.commit()

@@ -37,6 +37,7 @@ const TABLE_REBUILD_MIGRATIONS: &[&str] = &[
     "0004_tenant_isolation.sql",
     "0009_authentication.sql",
     "0021_senegal_draft_tenant_config.sql",
+    "0028_demo_link_operator_targets_cascade.sql",
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application SQLite.
@@ -154,6 +155,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0027_demo_link_operators.sql",
         include_str!("../../../migrations/0027_demo_link_operators.sql"),
     ),
+    (
+        "0028_demo_link_operator_targets_cascade.sql",
+        include_str!("../../../migrations/sqlite/0028_demo_link_operator_targets_cascade.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -270,6 +275,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0027_demo_link_operators.sql",
         include_str!("../../../migrations/0027_demo_link_operators.sql"),
+    ),
+    (
+        "0028_demo_link_operator_targets_cascade.sql",
+        include_str!("../../../migrations/pg/0028_demo_link_operator_targets_cascade.sql"),
     ),
 ];
 
@@ -884,7 +893,10 @@ mod tests {
         .execute(&pool)
         .await?;
         for (version, sql) in SQLITE_MIGRATIONS {
-            if *version == SQLITE_VEC_MIGRATION || *version == "0027_demo_link_operators.sql" {
+            if *version == SQLITE_VEC_MIGRATION
+                || *version == "0027_demo_link_operators.sql"
+                || *version == "0028_demo_link_operator_targets_cascade.sql"
+            {
                 continue;
             }
             let rebuild = TABLE_REBUILD_MIGRATIONS.contains(version);
@@ -927,12 +939,42 @@ mod tests {
         )
         .execute(&pool)
         .await?;
+        // 0027 appliquée seule, puis historique audit : un
+        // opérateur avec cible légitime et une cible orpheline
+        // (droit supprimé, cible laissée par l'ancienne FK).
+        let sql_0027 = SQLITE_MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == "0027_demo_link_operators.sql")
+            .map(|(_, sql)| *sql)
+            .expect("0027 present");
+        sqlx::raw_sql(&migration_sql("0027_demo_link_operators.sql", sql_0027))
+            .execute(&pool)
+            .await?;
+        sqlx::raw_sql(
+            "INSERT INTO browser_identities
+               (id, issuer, subject, tenant_id, actor_id, display_email, scopes,
+                disabled_at, created_at, updated_at)
+             VALUES ('ident-op-hist', 'https://issuer.example.test', 'sub-op',
+                     'tenant-demo-hist', 'alice', NULL, 'read', NULL, 1000, 1000),
+                    ('ident-orphelin', 'https://issuer.example.test', 'sub-orphelin',
+                     'tenant-demo-hist', 'bob', NULL, 'read', NULL, 1000, 1000);
+             INSERT INTO demo_link_operators
+               (identity_id, disabled_at, created_at, updated_at)
+             VALUES ('ident-op-hist', NULL, 1000, 1000);
+             INSERT INTO demo_link_operator_targets
+               (identity_id, tenant_id, created_at)
+             VALUES ('ident-op-hist', 'tenant-demo-hist', 1000),
+                    ('ident-orphelin', 'tenant-demo-hist', 1000);",
+        )
+        .execute(&pool)
+        .await?;
         pool.close().await;
 
         run_migrations_with_vec_extension(&file_url, None).await?;
         let applied = applied_versions(&file_url).await?;
         assert!(applied.contains("0026_browser_binding_locks.sql"));
         assert!(applied.contains("0027_demo_link_operators.sql"));
+        assert!(applied.contains("0028_demo_link_operator_targets_cascade.sql"));
         run_migrations_with_vec_extension(&file_url, None).await?;
         assert_eq!(applied, applied_versions(&file_url).await?);
 
@@ -990,7 +1032,16 @@ mod tests {
         )
         .fetch_one(&pool)
         .await?;
-        assert_eq!(counts, (0, 0, 1), "aucune habilitation rétroactive");
+        assert_eq!(counts, (1, 1, 1), "orpheline supprimée, légitime gardée");
+        // Cascade 0028 : supprimer le droit supprime sa cible.
+        sqlx::query("DELETE FROM demo_link_operators WHERE identity_id = 'ident-op-hist'")
+            .execute(&pool)
+            .await?;
+        let targets_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM demo_link_operator_targets")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(targets_left, 0, "cibles en cascade après 0028");
         pool.close().await;
         let _ = std::fs::remove_file(&dir);
         Ok(())

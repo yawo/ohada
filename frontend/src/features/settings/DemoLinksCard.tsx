@@ -2,15 +2,19 @@
 // habilité (droit dédié confirmé par le serveur), liens jetables
 // (15 min, usage unique) et durables réutilisables listés et
 // révocables manuellement. Le lien généré ne vit qu'en mémoire
-// de ce composant : aucun stockage navigateur, aucune ouverture
-// automatique, copie explicite (repli manuel si refusée),
-// fermeture/expiration/changement de session l'effacent. La
-// génération ne change ni le tenant actif ni la session ; toute
-// réponse tardive d'une ancienne génération de session est
-// ignorée (client versionné + garde explicite + remontage par
-// clé de session dans SettingsPage).
+// de l'onglet (store module ci-dessous) : aucun stockage
+// navigateur, aucune ouverture automatique, copie explicite
+// (repli manuel si refusée), fermeture/expiration/changement de
+// session l'effacent. Le suivi des mutations (génération,
+// révocation, résultat, erreur) survit au départ/retour dans
+// Réglages au sein de la même session : aucun double POST au
+// retour avant réponse, aucun résultat perdu si la réponse
+// arrive hors écran. La génération ne change ni le tenant actif
+// ni la session ; toute réponse tardive d'une ancienne
+// génération de session est ignorée (client versionné + garde
+// explicite + store borné à la génération).
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { useEffect, useRef, useSyncExternalStore } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Check, Copy, Link2, TriangleAlert, X } from "lucide-react"
 import { api, callApi, isApiError } from "@/api/client"
@@ -53,6 +57,87 @@ function errorMessage(error: unknown): string {
   return "Émission impossible : aucun lien n'a été confirmé."
 }
 
+// Suivi de mutation hors composant, borné à la génération de
+// session : quitter Réglages pendant une génération/révocation
+// puis revenir retrouve l'état en cours ou le résultat, sans
+// second POST. Changement de session = store réinitialisé, le
+// lien affiché ne survit jamais à l'ancienne session.
+type DemoLinksState = {
+  sessionVersion: number
+  chosenTenant: string | null
+  kind: DemoLinkKind
+  issued: IssuedLink | null
+  expiredNotice: boolean
+  copyState: "idle" | "copied" | "manual"
+  issuing: boolean
+  issueError: string | null
+  unavailable: boolean
+  confirmRevokeId: string | null
+  revokingId: string | null
+  revokeError: string | null
+}
+
+function initialDemoLinksState(sessionVersion: number): DemoLinksState {
+  return {
+    sessionVersion,
+    chosenTenant: null,
+    kind: "disposable",
+    issued: null,
+    expiredNotice: false,
+    copyState: "idle",
+    issuing: false,
+    issueError: null,
+    unavailable: false,
+    confirmRevokeId: null,
+    revokingId: null,
+    revokeError: null,
+  }
+}
+
+let demoLinksState = initialDemoLinksState(getSessionVersion())
+const demoLinksListeners = new Set<() => void>()
+
+function demoLinksSnapshot(): DemoLinksState {
+  const version = getSessionVersion()
+  if (demoLinksState.sessionVersion !== version) {
+    demoLinksState = initialDemoLinksState(version)
+  }
+  // Jetable expiré pendant l'absence de l'écran : effacé au
+  // retour, jamais réaffiché.
+  const issued = demoLinksState.issued
+  if (
+    issued?.kind === "disposable" &&
+    issued.expires_at !== null &&
+    issued.expires_at * 1000 <= Date.now()
+  ) {
+    demoLinksState = {
+      ...demoLinksState,
+      issued: null,
+      copyState: "idle",
+      expiredNotice: true,
+    }
+  }
+  return demoLinksState
+}
+
+function updateDemoLinks(
+  patch: Partial<DemoLinksState>,
+  sessionVersion: number = getSessionVersion(),
+) {
+  // Réponse tardive d'une ancienne génération : aucun effet sur
+  // l'état de la session courante.
+  if (demoLinksSnapshot().sessionVersion !== sessionVersion) return
+  demoLinksState = { ...demoLinksState, ...patch }
+  for (const listener of demoLinksListeners) listener()
+}
+
+function subscribeDemoLinks(listener: () => void): () => void {
+  demoLinksListeners.add(listener)
+  return () => {
+    demoLinksListeners.delete(listener)
+  }
+}
+
 export function DemoLinksCard() {
   const tenant = useTenant()
   const queryClient = useQueryClient()
@@ -74,19 +159,20 @@ export function DemoLinksCard() {
     refetchOnWindowFocus: "always",
   })
 
-  const [chosenTenant, setChosenTenant] = useState<string | null>(null)
-  const [kind, setKind] = useState<DemoLinkKind>("disposable")
-  const [issued, setIssued] = useState<IssuedLink | null>(null)
-  const [expiredNotice, setExpiredNotice] = useState(false)
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle")
-  const [issuing, setIssuing] = useState(false)
-  const [issueError, setIssueError] = useState<string | null>(null)
-  const [unavailable, setUnavailable] = useState(false)
-  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null)
-  const [revokingId, setRevokingId] = useState<string | null>(null)
-  const [revokeError, setRevokeError] = useState<string | null>(null)
-  const issuingRef = useRef(false)
-  const revokingRef = useRef<string | null>(null)
+  const state = useSyncExternalStore(subscribeDemoLinks, demoLinksSnapshot)
+  const {
+    chosenTenant,
+    kind,
+    issued,
+    expiredNotice,
+    copyState,
+    issuing,
+    issueError,
+    unavailable,
+    confirmRevokeId,
+    revokingId,
+    revokeError,
+  } = state
   const manualInputRef = useRef<HTMLInputElement | null>(null)
 
   // Expiration du jetable affiché : le lien disparaît de l'écran
@@ -94,10 +180,12 @@ export function DemoLinksCard() {
   useEffect(() => {
     if (issued?.kind !== "disposable" || issued.expires_at === null) return
     const delay = Math.max(0, issued.expires_at * 1000 - Date.now())
+    const version = getSessionVersion()
     const timer = setTimeout(() => {
-      setIssued(null)
-      setCopyState("idle")
-      setExpiredNotice(true)
+      updateDemoLinks(
+        { issued: null, copyState: "idle", expiredNotice: true },
+        version,
+      )
     }, delay)
     return () => clearTimeout(timer)
   }, [issued])
@@ -116,12 +204,12 @@ export function DemoLinksCard() {
   const durableLinks = query.data.durable_links
 
   async function generate() {
-    if (issuingRef.current || selectedTenant === null) return
-    issuingRef.current = true
-    setIssuing(true)
-    setIssueError(null)
-    setExpiredNotice(false)
+    if (demoLinksSnapshot().issuing || selectedTenant === null) return
     const version = getSessionVersion()
+    updateDemoLinks(
+      { issuing: true, issueError: null, expiredNotice: false },
+      version,
+    )
     try {
       const result = await callApi(
         api().POST("/settings/demo-links", {
@@ -131,8 +219,7 @@ export function DemoLinksCard() {
       // Réponse tardive après déconnexion/changement
       // d'identité/de mode : aucun lien de l'ancienne session.
       if (!isCurrentSession(version)) return
-      setIssued(result)
-      setCopyState("idle")
+      updateDemoLinks({ issued: result, copyState: "idle" }, version)
       if (result.kind === "durable") {
         // Aligner la liste sans perdre le lien affiché si la
         // relecture échoue.
@@ -143,14 +230,12 @@ export function DemoLinksCard() {
     } catch (error) {
       if (!isCurrentSession(version)) return
       if (isApiError(error) && (error.status === 403 || error.status === 404)) {
-        setIssued(null)
-        setUnavailable(true)
+        updateDemoLinks({ issued: null, unavailable: true }, version)
         return
       }
-      setIssueError(errorMessage(error))
+      updateDemoLinks({ issueError: errorMessage(error) }, version)
     } finally {
-      issuingRef.current = false
-      if (isCurrentSession(version)) setIssuing(false)
+      updateDemoLinks({ issuing: false }, version)
     }
   }
 
@@ -159,25 +244,24 @@ export function DemoLinksCard() {
     try {
       if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable")
       await navigator.clipboard.writeText(issued.link)
-      setCopyState("copied")
+      updateDemoLinks({ copyState: "copied" })
     } catch {
       // Copie refusée : copie manuelle depuis le champ affiché.
-      setCopyState("manual")
+      updateDemoLinks({ copyState: "manual" })
     }
   }
 
   function closeIssued() {
-    setIssued(null)
-    setCopyState("idle")
-    setExpiredNotice(false)
+    updateDemoLinks({ issued: null, copyState: "idle", expiredNotice: false })
   }
 
   async function revoke(link: DurableLink) {
-    if (revokingRef.current !== null) return
-    revokingRef.current = link.invitation_id
-    setRevokingId(link.invitation_id)
-    setRevokeError(null)
+    if (demoLinksSnapshot().revokingId !== null) return
     const version = getSessionVersion()
+    updateDemoLinks(
+      { revokingId: link.invitation_id, revokeError: null },
+      version,
+    )
     try {
       await callApi(
         api().POST("/settings/demo-links/{invitation_id}/revoke", {
@@ -186,22 +270,25 @@ export function DemoLinksCard() {
         }),
       )
       if (!isCurrentSession(version)) return
-      setConfirmRevokeId(null)
-      if (issued?.invitation_id === link.invitation_id) closeIssued()
+      updateDemoLinks({ confirmRevokeId: null }, version)
+      if (demoLinksSnapshot().issued?.invitation_id === link.invitation_id)
+        closeIssued()
       await queryClient.invalidateQueries({ queryKey }).catch(() => undefined)
     } catch (error) {
       if (!isCurrentSession(version)) return
       if (isApiError(error) && (error.status === 403 || error.status === 404)) {
-        setIssued(null)
-        setUnavailable(true)
+        updateDemoLinks({ issued: null, unavailable: true }, version)
         return
       }
-      setRevokeError(
-        "Révocation non confirmée : le lien peut encore être actif. Réessayez.",
+      updateDemoLinks(
+        {
+          revokeError:
+            "Révocation non confirmée : le lien peut encore être actif. Réessayez.",
+        },
+        version,
       )
     } finally {
-      revokingRef.current = null
-      if (isCurrentSession(version)) setRevokingId(null)
+      updateDemoLinks({ revokingId: null }, version)
     }
   }
 
@@ -241,7 +328,7 @@ export function DemoLinksCard() {
                   className={cn(inputClassName, "mt-1.5")}
                   value={selectedTenant ?? ""}
                   disabled={issuing}
-                  onChange={(event) => setChosenTenant(event.target.value)}
+                  onChange={(event) => updateDemoLinks({ chosenTenant: event.target.value })}
                 >
                   {targets.map((tenantId) => (
                     <option key={tenantId} value={tenantId}>
@@ -260,7 +347,7 @@ export function DemoLinksCard() {
                       value="disposable"
                       checked={kind === "disposable"}
                       disabled={issuing}
-                      onChange={() => setKind("disposable")}
+                      onChange={() => updateDemoLinks({ kind: "disposable" })}
                       className="mt-0.5 flex-none"
                     />
                     <span className="min-w-0">
@@ -277,7 +364,7 @@ export function DemoLinksCard() {
                       value="durable"
                       checked={kind === "durable"}
                       disabled={issuing}
-                      onChange={() => setKind("durable")}
+                      onChange={() => updateDemoLinks({ kind: "durable" })}
                       className="mt-0.5 flex-none"
                     />
                     <span className="min-w-0">
@@ -450,7 +537,7 @@ export function DemoLinksCard() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => setConfirmRevokeId(null)}
+                          onClick={() => updateDemoLinks({ confirmRevokeId: null })}
                           disabled={revokingId !== null}
                           className="rounded-lg px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823] disabled:opacity-50"
                         >
@@ -460,7 +547,7 @@ export function DemoLinksCard() {
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setConfirmRevokeId(link.invitation_id)}
+                        onClick={() => updateDemoLinks({ confirmRevokeId: link.invitation_id })}
                         disabled={revokingId !== null}
                         aria-label={`Révoquer le lien durable ${link.invitation_id}`}
                         className="rounded-lg border border-[#cbbfae] bg-white px-3 py-2 text-sm font-bold text-[var(--review-red)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823] disabled:opacity-50"
