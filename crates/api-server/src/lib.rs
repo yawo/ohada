@@ -17353,6 +17353,139 @@ rules:
         Ok(())
     }
 
+    /// #182, payload réel anonymisé : facture Togo complète
+    /// (HT 75 000, TVA 13 500, TTC 88 500 lus et cohérents, taux
+    /// de ligne imprimé) mais `lines[0].vat_amount` et
+    /// `totals.penalties_xof` absents — champs facultatifs, flags
+    /// MISSING_VALUE conservés au normalisé. Vrai parcours upload
+    /// v2 par défaut, résolveur embarqué : proposition OPEN
+    /// 334/4452/401 équilibrée, zéro POSTED avant approbation
+    /// humaine, puis POSTED. Avant le correctif : BLOCKED
+    /// « Qualité d'extraction insuffisante (MISSING_VALUE,
+    /// MISSING_VALUE) ».
+    #[tokio::test]
+    async fn tg_v2_optional_vat_amount_and_penalties_do_not_block() -> Result<()> {
+        let mut payload = v2_fixture("invoice");
+        payload["document"]["issue_date"] = json!("2026-01-05");
+        payload["document"]["due_date"] = json!("2026-02-05");
+        payload["lines"][0]["description"] = json!("Fournitures de bureau fictives");
+        payload["lines"][0]["quantity_text"] = json!("1");
+        payload["lines"][0]["quantity_milliunits"] = json!(1000);
+        payload["lines"][0]["unit_price_xof"] = json!(75000);
+        payload["lines"][0]["amount_ht"] = json!(75000);
+        payload["lines"][0]["vat_rate_printed_bp"] = json!(1800);
+        payload["lines"][0]["vat_amount"] = Value::Null;
+        payload["lines"][0]["amount_ttc"] = json!(88500);
+        payload["totals"] = json!({
+            "total_ht": 75000, "total_vat": 13500, "total_ttc": 88500,
+            "penalties_xof": null
+        });
+        payload["penalties"] = json!([]);
+        payload["certification"]["amounts"] = json!({
+            "total_ht": 75000, "total_vat": 13500, "total_ttc": 88500
+        });
+        let confidence = payload["quality"]["field_confidence"]
+            .as_array_mut()
+            .expect("field_confidence");
+        for (path, status, bp) in [
+            ("totals.total_ht", "READ", 9900),
+            ("totals.total_vat", "READ", 9900),
+            ("lines[0].vat_amount", "ABSENT", 0),
+            ("totals.penalties_xof", "ABSENT", 0),
+        ] {
+            confidence.push(json!({
+                "field_path": path, "confidence_bp": bp, "status": status
+            }));
+        }
+        let storage_dir = test_storage_dir();
+        let mut ingestion = invoice_ingestion(storage_dir.clone());
+        ingestion.gemini = Arc::new(MockGemini {
+            response: payload.to_string(),
+        });
+        ingestion.entry_stage = Arc::new(suggestion_stage_with_catalog(
+            "TG",
+            r#"{"schema_version":1,"verified":true,"verification_note":"fixture only","accounts":[
+                {"code":"334","label":"Fournitures de bureau","class":3,"normal_balance":"DEBIT","system":"NORMAL","is_postable":true,"source":{"page":"1"}}
+                ]}"#,
+            "334",
+        )?);
+        let ingestion = ingestion.with_extraction_version(
+            crate::ingestion::ExtractionVersion::resolve(None, None)
+                .map_err(|_| anyhow::anyhow!("default extraction version"))?,
+        );
+        let (app, pool, tokens) =
+            test_app_with_ingestion_and_cors(Some(ingestion), Vec::new(), None).await?;
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 facture fictive 182 champs facultatifs".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "réponse : {value}");
+        let document = &value["document"];
+        assert_eq!(document["status"], "PENDING_HITL", "document : {document}");
+        let proposal = &document["entry_proposal"];
+        assert_eq!(proposal["status"], "PROPOSED", "proposition : {proposal}");
+        assert_eq!(proposal["lines"][0]["account_code"], "334");
+        assert_eq!(proposal["lines"][0]["amount_xof"], "75000");
+        assert_eq!(proposal["lines"][1]["account_code"], "4452");
+        assert_eq!(proposal["lines"][1]["amount_xof"], "13500");
+        assert_eq!(proposal["lines"][2]["account_code"], "401");
+        assert_eq!(proposal["lines"][2]["amount_xof"], "88500");
+        assert_eq!(proposal["total_debit_xof"], "88500");
+        assert_eq!(proposal["total_credit_xof"], "88500");
+        let document_id = document["id"].as_str().expect("doc").to_owned();
+        let task_id = document["hitl_task_id"].as_str().expect("task").to_owned();
+        // Flags facultatifs tracés au normalisé, pas effacés ;
+        // zéro POSTED, une écriture en attente avant décision.
+        let row: (String, i64, i64) = sqlx::query_as(
+            "SELECT n.normalized_json, \
+                    (SELECT COUNT(*) FROM journal_entries \
+                     WHERE tenant_id = 'tenant-b' AND document_id = $1 AND status = 'POSTED'), \
+                    (SELECT COUNT(*) FROM journal_entries \
+                     WHERE tenant_id = 'tenant-b' AND document_id = $1 AND status = 'PENDING_HITL') \
+             FROM extractions e \
+             JOIN extraction_normalized_v2 n \
+               ON n.tenant_id = e.tenant_id AND n.extraction_id = e.id \
+             WHERE e.tenant_id = 'tenant-b' AND e.document_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        let normalized: Value = serde_json::from_str(&row.0)?;
+        for path in ["lines[0].vat_amount", "totals.penalties_xof"] {
+            assert!(
+                normalized["validation"]["flags"]
+                    .as_array()
+                    .is_some_and(|flags| flags.iter().any(|flag| {
+                        flag["code"] == "MISSING_VALUE" && flag["field_path"] == path
+                    })),
+                "flag {path} conservé : {normalized}"
+            );
+        }
+        assert_eq!(normalized["validation"]["totals_check"], "CONSISTENT");
+        assert_eq!((row.1, row.2), (0, 1), "zéro POSTED avant décision humaine");
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["task"]["status"], "OPEN", "{detail}");
+        assert_eq!(detail["extraction_state"]["approvable"], true);
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"Validation humaine 182"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "réponse : {approved}");
+        assert_eq!(approved["status"], "POSTED");
+        std::fs::remove_dir_all(storage_dir)?;
+        Ok(())
+    }
+
     /// #145, ré-revue : dossier v2 préexistant au champ AIRSI —
     /// brut historique sans la clé et normalisé persisté sans la
     /// clé (format réellement antérieur, pas un snapshot régénéré
