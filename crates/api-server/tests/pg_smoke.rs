@@ -3759,3 +3759,159 @@ async fn pg_smoke_demo_links_settings() -> Result<()> {
     assert_eq!(list["durable_links"], serde_json::json!([]));
     Ok(())
 }
+
+/// #169 : synchronisation Wave fictive sur PostgreSQL 17 — mêmes
+/// gardes qu'en SQLite (provenance unique, extourne même
+/// identifiant, suggestion sur principal brut, rejeu sans doublon).
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_wave_statement_sync() -> Result<()> {
+    use api_server::wave_sync::{
+        sync_wave, NormalizedMovement, StatementPage, StatementSource, SyncError, WaveSyncRequest,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct FakeWave;
+    impl StatementSource for FakeWave {
+        fn fetch_page<'a>(
+            &'a self,
+            _day: &'a str,
+            cursor: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<StatementPage, SyncError>> + Send + 'a>> {
+            let movement =
+                |amount: i64, fee: i64, balance: i64, reversal: bool| NormalizedMovement {
+                    timestamp: "2026-01-15T10:00:00Z".to_owned(),
+                    transaction_id: "tx-pg-fictif".to_owned(),
+                    amount_xof: amount,
+                    fee_xof: fee,
+                    currency: "XOF".to_owned(),
+                    balance_after_xof: Some(balance),
+                    is_reversal: reversal,
+                    transaction_type: None,
+                };
+            let page = match cursor {
+                None => StatementPage {
+                    movements: vec![movement(9900, 100, 19900, false)],
+                    has_next_page: true,
+                    end_cursor: Some("cursor-pg".to_owned()),
+                },
+                Some("cursor-pg") => StatementPage {
+                    movements: vec![movement(-9900, -100, 10000, true)],
+                    has_next_page: false,
+                    end_cursor: None,
+                },
+                Some(_) => {
+                    return Box::pin(async { Err(SyncError::new("SOURCE_UNAVAILABLE")) });
+                }
+            };
+            Box::pin(async move { Ok(page) })
+        }
+    }
+
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-wave-pg-{s}");
+    let account = format!("fa-wave-pg-{s}");
+    let entry = format!("entry-wave-pg-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Tenant fictif Wave PG', 'CI', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY');
+         INSERT INTO financial_accounts
+         (id, tenant_id, kind, label, mm_operator, ledger_account_code, journal_code, is_active, created_at)
+         VALUES ('{account}', '{tenant}', 'MOBILE_MONEY', 'Wave fictif PG', 'WAVE', '552', 'MM', 1, 'now');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('{entry}', '{tenant}', 'MM', '2026-01-15', 'écriture fictive Wave PG', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+         (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role)
+         VALUES ('{entry}-l1', '{tenant}', '{entry}', 1, '552', 10000, 0, 'PRINCIPAL'),
+                ('{entry}-l2', '{tenant}', '{entry}', 2, '702', 0, 10000, 'OTHER');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = 'now' WHERE id = '{entry}';"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let request = WaveSyncRequest {
+        tenant_id: tenant.clone(),
+        financial_account_id: account.clone(),
+        from_date: "2026-01-15".to_owned(),
+        to_date: "2026-01-15".to_owned(),
+    };
+    let summary = sync_wave(&pool, &FakeWave, &request, "2026-01-15T00:00:00Z")
+        .await
+        .map_err(|error| anyhow::anyhow!(error.code().to_owned()))?;
+    assert_eq!(summary.imported, 2);
+    assert_eq!(summary.days[0].status, "COMPLETED");
+
+    let lines: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT bank_ref, amount_xof, match_status FROM statement_lines \
+         WHERE tenant_id = $1 ORDER BY bank_ref",
+    )
+    .bind(&tenant)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        lines,
+        vec![
+            (
+                "WAVE:tx-pg-fictif:MOVEMENT".to_owned(),
+                9900,
+                "SUGGESTED".to_owned()
+            ),
+            (
+                "WAVE:tx-pg-fictif:MOVEMENT:FEE".to_owned(),
+                -100,
+                "UNMATCHED".to_owned()
+            ),
+            (
+                "WAVE:tx-pg-fictif:REVERSAL".to_owned(),
+                -9900,
+                "UNMATCHED".to_owned()
+            ),
+            (
+                "WAVE:tx-pg-fictif:REVERSAL:FEE".to_owned(),
+                100,
+                "UNMATCHED".to_owned()
+            ),
+        ]
+    );
+    let provenance: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statement_line_provenance WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(provenance, 4);
+    let suggestions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM match_suggestions WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(suggestions, 1, "suggestion sur le principal brut 10000");
+
+    // Rejeu : aucun doublon sur PostgreSQL non plus.
+    let summary = sync_wave(&pool, &FakeWave, &request, "2026-01-15T00:00:00Z")
+        .await
+        .map_err(|error| anyhow::anyhow!(error.code().to_owned()))?;
+    assert_eq!((summary.imported, summary.already_present), (0, 2));
+    let line_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statement_lines WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(line_count, 4);
+    Ok(())
+}

@@ -44,6 +44,7 @@ pub(crate) mod reconciliation;
 mod suggestions;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod wave_sync;
 pub use suggestions::build_vertex_catalog_snapshot;
 
 pub use auth::{
