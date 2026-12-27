@@ -36,6 +36,7 @@ import { api, callApi, isApiError } from "@/api/client"
 import { useTenant } from "@/api/tenant"
 import type { components } from "@/api/schema.d.ts"
 import { Button } from "@/components/ui/button"
+import { DateField } from "@/components/DateField.tsx"
 import { cn } from "@/lib/utils"
 import { formatXof, parseXof } from "@/lib/money"
 import { loadTenantSettings, tenantSettingsKey } from "../settings/settingsQuery"
@@ -1051,34 +1052,30 @@ function Reconciliation({ tenantId, canWrite }: { tenantId: string; canWrite: bo
             ))}
           </select>
         </label>
-        <label className={fieldLabelClass}>
-          Du
-          <input
-            type="date"
-            className={fieldControlClass}
-            value={from}
-            aria-invalid={invalidPeriod}
-            onChange={(event) => {
-              navigate()
-              setFrom(event.target.value)
-              setSelectedLineId(null)
-            }}
-          />
-        </label>
-        <label className={fieldLabelClass}>
-          Au
-          <input
-            type="date"
-            className={fieldControlClass}
-            value={to}
-            aria-invalid={invalidPeriod}
-            onChange={(event) => {
-              navigate()
-              setTo(event.target.value)
-              setSelectedLineId(null)
-            }}
-          />
-        </label>
+        <DateField
+          label="Du"
+          value={from}
+          ariaInvalid={invalidPeriod}
+          onChange={(iso) => {
+            navigate()
+            setFrom(iso)
+            setSelectedLineId(null)
+          }}
+          labelClassName={fieldLabelClass}
+          inputClassName={fieldControlClass}
+        />
+        <DateField
+          label="Au"
+          value={to}
+          ariaInvalid={invalidPeriod}
+          onChange={(iso) => {
+            navigate()
+            setTo(iso)
+            setSelectedLineId(null)
+          }}
+          labelClassName={fieldLabelClass}
+          inputClassName={fieldControlClass}
+        />
         <label className={cn(fieldLabelClass, "min-w-[150px]")}>
           Statut
           <select

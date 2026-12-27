@@ -80,6 +80,7 @@ test.each([
   ["non-autorise", "Compte non autorisé"],
   ["expiree", "Session expirée"],
   ["erreur", "La connexion a échoué"],
+  ["relancer", "Connexion Google à relancer"],
 ])("connexion : état %s affiché", async (etat, title) => {
   mockApi({ me: 401 })
   renderApp(`/connexion?etat=${etat}`)
@@ -119,4 +120,15 @@ test("403 : accès refusé sans boucle Google", async () => {
   renderApp("/")
   expect(await screen.findByText(/Accès refusé/)).toBeTruthy()
   expect(screen.queryByRole("button", { name: /Se connecter avec Google/ })).toBeNull()
+})
+
+test("connexion à relancer (#170) : détail, pas « Session expirée »", async () => {
+  mockApi({ me: 401 })
+  renderApp("/connexion?etat=relancer")
+  expect(await screen.findByText("Connexion Google à relancer")).toBeTruthy()
+  expect(
+    screen.getByText("Recommencez avec le bouton Se connecter avec Google."),
+  ).toBeTruthy()
+  expect(screen.queryByText("Session expirée")).toBeNull()
+  expect(screen.queryByText("Compte non autorisé")).toBeNull()
 })

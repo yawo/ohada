@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useState } from "react"
 import Decimal from "decimal.js"
 import { Button } from "@/components/ui/button.tsx"
+import { DateField } from "@/components/DateField.tsx"
 import { EditableCell } from "@/components/grid/EditableCell.tsx"
 import { computeAmountColumn } from "@/components/grid/formulas.ts"
 import { useGridKeyboard } from "@/components/grid/useGridKeyboard.ts"
@@ -93,6 +94,7 @@ export function EntryForm({
   const [lines, setLines] = useState<FormLine[]>(() =>
     initialDraft !== null ? draftToFormLines(initialDraft) : [emptyLine(), emptyLine()],
   )
+  const [dateInvalid, setDateInvalid] = useState(false)
   const [submitErrors, setSubmitErrors] = useState<string[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [decision, setDecision] = useState<SubmitJournalEntryResponse | null>(null)
@@ -155,6 +157,10 @@ export function EntryForm({
     setSubmitErrors([])
     setSubmitFailure(null)
     setDecision(null)
+    if (dateInvalid) {
+      setSubmitErrors(["Date invalide : saisissez une date réelle au format jj/mm/aaaa."])
+      return
+    }
     if (!validation.ok) {
       setSubmitErrors(validation.errors)
       return
@@ -202,15 +208,15 @@ export function EntryForm({
             ))}
           </select>
         </label>
-        <label className="flex flex-col gap-1 text-sm">
-          Date
-          <input
-            type="date"
-            value={entryDate}
-            onChange={(event) => setEntryDate(event.target.value)}
-            className="rounded border bg-background px-2 py-1"
-          />
-        </label>
+        <DateField
+          label="Date"
+          value={entryDate}
+          required
+          onChange={setEntryDate}
+          onInvalidChange={setDateInvalid}
+          labelClassName="flex flex-col gap-1 text-sm"
+          inputClassName="rounded border bg-background px-2 py-1"
+        />
         <label className="flex grow flex-col gap-1 text-sm">
           Libellé
           <input

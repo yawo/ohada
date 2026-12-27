@@ -25,6 +25,10 @@ const STATE_MESSAGES: Record<string, { title: string; detail: string }> = {
     detail:
       "Ce compte Google n'est pas associé à un espace OHADA. Demandez à l'opérateur de préautoriser votre identité, puis réessayez.",
   },
+  relancer: {
+    title: "Connexion Google à relancer",
+    detail: "Recommencez avec le bouton Se connecter avec Google.",
+  },
   expiree: {
     title: "Session expirée",
     detail: "Votre session a expiré ou a été révoquée. Reconnectez-vous pour continuer.",

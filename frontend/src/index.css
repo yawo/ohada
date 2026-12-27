@@ -257,7 +257,9 @@
   .hitl-review .ledger-lines tfoot th { grid-column: 1 / -1; }
   .hitl-review .ledger-lines td.review-amount {
     display: block;
-    text-align: left;
+    /* #170 : Débit/Crédit et totaux alignés à droite dans leur
+       colonne, comme sur desktop. .review-lines inchangé. */
+    text-align: right;
     font-size: 13px;
   }
   .hitl-review .ledger-lines td.review-amount::before {
