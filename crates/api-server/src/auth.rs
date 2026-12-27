@@ -50,6 +50,17 @@
 //! - désactivé par défaut (`OHADA_DEMO_LINK_ENABLED`) : flag fermé
 //!   = échange arrêté et sessions démo refusées (rollback), sans
 //!   effet sur Google ni le Bearer.
+//!
+//! Émission depuis Réglages (#167) : droit opérateur dédié en base
+//! (`demo_link_operators` + cibles accordées, distinct de
+//! `settings`), session Google seule, POST même origine protégé
+//! CSRF, quota partagé, audit sans secret. Deux types : jetable
+//! (15 min, usage unique) et durable réutilisable sans expiration
+//! courte, listé et révocable manuellement ; chaque échange d'un
+//! lien durable crée une invitation enfant jetable portant claim
+//! et session du parcours #166, la révocation du parent ferme
+//! enfants et sessions en cascade. La session démo reste `read`
+//! 60 min max sur le tenant fictif choisi.
 
 use crate::{
     audit_auth_event, audit_browser_event, audit_demo_event, decode_scopes, hash_token,
@@ -57,7 +68,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use axum::{
-    extract::{ConnectInfo, Form, State},
+    extract::{ConnectInfo, Form, Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -123,6 +134,18 @@ pub(crate) const DEMO_ISSUER: &str = "ohada-demo";
 pub(crate) const DEMO_CODE_TTL_SECONDS: i64 = 15 * 60;
 /// TTL maximal de la session démo : 60 minutes, non configurable.
 pub(crate) const DEMO_SESSION_TTL_SECONDS: i64 = 60 * 60;
+/// Expiration sentinelle d'un lien durable (#167) : pas
+/// d'expiration courte, révocation manuelle seule. La colonne
+/// `expires_at` reste non nulle (schéma #164) ; la valeur
+/// 9999-12-31 ne sert jamais de TTL produit et l'API rend
+/// `expires_at: null` pour un lien durable.
+pub(crate) const DEMO_DURABLE_EXPIRES_AT: i64 = 253_402_300_799;
+/// Quota d'émission depuis Réglages (#167), par opérateur,
+/// compteur en base partagé entre instances : jetables et
+/// durables confondus. Sans effet sur le quota d'échange invité.
+const DEMO_LINK_ISSUE_LIMIT: i64 = 20;
+const DEMO_LINK_ISSUE_WINDOW_SECONDS: i64 = 3600;
+const DEMO_LINK_ISSUE_QUOTA_KEY_PREFIX: &str = "demo-link-issue:";
 /// Rétention des enregistrements démo terminaux avant nettoyage.
 const DEMO_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 /// Quota d'échecs d'échange démo par source (partagé entre
@@ -1339,6 +1362,7 @@ async fn authenticate_selected_session(
     let tenant_id: String = row.try_get("tenant_id")?;
     let actor_id: String = row.try_get("actor_id")?;
     let issuer: String = row.try_get("issuer")?;
+    let identity_id: String = row.try_get("identity_id")?;
     let scope_value: String = row.try_get("scopes")?;
     let scopes = decode_scopes(&scope_value).ok_or_else(ApiError::internal)?;
     // Défense en profondeur : même si la base contenait un scope
@@ -1396,6 +1420,7 @@ async fn authenticate_selected_session(
         } else {
             AuthKind::BrowserSession
         },
+        identity_id: Some(identity_id),
         csrf_token: Some(csrf_token_for(&state.token_hash_key, &session_id)?),
         session_expires_at: Some(expires_at),
     }))
@@ -1764,6 +1789,461 @@ fn demo_refusal(status: StatusCode) -> Response {
     )
 }
 
+/// Opérateur habilité à émettre des liens de démo (#167) : droit
+/// dédié en base, distinct des scopes ordinaires, limité aux
+/// cibles fictives accordées à cette identité et présentes dans
+/// la liste globale `OHADA_DEMO_TENANT_IDS`.
+struct DemoOperator {
+    identity_id: String,
+    actor_id: String,
+    targets: Vec<String>,
+}
+
+/// Autorisation commune des routes Réglages « Liens de démo ».
+/// Flag fermé = 404 (fonctionnalité indisponible, carte masquée) ;
+/// Bearer présent (même valide), session démo, scopes ordinaires
+/// seuls ou droit absent/retiré = 403 ; session absente/expirée =
+/// 401. Le droit et les cibles sont relus en base à chaque
+/// requête : un retrait prend effet immédiatement. Les écritures
+/// sont en outre protégées Origin + CSRF par le middleware.
+async fn authorize_demo_operator(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(DemoAuthConfig, DemoOperator), ApiError> {
+    let Some(demo) = state.browser_auth.demo_config().cloned() else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "demo link disabled"));
+    };
+    if headers.get(header::AUTHORIZATION).is_some() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    let Some(principal) = authenticate_browser_session(headers, state, ApiScope::Read).await?
+    else {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    if principal.auth_kind != AuthKind::BrowserSession {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    let Some(identity_id) = principal.identity_id.clone() else {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    };
+    let rows = sqlx::query(
+        "SELECT t.tenant_id AS target_tenant_id \
+         FROM demo_link_operators o \
+         JOIN browser_identities i ON i.id = o.identity_id \
+         LEFT JOIN demo_link_operator_targets t ON t.identity_id = o.identity_id \
+         WHERE o.identity_id = $1 AND o.disabled_at IS NULL \
+           AND i.disabled_at IS NULL AND i.issuer != $2",
+    )
+    .bind(&identity_id)
+    .bind(DEMO_ISSUER)
+    .fetch_all(&state.pool)
+    .await?;
+    if rows.is_empty() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    let granted: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            row.try_get::<Option<String>, _>("target_tenant_id")
+                .ok()
+                .flatten()
+        })
+        .collect();
+    // Ordre de la liste globale, intersection stricte : une cible
+    // accordée mais retirée de OHADA_DEMO_TENANT_IDS disparaît.
+    let targets = demo
+        .tenant_ids
+        .iter()
+        .filter(|tenant_id| granted.iter().any(|id| id == *tenant_id))
+        .cloned()
+        .collect();
+    Ok((
+        demo,
+        DemoOperator {
+            identity_id,
+            actor_id: principal.actor_id,
+            targets,
+        },
+    ))
+}
+
+/// Reverrouille droit + cible dans la transaction d'écriture :
+/// la mise à jour à valeur inchangée prend le verrou de ligne
+/// PostgreSQL (verrou d'écriture SQLite), donc un retrait
+/// concurrent se sérialise avant ou après l'émission/révocation,
+/// jamais au milieu. `false` = droit ou cible retiré entre-temps.
+async fn lock_demo_operator_target(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    identity_id: &str,
+    tenant_id: &str,
+) -> Result<bool, ApiError> {
+    let operator: Option<String> = sqlx::query_scalar(
+        "UPDATE demo_link_operators SET updated_at = updated_at \
+         WHERE identity_id = $1 AND disabled_at IS NULL RETURNING identity_id",
+    )
+    .bind(identity_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if operator.is_none() {
+        return Ok(false);
+    }
+    let target: Option<String> = sqlx::query_scalar(
+        "UPDATE demo_link_operator_targets SET created_at = created_at \
+         WHERE identity_id = $1 AND tenant_id = $2 RETURNING tenant_id",
+    )
+    .bind(identity_id)
+    .bind(tenant_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(target.is_some())
+}
+
+/// Réserve une émission dans le quota par opérateur (compteur en
+/// base partagé entre instances, clé hachée préfixée), dans la
+/// transaction d'émission : au-delà de la limite, l'appelant
+/// annule tout (compteur inchangé, aucune invitation créée).
+async fn reserve_demo_link_issue(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    state: &AppState,
+    identity_id: &str,
+    now: i64,
+) -> Result<bool, ApiError> {
+    let quota_key = format!(
+        "{DEMO_LINK_ISSUE_QUOTA_KEY_PREFIX}{}",
+        hash_secret(&state.token_hash_key, "demo-link-operator", identity_id)?
+    );
+    let issued: i64 = sqlx::query_scalar(
+        "INSERT INTO api_auth_state \
+         (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
+         VALUES ($1, 0, $2, NULL, $2, 1, $2) \
+         ON CONFLICT (token_hash) DO UPDATE SET \
+           request_count = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
+                                THEN 1 ELSE api_auth_state.request_count + 1 END, \
+           rate_window_start = CASE WHEN $2 - api_auth_state.rate_window_start >= $3 \
+                                    THEN $2 ELSE api_auth_state.rate_window_start END, \
+           updated_at = $2 \
+         RETURNING request_count",
+    )
+    .bind(&quota_key)
+    .bind(now)
+    .bind(DEMO_LINK_ISSUE_WINDOW_SECONDS)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(issued <= DEMO_LINK_ISSUE_LIMIT)
+}
+
+/// `GET /settings/demo-links` (#167) : confirmation serveur de
+/// l'habilitation, cibles accordées et liens durables actifs de
+/// ces cibles (identifiant non secret, tenant, dates, émetteur —
+/// jamais code ni lien). Ne consomme rien.
+pub(crate) async fn list_demo_links(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (_demo, operator) = authorize_demo_operator(&state, &headers).await?;
+    let mut durable_links = Vec::new();
+    if !operator.targets.is_empty() {
+        let placeholders = (0..operator.targets.len())
+            .map(|index| format!("${}", index + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT id, tenant_id, created_at, last_used_at, issued_by_actor \
+             FROM demo_invitations \
+             WHERE kind = 'durable' AND revoked_at IS NULL \
+               AND parent_invitation_id IS NULL \
+               AND tenant_id IN ({placeholders}) \
+             ORDER BY created_at DESC, id DESC"
+        );
+        let mut query = sqlx::query(&sql);
+        for tenant_id in &operator.targets {
+            query = query.bind(tenant_id);
+        }
+        for row in query.fetch_all(&state.pool).await? {
+            durable_links.push(json!({
+                "invitation_id": row.try_get::<String, _>("id")?,
+                "tenant_id": row.try_get::<String, _>("tenant_id")?,
+                "created_at": row.try_get::<i64, _>("created_at")?,
+                "last_used_at": row.try_get::<Option<i64>, _>("last_used_at")?,
+                "issued_by_actor": row.try_get::<Option<String>, _>("issued_by_actor")?,
+            }));
+        }
+    }
+    Ok(no_store_json(json!({
+        "tenant_ids": operator.targets,
+        "durable_links": durable_links,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DemoLinkIssueRequest {
+    tenant_id: String,
+    kind: DemoLinkKind,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DemoLinkKind {
+    Disposable,
+    Durable,
+}
+
+impl DemoLinkKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disposable => "disposable",
+            Self::Durable => "durable",
+        }
+    }
+}
+
+/// `POST /settings/demo-links` (#167) : émission par un opérateur
+/// habilité, même origine + CSRF (middleware), code généré côté
+/// serveur, lien construit depuis `OHADA_PUBLIC_ORIGIN` — jamais
+/// depuis l'origine cliente ni l'URL API manuelle. Invitation et
+/// audit dans la même transaction ; le lien complet n'existe que
+/// dans cette réponse `no-store` (jamais en base, audit ou log).
+/// Générer ne change ni le tenant actif ni la session opérateur.
+pub(crate) async fn issue_demo_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let (demo, operator) = authorize_demo_operator(&state, &headers).await?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let request = if content_type.starts_with("application/json") {
+        serde_json::from_slice::<DemoLinkIssueRequest>(&body).ok()
+    } else {
+        None
+    };
+    let Some(request) = request else {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid request"));
+    };
+    if !operator.targets.iter().any(|id| id == &request.tenant_id) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    let now = unix_timestamp()?;
+    let invitation_id = Uuid::new_v4().to_string();
+    let identity_id = Uuid::new_v4().to_string();
+    let code = random_secret();
+    let code_hash = hash_secret(&state.token_hash_key, "demo-code", &code)?;
+    let expires_at = match request.kind {
+        DemoLinkKind::Disposable => now + DEMO_CODE_TTL_SECONDS,
+        DemoLinkKind::Durable => DEMO_DURABLE_EXPIRES_AT,
+    };
+    let mut tx = state.pool.begin().await?;
+    if !lock_demo_operator_target(&mut tx, &operator.identity_id, &request.tenant_id).await? {
+        tx.rollback().await?;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    if !reserve_demo_link_issue(&mut tx, &state, &operator.identity_id, now).await? {
+        tx.rollback().await?;
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO browser_identities \
+         (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+          disabled_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'demo-guest', NULL, 'read', NULL, $5, $5)",
+    )
+    .bind(&identity_id)
+    .bind(DEMO_ISSUER)
+    .bind(&invitation_id)
+    .bind(&request.tenant_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO demo_invitations \
+         (id, code_hash, tenant_id, identity_id, created_at, expires_at, \
+          consumed_at, revoked_at, session_id_hash, kind, \
+          parent_invitation_id, issued_by_identity_id, issued_by_actor, last_used_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, NULL, $7, NULL, $8, $9, NULL)",
+    )
+    .bind(&invitation_id)
+    .bind(&code_hash)
+    .bind(&request.tenant_id)
+    .bind(&identity_id)
+    .bind(now)
+    .bind(expires_at)
+    .bind(request.kind.as_str())
+    .bind(&operator.identity_id)
+    .bind(&operator.actor_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
+         VALUES ($1, $2, $3, 'DEMO_ISSUED', 'DEMO_INVITATION', $4, $5, CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&request.tenant_id)
+    .bind(&operator.actor_id)
+    .bind(&invitation_id)
+    .bind(
+        json!({
+            "detail": "issued",
+            "kind": request.kind.as_str(),
+            "operator_identity_id": operator.identity_id,
+        })
+        .to_string(),
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let mut response = (
+        StatusCode::CREATED,
+        Json(json!({
+            "invitation_id": invitation_id,
+            "tenant_id": request.tenant_id,
+            "kind": request.kind.as_str(),
+            "link": format!("{}/connexion/demo#code={code}", demo.public_origin()),
+            "expires_at": match request.kind {
+                DemoLinkKind::Disposable => Some(expires_at),
+                DemoLinkKind::Durable => None,
+            },
+            "session_ttl_seconds": DEMO_SESSION_TTL_SECONDS,
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    Ok(response)
+}
+
+/// `POST /settings/demo-links/{invitation_id}/revoke` (#167) :
+/// révocation manuelle (durable listé dans Réglages ; jetable
+/// aussi accepté par identifiant), opérateur habilité sur la
+/// cible, même origine + CSRF. Cascade dans la même transaction :
+/// invitation, enfants d'un lien durable, identités désactivées,
+/// sessions fermées, audit sans secret. Répétée : idempotente,
+/// audit seulement si quelque chose se ferme effectivement.
+pub(crate) async fn revoke_demo_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(invitation_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let (_demo, operator) = authorize_demo_operator(&state, &headers).await?;
+    if !body.is_empty()
+        && serde_json::from_slice::<serde_json::Map<String, Value>>(&body)
+            .map(|map| !map.is_empty())
+            .unwrap_or(true)
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid request"));
+    }
+    let row = sqlx::query(
+        "SELECT tenant_id, kind, parent_invitation_id \
+         FROM demo_invitations WHERE id = $1",
+    )
+    .bind(&invitation_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(row) = row else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "not found"));
+    };
+    if row
+        .try_get::<Option<String>, _>("parent_invitation_id")?
+        .is_some()
+    {
+        // Un enfant d'échange ne se révoque pas directement :
+        // seul le lien parent (durable ou jetable) est adressable.
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "not found"));
+    }
+    let tenant_id: String = row.try_get("tenant_id")?;
+    let kind: String = row.try_get("kind")?;
+    if !operator.targets.iter().any(|id| id == &tenant_id) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    let now = unix_timestamp()?;
+    let mut tx = state.pool.begin().await?;
+    if !lock_demo_operator_target(&mut tx, &operator.identity_id, &tenant_id).await? {
+        tx.rollback().await?;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
+    }
+    let transitioned = sqlx::query(
+        "UPDATE demo_invitations \
+         SET revoked_at = $1, claim_hash = NULL, claim_expires_at = NULL \
+         WHERE id = $2 AND revoked_at IS NULL",
+    )
+    .bind(now)
+    .bind(&invitation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let children = sqlx::query(
+        "UPDATE demo_invitations \
+         SET revoked_at = $1, claim_hash = NULL, claim_expires_at = NULL \
+         WHERE parent_invitation_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(now)
+    .bind(&invitation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let identities = sqlx::query(
+        "UPDATE browser_identities SET disabled_at = $1, updated_at = $1 \
+         WHERE disabled_at IS NULL AND id IN \
+           (SELECT identity_id FROM demo_invitations \
+            WHERE id = $2 OR parent_invitation_id = $2)",
+    )
+    .bind(now)
+    .bind(&invitation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let sessions = sqlx::query(
+        "UPDATE browser_sessions SET revoked_at = $1 \
+         WHERE revoked_at IS NULL AND identity_id IN \
+           (SELECT identity_id FROM demo_invitations \
+            WHERE id = $2 OR parent_invitation_id = $2)",
+    )
+    .bind(now)
+    .bind(&invitation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if transitioned + children + identities + sessions > 0 {
+        sqlx::query(
+            "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
+             VALUES ($1, $2, $3, 'DEMO_REVOKED', 'DEMO_INVITATION', $4, $5, CAST(CURRENT_TIMESTAMP AS TEXT))",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&tenant_id)
+        .bind(&operator.actor_id)
+        .bind(&invitation_id)
+        .bind(
+            json!({
+                "detail": "revoked",
+                "kind": kind,
+                "operator_identity_id": operator.identity_id,
+            })
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(no_store_json(json!({
+        "status": if transitioned > 0 { "revoked" } else { "already_revoked" },
+        "invitation_id": invitation_id,
+        "tenant_id": tenant_id,
+        "kind": kind,
+    })))
+}
+
 /// Nettoyage opportuniste (#164) : invitations terminales
 /// (consommées, révoquées ou expirées) au-delà de la rétention,
 /// leurs sessions et leur identité dédiée. L'audit reste. Ne touche
@@ -1781,6 +2261,11 @@ pub async fn purge_demo_records_once(state: &AppState) -> bool {
 
 async fn purge_demo_records(state: &AppState, now: i64) -> Result<(), ApiError> {
     let cutoff = now - DEMO_RETENTION_SECONDS;
+    // Terminal : révoqué, consommé ou expiré au-delà de la
+    // rétention. Un parent durable actif (jamais consommé,
+    // expiration sentinelle) n'est jamais terminal ; un parent
+    // révoqué ne part qu'après ses enfants (clé étrangère), donc
+    // enfants d'abord, parents sans enfant restant ensuite.
     let terminal = "COALESCE(revoked_at, consumed_at, expires_at) < $1";
     sqlx::query(&format!(
         "DELETE FROM browser_sessions WHERE identity_id IN \
@@ -1789,10 +2274,21 @@ async fn purge_demo_records(state: &AppState, now: i64) -> Result<(), ApiError> 
     .bind(cutoff)
     .execute(&state.pool)
     .await?;
-    sqlx::query(&format!("DELETE FROM demo_invitations WHERE {terminal}"))
-        .bind(cutoff)
-        .execute(&state.pool)
-        .await?;
+    sqlx::query(&format!(
+        "DELETE FROM demo_invitations \
+         WHERE parent_invitation_id IS NOT NULL AND {terminal}"
+    ))
+    .bind(cutoff)
+    .execute(&state.pool)
+    .await?;
+    sqlx::query(&format!(
+        "DELETE FROM demo_invitations WHERE {terminal} \
+           AND NOT EXISTS (SELECT 1 FROM demo_invitations child \
+             WHERE child.parent_invitation_id = demo_invitations.id)"
+    ))
+    .bind(cutoff)
+    .execute(&state.pool)
+    .await?;
     sqlx::query(
         "DELETE FROM browser_identities WHERE issuer = $1 \
          AND id NOT IN (SELECT identity_id FROM demo_invitations)",
@@ -1840,6 +2336,18 @@ async fn purge_demo_records(state: &AppState, now: i64) -> Result<(), ApiError> 
            AND (locked_until IS NULL OR locked_until <= $3)",
     )
     .bind(format!("{BROWSER_BINDING_QUOTA_KEY_PREFIX}%"))
+    .bind(now - DEMO_QUOTA_RETENTION_SECONDS)
+    .bind(now)
+    .execute(&state.pool)
+    .await?;
+    // Compteurs d'émission opérateur (#167) : même rétention
+    // bornée, préfixe propre, hors chemin public.
+    sqlx::query(
+        "DELETE FROM api_auth_state \
+         WHERE token_hash LIKE $1 AND updated_at < $2 \
+           AND (locked_until IS NULL OR locked_until <= $3)",
+    )
+    .bind(format!("{DEMO_LINK_ISSUE_QUOTA_KEY_PREFIX}%"))
     .bind(now - DEMO_QUOTA_RETENTION_SECONDS)
     .bind(now)
     .execute(&state.pool)
@@ -1998,9 +2506,12 @@ struct DemoExchangeRequest {
 
 /// `POST /auth/demo/exchange` (#164) : échange du code d'invitation
 /// (corps JSON uniquement, même origine exacte) contre la session
-/// navigateur du socle #163. Consommation atomique à usage unique
-/// et création de session dans la même transaction : deux POST
-/// concurrents, y compris sur deux instances, un seul gagne.
+/// navigateur du socle #163. Jetable : consommation atomique à
+/// usage unique et création de session dans la même transaction,
+/// deux POST concurrents (y compris sur deux instances), un seul
+/// gagne. Durable (#167) : le parent n'est jamais consommé,
+/// chaque échange crée un enfant jetable déjà consommé portant
+/// claim et session, réutilisable jusqu'à révocation manuelle.
 /// Aucune session active n'est remplacée silencieusement (409,
 /// code non consommé). Tenant et scopes viennent de l'invitation
 /// et de la liste explicite, jamais du navigateur. Aucun cookie
@@ -2107,7 +2618,9 @@ pub(crate) async fn demo_exchange(
     let consume_sql = format!(
         "UPDATE demo_invitations SET consumed_at = $2, session_id_hash = $3, \
            claim_hash = $5, claim_expires_at = $6 \
-         WHERE code_hash = $1 AND consumed_at IS NULL AND revoked_at IS NULL \
+         WHERE code_hash = $1 AND kind = 'disposable' \
+           AND parent_invitation_id IS NULL \
+           AND consumed_at IS NULL AND revoked_at IS NULL \
            AND expires_at > $2 AND expires_at <= created_at + $4 \
            AND tenant_id IN ({placeholders}) \
          RETURNING id, tenant_id, identity_id"
@@ -2149,33 +2662,167 @@ pub(crate) async fn demo_exchange(
         query = query.bind(tenant_id);
     }
     let consumed = query.fetch_optional(&mut *tx).await?;
-    let Some(consumed) = consumed else {
-        tx.rollback().await?;
-        record_demo_exchange_failure(&state, &quota_key, now).await?;
-        audit_demo_event(
-            &state.pool,
-            None,
-            "anonymous",
-            "DEMO_EXCHANGE_DENIED",
-            &code_hash,
-            "invalid_or_expired",
-        )
-        .await?;
-        return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+    // #167 : si le code n'est pas un jetable consommable, tenter
+    // le parent durable dans la même transaction. La mise à jour
+    // de `last_used_at` verrouille la ligne parente : une
+    // révocation concurrente se sérialise avant (échange refusé)
+    // ou après (cascade sur l'enfant et sa session). Chaque
+    // échange durable crée une invitation enfant jetable déjà
+    // consommée, portant claim et session du parcours #166 ; le
+    // parent n'est jamais consommé et reste réutilisable jusqu'à
+    // révocation manuelle. Code invalide/expiré/révoqué/consommé
+    // ou tenant hors liste : les deux branches échouent, refus
+    // générique indiscernable, quota d'échec alimenté.
+    let (invitation_id, tenant_id, identity_id, identity, audit_detail) = match consumed {
+        Some(consumed) => {
+            let invitation_id: String = consumed.try_get("id")?;
+            let tenant_id: String = consumed.try_get("tenant_id")?;
+            let identity_id: String = consumed.try_get("identity_id")?;
+            let identity = sqlx::query(
+                "SELECT issuer, tenant_id, actor_id, scopes, disabled_at \
+                 FROM browser_identities WHERE id = $1",
+            )
+            .bind(&identity_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            (
+                invitation_id,
+                tenant_id,
+                identity_id,
+                identity,
+                json!({ "detail": "exchanged", "kind": "disposable" }),
+            )
+        }
+        None => {
+            let durable_placeholders = (0..demo.tenant_ids.len())
+                .map(|index| format!("${}", index + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let durable_sql = format!(
+                "UPDATE demo_invitations SET last_used_at = $2 \
+                 WHERE code_hash = $1 AND kind = 'durable' \
+                   AND parent_invitation_id IS NULL \
+                   AND revoked_at IS NULL AND expires_at > $2 \
+                   AND tenant_id IN ({durable_placeholders}) \
+                 RETURNING id, tenant_id, identity_id, \
+                           issued_by_identity_id, issued_by_actor"
+            );
+            let mut durable_query = sqlx::query(&durable_sql).bind(&code_hash).bind(now);
+            for tenant_id in &demo.tenant_ids {
+                durable_query = durable_query.bind(tenant_id);
+            }
+            let Some(parent) = durable_query.fetch_optional(&mut *tx).await? else {
+                tx.rollback().await?;
+                record_demo_exchange_failure(&state, &quota_key, now).await?;
+                audit_demo_event(
+                    &state.pool,
+                    None,
+                    "anonymous",
+                    "DEMO_EXCHANGE_DENIED",
+                    &code_hash,
+                    "invalid_or_expired",
+                )
+                .await?;
+                return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+            };
+            let parent_id: String = parent.try_get("id")?;
+            let tenant_id: String = parent.try_get("tenant_id")?;
+            let parent_identity_id: String = parent.try_get("identity_id")?;
+            let issued_by_identity_id: Option<String> = parent.try_get("issued_by_identity_id")?;
+            let issued_by_actor: Option<String> = parent.try_get("issued_by_actor")?;
+            let identity = sqlx::query(
+                "SELECT issuer, tenant_id, actor_id, scopes, disabled_at \
+                 FROM browser_identities WHERE id = $1",
+            )
+            .bind(&parent_identity_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let parent_identity_ok = identity.as_ref().is_some_and(|row| {
+                row.try_get::<String, _>("issuer").ok().as_deref() == Some(DEMO_ISSUER)
+                    && row.try_get::<String, _>("tenant_id").ok().as_deref()
+                        == Some(tenant_id.as_str())
+                    && row.try_get::<String, _>("scopes").ok().as_deref() == Some("read")
+                    && row
+                        .try_get::<Option<i64>, _>("disabled_at")
+                        .ok()
+                        .flatten()
+                        .is_none()
+            });
+            if !parent_identity_ok {
+                tx.rollback().await?;
+                record_demo_exchange_failure(&state, &quota_key, now).await?;
+                audit_demo_event(
+                    &state.pool,
+                    None,
+                    "anonymous",
+                    "DEMO_EXCHANGE_DENIED",
+                    &code_hash,
+                    "invalid_or_expired",
+                )
+                .await?;
+                return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+            }
+            // Enfant jetable : identité dédiée `read`, code interne
+            // aléatoire immédiatement oublié (seul son HMAC est
+            // stocké), déjà consommé avec le claim de cet échange.
+            let child_id = Uuid::new_v4().to_string();
+            let child_identity_id = Uuid::new_v4().to_string();
+            let child_code_hash =
+                hash_secret(&state.token_hash_key, "demo-code", &random_secret())?;
+            sqlx::query(
+                "INSERT INTO browser_identities \
+                 (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+                  disabled_at, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, 'demo-guest', NULL, 'read', NULL, $5, $5)",
+            )
+            .bind(&child_identity_id)
+            .bind(DEMO_ISSUER)
+            .bind(&child_id)
+            .bind(&tenant_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO demo_invitations \
+                 (id, code_hash, tenant_id, identity_id, created_at, expires_at, \
+                  consumed_at, revoked_at, session_id_hash, claim_hash, \
+                  claim_expires_at, kind, parent_invitation_id, \
+                  issued_by_identity_id, issued_by_actor, last_used_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $5, NULL, $7, $8, $9, \
+                         'disposable', $10, $11, $12, $5)",
+            )
+            .bind(&child_id)
+            .bind(&child_code_hash)
+            .bind(&tenant_id)
+            .bind(&child_identity_id)
+            .bind(now)
+            .bind(now + DEMO_CODE_TTL_SECONDS)
+            .bind(&session_hash)
+            .bind(&claim_hash)
+            .bind(claim_expires_at)
+            .bind(&parent_id)
+            .bind(&issued_by_identity_id)
+            .bind(&issued_by_actor)
+            .execute(&mut *tx)
+            .await?;
+            (
+                parent_id,
+                tenant_id,
+                child_identity_id,
+                identity,
+                json!({
+                    "detail": "exchanged",
+                    "kind": "durable",
+                    "child_invitation_id": child_id,
+                }),
+            )
+        }
     };
-    let invitation_id: String = consumed.try_get("id")?;
-    let tenant_id: String = consumed.try_get("tenant_id")?;
-    let identity_id: String = consumed.try_get("identity_id")?;
     // Identité dédiée vérifiée dans la même transaction : émetteur
     // démo, même tenant, `read` seul, active. Toute divergence
-    // annule la consommation (rollback), refus générique.
-    let identity = sqlx::query(
-        "SELECT issuer, tenant_id, actor_id, scopes, disabled_at \
-         FROM browser_identities WHERE id = $1",
-    )
-    .bind(&identity_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    // annule la consommation (rollback), refus générique. Pour un
+    // lien durable, l'identité vérifiée est celle du parent et la
+    // session naît sous l'identité enfant créée ci-dessus.
     let identity_ok = identity.as_ref().is_some_and(|row| {
         row.try_get::<String, _>("issuer").ok().as_deref() == Some(DEMO_ISSUER)
             && row.try_get::<String, _>("tenant_id").ok().as_deref() == Some(tenant_id.as_str())
@@ -2225,7 +2872,7 @@ pub(crate) async fn demo_exchange(
     .bind(&tenant_id)
     .bind(&actor_id)
     .bind(&invitation_id)
-    .bind(json!({ "detail": "exchanged" }).to_string())
+    .bind(audit_detail.to_string())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -2420,7 +3067,10 @@ pub(crate) async fn demo_claim(
         "UPDATE demo_invitations SET claim_hash = NULL, claim_expires_at = NULL \
          WHERE claim_hash = $1 AND claim_expires_at > $2 AND revoked_at IS NULL \
            AND tenant_id IN ({placeholders}) \
-         RETURNING id, tenant_id, identity_id, session_id_hash"
+           AND NOT EXISTS (SELECT 1 FROM demo_invitations parent \
+             WHERE parent.id = demo_invitations.parent_invitation_id \
+               AND parent.revoked_at IS NOT NULL) \
+         RETURNING id, tenant_id, identity_id, session_id_hash, parent_invitation_id"
     );
     let mut tx = state.pool.begin().await?;
     if let (Some(binding_hash), Some(generation_at_start)) =
@@ -2466,6 +3116,7 @@ pub(crate) async fn demo_claim(
     let tenant_id: String = claimed.try_get("tenant_id")?;
     let identity_id: String = claimed.try_get("identity_id")?;
     let old_session_hash: Option<String> = claimed.try_get("session_id_hash")?;
+    let parent_invitation_id: Option<String> = claimed.try_get("parent_invitation_id")?;
     let Some(old_session_hash) = old_session_hash else {
         tx.rollback().await?;
         record_demo_exchange_failure(&state, &quota_key, now).await?;
@@ -2532,7 +3183,14 @@ pub(crate) async fn demo_claim(
     .bind(&tenant_id)
     .bind(&actor_id)
     .bind(&invitation_id)
-    .bind(json!({ "detail": "claimed" }).to_string())
+    .bind(
+        json!({
+            "detail": "claimed",
+            "kind": if parent_invitation_id.is_some() { "durable" } else { "disposable" },
+            "parent_invitation_id": parent_invitation_id,
+        })
+        .to_string(),
+    )
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -5233,6 +5891,668 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
             keys.iter().any(|key| key == "binding-alloc:recent"),
             "{keys:?}"
         );
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    // --- Émission depuis Réglages (#167) ---
+
+    fn demo_links_app(test: &TestApp) -> axum::Router {
+        router(
+            test.state
+                .clone()
+                .with_demo_auth(Some(DemoAuthConfig {
+                    public_origin: ORIGIN.to_owned(),
+                    tenant_ids: vec!["tenant-a".to_owned(), "tenant-b".to_owned()],
+                    trust_x_forwarded_for: true,
+                }))
+                .expect("demo config"),
+        )
+    }
+
+    async fn grant_demo_operator(test: &TestApp, identity_id: &str, targets: &[&str]) {
+        let now = unix_timestamp().expect("now");
+        sqlx::query(
+            "INSERT INTO demo_link_operators (identity_id, disabled_at, created_at, updated_at) \
+             VALUES ($1, NULL, $2, $2) \
+             ON CONFLICT (identity_id) DO UPDATE SET disabled_at = NULL, updated_at = $2",
+        )
+        .bind(identity_id)
+        .bind(now)
+        .execute(&test.pool)
+        .await
+        .expect("operator grant");
+        for target in targets {
+            sqlx::query(
+                "INSERT INTO demo_link_operator_targets (identity_id, tenant_id, created_at) \
+                 VALUES ($1, $2, $3) ON CONFLICT (identity_id, tenant_id) DO NOTHING",
+            )
+            .bind(identity_id)
+            .bind(target)
+            .bind(now)
+            .execute(&test.pool)
+            .await
+            .expect("target grant");
+        }
+    }
+
+    async fn operator_session(app: &axum::Router) -> (String, String) {
+        let session = login(app, "good").await;
+        let (status, _, body) =
+            request(app.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body).expect("me");
+        let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+        (session, csrf)
+    }
+
+    async fn demo_links_call(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        session: Option<&str>,
+        csrf: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut headers: Vec<(&str, &str)> = vec![("content-type", "application/json")];
+        if let Some(session) = session {
+            headers.push(("cookie", session));
+        }
+        if method != "GET" {
+            headers.push(("origin", ORIGIN));
+            if let Some(csrf) = csrf {
+                headers.push(("x-ohada-csrf", csrf));
+            }
+        }
+        request(app.clone(), method, uri, &headers, body).await
+    }
+
+    fn code_from_link(link: &str) -> String {
+        link.strip_prefix(&format!("{ORIGIN}/connexion/demo#code="))
+            .expect("lien construit depuis OHADA_PUBLIC_ORIGIN")
+            .to_owned()
+    }
+
+    async fn invitation_count(test: &TestApp) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM demo_invitations WHERE parent_invitation_id IS NULL",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("invitations")
+    }
+
+    #[tokio::test]
+    async fn demo_links_authorization_and_disposable_lifecycle() {
+        // Scopes ordinaires complets, aucun droit dédié au départ.
+        let test = test_app("read,hitl,settings").await;
+        let app = demo_links_app(&test);
+        let app2 = demo_links_app(&test);
+        let (session, csrf) = operator_session(&app).await;
+        let issue_body = r#"{"tenant_id":"tenant-a","kind":"disposable"}"#;
+
+        // Flag fermé : 404, aucune création.
+        for (method, uri, body) in [
+            ("GET", "/settings/demo-links", ""),
+            ("POST", "/settings/demo-links", issue_body),
+        ] {
+            let (status, _, _) =
+                demo_links_call(&test.app, method, uri, Some(&session), Some(&csrf), body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} flag fermé");
+        }
+        // Session absente : 401. Scopes ordinaires seuls : 403.
+        let (status, _, _) =
+            demo_links_call(&app, "GET", "/settings/demo-links", None, None, "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) =
+            demo_links_call(&app, "POST", "/settings/demo-links", None, None, issue_body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for (method, uri, body) in [
+            ("GET", "/settings/demo-links", ""),
+            ("POST", "/settings/demo-links", issue_body),
+        ] {
+            let (status, _, _) =
+                demo_links_call(&app, method, uri, Some(&session), Some(&csrf), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} sans droit dédié");
+        }
+        // Bearer présent : jamais de repli cookie, même habilité ensuite.
+        grant_demo_operator(&test, "id-1", &["tenant-a"]).await;
+        for headers in [
+            vec![
+                ("cookie", session.as_str()),
+                ("authorization", "Bearer fictif"),
+            ],
+            vec![("authorization", "Bearer fictif")],
+        ] {
+            let (status, _, _) =
+                request(app.clone(), "GET", "/settings/demo-links", &headers, "").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "Bearer refusé");
+        }
+        // CSRF absent ou mauvaise origine : 403 avant création.
+        let (status, _, _) = demo_links_call(
+            &app,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            issue_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "sans CSRF");
+        let (status, _, _) = request(
+            app.clone(),
+            "POST",
+            "/settings/demo-links",
+            &[
+                ("cookie", &session),
+                ("origin", "https://evil.example.test"),
+                ("x-ohada-csrf", &csrf),
+                ("content-type", "application/json"),
+            ],
+            issue_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mauvaise origine");
+        // Cible non accordée (pourtant dans la liste globale),
+        // cible hors liste, champ libre et type inconnu refusés.
+        for (body, expected) in [
+            (
+                r#"{"tenant_id":"tenant-b","kind":"disposable"}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                r#"{"tenant_id":"tenant-x","kind":"disposable"}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                r#"{"tenant_id":"tenant-a","kind":"disposable","scopes":["admin"]}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"tenant_id":"tenant-a","kind":"permanent"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let (status, _, _) = demo_links_call(
+                &app,
+                "POST",
+                "/settings/demo-links",
+                Some(&session),
+                Some(&csrf),
+                body,
+            )
+            .await;
+            assert_eq!(status, expected, "{body}");
+        }
+        assert_eq!(invitation_count(&test).await, 0, "aucune création refusée");
+
+        // Liste confirmée par le serveur : seule la cible accordée.
+        let (status, headers, body) = demo_links_call(
+            &app,
+            "GET",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        let list: Value = serde_json::from_str(&body).expect("list");
+        assert_eq!(list["tenant_ids"], json!(["tenant-a"]));
+        assert_eq!(list["durable_links"], json!([]));
+
+        // Émission jetable : lien depuis l'origine publique, 15 min.
+        let before = unix_timestamp().expect("now");
+        let (status, headers, body) = demo_links_call(
+            &app,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            Some(&csrf),
+            issue_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        let issued: Value = serde_json::from_str(&body).expect("issued");
+        let invitation_id = issued["invitation_id"].as_str().expect("id").to_owned();
+        let link = issued["link"].as_str().expect("link").to_owned();
+        let code = code_from_link(&link);
+        let expires_at = issued["expires_at"].as_i64().expect("expires");
+        assert!(expires_at > before && expires_at <= before + DEMO_CODE_TTL_SECONDS);
+        assert_eq!(issued["session_ttl_seconds"], DEMO_SESSION_TTL_SECONDS);
+        // /me opérateur inchangé : ni tenant ni session déplacés.
+        let (_, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &session)], "").await;
+        let me: Value = serde_json::from_str(&body).expect("me");
+        assert_eq!(me["tenant_id"], "tenant-a");
+        assert_eq!(me["actor"], "alice");
+        assert_eq!(me["auth_method"], "browser_session");
+        assert_eq!(me["scopes"], json!(["read", "hitl", "settings"]));
+        // Base et audit sans code ni lien ; HMAC seul stocké.
+        let (kind, code_hash, issued_by): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT kind, code_hash, issued_by_identity_id FROM demo_invitations WHERE id = $1",
+        )
+        .bind(&invitation_id)
+        .fetch_one(&test.pool)
+        .await
+        .expect("invitation row");
+        assert_eq!(kind, "disposable");
+        assert_ne!(code_hash, code);
+        assert_eq!(issued_by.as_deref(), Some("id-1"));
+        let audit: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT action, actor, detail_json FROM audit_log WHERE entity_id = $1")
+                .bind(&invitation_id)
+                .fetch_all(&test.pool)
+                .await
+                .expect("audit");
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].0, "DEMO_ISSUED");
+        assert_eq!(audit[0].1, "alice");
+        assert!(
+            audit[0].2.contains("\"kind\":\"disposable\""),
+            "{}",
+            audit[0].2
+        );
+        assert!(!audit[0].2.contains(&code) && !audit[0].2.contains(&link));
+
+        // GET ne consomme rien ; échange + claim ouvrent read seul.
+        let (status, _, _) = request(app.clone(), "GET", "/auth/demo/exchange", &[], "").await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(consumed_at(&test, &invitation_id).await.is_none());
+        let (status, headers, body) =
+            exchange_and_claim(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let guest = cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("guest cookie");
+        let (_, _, body) = request(app.clone(), "GET", "/me", &[("cookie", &guest)], "").await;
+        let me: Value = serde_json::from_str(&body).expect("guest me");
+        assert_eq!(me["tenant_id"], "tenant-a");
+        assert_eq!(me["auth_method"], "demo_session");
+        assert_eq!(me["scopes"], json!(["read"]));
+        let guest_csrf = me["csrf_token"].as_str().expect("guest csrf").to_owned();
+        let session_expires = me["session_expires_at"].as_i64().expect("guest expiry");
+        assert!(session_expires <= before + DEMO_SESSION_TTL_SECONDS + 5);
+        let (status, _, _) = request(
+            app.clone(),
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            &[
+                ("cookie", &guest),
+                ("origin", ORIGIN),
+                ("x-ohada-csrf", &guest_csrf),
+                ("content-type", "application/json"),
+            ],
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "démo lecture seule");
+        // Session démo : aucun droit d'émission.
+        let (status, _, _) =
+            demo_links_call(&app, "GET", "/settings/demo-links", Some(&guest), None, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = demo_links_call(
+            &app,
+            "POST",
+            "/settings/demo-links",
+            Some(&guest),
+            Some(&guest_csrf),
+            issue_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Réutilisation du jetable refusée.
+        let (status, _, _) = exchange(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Deux confirmations concurrentes du même jetable : une session.
+        let (_, _, body) = demo_links_call(
+            &app2,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            Some(&csrf),
+            issue_body,
+        )
+        .await;
+        let second: Value = serde_json::from_str(&body).expect("second issued");
+        let second_code = code_from_link(second["link"].as_str().expect("link"));
+        let second_body = format!(r#"{{"code":"{second_code}"}}"#);
+        let (first, second_result) = tokio::join!(
+            exchange(&app, &second_body, &[]),
+            exchange(&app2, &second_body, &[])
+        );
+        let mut statuses = vec![first.0, second_result.0];
+        statuses.sort_by_key(|status| status.as_u16());
+        assert_eq!(statuses, vec![StatusCode::OK, StatusCode::UNAUTHORIZED]);
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM browser_sessions s \
+             JOIN demo_invitations d ON d.identity_id = s.identity_id WHERE d.id = $1",
+        )
+        .bind(second["invitation_id"].as_str().expect("id"))
+        .fetch_one(&test.pool)
+        .await
+        .expect("sessions");
+        assert_eq!(sessions, 1, "une seule session concurrente");
+
+        // Session opérateur expirée : 401, aucune création.
+        sqlx::query("UPDATE browser_sessions SET expires_at = 1 WHERE identity_id = 'id-1'")
+            .execute(&test.pool)
+            .await
+            .expect("expire operator");
+        let (status, _, _) = demo_links_call(
+            &app,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            Some(&csrf),
+            issue_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(invitation_count(&test).await, 2);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_links_durable_reuse_list_revoke_withdrawal_and_purge() {
+        // `read` seul : le droit dédié ne dépend pas de `settings`.
+        let test = test_app("read").await;
+        let app = demo_links_app(&test);
+        let (session, csrf) = operator_session(&app).await;
+        grant_demo_operator(&test, "id-1", &["tenant-a"]).await;
+
+        let (status, _, body) = demo_links_call(
+            &app,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            Some(&csrf),
+            r#"{"tenant_id":"tenant-a","kind":"durable"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let issued: Value = serde_json::from_str(&body).expect("issued");
+        let invitation_id = issued["invitation_id"].as_str().expect("id").to_owned();
+        assert!(issued["expires_at"].is_null(), "pas d'expiration courte");
+        let link = issued["link"].as_str().expect("link").to_owned();
+        let code = code_from_link(&link);
+
+        let (_, _, body) = demo_links_call(
+            &app,
+            "GET",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            "",
+        )
+        .await;
+        let list: Value = serde_json::from_str(&body).expect("list");
+        assert_eq!(list["durable_links"].as_array().expect("links").len(), 1);
+        assert_eq!(list["durable_links"][0]["invitation_id"], invitation_id);
+        assert_eq!(list["durable_links"][0]["issued_by_actor"], "alice");
+        assert!(
+            !body.contains(&code) && !body.contains(&link),
+            "liste sans secret"
+        );
+
+        // Réutilisable : deux invités, deux sessions read distinctes.
+        let mut guests = Vec::new();
+        for _ in 0..2 {
+            let (status, headers, body) =
+                exchange_and_claim(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            guests.push(
+                cookie_pair(&set_cookies(&headers), DEMO_SESSION_COOKIE).expect("guest cookie"),
+            );
+        }
+        assert_ne!(guests[0], guests[1]);
+        for guest in &guests {
+            let (status, _, body) =
+                request(app.clone(), "GET", "/me", &[("cookie", guest)], "").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let me: Value = serde_json::from_str(&body).expect("guest me");
+            assert_eq!(me["tenant_id"], "tenant-a");
+            assert_eq!(me["scopes"], json!(["read"]));
+        }
+        assert!(
+            consumed_at(&test, &invitation_id).await.is_none(),
+            "parent jamais consommé"
+        );
+        let children: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM demo_invitations WHERE parent_invitation_id = $1",
+        )
+        .bind(&invitation_id)
+        .fetch_one(&test.pool)
+        .await
+        .expect("children");
+        assert_eq!(children, 2);
+        let last_used: Option<i64> =
+            sqlx::query_scalar("SELECT last_used_at FROM demo_invitations WHERE id = $1")
+                .bind(&invitation_id)
+                .fetch_one(&test.pool)
+                .await
+                .expect("last used");
+        assert!(last_used.is_some());
+
+        // Purge : un parent durable actif ancien survit.
+        sqlx::query("UPDATE demo_invitations SET created_at = 1 WHERE id = $1")
+            .bind(&invitation_id)
+            .execute(&test.pool)
+            .await
+            .expect("age parent");
+        assert!(purge_demo_records_once(&test.state).await);
+        let still: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM demo_invitations WHERE id = $1")
+            .bind(&invitation_id)
+            .fetch_one(&test.pool)
+            .await
+            .expect("parent still there");
+        assert_eq!(still, 1);
+
+        // Retrait de cible : liste vide, émission et révocation refusées.
+        sqlx::query("DELETE FROM demo_link_operator_targets WHERE identity_id = 'id-1'")
+            .execute(&test.pool)
+            .await
+            .expect("withdraw target");
+        let (_, _, body) = demo_links_call(
+            &app,
+            "GET",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            "",
+        )
+        .await;
+        let list: Value = serde_json::from_str(&body).expect("list");
+        assert_eq!(list["tenant_ids"], json!([]));
+        assert_eq!(list["durable_links"], json!([]));
+        let revoke_uri = format!("/settings/demo-links/{invitation_id}/revoke");
+        let (status, _, _) =
+            demo_links_call(&app, "POST", &revoke_uri, Some(&session), Some(&csrf), "{}").await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "révocation sans cible accordée"
+        );
+        grant_demo_operator(&test, "id-1", &["tenant-a"]).await;
+
+        // Révocation manuelle : futures ouvertures et sessions fermées.
+        let (status, _, body) =
+            demo_links_call(&app, "POST", &revoke_uri, Some(&session), Some(&csrf), "{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let revoked: Value = serde_json::from_str(&body).expect("revoked");
+        assert_eq!(revoked["status"], "revoked");
+        assert_eq!(revoked["kind"], "durable");
+        let (_, _, body) = demo_links_call(
+            &app,
+            "GET",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            "",
+        )
+        .await;
+        let list: Value = serde_json::from_str(&body).expect("list");
+        assert_eq!(list["durable_links"], json!([]));
+        for guest in &guests {
+            let (status, _, _) = request(app.clone(), "GET", "/me", &[("cookie", guest)], "").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "session du lien fermée");
+        }
+        let (status, _, _) = exchange(&app, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "lien révoqué refusé");
+        // Répétée : idempotente, un seul audit de révocation.
+        let (status, _, body) =
+            demo_links_call(&app, "POST", &revoke_uri, Some(&session), Some(&csrf), "{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).expect("again")["status"],
+            "already_revoked"
+        );
+        let audit: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action, detail_json FROM audit_log WHERE entity_id = $1 ORDER BY at, action",
+        )
+        .bind(&invitation_id)
+        .fetch_all(&test.pool)
+        .await
+        .expect("audit");
+        let actions: Vec<&str> = audit.iter().map(|(action, _)| action.as_str()).collect();
+        assert!(actions.contains(&"DEMO_ISSUED"), "{actions:?}");
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action == "DEMO_REVOKED")
+                .count(),
+            1
+        );
+        for (_, detail) in &audit {
+            assert!(
+                !detail.contains(&code) && !detail.contains(&link),
+                "{detail}"
+            );
+        }
+
+        // Retrait du droit (désactivé puis supprimé) : effet immédiat.
+        sqlx::query("UPDATE demo_link_operators SET disabled_at = 1 WHERE identity_id = 'id-1'")
+            .execute(&test.pool)
+            .await
+            .expect("disable operator");
+        let (status, _, _) = demo_links_call(
+            &app,
+            "GET",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        sqlx::query("DELETE FROM demo_link_operators WHERE identity_id = 'id-1'")
+            .execute(&test.pool)
+            .await
+            .expect("delete operator");
+        let (status, _, _) = demo_links_call(
+            &app,
+            "GET",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Invitation préexistante #164 (sans kind explicite) :
+        // révocable par l'opérateur, échange ensuite refusé.
+        grant_demo_operator(&test, "id-1", &["tenant-a"]).await;
+        let legacy_code = "code-demo-legacy-167-aaaaaaaaaaaaaaaa";
+        let legacy_id = issue_demo(&test, "tenant-a", legacy_code, 900, false).await;
+        let (status, _, body) = demo_links_call(
+            &app,
+            "POST",
+            &format!("/settings/demo-links/{legacy_id}/revoke"),
+            Some(&session),
+            Some(&csrf),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).expect("legacy revoked")["kind"],
+            "disposable"
+        );
+        let (status, _, _) = exchange(&app, &format!(r#"{{"code":"{legacy_code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Purge après rétention : parent révoqué et enfants partent,
+        // l'audit reste.
+        let old = unix_timestamp().expect("now") - DEMO_RETENTION_SECONDS - 60;
+        sqlx::query(
+            "UPDATE demo_invitations SET revoked_at = $1 \
+             WHERE id = $2 OR parent_invitation_id = $2",
+        )
+        .bind(old)
+        .bind(&invitation_id)
+        .execute(&test.pool)
+        .await
+        .expect("age revoked");
+        assert!(purge_demo_records_once(&test.state).await);
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM demo_invitations WHERE id = $1 OR parent_invitation_id = $1",
+        )
+        .bind(&invitation_id)
+        .fetch_one(&test.pool)
+        .await
+        .expect("remaining");
+        assert_eq!(remaining, 0);
+        let audit_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE entity_id = $1")
+                .bind(&invitation_id)
+                .fetch_one(&test.pool)
+                .await
+                .expect("audit remains");
+        assert!(audit_count >= 2);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_links_issue_quota_shared_across_instances() {
+        let test = test_app("read").await;
+        let app = demo_links_app(&test);
+        let app2 = demo_links_app(&test);
+        let (session, csrf) = operator_session(&app).await;
+        grant_demo_operator(&test, "id-1", &["tenant-a"]).await;
+        for index in 0..DEMO_LINK_ISSUE_LIMIT {
+            let instance = if index % 2 == 0 { &app } else { &app2 };
+            let (status, _, body) = demo_links_call(
+                instance,
+                "POST",
+                "/settings/demo-links",
+                Some(&session),
+                Some(&csrf),
+                r#"{"tenant_id":"tenant-a","kind":"disposable"}"#,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{index}: {body}");
+        }
+        let (status, _, _) = demo_links_call(
+            &app2,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            Some(&csrf),
+            r#"{"tenant_id":"tenant-a","kind":"durable"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "quota partagé");
+        assert_eq!(invitation_count(&test).await, DEMO_LINK_ISSUE_LIMIT);
         let _ = std::fs::remove_file(&test.db_path);
     }
 

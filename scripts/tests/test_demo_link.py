@@ -46,6 +46,7 @@ class DemoLinkScriptTest(unittest.TestCase):
             "0024_demo_claim.sql",
             "0025_browser_binding.sql",
             "0026_browser_binding_locks.sql",
+            "0027_demo_link_operators.sql",
         ):
             conn.executescript((ROOT / "migrations" / migration).read_text())
         conn.commit()
@@ -119,6 +120,98 @@ class DemoLinkScriptTest(unittest.TestCase):
         self.assertEqual(actions, ["DEMO_ISSUED", "DEMO_REVOKED"])
         # Seconde révocation : refus explicite côté opérateur.
         self.assertNotEqual(self.run_script("revoke", "--invitation", invitation_id).returncode, 0)
+
+    def test_durable_issue_revoke_cascade_and_purge(self) -> None:
+        result = self.run_script(
+            "issue", "--tenant", "tenant-demo-fictif", "--kind", "durable"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("aucune expiration courte", result.stdout)
+        invitation_id = result.stdout.split("invitation_id: ")[1].splitlines()[0]
+        conn = sqlite3.connect(self.db_path)
+        kind, expires_at, issued_by = conn.execute(
+            "SELECT kind, expires_at, issued_by_actor FROM demo_invitations WHERE id = ?",
+            (invitation_id,),
+        ).fetchone()
+        self.assertEqual(kind, "durable")
+        self.assertEqual(expires_at, 253402300799)
+        self.assertEqual(issued_by, "operator-script")
+        detail = conn.execute(
+            "SELECT detail_json FROM audit_log WHERE action = 'DEMO_ISSUED'"
+        ).fetchone()[0]
+        self.assertIn('"kind":"durable"', detail)
+        # Enfant d'échange + session, comme le serveur les crée.
+        now = int(time.time())
+        conn.execute(
+            "INSERT INTO browser_identities (id, issuer, subject, tenant_id, actor_id, "
+            "scopes, created_at, updated_at) VALUES ('ident-enfant', 'ohada-demo', "
+            "'inv-enfant', 'tenant-demo-fictif', 'demo-guest', 'read', ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO demo_invitations (id, code_hash, tenant_id, identity_id, "
+            "created_at, expires_at, consumed_at, kind, parent_invitation_id) VALUES "
+            "('inv-enfant', 'hash-enfant', 'tenant-demo-fictif', 'ident-enfant', ?, ?, ?, "
+            "'disposable', ?)",
+            (now, now + 900, now, invitation_id),
+        )
+        conn.execute(
+            "INSERT INTO browser_sessions (id_hash, identity_id, created_at, expires_at, "
+            "revoked_at, last_seen_at) VALUES ('hash-enfant', 'ident-enfant', ?, ?, NULL, ?)",
+            (now, now + 3600, now),
+        )
+        # Parent actif ancien : la purge ne le touche pas.
+        conn.execute(
+            "UPDATE demo_invitations SET created_at = ? WHERE id = ?",
+            (now - 3 * 24 * 3600, invitation_id),
+        )
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.run_script("purge").returncode, 0)
+        conn = sqlite3.connect(self.db_path)
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM demo_invitations WHERE id = ?", (invitation_id,)
+            ).fetchone()[0],
+            1,
+        )
+        conn.close()
+
+        result = self.run_script("revoke", "--invitation", invitation_id)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute(
+            "SELECT id, revoked_at FROM demo_invitations ORDER BY id"
+        ).fetchall()
+        self.assertTrue(all(revoked is not None for _, revoked in rows), rows)
+        self.assertIsNotNone(
+            conn.execute(
+                "SELECT disabled_at FROM browser_identities WHERE id = 'ident-enfant'"
+            ).fetchone()[0]
+        )
+        self.assertIsNotNone(
+            conn.execute(
+                "SELECT revoked_at FROM browser_sessions WHERE id_hash = 'hash-enfant'"
+            ).fetchone()[0]
+        )
+        detail = conn.execute(
+            "SELECT detail_json FROM audit_log WHERE action = 'DEMO_REVOKED'"
+        ).fetchone()[0]
+        self.assertIn('"kind":"durable"', detail)
+        # Rétention écoulée : parent et enfant purgés, audit conservé.
+        old = now - 3 * 24 * 3600
+        conn.execute("UPDATE demo_invitations SET revoked_at = ?", (old,))
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.run_script("purge").returncode, 0)
+        conn = sqlite3.connect(self.db_path)
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM demo_invitations").fetchone()[0], 0
+        )
+        self.assertEqual(
+            conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0], 2
+        )
+        conn.close()
 
     def test_issue_refuses_tenant_outside_allowlist(self) -> None:
         result = self.run_script("issue", "--tenant", "tenant-reel")

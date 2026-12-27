@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Émission / révocation / nettoyage des liens de démo (#164).
+"""Émission / révocation / nettoyage des liens de démo (#164, #167).
 
-Procédure opérateur uniquement : aucune route publique d'émission,
-aucun bouton de partage dans le produit. Le code est généré par un
-CSPRNG (`secrets`), stocké uniquement haché (HMAC-SHA256 avec
-`API_TOKEN_HASH_KEY`, même clé que le serveur), TTL 15 minutes,
-tenant fictif obligatoirement dans `OHADA_DEMO_TENANT_IDS`.
+Procédure opérateur de secours, compatible avec l'émission depuis
+Réglages (#167) : le code est généré par un CSPRNG (`secrets`),
+stocké uniquement haché (HMAC-SHA256 avec `API_TOKEN_HASH_KEY`,
+même clé que le serveur), tenant fictif obligatoirement dans
+`OHADA_DEMO_TENANT_IDS`. Deux types : jetable (défaut, TTL
+15 minutes, usage unique) et durable (`--kind durable`,
+réutilisable sans expiration courte, révocation manuelle en
+cascade sur les sessions ouvertes).
 
 Le lien complet n'est imprimé qu'une fois, sur le terminal de
 l'opérateur : toute personne qui le reçoit peut le consommer en
@@ -20,6 +23,7 @@ Environnement requis :
 
 Exemples (valeurs fictives) :
   python3 scripts/demo_link.py issue --tenant tenant-demo-fictif
+  python3 scripts/demo_link.py issue --tenant tenant-demo-fictif --kind durable
   python3 scripts/demo_link.py revoke --invitation <id>
   python3 scripts/demo_link.py purge
 """
@@ -41,6 +45,8 @@ import uuid
 from urllib.parse import parse_qsl, unquote, urlparse
 
 CODE_TTL_SECONDS = 15 * 60
+# Expiration sentinelle d'un lien durable (9999-12-31), comme le serveur.
+DURABLE_EXPIRES_AT = 253402300799
 RETENTION_SECONDS = 24 * 60 * 60
 DEMO_ISSUER = "ohada-demo"
 SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -261,7 +267,7 @@ def validate_public_origin(value: str) -> str:
     )
 
 
-def issue(tenant_id: str, actor: str) -> None:
+def issue(tenant_id: str, actor: str, kind: str = "disposable") -> None:
     if not SAFE_ID.fullmatch(tenant_id) or not SAFE_ID.fullmatch(actor):
         raise fail("tenant/acteur invalide")
     origin = validate_public_origin(env_required("OHADA_PUBLIC_ORIGIN"))
@@ -274,7 +280,10 @@ def issue(tenant_id: str, actor: str) -> None:
     db = open_db()
     if db.scalar("SELECT id FROM tenants WHERE id = ?", (tenant_id,)) is None:
         raise fail("tenant inconnu en base")
+    if kind not in ("disposable", "durable"):
+        raise fail("type de lien invalide")
     now = int(time.time())
+    expires_at = now + CODE_TTL_SECONDS if kind == "disposable" else DURABLE_EXPIRES_AT
     invitation_id = str(uuid.uuid4())
     identity_id = str(uuid.uuid4())
     code = secrets.token_urlsafe(32)
@@ -288,16 +297,21 @@ def issue(tenant_id: str, actor: str) -> None:
             ),
             (
                 "INSERT INTO demo_invitations (id, code_hash, tenant_id, identity_id, "
-                "created_at, expires_at, consumed_at, revoked_at, session_id_hash) "
-                "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)",
-                (invitation_id, code_hash(key, code), tenant_id, identity_id, now, now + CODE_TTL_SECONDS),
+                "created_at, expires_at, consumed_at, revoked_at, session_id_hash, kind, "
+                "issued_by_actor) "
+                "VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, 'operator-script')",
+                (invitation_id, code_hash(key, code), tenant_id, identity_id, now, expires_at, kind),
             ),
-            (audit_sql(), (str(uuid.uuid4()), tenant_id, "DEMO_ISSUED", invitation_id, '{"detail":"issued"}')),
+            (audit_sql(), (str(uuid.uuid4()), tenant_id, "DEMO_ISSUED", invitation_id,
+                           '{"detail":"issued","kind":"%s"}' % kind)),
         ]
     )
     print(f"invitation_id: {invitation_id}")
     print(f"tenant_id: {tenant_id} (lecture seule, session 60 min max)")
-    print(f"expires_at: {now + CODE_TTL_SECONDS} (code valable 15 min)")
+    if kind == "disposable":
+        print(f"expires_at: {expires_at} (code valable 15 min, usage unique)")
+    else:
+        print("expires_at: aucune expiration courte (réutilisable, révocation manuelle)")
     print("lien (à transmettre une fois, canal validé ; non nominatif) :")
     print(f"{origin}/connexion/demo#code={code}")
 
@@ -312,21 +326,32 @@ def revoke(invitation_id: str) -> None:
     )
     if row_tenant is None:
         raise fail("invitation inconnue ou déjà révoquée")
+    kind = db.scalar(
+        "SELECT kind FROM demo_invitations WHERE id = ?",
+        (invitation_id,),
+    ) or "disposable"
     now = int(time.time())
     db.run(
         [
-            ("UPDATE demo_invitations SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (now, invitation_id)),
+            ("UPDATE demo_invitations SET revoked_at = ?, claim_hash = NULL, "
+             "claim_expires_at = NULL WHERE id = ? AND revoked_at IS NULL", (now, invitation_id)),
+            # Cascade durable (#167) : enfants d'échange, leurs
+            # identités et toutes les sessions du lien fermées.
+            ("UPDATE demo_invitations SET revoked_at = ?, claim_hash = NULL, "
+             "claim_expires_at = NULL WHERE parent_invitation_id = ? AND revoked_at IS NULL",
+             (now, invitation_id)),
             (
                 "UPDATE browser_identities SET disabled_at = ?, updated_at = ? WHERE id IN "
-                "(SELECT identity_id FROM demo_invitations WHERE id = ?)",
-                (now, now, invitation_id),
+                "(SELECT identity_id FROM demo_invitations WHERE id = ? OR parent_invitation_id = ?)",
+                (now, now, invitation_id, invitation_id),
             ),
             (
                 "UPDATE browser_sessions SET revoked_at = ? WHERE revoked_at IS NULL AND identity_id IN "
-                "(SELECT identity_id FROM demo_invitations WHERE id = ?)",
-                (now, invitation_id),
+                "(SELECT identity_id FROM demo_invitations WHERE id = ? OR parent_invitation_id = ?)",
+                (now, invitation_id, invitation_id),
             ),
-            (audit_sql(), (str(uuid.uuid4()), row_tenant, "DEMO_REVOKED", invitation_id, '{"detail":"revoked"}')),
+            (audit_sql(), (str(uuid.uuid4()), row_tenant, "DEMO_REVOKED", invitation_id,
+                           '{"detail":"revoked","kind":"%s"}' % kind)),
         ]
     )
     print(f"invitation révoquée: {invitation_id} (session démo éventuelle fermée)")
@@ -343,7 +368,12 @@ def purge() -> None:
                 f"(SELECT identity_id FROM demo_invitations WHERE {terminal})",
                 (cutoff,),
             ),
-            (f"DELETE FROM demo_invitations WHERE {terminal}", (cutoff,)),
+            # Enfants terminaux d'abord, parents sans enfant restant
+            # ensuite : un parent durable actif n'est jamais terminal.
+            (f"DELETE FROM demo_invitations WHERE parent_invitation_id IS NOT NULL AND {terminal}", (cutoff,)),
+            (f"DELETE FROM demo_invitations WHERE {terminal} AND NOT EXISTS "
+             "(SELECT 1 FROM demo_invitations child WHERE child.parent_invitation_id = demo_invitations.id)",
+             (cutoff,)),
             (
                 "DELETE FROM browser_identities WHERE issuer = ? "
                 "AND id NOT IN (SELECT identity_id FROM demo_invitations)",
@@ -368,6 +398,16 @@ def purge() -> None:
                 "DELETE FROM api_auth_state WHERE token_hash LIKE ? "
                 "AND updated_at < ? AND (locked_until IS NULL OR locked_until <= ?)",
                 ("demo-exchange:%", cutoff, int(time.time())),
+            ),
+            (
+                "DELETE FROM api_auth_state WHERE token_hash LIKE ? "
+                "AND updated_at < ? AND (locked_until IS NULL OR locked_until <= ?)",
+                ("demo-link-issue:%", cutoff, int(time.time())),
+            ),
+            (
+                "DELETE FROM api_auth_state WHERE token_hash LIKE ? "
+                "AND updated_at < ? AND (locked_until IS NULL OR locked_until <= ?)",
+                ("binding-alloc:%", cutoff, int(time.time())),
             ),
             # Verrous de liaison : rétention 48 h, liaison active
             # (session/transaction/claim non expirés) jamais purgée.
@@ -401,12 +441,13 @@ def main() -> int:
     issue_parser = sub.add_parser("issue", help="émettre un lien de démo à usage unique")
     issue_parser.add_argument("--tenant", required=True)
     issue_parser.add_argument("--actor", default="demo-guest")
+    issue_parser.add_argument("--kind", choices=("disposable", "durable"), default="disposable")
     revoke_parser = sub.add_parser("revoke", help="révoquer une invitation et sa session")
     revoke_parser.add_argument("--invitation", required=True)
     sub.add_parser("purge", help="nettoyer les enregistrements terminaux anciens")
     args = parser.parse_args()
     if args.command == "issue":
-        issue(args.tenant, args.actor)
+        issue(args.tenant, args.actor, args.kind)
     elif args.command == "revoke":
         revoke(args.invitation)
     else:

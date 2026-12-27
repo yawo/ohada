@@ -81,6 +81,13 @@
     "/openapi.json": [
       "get"
     ],
+    "/settings/demo-links": [
+      "get",
+      "post"
+    ],
+    "/settings/demo-links/{invitation_id}/revoke": [
+      "post"
+    ],
     "/tenants": [
       "post"
     ],
@@ -146,8 +153,14 @@
     "CreateFinancialAccountRequest",
     "CreateTenantRequest",
     "CreateTenantResponse",
+    "DemoLinkIssueRequest",
+    "DemoLinkIssueResponse",
+    "DemoLinkKind",
+    "DemoLinkListResponse",
+    "DemoLinkRevokeResponse",
     "Document",
     "DocumentResponse",
+    "DurableDemoLink",
     "EntryInfo",
     "EntryProposal",
     "EntryProposalLine",
@@ -208,5 +221,5 @@
     "ThirdPartyView",
     "XofAmount"
   ],
-  "sha256_canonical": "a7f2ae4b16d8b453c0735e560eddcb79fdaa93e622dfaeac4640356861e236d5"
+  "sha256_canonical": "758e96f69933151d0b3976a1a049c34dc88ff5f4176b45d042dc93528852c84f"
 }

@@ -3272,3 +3272,400 @@ async fn pg_smoke_binding_allocation_quota_vs_purge_flag_off() -> Result<()> {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "session révoquée");
     Ok(())
 }
+
+/// #167 : émission depuis Réglages sur PostgreSQL réel — droit
+/// dédié distinct de `settings`, cible accordée seule, CSRF,
+/// Bearer refusé, lien durable réutilisable listé puis révoqué
+/// en cascade entre instances, jetable concurrent à un seul
+/// gagnant, quota d'émission partagé entre instances.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_demo_links_settings() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let operator_tenant = format!("tenant-operateur-{suffix}");
+    let demo_tenant = format!("tenant-demo-{suffix}");
+    let other_demo_tenant = format!("tenant-demo-autre-{suffix}");
+    let issuer = "https://issuer.example.test";
+    let origin = "https://app.example.test";
+    let demo = api_server::parse_demo_auth_config(|name| match name {
+        "OHADA_DEMO_LINK_ENABLED" => Some("true".to_owned()),
+        "OHADA_PUBLIC_ORIGIN" => Some(origin.to_owned()),
+        "OHADA_DEMO_TENANT_IDS" => Some(format!("{demo_tenant},{other_demo_tenant}")),
+        _ => None,
+    })?;
+    let state = api_server::test_support::with_fake_google_auth(
+        AppState::new(pool.clone(), vec![9u8; 32])?,
+        issuer,
+        &format!("sub-{suffix}"),
+        "alice@example.test",
+        origin,
+    )
+    .with_demo_auth(demo)?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: operator_tenant.clone(),
+                actor_id: "admin".to_owned(),
+                token: format!("jeton-operateur-{suffix}"),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Ci),
+            },
+            TenantCredential {
+                tenant_id: demo_tenant.clone(),
+                actor_id: "admin".to_owned(),
+                token: format!("jeton-demo-{suffix}"),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+            TenantCredential {
+                tenant_id: other_demo_tenant.clone(),
+                actor_id: "admin".to_owned(),
+                token: format!("jeton-demo-autre-{suffix}"),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+        ])
+        .await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let identity_id = format!("id-operateur-{suffix}");
+    sqlx::query(
+        "INSERT INTO browser_identities \
+         (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+          disabled_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'alice', NULL, 'read,settings', NULL, $5, $5)",
+    )
+    .bind(&identity_id)
+    .bind(issuer)
+    .bind(format!("sub-{suffix}"))
+    .bind(&operator_tenant)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let app = router(state.clone());
+    let app2 = router(state);
+
+    async fn raw(
+        app: Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Result<(StatusCode, axum::http::HeaderMap, String)> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::from(body.to_owned()))?)
+            .await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        Ok((
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    }
+
+    fn cookie_pair(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+        headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find_map(|cookie| {
+                let pair = cookie.split(';').next()?.trim();
+                pair.starts_with(&format!("{name}="))
+                    .then(|| pair.to_owned())
+            })
+    }
+
+    // Connexion Google simulée de l'opérateur.
+    let (status, headers, _) = raw(app.clone(), "GET", "/auth/google/start", &[], "").await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("location")
+        .to_owned();
+    let state_param = location
+        .split("state=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("state")
+        .to_owned();
+    let tx_cookie = cookie_pair(&headers, "__Secure-ohada_oidc_tx").expect("tx cookie");
+    let (status, headers, _) = raw(
+        app.clone(),
+        "POST",
+        "/auth/google/callback",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("cookie", &tx_cookie),
+        ],
+        &format!("code=good&state={state_param}"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let session = cookie_pair(&headers, "__Host-ohada_session").expect("session cookie");
+    let (status, _, body) = raw(app2.clone(), "GET", "/me", &[("cookie", &session)], "").await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let me: Value = serde_json::from_str(&body)?;
+    assert_eq!(me["tenant_id"], operator_tenant);
+    let csrf = me["csrf_token"].as_str().expect("csrf").to_owned();
+    let auth_headers = [
+        ("cookie", session.as_str()),
+        ("origin", origin),
+        ("x-ohada-csrf", csrf.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let issue_durable = format!(r#"{{"tenant_id":"{demo_tenant}","kind":"durable"}}"#);
+
+    // `settings` seul ne suffit pas ; Bearer jamais accepté.
+    let (status, _, _) = raw(
+        app.clone(),
+        "POST",
+        "/settings/demo-links",
+        &auth_headers,
+        &issue_durable,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "settings sans droit dédié");
+    sqlx::query(
+        "INSERT INTO demo_link_operators (identity_id, disabled_at, created_at, updated_at) \
+         VALUES ($1, NULL, $2, $2)",
+    )
+    .bind(&identity_id)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO demo_link_operator_targets (identity_id, tenant_id, created_at) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(&identity_id)
+    .bind(&demo_tenant)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let (status, _, _) = raw(
+        app.clone(),
+        "GET",
+        "/settings/demo-links",
+        &[("cookie", &session), ("authorization", "Bearer fictif")],
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "Bearer refusé");
+    // CSRF absent et cible non accordée refusés sans création.
+    let (status, _, _) = raw(
+        app.clone(),
+        "POST",
+        "/settings/demo-links",
+        &[
+            ("cookie", &session),
+            ("origin", origin),
+            ("content-type", "application/json"),
+        ],
+        &issue_durable,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "sans CSRF");
+    let (status, _, _) = raw(
+        app.clone(),
+        "POST",
+        "/settings/demo-links",
+        &auth_headers,
+        &format!(r#"{{"tenant_id":"{other_demo_tenant}","kind":"durable"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "cible non accordée");
+
+    // Émission durable sur une instance, liste sur l'autre.
+    let (status, _, body) = raw(
+        app.clone(),
+        "POST",
+        "/settings/demo-links",
+        &auth_headers,
+        &issue_durable,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let issued: Value = serde_json::from_str(&body)?;
+    let invitation_id = issued["invitation_id"].as_str().expect("id").to_owned();
+    assert!(issued["expires_at"].is_null());
+    let link = issued["link"].as_str().expect("link").to_owned();
+    let code = link
+        .strip_prefix(&format!("{origin}/connexion/demo#code="))
+        .expect("lien depuis OHADA_PUBLIC_ORIGIN")
+        .to_owned();
+    let (status, _, body) = raw(
+        app2.clone(),
+        "GET",
+        "/settings/demo-links",
+        &[("cookie", &session)],
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&code), "liste sans secret");
+    let list: Value = serde_json::from_str(&body)?;
+    assert_eq!(list["tenant_ids"], serde_json::json!([demo_tenant]));
+    assert_eq!(list["durable_links"][0]["invitation_id"], invitation_id);
+
+    // Deux échanges du même lien durable : deux sessions read.
+    let mut guests = Vec::new();
+    for _ in 0..2 {
+        let (status, headers, body) = raw(
+            app.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            &[("origin", origin), ("content-type", "application/json")],
+            &format!(r#"{{"code":"{code}"}}"#),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let exchange: Value = serde_json::from_str(&body)?;
+        assert_eq!(exchange["tenant_id"], demo_tenant);
+        let claim = exchange["claim"].as_str().expect("claim").to_owned();
+        let binding =
+            cookie_pair(&headers, "__Secure-ohada_browser_binding").expect("binding cookie");
+        let (status, headers, body) = raw(
+            app2.clone(),
+            "POST",
+            "/auth/demo/claim",
+            &[
+                ("origin", origin),
+                ("content-type", "application/json"),
+                ("cookie", &binding),
+            ],
+            &format!(r#"{{"claim":"{claim}"}}"#),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        guests.push(cookie_pair(&headers, "__Host-ohada_demo_session").expect("guest cookie"));
+    }
+    for guest in &guests {
+        let (status, _, body) = raw(app.clone(), "GET", "/me", &[("cookie", guest)], "").await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let me: Value = serde_json::from_str(&body)?;
+        assert_eq!(me["tenant_id"], demo_tenant);
+        assert_eq!(me["auth_method"], "demo_session");
+        assert_eq!(me["scopes"], serde_json::json!(["read"]));
+    }
+
+    // Révocation sur l'autre instance : cascade complète.
+    let (status, _, body) = raw(
+        app2.clone(),
+        "POST",
+        &format!("/settings/demo-links/{invitation_id}/revoke"),
+        &auth_headers,
+        "{}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for guest in &guests {
+        let (status, _, _) = raw(app.clone(), "GET", "/me", &[("cookie", guest)], "").await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _, _) = raw(
+        app.clone(),
+        "POST",
+        "/auth/demo/exchange",
+        &[("origin", origin), ("content-type", "application/json")],
+        &format!(r#"{{"code":"{code}"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "durable révoqué refusé");
+    let audit_actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_log WHERE entity_id = $1 ORDER BY action")
+            .bind(&invitation_id)
+            .fetch_all(&pool)
+            .await?;
+    assert!(audit_actions.iter().any(|action| action == "DEMO_ISSUED"));
+    assert!(audit_actions.iter().any(|action| action == "DEMO_REVOKED"));
+
+    // Jetable concurrent entre instances : un seul gagnant.
+    let (status, _, body) = raw(
+        app.clone(),
+        "POST",
+        "/settings/demo-links",
+        &auth_headers,
+        &format!(r#"{{"tenant_id":"{demo_tenant}","kind":"disposable"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let issued: Value = serde_json::from_str(&body)?;
+    let disposable_code = issued["link"]
+        .as_str()
+        .expect("link")
+        .strip_prefix(&format!("{origin}/connexion/demo#code="))
+        .expect("lien")
+        .to_owned();
+    let exchange_body = format!(r#"{{"code":"{disposable_code}"}}"#);
+    let exchange_headers = [("origin", origin), ("content-type", "application/json")];
+    let (first, second) = tokio::join!(
+        raw(
+            app.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            &exchange_headers,
+            &exchange_body
+        ),
+        raw(
+            app2.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            &exchange_headers,
+            &exchange_body
+        )
+    );
+    let mut statuses = vec![first?.0, second?.0];
+    statuses.sort_by_key(|status| status.as_u16());
+    assert_eq!(statuses, vec![StatusCode::OK, StatusCode::UNAUTHORIZED]);
+
+    // Quota partagé : 2 émissions déjà comptées, 18 de plus
+    // entre instances, la 21e refusée sans création.
+    for index in 0..18 {
+        let instance = if index % 2 == 0 { &app } else { &app2 };
+        let (status, _, body) = raw(
+            instance.clone(),
+            "POST",
+            "/settings/demo-links",
+            &auth_headers,
+            &format!(r#"{{"tenant_id":"{demo_tenant}","kind":"disposable"}}"#),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{index}: {body}");
+    }
+    let (status, _, _) = raw(
+        app2.clone(),
+        "POST",
+        "/settings/demo-links",
+        &auth_headers,
+        &issue_durable,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "quota partagé PG");
+    let issued_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM demo_invitations \
+         WHERE issued_by_identity_id = $1 AND parent_invitation_id IS NULL",
+    )
+    .bind(&identity_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(issued_count, 20);
+    Ok(())
+}

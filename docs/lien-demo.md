@@ -1,4 +1,4 @@
-# Lien de démo à usage unique (#164)
+# Liens de démo jetables et durables (#164, #167)
 
 Permettre à un invité d'ouvrir une démo OHADA sans compte Google ni
 saisie de jeton : accès **lecture seule** à un tenant fictif approuvé,
@@ -6,8 +6,10 @@ pour une courte durée. **Désactivé par défaut** : rien ne se met en
 service sans les étapes opérateur ci-dessous et un feu vert explicite
 séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
 
-> **« Usage unique » ne signifie pas « nominatif ».** Toute personne
-> qui reçoit le lien peut le consommer en premier. N'envoyer un lien
+> **Ni jetable ni durable ne sont nominatifs.** Toute personne qui
+> reçoit un jetable peut le consommer en premier ; toute personne qui
+> reçoit un durable peut ouvrir une session jusqu'à sa révocation.
+> N'envoyer un lien
 > qu'à des destinataires validés, pour une démonstration fictive.
 > Pour un collaborateur, un expert ou des données réelles, passer par
 > la [connexion Google](connexion-google.md) avec une association
@@ -35,7 +37,10 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   en base** (`UPDATE … WHERE consumed_at IS NULL`) et création de la
   session dans la même transaction : deux POST concurrents, deux
   instances, un seul gagne. **Aucun cookie n'est déposé à
-  l'échange** : la réponse rend un claim court (2 min, mémoire
+  l'échange** (jetable consommé atomiquement ; durable jamais
+  consommé, chaque échange crée une identité et une invitation
+  enfant à usage unique qui porte claim et session, le parcours
+  claim/abort restant identique) : la réponse rend un claim court (2 min, mémoire
   navigateur uniquement, stocké haché). La page revalide son état
   multi-onglets (génération/configuration inchangées, `/me` sans
   session) puis présente le claim à `POST /auth/demo/claim` ; le
@@ -89,8 +94,11 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   invite à se
   déconnecter ou à utiliser une fenêtre privée, sans modifier
   l'URL API ni le jeton gardé par Réglages.
-- TTL : **15 min** pour le code, **60 min maximum** pour la session
-  démo. Quota d'échange **par source** : 30 échecs / 5 min
+- TTL : **15 min** pour le code jetable ; le lien durable n'a pas
+  d'expiration courte et reste réutilisable jusqu'à révocation
+  manuelle (liste et révocation dans Réglages, cascade sur enfants,
+  identités et sessions ouvertes par ce lien). Dans les deux cas,
+  **60 min maximum** pour la session démo, toujours `read`. Quota d'échange **par source** : 30 échecs / 5 min
   verrouillent cette source seule 5 min (compteur en base, partagé
   entre instances, clé hachée préfixée). Par défaut, la source est
   l'adresse du pair TCP et `X-Forwarded-For` est entièrement
@@ -104,8 +112,12 @@ séparé (aucun déploiement, aucun changement IAM/IAP dans cette PR).
   ignorées ; en-tête inexploitable ou hors bornes, repli pair TCP.
   IPv6 regroupée par /64. L'origine est validée avant tout accès
   base : une origine étrangère n'alimente aucun quota. Aucun
-  secret journalisé ; audit émission/échange/claim/révocation par
-  identifiant d'invitation non secret. Enregistrements terminaux,
+  secret journalisé ; audit émission/échange/claim/révocation des
+  deux types par identifiant d'invitation non secret (type et
+  parent le cas échéant, jamais code ni lien). Un parent durable
+  actif n'est jamais purgé pour ancienneté ; enfants terminaux
+  d'abord, parent révoqué seulement après rétention et sans enfant
+  restant, audit conservé. Enregistrements terminaux,
   claims expirés et compteurs de quota démo purgés après 24 h de
   rétention, hors chemin public : tâche de fond du serveur
   (démarrage puis chaque heure) ou `purge` ci-dessous, jamais à
@@ -191,10 +203,73 @@ Flag ouvert avec origine ou liste invalide/absente = démarrage
 bloqué avant toute opération DB. Flag fermé = échange arrêté et
 sessions démo refusées, Google et Bearer inchangés (rollback).
 
-## Émission et révocation (opérateur uniquement)
+## Émission et révocation
 
-Aucune route publique d'émission, aucun bouton de partage dans le
-produit. Procédure reproductible : `scripts/demo_link.py`
+### Depuis Réglages (#167)
+
+Un opérateur connecté par Google avec un **droit dédié en base**,
+distinct de `read`/`hitl`/`settings` (jamais `admin`), voit la carte
+« Liens de démo » dans Réglages après confirmation serveur
+(`GET /settings/demo-links`). Bearer, session démo et scopes
+ordinaires seuls sont refusés ; flag fermé = 404, carte absente.
+Il choisit uniquement parmi les tenants fictifs **accordés à son
+identité** et présents dans `OHADA_DEMO_TENANT_IDS` (intersection
+relue à chaque requête : retrait du droit ou d'une cible effectif à
+la requête suivante), puis le type :
+
+- **jetable** : code 15 min, usage unique à la confirmation ;
+- **durable** : réutilisable sans expiration courte, listé dans
+  Réglages (identifiant non secret, tenant, dates, émetteur — jamais
+  code ni lien) et révocable manuellement, cascade comprise.
+
+`POST /settings/demo-links` (même origine exacte, CSRF de session)
+génère le code côté serveur, le stocke en HMAC, construit le lien
+depuis `OHADA_PUBLIC_ORIGIN` uniquement et écrit invitation + audit
+sans secret dans la même transaction. Quota d'émission **20 liens
+par opérateur et par heure** (jetables + durables, compteur en base
+partagé entre instances, 429 sans création au-delà), sans effet sur
+le quota d'échange invité. Générer ne change ni le tenant actif ni
+la session opérateur. Le lien complet n'existe que dans la réponse
+`private, no-store` et en mémoire de l'onglet : copie explicite
+(repli manuel si refusée), aucune ouverture automatique, aucun
+stockage navigateur/log/télémétrie/capture, effacé à la fermeture,
+à l'expiration du jetable ou au changement de session.
+`POST /settings/demo-links/{invitation_id}/revoke` révoque durable
+(ou jetable par identifiant) de façon idempotente, avec audit
+seulement si quelque chose se ferme effectivement.
+
+Attribution/retrait du droit (opérateur base, identifiants fictifs ;
+aucune habilitation réelle n'est faite par la PR) :
+
+```sql
+-- Accorder le droit et une cible fictive à une identité Google
+-- déjà associée (browser_identities, tenant = son tenant actif).
+INSERT INTO demo_link_operators (identity_id, disabled_at, created_at, updated_at)
+VALUES ('<identity_id>', NULL, <epoch>, <epoch>)
+ON CONFLICT (identity_id) DO UPDATE
+  SET disabled_at = NULL, updated_at = <epoch>;
+INSERT INTO demo_link_operator_targets (identity_id, tenant_id, created_at)
+VALUES ('<identity_id>', '<tenant-fictif>', <epoch>)
+ON CONFLICT DO NOTHING;
+
+-- Retirer une cible, puis le droit (effet à la requête suivante ;
+-- les liens déjà émis restent révocables par un autre opérateur
+-- accordé, ou par le script ci-dessous).
+DELETE FROM demo_link_operator_targets
+ WHERE identity_id = '<identity_id>' AND tenant_id = '<tenant-fictif>';
+UPDATE demo_link_operators SET disabled_at = <epoch>, updated_at = <epoch>
+ WHERE identity_id = '<identity_id>';
+-- ou suppression complète : DELETE FROM demo_link_operators
+--  WHERE identity_id = '<identity_id>'; (cibles en cascade)
+```
+
+Le tenant accordé doit aussi figurer dans `OHADA_DEMO_TENANT_IDS`,
+sinon il n'est ni listé ni émissible. Ne jamais accorder un tenant
+réel : la session invitée est `read`, mais sur tout l'espace choisi.
+
+### Script opérateur (secours)
+
+Procédure reproductible : `scripts/demo_link.py`
 (CSPRNG `secrets`, stockage HMAC uniquement, même clé que le
 serveur). Environnement requis, hors dépôt : `DATABASE_URL`,
 `API_TOKEN_HASH_KEY` (≥ 32 octets), `OHADA_PUBLIC_ORIGIN`,
@@ -211,10 +286,11 @@ obligatoire, aucun identifiant intégré, séparateurs
 query/fragment rejetés même vides, port par défaut normalisé.
 
 ```bash
-# Émettre (lien imprimé une fois, sur le terminal opérateur)
+# Émettre un jetable (défaut) ou un durable ; lien imprimé une fois
 python3 scripts/demo_link.py issue --tenant <tenant-fictif>
+python3 scripts/demo_link.py issue --tenant <tenant-fictif> --kind durable
 
-# Révoquer une invitation et sa session éventuelle, sans toucher
+# Révoquer (cascade enfants/sessions pour un durable), sans toucher
 # aux autres invitations, sessions Google ni jetons du tenant
 python3 scripts/demo_link.py revoke --invitation <id>
 
@@ -237,4 +313,5 @@ invitations en base deviennent inertes (purge possible ensuite).
 
 Atterrissage avec fixture, URL déjà nettoyée :
 `docs/demo-164/atterrissage-{1440,390,320}.png` (générées par
-`frontend/tests/demo-164.spec.ts`).
+`frontend/tests/demo-164.spec.ts`). Aucune capture, trace ou vidéo
+avec un lien valide : le spec #167 les désactive.
