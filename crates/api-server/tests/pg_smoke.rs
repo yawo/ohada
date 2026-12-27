@@ -4043,3 +4043,176 @@ async fn pg_smoke_wave_sync_route() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+/// #176 sur PostgreSQL 17 réel : intake WhatsApp (secret, doublon
+/// concurrent sous l'unicité `(tenant_id, sha256)` réelle) puis
+/// liste des pièces reçues (sender depuis l'audit, scope read,
+/// autre tenant 403). Providers fictifs du pilote Togo.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_whatsapp_intake_and_received_list() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-wa-{s}");
+    let other_tenant = format!("tenant-wa-other-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet WhatsApp PG', 'TG', 'now'),
+                ('{other_tenant}', 'Autre cabinet PG', 'TG', 'now');
+         INSERT INTO third_parties
+         (id, tenant_id, kind, name, tax_id, is_resident, created_at)
+         VALUES ('tp-wa-{s}', '{tenant}', 'SUPPLIER',
+                 'Fournisseur Fictif Pilote Togo', 'NIF-FICTIF-TG-114', 1, 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+    seed_accounts(&pool).await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1)",
+        )
+        .bind(&tenant)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&pool)
+        .await?;
+    }
+    let storage_dir = std::env::temp_dir().join(format!("ohada-wa-pg-{}", Uuid::new_v4().simple()));
+    let secret = "secret-intake-pg-fictif-32-octets-min";
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
+        .with_ingestion(api_server::test_support::pilot_togo_ingestion(
+            storage_dir.clone(),
+        )?)
+        .with_whatsapp_intake(api_server::WhatsAppIntakeConfig::new(
+            true,
+            Some(secret.as_bytes().to_vec()),
+            60,
+        )?);
+    let read_token = Uuid::new_v4().simple().to_string();
+    let other_token = Uuid::new_v4().simple().to_string();
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "reader-wa".to_owned(),
+                token: read_token.clone(),
+                scopes: vec![ApiScope::Read],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "reader-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Read],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+    let intake = |app: Router, message_id: &'static str| {
+        let uri = format!("/intake/whatsapp/{tenant}");
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/pdf")
+                        .header("x-intake-secret", secret)
+                        .header("x-intake-sender", "+22890000000")
+                        .header("x-intake-message-id", message_id)
+                        .body(Body::from("%PDF-1.4 facture whatsapp pg 176"))
+                        .expect("intake request"),
+                )
+                .await
+                .expect("router response");
+            let status = response.status();
+            let value: Value = serde_json::from_slice(
+                &to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("response body"),
+            )
+            .expect("response is JSON");
+            (status, value)
+        }
+    };
+    // Mêmes octets en parallèle sur PostgreSQL : un 202, un
+    // acquittement doublon 200, même document.
+    let ((status_a, value_a), (status_b, value_b)) = tokio::join!(
+        intake(app.clone(), "wamid.pg-a"),
+        intake(app.clone(), "wamid.pg-b")
+    );
+    let mut statuses = vec![status_a, status_b];
+    statuses.sort();
+    assert_eq!(statuses, vec![StatusCode::OK, StatusCode::ACCEPTED]);
+    assert_eq!(value_a["document_id"], value_b["document_id"]);
+    let document_id = value_a["document_id"].as_str().unwrap().to_owned();
+    let docs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM source_documents WHERE tenant_id = $1 AND channel = 'WHATSAPP'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(docs, 1);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log \
+         WHERE tenant_id = $1 AND action = 'DOCUMENT_RECEIVED' AND entity_id = $2",
+    )
+    .bind(&tenant)
+    .bind(&document_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audits, 1);
+    // Pipeline après la réponse : tâche HITL unique.
+    let mut tasks = 0i64;
+    for _ in 0..200 {
+        tasks = sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
+            .bind(&document_id)
+            .fetch_one(&pool)
+            .await?;
+        if tasks == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(tasks, 1);
+    // Liste : sender depuis l'audit, statut dérivé, compteurs PG.
+    let (status, list) = request(
+        app.clone(),
+        &read_token,
+        "GET",
+        &format!("/tenants/{tenant}/documents?limit=50&channel=WHATSAPP"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let documents = list["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0]["id"], document_id);
+    assert_eq!(documents[0]["sender"], "+22890000000");
+    assert_eq!(documents[0]["status"], "PENDING_HITL");
+    assert_eq!(documents[0]["statement_lines_count"], 0);
+    // Autre tenant : 403.
+    let (status, _) = request(
+        app,
+        &other_token,
+        "GET",
+        &format!("/tenants/{tenant}/documents"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let _ = std::fs::remove_dir_all(storage_dir);
+    Ok(())
+}

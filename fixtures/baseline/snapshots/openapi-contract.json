@@ -75,6 +75,9 @@
     "/hitl/{task_id}/replay": [
       "post"
     ],
+    "/intake/whatsapp/{tenant_id}": [
+      "post"
+    ],
     "/me": [
       "get"
     ],
@@ -92,6 +95,9 @@
       "post"
     ],
     "/tenants/{tenant_id}/accounts": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/documents": [
       "get"
     ],
     "/tenants/{tenant_id}/documents/{doc_id}/file": [
@@ -196,6 +202,8 @@
     "MatchSuggestionListResponse",
     "MatchSuggestionView",
     "MeResponse",
+    "ReceivedDocument",
+    "ReceivedDocumentListResponse",
     "ReplayResponse",
     "ResolutionRequest",
     "ResolutionResponse",
@@ -231,7 +239,9 @@
     "WaveSyncDaySummary",
     "WaveSyncRequest",
     "WaveSyncSummary",
+    "WhatsAppIntakeDuplicateResponse",
+    "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "dfa817d5ec2568d2c2a97e1c4574a189dcc59495da1401a6c634d38e1084c4ec"
+  "sha256_canonical": "a5bb4a2255df75a7c35313b99ea1dbfebcb093606478e238462bd7c1b635891a"
 }
