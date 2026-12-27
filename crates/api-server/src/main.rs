@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use api_server::{
-    connect_database, parse_cors_origins, parse_demo_auth_config, parse_google_auth_config,
-    parse_sn_enabled, parse_tenant_credentials, parse_wave_config, parse_whatsapp_intake_config,
-    resolve_bind_address, router, run_migrations, seed_accounts, AppState,
+    connect_database, ensure_whatsapp_meta_tenant, parse_cors_origins, parse_demo_auth_config,
+    parse_google_auth_config, parse_sn_enabled, parse_tenant_credentials, parse_wave_config,
+    parse_whatsapp_intake_config, parse_whatsapp_meta_config, resolve_bind_address, router,
+    run_migrations, seed_accounts, AppState,
 };
 use std::env;
 
@@ -67,6 +68,17 @@ async fn main() -> Result<()> {
         Err(_) => Some(String::new()),
     })
     .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
+    // #179 : connecteur Meta fermé par défaut ; flag illisible ou
+    // flag ouvert sans App Secret, verify token (>= 32 caractères),
+    // access token, tenant destinataire ou secret d'intake #176 =
+    // démarrage bloqué, avant toute opération DB. Secrets
+    // d'environnement uniquement, jamais du dépôt ni des logs.
+    let whatsapp_meta = parse_whatsapp_meta_config(|name| match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => Some(String::new()),
+    })
+    .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     let sn_enabled = match env::var("OHADA_SN_ENABLED") {
         Ok(value) => parse_sn_enabled(Some(&value))?,
         Err(env::VarError::NotPresent) => parse_sn_enabled(None)?,
@@ -89,6 +101,7 @@ async fn main() -> Result<()> {
         .map(|value| parse_tenant_credentials(&value))
         .transpose()?;
     let pool = connect_database(&database_url).await?;
+    let pool_for_whatsapp_meta = pool.clone();
     // Plan comptable : seed idempotent depuis le catalogue embarqué,
     // après les migrations et avant de servir. Sans comptes, le ledger
     // rejette toute écriture (`unknown account`) ; un échec ici avorte
@@ -99,11 +112,16 @@ async fn main() -> Result<()> {
         .with_sn_enabled(sn_enabled)
         .with_wave_config(wave_config)
         .with_whatsapp_intake(whatsapp_intake)
+        .with_whatsapp_meta(whatsapp_meta.clone())
         .with_google_auth(google_auth)?
         .with_demo_auth(demo_auth)?;
     if let Some(credentials) = credentials {
         state.bootstrap_tokens(credentials).await?;
     }
+    // #179 : flag Meta ouvert, le tenant destinataire doit exister
+    // (après migrations et bootstrap éventuel), sinon démarrage
+    // refusé avant de servir.
+    ensure_whatsapp_meta_tenant(&pool_for_whatsapp_meta, &whatsapp_meta).await?;
     // Without provider credentials, the server still starts,
     // but POST /documents answers 503.
     let storage_dir = env::var("STORAGE_DIR").unwrap_or_else(|_| "storage".to_owned());

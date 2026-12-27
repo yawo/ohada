@@ -308,6 +308,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/webhooks/whatsapp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Verification d'URL du webhook WhatsApp Meta (#179)
+         * @description Sans session, sans CORS : hub.mode=subscribe et hub.verify_token compare a temps constant au token configure. Succes : 200 text/plain, corps = hub.challenge exactement. Token faux : 403. Parametre manquant ou mode autre : 400. Flag OHADA_WHATSAPP_META_ENABLED ferme (defaut) : 503, route montee en permanence.
+         */
+        get: operations["whatsappWebhookVerify"];
+        put?: never;
+        /**
+         * Evenements WhatsApp Meta : pieces document/image vers l'intake (#179)
+         * @description Sans session, sans CORS, sans CSRF : authentifie par X-Hub-Signature-256 (HMAC-SHA256 du corps brut avec l'App Secret, comparaison a temps constant ; absent/mal forme/different : 401, rien cree ni telecharge). Corps application/json limite a 4 Mio (413 au-dela). Seuls document/image (pdf/png/jpeg/webp, 20 Mio max) sont telecharges via Graph API puis remis a l'intake #176 (meme quota, deduplication sha256, audit DOCUMENT_RECEIVED, canal WHATSAPP, aucun financial_account_id) ; text/statuses/autres evenements ignores et comptes, expediteur sans numero (BSUID seul), hors liste, phone_number_id different, MIME/taille/sha256 refuses : acquittes 200 sans ingestion. Echec transitoire (reseau, 5xx/401/403/429 Graph, quota intake) : 500, Meta reessaie jusqu'a 7 jours. Reponse sans detail, token ni numero. Flag ferme : 503.
+         */
+        post: operations["whatsappWebhookReceive"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/documents": {
         parameters: {
             query?: never;
@@ -2614,6 +2638,118 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Error"];
                 };
+            };
+        };
+    };
+    whatsappWebhookVerify: {
+        parameters: {
+            query: {
+                "hub.mode": "subscribe";
+                /** @description Token choisi par nous, recopie dans le panneau Meta ; jamais journalise */
+                "hub.verify_token": string;
+                /** @description Renvoye tel quel en text/plain si le token est bon */
+                "hub.challenge": string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Challenge renvoye exactement */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Parametre manquant ou hub.mode autre que subscribe */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description hub.verify_token faux */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Connecteur Meta desactive (flag ferme) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    whatsappWebhookReceive: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description HMAC-SHA256 du corps brut avec l'App Secret */
+                "X-Hub-Signature-256": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Chaque message ingere, deduplique, refuse definitivement ou ignore */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        status?: "ok";
+                    };
+                };
+            };
+            /** @description Content-Type autre que application/json */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Signature absente, mal formee ou differente */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Corps au-dela de 4 Mio */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Au moins un echec transitoire : Meta reessaiera */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Connecteur Meta desactive (flag ferme) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

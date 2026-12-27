@@ -127,7 +127,7 @@ pub fn parse_whatsapp_intake_config(
 /// valeurs sont réduites par HMAC-SHA256 (clé de domaine fixe),
 /// puis les empreintes de même longueur sont comparées sans
 /// court-circuit. Ni `==` sur les chaînes, ni fuite de longueur.
-fn secret_matches(expected: &[u8], presented: &[u8]) -> bool {
+pub(crate) fn secret_matches(expected: &[u8], presented: &[u8]) -> bool {
     fn digest(value: &[u8]) -> [u8; 32] {
         let mut mac = Hmac::<Sha256>::new_from_slice(b"ohada-whatsapp-intake-secret")
             .unwrap_or_else(|_| Hmac::<Sha256>::new_from_slice(b"ohada").expect("hmac key"));
@@ -144,7 +144,7 @@ fn secret_matches(expected: &[u8], presented: &[u8]) -> bool {
 }
 
 /// E.164 strict : `+`, premier chiffre non nul, 7 à 15 chiffres.
-fn valid_e164(value: &str) -> bool {
+pub(crate) fn valid_e164(value: &str) -> bool {
     let Some(digits) = value.strip_prefix('+') else {
         return false;
     };
@@ -255,116 +255,91 @@ fn coded_error(status: StatusCode, code: &'static str) -> ApiError {
     ApiError::new(status, code)
 }
 
-/// `POST /intake/whatsapp/{tenant_id}` (#176) : sans session, le
-/// connecteur n'envoie pas de cookie — `csrf_guard` ne s'applique
-/// qu'à une session valide, la route n'est pas exemptée.
-pub(crate) async fn whatsapp_intake(
-    State(state): State<AppState>,
-    Path(tenant_id): Path<String>,
-    headers: HeaderMap,
-    request: axum::http::Request<Body>,
-) -> Result<impl IntoResponse, ApiError> {
-    let config = state.whatsapp_intake.clone();
-    if !config.enabled {
-        return Err(coded_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "WHATSAPP_INTAKE_DISABLED",
-        ));
+/// Issue d'une remise à l'intake (#176), partagée entre le
+/// wrapper HTTP et le connecteur Meta (#179) : aucune duplication
+/// du quota, de l'idempotence, de l'audit ni du lancement pipeline.
+#[derive(Debug)]
+pub(crate) enum IntakeReceiveOutcome {
+    Created(String),
+    Duplicate(String),
+}
+
+/// Refus/échec de la remise partagée. Le wrapper HTTP les traduit
+/// en codes stables (#176) ; le connecteur Meta (#179) distingue
+/// définitif (acquitté 200) et transitoire (500, Meta réessaie).
+#[derive(Debug)]
+pub(crate) enum IntakeReceiveError {
+    TenantNotFound,
+    InvalidRequest,
+    UnsupportedMediaType,
+    EmptyFile,
+    PayloadTooLarge,
+    IngestionUnavailable,
+    QuotaExceeded,
+    Internal(ApiError),
+}
+
+impl From<sqlx::Error> for IntakeReceiveError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Internal(ApiError::from(error))
     }
-    // Secret d'abord, sans dire pourquoi : absent, illisible ou
-    // faux donnent la même réponse, rien n'est lu ni créé.
-    let presented = headers.get("x-intake-secret").map(|value| value.as_bytes());
-    let authorized = match (&config.secret, presented) {
-        (Some(expected), Some(presented)) => secret_matches(expected, presented),
-        _ => false,
-    };
-    if !authorized {
-        return Err(coded_error(StatusCode::UNAUTHORIZED, "INTAKE_UNAUTHORIZED"));
-    }
+}
+
+/// Remise partagée à l'intake (#176/#179) : validations (tenant,
+/// expéditeur E.164, wamid ≤ 128, horodatage, MIME, taille),
+/// quota horaire, `ingest_bytes` (sha256, déduplication tout
+/// canal), audit `DOCUMENT_RECEIVED`, lancement du pipeline après
+/// création. La vérification du secret d'intake reste dans le
+/// wrapper HTTP : le webhook Meta est authentifié par sa
+/// signature, pas par ce secret. Aucun `financial_account_id`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn receive(
+    state: &AppState,
+    tenant_id: &str,
+    sender: &str,
+    message_id: &str,
+    received_at: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<IntakeReceiveOutcome, IntakeReceiveError> {
     let tenant_exists: Option<String> = sqlx::query_scalar("SELECT id FROM tenants WHERE id = $1")
-        .bind(&tenant_id)
+        .bind(tenant_id)
         .fetch_optional(&state.pool)
         .await?;
     if tenant_exists.is_none() {
-        return Err(coded_error(StatusCode::NOT_FOUND, "TENANT_NOT_FOUND"));
+        return Err(IntakeReceiveError::TenantNotFound);
     }
-    let header_text = |name: &str| -> Option<String> {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+    let Some(received_at) = normalize_received_at(received_at) else {
+        return Err(IntakeReceiveError::InvalidRequest);
     };
-    let sender = header_text("x-intake-sender").filter(|value| valid_e164(value));
-    let message_id = header_text("x-intake-message-id")
-        .filter(|value| value.chars().count() <= 128 && !value.chars().any(char::is_control));
-    let received_at = match headers.get("x-intake-received-at") {
-        None => Some(now_iso()),
-        Some(value) => value
-            .to_str()
-            .ok()
-            .and_then(|value| normalize_received_at(value.trim())),
-    };
-    let (Some(sender), Some(message_id), Some(received_at)) = (sender, message_id, received_at)
-    else {
-        return Err(coded_error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_INTAKE_REQUEST",
-        ));
-    };
-    let mime_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    if !ALLOWED_MIME_TYPES.contains(&mime_type.as_str()) {
-        return Err(coded_error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "UNSUPPORTED_MEDIA_TYPE",
-        ));
+    if !valid_e164(sender)
+        || message_id.is_empty()
+        || message_id.chars().count() > 128
+        || message_id.chars().any(char::is_control)
+    {
+        return Err(IntakeReceiveError::InvalidRequest);
     }
-    let ingestion = match state.ingestion() {
-        Some(ingestion) => ingestion,
-        None => {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ingestion not configured",
-            ));
-        }
-    };
-    // Borne lue avant allocation complète : au-delà de 20 Mio,
-    // 413 sans document (même borne que l'import).
-    let bytes = match to_bytes(request.into_body(), MAX_FILE_BYTES + 1).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return Err(coded_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "PAYLOAD_TOO_LARGE",
-            ));
-        }
+    if !ALLOWED_MIME_TYPES.contains(&mime_type) {
+        return Err(IntakeReceiveError::UnsupportedMediaType);
+    }
+    let Some(ingestion) = state.ingestion() else {
+        return Err(IntakeReceiveError::IngestionUnavailable);
     };
     if bytes.is_empty() {
-        return Err(bad_request("uploaded file is empty"));
+        return Err(IntakeReceiveError::EmptyFile);
     }
     if bytes.len() > MAX_FILE_BYTES {
-        return Err(coded_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "PAYLOAD_TOO_LARGE",
-        ));
+        return Err(IntakeReceiveError::PayloadTooLarge);
     }
     let since = crate::ingestion::iso_offset_seconds(-3_600);
     let outcome = ingest_bytes(
         &ingestion,
         &state.pool,
         IngestBytes {
-            tenant_id: &tenant_id,
+            tenant_id,
             channel: "WHATSAPP",
-            bytes: &bytes,
-            mime_type: &mime_type,
+            bytes,
+            mime_type,
             financial_account_id: None,
             received_at: &received_at,
             audit: Some((
@@ -376,26 +351,23 @@ pub(crate) async fn whatsapp_intake(
                     "received_at": received_at,
                 }),
             )),
-            quota: Some((config.max_per_hour, &since)),
+            quota: Some((state.whatsapp_intake.max_per_hour, &since)),
         },
     )
-    .await?;
+    .await
+    .map_err(IntakeReceiveError::Internal)?;
     match outcome {
-        IngestBytesOutcome::Duplicate(document_id) => Ok((
-            StatusCode::OK,
-            Json(json!({ "document_id": document_id, "duplicate": true })),
-        )),
-        IngestBytesOutcome::QuotaExceeded => Err(coded_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "INTAKE_RATE_LIMITED",
-        )),
+        IngestBytesOutcome::Duplicate(document_id) => {
+            Ok(IntakeReceiveOutcome::Duplicate(document_id))
+        }
+        IngestBytesOutcome::QuotaExceeded => Err(IntakeReceiveError::QuotaExceeded),
         IngestBytesOutcome::Created(document_id) => {
-            // Pipeline inchangé, après la réponse : la route ne
+            // Pipeline inchangé, après la création : l'appelant ne
             // bloque pas sur le fournisseur. Un échec avant toute
             // étape est persisté comme pour l'import ; la reprise
             // automatique reste le filet de sécurité.
             let state = state.clone();
-            let tenant_id = tenant_id.clone();
+            let tenant_id = tenant_id.to_owned();
             let spawned_document_id = document_id.clone();
             tokio::spawn(async move {
                 let command = IngestionCommand {
@@ -426,15 +398,130 @@ pub(crate) async fn whatsapp_intake(
                     }
                 }
             });
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(json!({
-                    "document_id": document_id,
-                    "channel": "WHATSAPP",
-                    "duplicate": false,
-                })),
-            ))
+            Ok(IntakeReceiveOutcome::Created(document_id))
         }
+    }
+}
+
+/// `POST /intake/whatsapp/{tenant_id}` (#176) : sans session, le
+/// connecteur n'envoie pas de cookie — `csrf_guard` ne s'applique
+/// qu'à une session valide, la route n'est pas exemptée. Wrapper
+/// mince : flag, secret à temps constant, en-têtes, borne de
+/// lecture, puis remise partagée [`receive`].
+pub(crate) async fn whatsapp_intake(
+    State(state): State<AppState>,
+    Path(tenant_id): Path<String>,
+    headers: HeaderMap,
+    request: axum::http::Request<Body>,
+) -> Result<impl IntoResponse, ApiError> {
+    let config = state.whatsapp_intake.clone();
+    if !config.enabled {
+        return Err(coded_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WHATSAPP_INTAKE_DISABLED",
+        ));
+    }
+    // Secret d'abord, sans dire pourquoi : absent, illisible ou
+    // faux donnent la même réponse, rien n'est lu ni créé.
+    let presented = headers.get("x-intake-secret").map(|value| value.as_bytes());
+    let authorized = match (&config.secret, presented) {
+        (Some(expected), Some(presented)) => secret_matches(expected, presented),
+        _ => false,
+    };
+    if !authorized {
+        return Err(coded_error(StatusCode::UNAUTHORIZED, "INTAKE_UNAUTHORIZED"));
+    }
+    let header_text = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let sender = header_text("x-intake-sender");
+    let message_id = header_text("x-intake-message-id");
+    let received_at = match headers.get("x-intake-received-at") {
+        None => Some(now_iso()),
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|value| normalize_received_at(value.trim())),
+    };
+    let (Some(sender), Some(message_id), Some(received_at)) = (sender, message_id, received_at)
+    else {
+        return Err(coded_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_INTAKE_REQUEST",
+        ));
+    };
+    let mime_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    // Borne lue avant allocation complète : au-delà de 20 Mio,
+    // 413 sans document (même borne que l'import).
+    let bytes = match to_bytes(request.into_body(), MAX_FILE_BYTES + 1).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(coded_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "PAYLOAD_TOO_LARGE",
+            ));
+        }
+    };
+    match receive(
+        &state,
+        &tenant_id,
+        &sender,
+        &message_id,
+        &received_at,
+        &mime_type,
+        &bytes,
+    )
+    .await
+    {
+        Ok(IntakeReceiveOutcome::Duplicate(document_id)) => Ok((
+            StatusCode::OK,
+            Json(json!({ "document_id": document_id, "duplicate": true })),
+        )),
+        Ok(IntakeReceiveOutcome::Created(document_id)) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "document_id": document_id,
+                "channel": "WHATSAPP",
+                "duplicate": false,
+            })),
+        )),
+        Err(IntakeReceiveError::TenantNotFound) => {
+            Err(coded_error(StatusCode::NOT_FOUND, "TENANT_NOT_FOUND"))
+        }
+        Err(IntakeReceiveError::InvalidRequest) => Err(coded_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_INTAKE_REQUEST",
+        )),
+        Err(IntakeReceiveError::UnsupportedMediaType) => Err(coded_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "UNSUPPORTED_MEDIA_TYPE",
+        )),
+        Err(IntakeReceiveError::EmptyFile) => Err(bad_request("uploaded file is empty")),
+        Err(IntakeReceiveError::PayloadTooLarge) => Err(coded_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+        )),
+        Err(IntakeReceiveError::IngestionUnavailable) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ingestion not configured",
+        )),
+        Err(IntakeReceiveError::QuotaExceeded) => Err(coded_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "INTAKE_RATE_LIMITED",
+        )),
+        Err(IntakeReceiveError::Internal(error)) => Err(error),
     }
 }
 
