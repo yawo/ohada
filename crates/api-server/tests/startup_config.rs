@@ -202,3 +202,66 @@ fn demo_link_invalid_config_refused_before_database() {
         "stderr : {stderr}"
     );
 }
+
+#[test]
+fn wave_invalid_config_refused_before_database() {
+    // #174 : flag illisible et URL de base invalide (flag ouvert)
+    // bloquent le démarrage avant toute opération DB, sans journaliser
+    // la clé.
+    for envs in [
+        vec![("OHADA_WAVE_ENABLED", "oui")],
+        vec![
+            ("OHADA_WAVE_ENABLED", "true"),
+            ("OHADA_WAVE_API_KEY", "cle-fictive-wave"),
+            ("OHADA_WAVE_BASE_URL", "wave.example.test"),
+        ],
+        vec![
+            ("OHADA_WAVE_ENABLED", "true"),
+            ("OHADA_WAVE_API_KEY", "cle-fictive-wave"),
+            ("OHADA_WAVE_BASE_URL", "https://user:pass@wave.example.test"),
+        ],
+        vec![
+            ("OHADA_WAVE_ENABLED", "true"),
+            ("OHADA_WAVE_API_KEY", "cle-fictive-wave"),
+            ("OHADA_WAVE_BASE_URL", "https://wave.example.test/?cle=1"),
+        ],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(stderr.contains("OHADA_WAVE"), "{envs:?} : {stderr}");
+        assert!(!stderr.contains("cle-fictive-wave"), "clé journalisée");
+    }
+}
+
+#[test]
+fn wave_disabled_or_open_unconfigured_passes_config_control() {
+    // Flag fermé : clé/URL ignorées (rollback). Flag ouvert sans clé
+    // ou sans URL : démarrage accepté, la route répondra 503
+    // WAVE_SYNC_NOT_CONFIGURED. L'échec vient ensuite de la DB.
+    for envs in [
+        vec![
+            ("OHADA_WAVE_ENABLED", "false"),
+            ("OHADA_WAVE_BASE_URL", "pas-une-url"),
+        ],
+        vec![("OHADA_WAVE_ENABLED", "true")],
+        vec![
+            ("OHADA_WAVE_ENABLED", "true"),
+            ("OHADA_WAVE_API_KEY", "cle-fictive-wave"),
+            ("OHADA_WAVE_BASE_URL", "http://127.0.0.1:9"),
+        ],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(!stderr.contains("cle-fictive-wave"), "clé journalisée");
+    }
+}

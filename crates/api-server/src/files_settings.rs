@@ -133,6 +133,8 @@ pub(crate) async fn get_document_file(
 
 #[allow(clippy::too_many_arguments)]
 fn settings_json(
+    wave_enabled: bool,
+    wave_configured: bool,
     tenant_id: &str,
     country_code: &str,
     hitl_amount_threshold_xof: i64,
@@ -153,6 +155,10 @@ fn settings_json(
         "hitl_amount_threshold_xof": hitl_amount_threshold_xof.to_string(),
         "hitl_confidence_threshold_bp": hitl_confidence_threshold_bp,
         "reconciliation_date_window_days": reconciliation_date_window_days,
+        // #174 : état du flag Wave pour les écrans (aucune clé, aucun
+        // hôte) — synchro active seulement si les deux sont vrais.
+        "wave_enabled": wave_enabled,
+        "wave_configured": wave_configured,
     })
 }
 
@@ -219,6 +225,8 @@ pub(crate) async fn get_tenant_settings(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "tenant not found"));
     };
     Ok(Json(settings_json(
+        state.wave_config().enabled,
+        state.wave_config().is_configured(),
         &tenant_id,
         &country_code,
         amount,
@@ -344,6 +352,8 @@ pub(crate) async fn patch_tenant_settings(
     }
     tx.commit().await?;
     Ok(Json(settings_json(
+        state.wave_config().enabled,
+        state.wave_config().is_configured(),
         &tenant_id,
         &country_code,
         amount,

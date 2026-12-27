@@ -1,9 +1,9 @@
-# Synchronisation Wave en lecture seule (#169)
+# Synchronisation Wave en lecture seule (#169, #174)
 
-État : implémentation interne testable, **aucun accès marchand réel**.
-Pas de compte Wave, pas de secret, pas de transport live câblé dans le
-binaire, pas d'interface, pas de planification, pas d'autres
-opérateurs, pas de TG, pas de modification des packs pays. L'entrée
+État : route, déclenchement manuel et écrans livrés derrière un flag
+fermé (#174), **aucun accès marchand réel**. Pas de compte Wave, pas
+de clé réelle, pas d'activation, pas de planification, pas d'autres
+opérateurs, pas de TG, pas de modification des packs pays. Le moteur
 est `api_server::wave_sync::sync_wave` (un jour ou une plage bornée de
 7 jours maximum, à la demande) ; la source est l'interface étroite
 `StatementSource` (jour, curseur, mouvements normalisés), dont
@@ -14,6 +14,50 @@ est `api_server::wave_sync::sync_wave` (un jour ou une plage bornée de
 `items[{timestamp,transaction_id,amount,fee,currency,balance?,
 is_reversal?,counterparty_name/mobile,transaction_type?}]`, montants
 en chaînes.
+
+## Configuration, route et écrans (#174)
+
+- Flag `OHADA_WAVE_ENABLED`, fermé par défaut, lu au démarrage comme
+  `OHADA_SN_ENABLED` : valeur invalide = démarrage bloqué avant toute
+  opération DB. La configuration est portée par `AppState`
+  (`WaveConfig`), jamais en base.
+- Clé `OHADA_WAVE_API_KEY` : secret d'environnement uniquement,
+  jamais en base, dans le dépôt, une réponse, un journal ou un
+  message d'erreur ; aucune saisie de clé dans l'interface, aucune
+  clé par tenant ou par compte. URL de base `OHADA_WAVE_BASE_URL`
+  (faux serveur en test) : **aucun hôte par défaut n'est inventé** —
+  seul le contrat `GET /v1/transactions` ci-dessus est documenté,
+  l'hôte réel fait partie du go/no-go. URL présente mais invalide
+  (schéma, identifiants, requête, fragment) = démarrage bloqué.
+- Flag fermé : `POST .../wave-sync` répond `503 WAVE_SYNC_DISABLED`,
+  aucun appel sortant, l'écran n'offre aucune synchro active. Flag
+  ouvert sans clé ou sans URL : `503 WAVE_SYNC_NOT_CONFIGURED`,
+  l'écran l'explique. L'état du flag (jamais la clé ni l'hôte) est
+  exposé aux écrans par `wave_enabled` / `wave_configured` dans la
+  réponse des réglages du tenant.
+- `POST /tenants/{tenant_id}/financial-accounts/{financial_account_id}/wave-sync`
+  `{from_date, to_date}` : scope `hitl` (403 sinon), tenant du
+  principal, 7 jours maximum, réponse `WaveSyncSummary` sans corps
+  Wave ni contrepartie. Erreurs de demande en code stable :
+  `INVALID_DATE`, `INVALID_DATE_RANGE`, `RANGE_TOO_LARGE` (400),
+  `ACCOUNT_NOT_FOUND`, `TENANT_NOT_FOUND` (404), `ACCOUNT_INACTIVE`,
+  `SYNC_IN_PROGRESS` (409), `COUNTRY_NOT_SUPPORTED`,
+  `ACCOUNT_NOT_WAVE` (422) ; messages français côté écran.
+- Un seul lot en vol par compte et par jour, multi-instance : la
+  route revendique atomiquement tous les jours de la plage en base
+  (migration `0030_wave_sync_claims`, jeton d'exécution + échéance
+  renouvelée) avant tout appel sortant ; tout ou rien, donc aucun
+  import partiel avant un `409 SYNC_IN_PROGRESS`. Un processus
+  interrompu libère par expiration, la reprise repart du curseur.
+- `GET .../wave-sync/batches` (scope `read`, disponible flag fermé) :
+  lots du compte du plus récent au plus ancien (31 derniers),
+  candidats à vérifier embarqués par lot (`?batch_id=` pour un lot
+  donné), sans identifiant d'opération ni contrepartie.
+- Écrans : bloc « Synchroniser Wave » du rapprochement (compte Wave
+  actif uniquement, dates bornées à 7 jours, résumé, candidats en
+  lecture seule, lot `TO_VERIFY` explicite sans ligne proposée) et
+  carte « Wave » des Réglages en lecture seule (flag, comptes
+  reliés, dernière synchronisation réussie, rappel go/no-go).
 
 ## Connexion et périmètre
 
@@ -91,12 +135,17 @@ Limites assumées :
   page fautive (relecture dédupliquée à la reprise). Borne de
   100 pages/jour/exécution, reprise au-delà.
 - Rejeu même jour/page après interruption : aucun doublon. Deux
-  lancements concurrents même compte : les gardes d'unicité
-  (provenance, références, identifiants déterministes) tranchent, la
-  page perdante est rejouée sur l'état persisté ; chaque événement est
-  importé exactement une fois. Les compteurs du lot décrivent la
-  dernière exécution (en concurrence, dernier écrivain) ; les lignes
-  et la provenance, elles, sont exactes.
+  lancements concurrents même compte par la route : la revendication
+  0030 tranche avant tout appel, le second reçoit
+  `409 SYNC_IN_PROGRESS` (voir ci-dessus). Au niveau moteur seul, les
+  gardes d'unicité (provenance, références, identifiants
+  déterministes) restent la défense en profondeur : la page perdante
+  est rejouée sur l'état persisté, chaque événement est importé
+  exactement une fois, et seules les violations de ces gardes
+  prévues sont rejouées — toute autre violation d'unicité est une
+  erreur explicite immédiate. Le compteur `to_verify` du lot égale
+  les lignes candidates présentes, y compris au rejeu (seuls les
+  candidats réellement insérés comptent).
 - Résumé par jour et totaux : `imported`, `already_present`,
   `to_verify` (comptés en événements, pas en lignes : un événement
   importé peut créer ligne principale + ligne de frais, ou les seuls
@@ -108,8 +157,12 @@ Limites assumées :
 
 ## Déduplication fichier/API
 
-- Référence prouvée (même compte, `bank_ref` = identifiant brut ou
-  `WAVE:<id>:<type>`, type principal/frais concordant) :
+- Référence prouvée (même compte, type principal/frais concordant) :
+  une référence fichier brute (identifiant seul ou `<id>-FEE`) ne vaut
+  que pour le mouvement (`MOVEMENT`) ; une extourne ne se compare
+  qu'à la référence explicite `WAVE:<id>:REVERSAL` — un relevé
+  fichier ne contenant que le paiement ne fait donc pas ressortir
+  l'extourne API en faux candidat, elle est importée.
   - fichier en principal brut + frais séparés concordants → déjà
     présent, historique inchangé ;
   - fichier en effet portefeuille sans frais → seuls les frais sont

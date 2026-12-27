@@ -22,6 +22,7 @@ import { useTenant } from "@/api/tenant"
 import { cn } from "@/lib/utils"
 import { TenantCountryCard, TenantSettingsCard } from "./TenantSettingsPanel"
 import { DemoLinksCard } from "./DemoLinksCard"
+import { WaveSettingsCard } from "./WaveSettingsCard"
 
 const inputClassName =
   "w-full min-w-0 rounded-lg border border-[#ddd3ca] bg-white px-3.5 py-2.5 text-[15px] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]"
@@ -301,7 +302,12 @@ export default function SettingsPage() {
 
       <div className="grid grid-cols-1 items-start gap-[18px] lg:grid-cols-[minmax(0,1.48fr)_minmax(0,1fr)]">
         <TenantSettingsCard />
-        <ConnectionCard />
+        <div className="min-w-0 space-y-[18px]">
+          <ConnectionCard />
+          {/* #174 : carte Wave en lecture seule, à côté de la
+              connexion API ; aucun PATCH, aucune saisie de clé. */}
+          <WaveSettingsCard />
+        </div>
       </div>
 
       {/* #167 : remontée à chaque génération de session, un lien
