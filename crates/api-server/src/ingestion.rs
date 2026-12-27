@@ -2066,6 +2066,38 @@ pub(crate) fn v2_indispensable_collection_block(payload: &Value) -> bool {
             })
 }
 
+/// Champ facultatif v2 absent/illisible qui ne bloque jamais la
+/// proposition à lui seul (#182) : le flag reste tracé au
+/// normalisé, seul le refus générique QUALITY_FLAGS_PRESENT est
+/// levé. `totals.penalties_xof` : pas de pénalités imprimées =
+/// rien à comptabiliser, jamais un montant manquant.
+/// `lines[i].vat_amount` : le moteur recalcule la TVA depuis le
+/// taux imprimé et la compare au total TVA imprimé ; le montant
+/// de ligne n'est indispensable que si ni le taux de la ligne ni
+/// le total TVA du document ne sont lisibles. Dans les autres
+/// cas les gardes du moteur restent souveraines (totaux absents
+/// ou incohérents refusent toujours, ligne par ligne).
+fn v2_optional_field_missing_not_blocking(extraction: &Value, path: &str) -> bool {
+    if path == "totals.penalties_xof" {
+        return true;
+    }
+    let Some(index) = path
+        .strip_prefix("lines[")
+        .and_then(|rest| rest.strip_suffix("].vat_amount"))
+        .and_then(|index| index.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    let Some(line) = extraction["lines"]
+        .as_array()
+        .and_then(|lines| lines.get(index))
+    else {
+        return false;
+    };
+    line["vat_rate_printed_bp"].as_u64().is_some()
+        || extraction["totals"]["total_vat"].as_i64().is_some()
+}
+
 fn build_proposal_with_tax_book(
     payload: &Value,
     suggestion: &Value,
@@ -2145,6 +2177,10 @@ fn build_proposal_with_tax_book(
                     // présent illisible = refus motivé du moteur
                     // (AIRSI_NOT_VALIDATED), pas un flag générique.
                     && !path.ends_with(".airsi_rate_printed_bp")
+                    // Champs facultatifs (#182) : pénalités absentes
+                    // et montant TVA de ligne recalculable depuis
+                    // taux/total ne bloquent pas ; flags conservés.
+                    && !v2_optional_field_missing_not_blocking(extraction, path)
                     && (path.starts_with("totals.")
                         || path.starts_with("lines")
                         || path == "document.issue_date"
@@ -6002,6 +6038,126 @@ mod tests {
         assert_eq!(proposal["total_vat_xof"], "0");
         assert_eq!(proposal["total_debit_xof"], "80000");
         assert_eq!(proposal["total_credit_xof"], "80000");
+    }
+
+    /// #182, matrice des champs facultatifs v2 : pénalités
+    /// absentes/illisibles et montant TVA de ligne absent avec
+    /// taux + total TVA lisibles proposent (334/4452/401,
+    /// équilibré) ; chaque mutation indispensable refuse —
+    /// total TTC absent, TVA de ligne sans taux ni total, total
+    /// TVA absent malgré taux, taux absent malgré total (aucune
+    /// TVA devinée), HT de ligne absent, collection `lines`
+    /// absente. Le parcours HTTP complet est couvert par
+    /// `tg_v2_optional_vat_amount_and_penalties_do_not_block`.
+    #[test]
+    fn v2_optional_fields_matrix() {
+        fn payload() -> Value {
+            json!({
+                "extraction_schema_version": "2",
+                "normalized": {
+                    "extraction": {
+                        "currency": "XOF",
+                        "document": {"issue_date": "2026-01-05"},
+                        "parties": {"supplier": {"legal_name": "Fournisseur fictif"}},
+                        "lines": [{"line_ref": "L1", "description": "Fournitures fictives",
+                                   "amount_ht": 75000, "vat_rate_printed_bp": 1800,
+                                   "vat_amount": null, "airsi_rate_printed_bp": null,
+                                   "amount_ttc": 88500}],
+                        "totals": {"total_ht": 75000, "total_vat": 13500,
+                                   "total_ttc": 88500, "penalties_xof": null},
+                        "quality": {"flags": []}
+                    },
+                    "validation": {"flags": [
+                        {"code": "MISSING_VALUE", "field_path": "lines[0].vat_amount"},
+                        {"code": "MISSING_VALUE", "field_path": "totals.penalties_xof"}
+                    ]}
+                }
+            })
+        }
+        let suggestion = json!({"output": {"decisions": [
+            {"line_ref": "L1", "selected_account": "334", "candidate_rank": 1,
+             "confidence_bp": 9900}
+        ]}});
+        let outcome = |payload: &Value| {
+            build_entry_proposal(payload, &suggestion, CoreCountryCode::Tg)
+                .expect("proposal computed")
+                .0
+        };
+
+        // Cas complet #182 : proposé, équilibré, comptes exacts.
+        match outcome(&payload()) {
+            ProposalOutcome::Proposed(proposal) => {
+                let accounts: Vec<&str> = proposal
+                    .lines
+                    .iter()
+                    .map(|line| line.account_code.as_str())
+                    .collect();
+                assert_eq!(accounts, ["334", "4452", "401"]);
+                assert_eq!(proposal.total_debit_xof, 88500);
+                assert_eq!(proposal.total_credit_xof, 88500);
+            }
+            ProposalOutcome::Refused(refusals) => {
+                panic!("champs facultatifs refusés : {refusals:?}")
+            }
+        }
+        // Pénalités illisibles seules : jamais bloquantes.
+        let mut unreadable_penalties = payload();
+        unreadable_penalties["normalized"]["validation"]["flags"] = json!([
+            {"code": "UNREADABLE_VALUE", "field_path": "totals.penalties_xof"}
+        ]);
+        assert!(matches!(
+            outcome(&unreadable_penalties),
+            ProposalOutcome::Proposed(_)
+        ));
+
+        // Mutations indispensables : refusées une à une.
+        let mut no_ttc = payload();
+        no_ttc["normalized"]["extraction"]["totals"]["total_ttc"] = Value::Null;
+        no_ttc["normalized"]["validation"]["flags"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"code": "MISSING_VALUE", "field_path": "totals.total_ttc"}));
+        let mut no_rate_no_total_vat = payload();
+        no_rate_no_total_vat["normalized"]["extraction"]["lines"][0]["vat_rate_printed_bp"] =
+            Value::Null;
+        no_rate_no_total_vat["normalized"]["extraction"]["totals"]["total_vat"] = Value::Null;
+        no_rate_no_total_vat["normalized"]["validation"]["flags"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"code": "MISSING_VALUE", "field_path": "totals.total_vat"}));
+        let mut rate_no_total_vat = payload();
+        rate_no_total_vat["normalized"]["extraction"]["totals"]["total_vat"] = Value::Null;
+        rate_no_total_vat["normalized"]["validation"]["flags"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"code": "MISSING_VALUE", "field_path": "totals.total_vat"}));
+        let mut total_vat_no_rate = payload();
+        total_vat_no_rate["normalized"]["extraction"]["lines"][0]["vat_rate_printed_bp"] =
+            Value::Null;
+        let mut no_line_ht = payload();
+        no_line_ht["normalized"]["extraction"]["lines"][0]["amount_ht"] = Value::Null;
+        no_line_ht["normalized"]["validation"]["flags"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"code": "MISSING_VALUE", "field_path": "lines[0].amount_ht"}));
+        let mut no_lines_collection = payload();
+        no_lines_collection["normalized"]["validation"]["flags"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"code": "MISSING_VALUE", "field_path": "lines"}));
+        for (name, mutated) in [
+            ("total_ttc absent", no_ttc),
+            ("ni taux ni total TVA", no_rate_no_total_vat),
+            ("taux sans total TVA", rate_no_total_vat),
+            ("total TVA sans taux", total_vat_no_rate),
+            ("HT de ligne absent", no_line_ht),
+            ("collection lines absente", no_lines_collection),
+        ] {
+            assert!(
+                matches!(outcome(&mutated), ProposalOutcome::Refused(_)),
+                "{name} doit rester refusé"
+            );
+        }
     }
 
     /// Facture fournisseur fictive Togo, sans TVA, datée du
