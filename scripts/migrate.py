@@ -41,6 +41,7 @@ MIGRATIONS = {
         ROOT / "migrations/0027_demo_link_operators.sql",
         ROOT / "migrations/sqlite/0028_demo_link_operator_targets_cascade.sql",
         ROOT / "migrations/0029_wave_statement_sync.sql",
+        ROOT / "migrations/0030_wave_sync_claims.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -73,6 +74,7 @@ MIGRATIONS = {
         ROOT / "migrations/0027_demo_link_operators.sql",
         ROOT / "migrations/pg/0028_demo_link_operator_targets_cascade.sql",
         ROOT / "migrations/0029_wave_statement_sync.sql",
+        ROOT / "migrations/0030_wave_sync_claims.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

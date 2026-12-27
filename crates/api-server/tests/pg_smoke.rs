@@ -25,6 +25,7 @@
 use anyhow::Result;
 use api_server::{
     connect_database, router, run_migrations, seed_accounts, ApiScope, AppState, TenantCredential,
+    WaveConfig,
 };
 use axum::{
     body::{to_bytes, Body},
@@ -3913,5 +3914,132 @@ async fn pg_smoke_wave_statement_sync() -> Result<()> {
             .fetch_one(&pool)
             .await?;
     assert_eq!(line_count, 4);
+    Ok(())
+}
+
+/// #174 : route Wave sur PostgreSQL 17 — faux serveur local,
+/// revendication 0030 (409 si lot en vol, reprise si expirée),
+/// lots/candidats en lecture, isolation tenant.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_wave_sync_route() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+
+    // Faux serveur Wave : une page, crédit + frais.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let body = "{\"items\":[{\"timestamp\":\"2026-01-15T09:00:00Z\",\"transaction_id\":\"tx-pg-route\",\"amount\":\"9900\",\"fee\":\"100\",\"currency\":\"XOF\",\"balance\":\"19900\"}],\"page_info\":{\"has_next_page\":false,\"end_cursor\":null}}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-wave-route-pg-{s}");
+    let account = format!("fa-wave-route-pg-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Tenant fictif Wave route PG', 'CI', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'MM', 'Journal Mobile Money', 'MOBILE_MONEY');
+         INSERT INTO financial_accounts
+         (id, tenant_id, kind, label, mm_operator, ledger_account_code, journal_code, is_active, created_at)
+         VALUES ('{account}', '{tenant}', 'MOBILE_MONEY', 'Wave fictif PG', 'WAVE', '552', 'MM', 1, 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+    let hitl = Uuid::new_v4().simple().to_string();
+    let read = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
+        .with_wave_config(WaveConfig::new(
+            true,
+            Some("cle-fictive-wave"),
+            Some(&format!("http://{address}")),
+        ));
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-wave-hitl".to_owned(),
+                token: hitl.clone(),
+                scopes: vec![ApiScope::Hitl],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-wave-read".to_owned(),
+                token: read.clone(),
+                scopes: vec![ApiScope::Read],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+    let uri = format!("/tenants/{tenant}/financial-accounts/{account}/wave-sync");
+    let body = r#"{"from_date":"2026-01-15","to_date":"2026-01-15"}"#;
+
+    // Revendication en vol (autre instance simulée) : 409, aucun import.
+    sqlx::query(
+        "INSERT INTO statement_sync_claims \
+         (tenant_id, financial_account_id, operator, operator_date, claim_token, claimed_at, expires_at) \
+         VALUES ($1, $2, 'WAVE', '2026-01-15', 'jeton-autre-instance', 0, 9999999999)",
+    )
+    .bind(&tenant)
+    .bind(&account)
+    .execute(&pool)
+    .await?;
+    let (status, value) = request(app.clone(), &hitl, "POST", &uri, body).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["error"], "SYNC_IN_PROGRESS");
+
+    // Revendication expirée : reprise atomique, synchro réelle.
+    sqlx::query("UPDATE statement_sync_claims SET expires_at = 0 WHERE tenant_id = $1")
+        .bind(&tenant)
+        .execute(&pool)
+        .await?;
+    let (status, value) = request(app.clone(), &hitl, "POST", &uri, body).await?;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["imported"], 1);
+    assert!(!value.to_string().contains("cle-fictive"));
+    assert!(!value.to_string().contains("tx-pg-route"));
+    let claims: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM statement_sync_claims WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(claims, 0, "revendication libérée après la synchro");
+
+    // Lots en lecture scope read ; scope hitl seul refusé.
+    let batches_uri = format!("{uri}/batches");
+    let (status, value) = request(app.clone(), &read, "GET", &batches_uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["batches"][0]["operator_date"], "2026-01-15");
+    assert_eq!(value["batches"][0]["status"], "COMPLETED");
+    let (status, _) = request(app.clone(), &hitl, "GET", &batches_uri, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    server.abort();
     Ok(())
 }

@@ -103,6 +103,12 @@
     "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/statement-lines": [
       "get"
     ],
+    "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/wave-sync": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/wave-sync/batches": [
+      "get"
+    ],
     "/tenants/{tenant_id}/journal-entries": [
       "get",
       "post"
@@ -219,7 +225,13 @@
     "TenantSettingsPatch",
     "ThirdPartyListResponse",
     "ThirdPartyView",
+    "WaveSyncBatch",
+    "WaveSyncBatchListResponse",
+    "WaveSyncCandidate",
+    "WaveSyncDaySummary",
+    "WaveSyncRequest",
+    "WaveSyncSummary",
     "XofAmount"
   ],
-  "sha256_canonical": "f376a4816f527d44e8ea105759c83f349471a8028a7fd31e475530a97ea46ce8"
+  "sha256_canonical": "dfa817d5ec2568d2c2a97e1c4574a189dcc59495da1401a6c634d38e1084c4ec"
 }

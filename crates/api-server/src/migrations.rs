@@ -163,6 +163,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0029_wave_statement_sync.sql",
         include_str!("../../../migrations/0029_wave_statement_sync.sql"),
     ),
+    (
+        "0030_wave_sync_claims.sql",
+        include_str!("../../../migrations/0030_wave_sync_claims.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -287,6 +291,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0029_wave_statement_sync.sql",
         include_str!("../../../migrations/0029_wave_statement_sync.sql"),
+    ),
+    (
+        "0030_wave_sync_claims.sql",
+        include_str!("../../../migrations/0030_wave_sync_claims.sql"),
     ),
 ];
 

@@ -1564,6 +1564,160 @@
         }
       }
     },
+    "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/wave-sync": {
+      "post": {
+        "operationId": "syncWaveAccount",
+        "summary": "Synchroniser un compte Wave (lecture seule)",
+        "description": "Exige le scope hitl. Flag OHADA_WAVE_ENABLED ferme : 503 WAVE_SYNC_DISABLED, aucun appel sortant. Flag ouvert sans cle OHADA_WAVE_API_KEY ou sans URL OHADA_WAVE_BASE_URL : 503 WAVE_SYNC_NOT_CONFIGURED. Plage de 7 jours maximum, from_date <= to_date. Erreurs de demande en code stable : INVALID_DATE, INVALID_DATE_RANGE, RANGE_TOO_LARGE (400), ACCOUNT_NOT_FOUND, TENANT_NOT_FOUND (404), ACCOUNT_INACTIVE, SYNC_IN_PROGRESS (409, un seul lot en vol par compte et par jour), COUNTRY_NOT_SUPPORTED, ACCOUNT_NOT_WAVE (422). La synchronisation arrive dans le rapprochement existant : aucune ecriture comptable, aucun MATCHED/POSTED automatique.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "financial_account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaveSyncRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resume de synchronisation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaveSyncSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "description": "Compte ou pays non pris en charge (code stable)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Synchronisation Wave desactivee ou non configuree (code stable)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/wave-sync/batches": {
+      "get": {
+        "operationId": "listWaveSyncBatches",
+        "summary": "Lots de synchronisation Wave d'un compte",
+        "description": "Exige le scope read. Lots du plus recent au plus ancien (31 derniers), candidats a verifier embarques par lot ; ?batch_id= restreint a un lot (404 BATCH_NOT_FOUND sinon). Lecture seule, disponible flag ferme (historique, reprise, arbitrage). Aucun identifiant d'operation ni contrepartie.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant du tenant (doit correspondre au jeton, 403 sinon)"
+          },
+          {
+            "name": "financial_account_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lots Wave et candidats",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaveSyncBatchListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/match-suggestions": {
       "get": {
         "operationId": "listMatchSuggestions",
@@ -4776,7 +4930,9 @@
           "country_pack_id",
           "accounting_regime",
           "country_pack_effective_from",
-          "expert_confirmation_status"
+          "expert_confirmation_status",
+          "wave_enabled",
+          "wave_configured"
         ],
         "properties": {
           "tenant_id": {
@@ -4831,6 +4987,14 @@
             "minimum": 0,
             "maximum": 365,
             "description": "Fenetre de rapprochement en jours"
+          },
+          "wave_enabled": {
+            "type": "boolean",
+            "description": "Flag OHADA_WAVE_ENABLED ouvert cote serveur (#174). Aucune cle ni hote exposes."
+          },
+          "wave_configured": {
+            "type": "boolean",
+            "description": "Flag ouvert ET cle OHADA_WAVE_API_KEY ET URL OHADA_WAVE_BASE_URL presents : la synchronisation Wave peut etre declenchee."
           }
         }
       },
@@ -5658,6 +5822,244 @@
           },
           "kind": {
             "$ref": "#/components/schemas/DemoLinkKind"
+          }
+        }
+      },
+      "WaveSyncRequest": {
+        "type": "object",
+        "required": [
+          "from_date",
+          "to_date"
+        ],
+        "description": "Plage de synchronisation Wave, bornes incluses, 7 jours maximum. Le tenant vient du principal authentifie, jamais du corps.",
+        "properties": {
+          "from_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "to_date": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      },
+      "WaveSyncDaySummary": {
+        "type": "object",
+        "required": [
+          "date",
+          "status",
+          "imported",
+          "already_present",
+          "to_verify",
+          "error",
+          "resume_cursor"
+        ],
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "IN_PROGRESS",
+              "COMPLETED",
+              "TO_VERIFY",
+              "ERROR"
+            ]
+          },
+          "imported": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "already_present": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "to_verify": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Code stable seul, jamais un corps Wave ni une contrepartie."
+          },
+          "resume_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WaveSyncSummary": {
+        "type": "object",
+        "required": [
+          "days",
+          "imported",
+          "already_present",
+          "to_verify"
+        ],
+        "description": "Resume d'une synchronisation Wave en lecture seule : compteurs par jour et totaux. Aucun corps Wave, aucun nom ni numero de contrepartie, aucun identifiant d'operation.",
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WaveSyncDaySummary"
+            }
+          },
+          "imported": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "already_present": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "to_verify": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "WaveSyncCandidate": {
+        "type": "object",
+        "required": [
+          "id",
+          "operator_date",
+          "event_kind",
+          "reason_code",
+          "wallet_amount_xof",
+          "fee_component_xof",
+          "principal_amount_xof",
+          "status"
+        ],
+        "description": "Mouvement Wave a verifier (lecture seule, aucun mecanisme de resolution dans ce lot). Montants XOF signes en string : effet portefeuille = principal + composante frais signee.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "operator_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "event_kind": {
+            "type": "string",
+            "enum": [
+              "MOVEMENT",
+              "REVERSAL"
+            ]
+          },
+          "reason_code": {
+            "type": "string",
+            "enum": [
+              "INDISTINGUISHABLE_REVERSAL",
+              "EVENT_CONFLICT",
+              "AMBIGUOUS_FILE_REF",
+              "AMOUNT_MISMATCH_REF",
+              "FEE_NOT_IN_FILE",
+              "FEE_MISMATCH",
+              "FEE_WITHOUT_PRINCIPAL",
+              "UNPROVEN_FILE_CANDIDATE"
+            ]
+          },
+          "wallet_amount_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "fee_component_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "principal_amount_xof": {
+            "$ref": "#/components/schemas/XofAmount"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "TO_VERIFY"
+            ]
+          }
+        }
+      },
+      "WaveSyncBatch": {
+        "type": "object",
+        "required": [
+          "id",
+          "operator_date",
+          "status",
+          "imported",
+          "already_present",
+          "to_verify",
+          "last_error_code",
+          "resume_cursor",
+          "updated_at",
+          "candidates"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "operator_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "IN_PROGRESS",
+              "COMPLETED",
+              "TO_VERIFY",
+              "ERROR"
+            ]
+          },
+          "imported": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "already_present": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "to_verify": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resume_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WaveSyncCandidate"
+            }
+          }
+        }
+      },
+      "WaveSyncBatchListResponse": {
+        "type": "object",
+        "required": [
+          "batches"
+        ],
+        "properties": {
+          "batches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WaveSyncBatch"
+            }
           }
         }
       }

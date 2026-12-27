@@ -84,6 +84,10 @@ pub struct AppState {
     /// seulement flag ouvert ET pack affecté effectivement
     /// published (`sn-2026-v1-2`) ; aucun repli CI/TG.
     sn_enabled: bool,
+    /// Synchronisation Wave (#174), fermée par défaut : flag, clé
+    /// d'environnement et URL de base portés par l'état, jamais en
+    /// base ni dans une réponse.
+    wave: WaveConfig,
     /// Connexion Google / sessions navigateur (#163), désactivée par
     /// défaut : le cookie de session n'authentifie alors pas.
     browser_auth: auth::BrowserAuth,
@@ -97,6 +101,123 @@ pub fn parse_sn_enabled(value: Option<&str>) -> Result<bool> {
         Some("true") | Some("1") => Ok(true),
         Some(other) => bail!("OHADA_SN_ENABLED invalid value: {other}"),
     }
+}
+
+/// Configuration Wave (#174) portée par `AppState` : flag fermé par
+/// défaut, clé API d'environnement (`OHADA_WAVE_API_KEY`, secret —
+/// jamais en base, dans le dépôt, une réponse, un journal ou une
+/// erreur ; `Debug` expurgé) et URL de base
+/// (`OHADA_WAVE_BASE_URL`). Aucun hôte par défaut n'est inventé :
+/// `docs/wave-sync.md` ne documente que le contrat
+/// `GET /v1/transactions`, l'hôte réel attend le go/no-go ; sans URL
+/// explicite, la route répond `WAVE_SYNC_NOT_CONFIGURED`.
+#[derive(Clone)]
+pub struct WaveConfig {
+    enabled: bool,
+    api_key: Option<Arc<str>>,
+    base_url: Option<String>,
+}
+
+impl std::fmt::Debug for WaveConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WaveConfig")
+            .field("enabled", &self.enabled)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+impl WaveConfig {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            api_key: None,
+            base_url: None,
+        }
+    }
+
+    /// Configuration explicite (tests, démarrage) : clé et URL
+    /// vides valent absentes.
+    pub fn new(enabled: bool, api_key: Option<&str>, base_url: Option<&str>) -> Self {
+        Self {
+            enabled,
+            api_key: api_key
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(Arc::from),
+            base_url: base_url
+                .map(|url| url.trim().trim_end_matches('/').to_owned())
+                .filter(|url| !url.is_empty()),
+        }
+    }
+
+    pub(crate) fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
+    pub(crate) fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
+    /// Flag ouvert ET clé ET URL présents : la route peut appeler.
+    pub fn is_configured(&self) -> bool {
+        self.enabled && self.api_key.is_some() && self.base_url.is_some()
+    }
+}
+
+/// Parse strict du flag Wave (#174), comme `OHADA_SN_ENABLED` :
+/// absent/`false`/`0` = fermé, `true`/`1` = ouvert, toute autre
+/// valeur présente bloque le démarrage avant toute opération DB.
+/// Flag fermé, clé et URL sont ignorées (rollback par flag). Flag
+/// ouvert, une URL présente mais invalide bloque aussi ; clé ou URL
+/// absente ne bloque pas le démarrage : la route répond 503
+/// `WAVE_SYNC_NOT_CONFIGURED` et l'écran l'explique.
+pub fn parse_wave_config(get: impl Fn(&str) -> Option<String>) -> Result<WaveConfig> {
+    let enabled = match get("OHADA_WAVE_ENABLED").as_deref() {
+        None | Some("false") | Some("0") => false,
+        Some("true") | Some("1") => true,
+        Some(other) => bail!("OHADA_WAVE_ENABLED invalid value: {other}"),
+    };
+    if !enabled {
+        return Ok(WaveConfig::disabled());
+    }
+    let base_url = get("OHADA_WAVE_BASE_URL");
+    if let Some(url) = base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        validate_wave_base_url(url)?;
+    }
+    Ok(WaveConfig::new(
+        true,
+        get("OHADA_WAVE_API_KEY").as_deref(),
+        base_url.as_deref(),
+    ))
+}
+
+/// URL de base Wave : `http(s)://hôte[:port][/préfixe]`, sans
+/// identifiants, requête ni fragment — la clé ne voyage que dans
+/// l'en-tête Bearer, jamais dans une URL journalisable.
+fn validate_wave_base_url(url: &str) -> Result<()> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("OHADA_WAVE_BASE_URL must start with http:// or https://")
+        })?;
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty()
+        || host.contains('@')
+        || url.contains('?')
+        || url.contains('#')
+        || url.chars().any(char::is_whitespace)
+    {
+        bail!("OHADA_WAVE_BASE_URL invalid value");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,6 +309,7 @@ impl AppState {
             frontend_dist: None,
             country_pack_resolver: None,
             sn_enabled: false,
+            wave: WaveConfig::disabled(),
             browser_auth: auth::BrowserAuth::disabled(),
         })
     }
@@ -227,6 +349,15 @@ impl AppState {
     pub fn with_sn_enabled(mut self, enabled: bool) -> Self {
         self.sn_enabled = enabled;
         self
+    }
+
+    pub fn with_wave_config(mut self, wave: WaveConfig) -> Self {
+        self.wave = wave;
+        self
+    }
+
+    pub(crate) fn wave_config(&self) -> &WaveConfig {
+        &self.wave
     }
 
     /// Active la connexion Google (#163) si une configuration est
@@ -1088,6 +1219,8 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/journals",
     "/tenants/:tenant_id/third-parties",
     "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
+    "/tenants/:tenant_id/financial-accounts/:financial_account_id/wave-sync",
+    "/tenants/:tenant_id/financial-accounts/:financial_account_id/wave-sync/batches",
     "/tenants/:tenant_id/match-suggestions",
     "/tenants/:tenant_id/statement-lines/:line_id/match",
     "/tenants/:tenant_id/statement-lines/:line_id/ignore",
@@ -2159,6 +2292,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
             get(list_statement_lines),
+        )
+        .route(
+            "/tenants/:tenant_id/financial-accounts/:financial_account_id/wave-sync",
+            post(wave_sync::post_wave_sync),
+        )
+        .route(
+            "/tenants/:tenant_id/financial-accounts/:financial_account_id/wave-sync/batches",
+            get(wave_sync::list_wave_sync_batches),
         )
         .route(
             "/tenants/:tenant_id/match-suggestions",
@@ -19896,6 +20037,824 @@ rules:
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
+        Ok(())
+    }
+
+    // ---- #174 : route Wave, faux serveur local, vraies migrations ----
+
+    struct WaveTokens {
+        hitl_a: String,
+        read_a: String,
+        settings_a: String,
+        hitl_b: String,
+    }
+
+    async fn wave_test_app(
+        wave: WaveConfig,
+    ) -> Result<(Router, AnyPool, WaveTokens, std::path::PathBuf)> {
+        let path =
+            std::env::temp_dir().join(format!("ohada-wave-route-{}.db", Uuid::new_v4().simple()));
+        let database_url = format!("sqlite:{}", path.display());
+        run_migrations(&database_url).await?;
+        let pool = connect_database(&database_url).await?;
+        sqlx::raw_sql(
+            "INSERT INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('552', 'Monnaie électronique', 5, 'DEBIT', 1),
+                    ('521', 'Banques', 5, 'DEBIT', 1),
+                    ('702', 'Ventes', 7, 'CREDIT', 1);
+             INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-a', 'Cabinet A', 'CI', 'now'),
+                    ('tenant-b', 'Cabinet B', 'TG', 'now');
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-a', 'MM', 'Mobile Money', 'MOBILE_MONEY'),
+                    ('tenant-a', 'BQ', 'Banque', 'BANK'),
+                    ('tenant-b', 'MM', 'Mobile Money', 'MOBILE_MONEY');
+             INSERT INTO financial_accounts
+             (id, tenant_id, kind, label, mm_operator, ledger_account_code, journal_code, is_active, created_at)
+             VALUES ('fa-wave-a', 'tenant-a', 'MOBILE_MONEY', 'Wave A', 'WAVE', '552', 'MM', 1, 'now'),
+                    ('fa-wave-off', 'tenant-a', 'MOBILE_MONEY', 'Wave inactif', 'WAVE', '552', 'MM', 0, 'now'),
+                    ('fa-bank-a', 'tenant-a', 'BANK', 'Banque A', NULL, '521', 'BQ', 1, 'now'),
+                    ('fa-wave-b', 'tenant-b', 'MOBILE_MONEY', 'Wave B', 'WAVE', '552', 'MM', 1, 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let tokens = WaveTokens {
+            hitl_a: Uuid::new_v4().simple().to_string(),
+            read_a: Uuid::new_v4().simple().to_string(),
+            settings_a: Uuid::new_v4().simple().to_string(),
+            hitl_b: Uuid::new_v4().simple().to_string(),
+        };
+        let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
+            .with_wave_config(wave);
+        state
+            .bootstrap_tokens(vec![
+                TenantCredential {
+                    tenant_id: "tenant-a".to_owned(),
+                    actor_id: "hitl-a".to_owned(),
+                    token: tokens.hitl_a.clone(),
+                    scopes: vec![ApiScope::Hitl],
+                    country_code: None,
+                },
+                TenantCredential {
+                    tenant_id: "tenant-a".to_owned(),
+                    actor_id: "read-a".to_owned(),
+                    token: tokens.read_a.clone(),
+                    scopes: vec![ApiScope::Read],
+                    country_code: None,
+                },
+                TenantCredential {
+                    tenant_id: "tenant-a".to_owned(),
+                    actor_id: "settings-a".to_owned(),
+                    token: tokens.settings_a.clone(),
+                    scopes: vec![ApiScope::Settings],
+                    country_code: None,
+                },
+                TenantCredential {
+                    tenant_id: "tenant-b".to_owned(),
+                    actor_id: "hitl-b".to_owned(),
+                    token: tokens.hitl_b.clone(),
+                    scopes: vec![ApiScope::Hitl],
+                    country_code: None,
+                },
+            ])
+            .await?;
+        Ok((router(state), pool, tokens, path))
+    }
+
+    /// Faux serveur Wave 127.0.0.1 : réponses scriptées par chemin,
+    /// requêtes enregistrées. Aucune clé réelle, aucun appel externe.
+    struct FakeWave {
+        url: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    async fn fake_wave<F>(handler: F) -> Result<FakeWave>
+    where
+        F: Fn(&str) -> (u16, String, std::time::Duration) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let handler = std::sync::Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 8192];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let path = text
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or_default()
+                        .to_owned();
+                    recorded
+                        .lock()
+                        .expect("requests lock")
+                        .push(format!("{path}\n{text}"));
+                    let (status, body, delay) = handler(&path);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let reason = if status == 200 { "OK" } else { "Error" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Ok(FakeWave {
+            url: format!("http://{address}"),
+            requests,
+            handle,
+        })
+    }
+
+    fn wave_page(items: &str, has_next: bool, cursor: Option<&str>) -> String {
+        let cursor = cursor
+            .map(|value| format!("\"{value}\""))
+            .unwrap_or_else(|| "null".to_owned());
+        format!(
+            "{{\"items\":[{items}],\"page_info\":{{\"has_next_page\":{has_next},\"end_cursor\":{cursor}}}}}"
+        )
+    }
+
+    async fn wave_post(
+        app: Router,
+        token: &str,
+        tenant: &str,
+        account: &str,
+        from: &str,
+        to: &str,
+    ) -> (StatusCode, Value) {
+        let response = request(
+            app,
+            token,
+            "POST",
+            &format!("/tenants/{tenant}/financial-accounts/{account}/wave-sync"),
+            &json!({ "from_date": from, "to_date": to }).to_string(),
+        )
+        .await;
+        let status = response.status();
+        let value: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn wave_route_flag_scopes_and_validation() -> Result<()> {
+        // Flag fermé : 503 stable, aucun appel sortant, écran informé
+        // via les réglages.
+        let fake =
+            fake_wave(|_| (200, wave_page("", false, None), std::time::Duration::ZERO)).await?;
+        let (app, pool, tokens, path) = wave_test_app(WaveConfig::new(
+            false,
+            Some("cle-fictive-wave"),
+            Some(&fake.url),
+        ))
+        .await?;
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-15",
+            "2026-01-15",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(value["error"], "WAVE_SYNC_DISABLED");
+        assert!(
+            fake.requests.lock().expect("lock").is_empty(),
+            "aucun appel sortant flag fermé"
+        );
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/settings",
+            "",
+        )
+        .await;
+        let settings: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(settings["wave_enabled"], false);
+        assert_eq!(settings["wave_configured"], false);
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+
+        // Flag ouvert sans clé, puis sans URL : 503 distinct, aucun appel.
+        for wave in [
+            WaveConfig::new(true, None, Some(&fake.url)),
+            WaveConfig::new(true, Some("cle-fictive-wave"), None),
+        ] {
+            let (app, pool, tokens, path) = wave_test_app(wave).await?;
+            let (status, value) = wave_post(
+                app.clone(),
+                &tokens.hitl_a,
+                "tenant-a",
+                "fa-wave-a",
+                "2026-01-15",
+                "2026-01-15",
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(value["error"], "WAVE_SYNC_NOT_CONFIGURED");
+            let response =
+                request(app, &tokens.read_a, "GET", "/tenants/tenant-a/settings", "").await;
+            let settings: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+            assert_eq!(settings["wave_enabled"], true);
+            assert_eq!(settings["wave_configured"], false);
+            pool.close().await;
+            let _ = std::fs::remove_file(&path);
+        }
+        assert!(
+            fake.requests.lock().expect("lock").is_empty(),
+            "aucun appel sortant non configuré"
+        );
+        fake.handle.abort();
+
+        // Flag ouvert et configuré : scopes, tenant, compte, pays, plage.
+        let fake =
+            fake_wave(|_| (200, wave_page("", false, None), std::time::Duration::ZERO)).await?;
+        let (app, pool, tokens, path) = wave_test_app(WaveConfig::new(
+            true,
+            Some("cle-fictive-wave"),
+            Some(&fake.url),
+        ))
+        .await?;
+        for token in [&tokens.read_a, &tokens.settings_a] {
+            let (status, _) = wave_post(
+                app.clone(),
+                token,
+                "tenant-a",
+                "fa-wave-a",
+                "2026-01-15",
+                "2026-01-15",
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "scope non hitl refusé");
+        }
+        // Tenant du chemin différent du principal : 403, même avec un
+        // tenant_id glissé dans le corps (ignoré).
+        let response = request(
+            app.clone(),
+            &tokens.hitl_a,
+            "POST",
+            "/tenants/tenant-b/financial-accounts/fa-wave-b/wave-sync",
+            &json!({ "from_date": "2026-01-15", "to_date": "2026-01-15", "tenant_id": "tenant-b" })
+                .to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let cases = [
+            (
+                "tenant-a",
+                "fa-wave-b",
+                "2026-01-15",
+                "2026-01-15",
+                StatusCode::NOT_FOUND,
+                "ACCOUNT_NOT_FOUND",
+            ),
+            (
+                "tenant-a",
+                "fa-inconnu",
+                "2026-01-15",
+                "2026-01-15",
+                StatusCode::NOT_FOUND,
+                "ACCOUNT_NOT_FOUND",
+            ),
+            (
+                "tenant-a",
+                "fa-bank-a",
+                "2026-01-15",
+                "2026-01-15",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ACCOUNT_NOT_WAVE",
+            ),
+            (
+                "tenant-a",
+                "fa-wave-off",
+                "2026-01-15",
+                "2026-01-15",
+                StatusCode::CONFLICT,
+                "ACCOUNT_INACTIVE",
+            ),
+            (
+                "tenant-a",
+                "fa-wave-a",
+                "2026-01-01",
+                "2026-01-08",
+                StatusCode::BAD_REQUEST,
+                "RANGE_TOO_LARGE",
+            ),
+            (
+                "tenant-a",
+                "fa-wave-a",
+                "2026-01-16",
+                "2026-01-15",
+                StatusCode::BAD_REQUEST,
+                "INVALID_DATE_RANGE",
+            ),
+            (
+                "tenant-a",
+                "fa-wave-a",
+                "2026-02-30",
+                "2026-03-01",
+                StatusCode::BAD_REQUEST,
+                "INVALID_DATE",
+            ),
+        ];
+        for (tenant, account, from, to, expected_status, code) in cases {
+            let (status, value) =
+                wave_post(app.clone(), &tokens.hitl_a, tenant, account, from, to).await;
+            assert_eq!(status, expected_status, "{code}");
+            assert_eq!(value["error"], code);
+            let serialized = value.to_string();
+            assert!(
+                !serialized.contains("cle-fictive"),
+                "clé absente des erreurs"
+            );
+        }
+        // Pays TG : refus explicite, aucun repli.
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_b,
+            "tenant-b",
+            "fa-wave-b",
+            "2026-01-15",
+            "2026-01-15",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(value["error"], "COUNTRY_NOT_SUPPORTED");
+        assert!(
+            fake.requests.lock().expect("lock").is_empty(),
+            "aucun appel sortant sur demande invalide"
+        );
+        // Hitl accepté, jour vide : résumé conforme.
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-15",
+            "2026-01-15",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["days"][0]["status"], "COMPLETED");
+        assert_eq!(value["imported"], 0);
+        assert_eq!(value["days"][0]["resume_cursor"], Value::Null);
+        // Lots : scope read seul, tenant isolé.
+        let response = request(
+            app.clone(),
+            &tokens.settings_a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-wave-a/wave-sync/batches",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-b/financial-accounts/fa-wave-b/wave-sync/batches",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-wave-a/wave-sync/batches",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let batches: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(batches["batches"].as_array().map(Vec::len), Some(1));
+        assert_eq!(batches["batches"][0]["operator_date"], "2026-01-15");
+        fake.handle.abort();
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wave_route_e2e_fake_server_batches_and_candidates() -> Result<()> {
+        let fake = fake_wave(|path| {
+            let body = if path.contains("date=2026-01-15") && !path.contains("after=") {
+                wave_page(
+                    "{\"timestamp\":\"2026-01-15T09:00:00Z\",\"transaction_id\":\"tx-credit\",\"amount\":\"9900\",\"fee\":\"100\",\"currency\":\"XOF\",\"balance\":\"19900\",\"counterparty_name\":\"Nom Fictif\",\"counterparty_mobile\":\"+000000000\"},\
+                     {\"timestamp\":\"2026-01-15T10:00:00Z\",\"transaction_id\":\"tx-debit\",\"amount\":\"-5100\",\"fee\":\"100\",\"currency\":\"XOF\",\"balance\":\"14800\"}",
+                    true,
+                    Some("curseur-1"),
+                )
+            } else if path.contains("after=curseur-1") {
+                wave_page(
+                    "{\"timestamp\":\"2026-01-15T11:00:00Z\",\"transaction_id\":\"tx-credit\",\"amount\":\"-9900\",\"fee\":\"-100\",\"currency\":\"XOF\",\"balance\":\"4900\",\"is_reversal\":true},\
+                     {\"timestamp\":\"2026-01-15T12:00:00Z\",\"transaction_id\":\"tx-sans-frais\",\"amount\":\"1000\",\"fee\":\"0\",\"currency\":\"XOF\",\"balance\":\"5900\"}",
+                    false,
+                    None,
+                )
+            } else if path.contains("date=2026-01-16") {
+                wave_page(
+                    "{\"timestamp\":\"2026-01-16T09:00:00Z\",\"transaction_id\":\"tx-candidat\",\"amount\":\"9900\",\"fee\":\"100\",\"currency\":\"XOF\",\"balance\":\"15800\"}",
+                    false,
+                    None,
+                )
+            } else {
+                wave_page("", false, None)
+            };
+            (200, body, std::time::Duration::ZERO)
+        })
+        .await?;
+        let (app, pool, tokens, path) = wave_test_app(WaveConfig::new(
+            true,
+            Some("cle-fictive-wave"),
+            Some(&fake.url),
+        ))
+        .await?;
+        // Écriture POSTED préexistante : la synchro ne crée ni ne
+        // rapproche rien automatiquement.
+        sqlx::raw_sql(
+            "INSERT INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('552', 'Monnaie électronique', 5, 'DEBIT', 1), ('702', 'Ventes', 7, 'CREDIT', 1)
+             ON CONFLICT (code) DO NOTHING;
+             INSERT INTO journal_entries (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('entry-credit', 'tenant-a', 'MM', '2026-01-15', 'Vente fictive', 'PENDING_HITL', 'now');
+             INSERT INTO journal_lines (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role)
+             VALUES ('jl-1', 'tenant-a', 'entry-credit', 1, '552', 10000, 0, 'PRINCIPAL'),
+                    ('jl-2', 'tenant-a', 'entry-credit', 2, '702', 0, 10000, 'OTHER');
+             UPDATE journal_entries SET status = 'POSTED', posted_at = 'now' WHERE id = 'entry-credit';",
+        )
+        .execute(&pool)
+        .await?;
+        let entries_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries")
+            .fetch_one(&pool)
+            .await?;
+
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-15",
+            "2026-01-15",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(
+            value["imported"], 4,
+            "crédit, débit, extourne même ID, sans frais"
+        );
+        assert_eq!(value["to_verify"], 0);
+        let serialized = value.to_string();
+        for forbidden in ["cle-fictive", "Nom Fictif", "+000000000", "tx-credit"] {
+            assert!(!serialized.contains(forbidden), "résumé sans {forbidden}");
+        }
+        // Lignes dans le rapprochement existant, frais séparés.
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-wave-a/statement-lines",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let lines: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let rows = lines["lines"].as_array().expect("lines");
+        assert_eq!(rows.len(), 7, "4 principaux + 3 frais : {rows:?}");
+        assert!(rows.iter().all(|row| row["counterparty"].is_null()));
+        assert!(rows.iter().all(|row| row["match_status"] != "MATCHED"));
+        let entries_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(entries_after, entries_before, "aucune écriture créée");
+        let posted: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE status = 'POSTED'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(posted, 1, "zéro POSTED automatique");
+
+        // Jour candidat : ligne fichier même date/montant sans
+        // référence -> TO_VERIFY, candidat lisible via les lots.
+        sqlx::raw_sql(
+            "INSERT INTO source_documents (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, doc_type, triage_status, mm_operator, financial_account_id)
+             VALUES ('doc-fichier', 'tenant-a', 'MOBILE_MONEY_STATEMENT', 'internal://fichier', 'sha-fichier', 'application/pdf', 'now', 'MOBILE_MONEY_STATEMENT', 'ACCEPTED', 'WAVE', 'fa-wave-a');
+             INSERT INTO statement_lines (id, tenant_id, financial_account_id, document_id, line_no, value_date, label, amount_xof, bank_ref, is_fee, match_status, created_at)
+             VALUES ('sl-fichier', 'tenant-a', 'fa-wave-a', 'doc-fichier', 1, '2026-01-16', 'Ligne fichier', 9900, NULL, 0, 'UNMATCHED', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-16",
+            "2026-01-16",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["days"][0]["status"], "TO_VERIFY");
+        assert_eq!(value["to_verify"], 1);
+
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-wave-a/wave-sync/batches",
+            "",
+        )
+        .await;
+        let batches: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        let list = batches["batches"].as_array().expect("batches");
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list[0]["operator_date"], "2026-01-16",
+            "plus récent d'abord"
+        );
+        assert_eq!(list[0]["status"], "TO_VERIFY");
+        assert_eq!(list[0]["to_verify"], 1);
+        let candidate = &list[0]["candidates"][0];
+        assert_eq!(candidate["reason_code"], "UNPROVEN_FILE_CANDIDATE");
+        assert_eq!(candidate["event_kind"], "MOVEMENT");
+        assert_eq!(candidate["wallet_amount_xof"], "9900");
+        assert_eq!(candidate["fee_component_xof"], "-100");
+        assert_eq!(candidate["principal_amount_xof"], "10000");
+        assert!(
+            !batches.to_string().contains("tx-candidat"),
+            "aucun identifiant d'opération"
+        );
+        // Lot donné par batch_id, inconnu = 404 stable.
+        let batch_id = list[0]["id"].as_str().expect("batch id");
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            &format!(
+                "/tenants/tenant-a/financial-accounts/fa-wave-a/wave-sync/batches?batch_id={batch_id}"
+            ),
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let one: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(one["batches"].as_array().map(Vec::len), Some(1));
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/financial-accounts/fa-wave-a/wave-sync/batches?batch_id=inconnu",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        fake.handle.abort();
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wave_route_concurrent_claim_409_and_release() -> Result<()> {
+        let fake = fake_wave(|path| {
+            let delay = if path.contains("date=2026-01-20") {
+                std::time::Duration::from_millis(900)
+            } else {
+                std::time::Duration::ZERO
+            };
+            (
+                200,
+                wave_page(
+                    "{\"timestamp\":\"2026-01-20T09:00:00Z\",\"transaction_id\":\"tx-lent\",\"amount\":\"1000\",\"fee\":\"0\",\"currency\":\"XOF\"}",
+                    false,
+                    None,
+                ),
+                delay,
+            )
+        })
+        .await?;
+        let (app, pool, tokens, path) = wave_test_app(WaveConfig::new(
+            true,
+            Some("cle-fictive-wave"),
+            Some(&fake.url),
+        ))
+        .await?;
+        let first = {
+            let app = app.clone();
+            let token = tokens.hitl_a.clone();
+            tokio::spawn(async move {
+                wave_post(
+                    app,
+                    &token,
+                    "tenant-a",
+                    "fa-wave-a",
+                    "2026-01-20",
+                    "2026-01-20",
+                )
+                .await
+            })
+        };
+        // Attendre que le premier lot soit réellement en vol.
+        for _ in 0..100 {
+            if !fake.requests.lock().expect("lock").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!fake.requests.lock().expect("lock").is_empty());
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-20",
+            "2026-01-20",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"], "SYNC_IN_PROGRESS");
+        // Plage chevauchante : 409 aussi, et aucun jour partiel créé.
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-19",
+            "2026-01-20",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"], "SYNC_IN_PROGRESS");
+        let (first_status, first_value) = first.await.expect("first sync");
+        assert_eq!(first_status, StatusCode::OK, "{first_value}");
+        assert_eq!(first_value["imported"], 1);
+        let partial: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statement_sync_batches WHERE operator_date = '2026-01-19'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(partial, 0, "aucun import partiel avant le 409");
+        // Revendication libérée : rejeu immédiat accepté, zéro doublon.
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-20",
+            "2026-01-20",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["already_present"], 1);
+        let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM statement_sync_claims")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(claims, 0, "revendications libérées");
+        fake.handle.abort();
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wave_route_resume_after_interruption_no_gap() -> Result<()> {
+        let page2_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = page2_calls.clone();
+        let fake = fake_wave(move |path| {
+            if path.contains("date=2026-01-15") && !path.contains("after=") {
+                (
+                    200,
+                    wave_page(
+                        "{\"timestamp\":\"2026-01-15T09:00:00Z\",\"transaction_id\":\"tx-a\",\"amount\":\"9900\",\"fee\":\"100\",\"currency\":\"XOF\",\"balance\":\"19900\"}",
+                        true,
+                        Some("curseur-reprise"),
+                    ),
+                    std::time::Duration::ZERO,
+                )
+            } else if path.contains("after=curseur-reprise") {
+                let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call == 0 {
+                    (500, "corps fictif a ne pas exposer".to_owned(), std::time::Duration::ZERO)
+                } else {
+                    (
+                        200,
+                        wave_page(
+                            "{\"timestamp\":\"2026-01-15T10:00:00Z\",\"transaction_id\":\"tx-b\",\"amount\":\"-5100\",\"fee\":\"100\",\"currency\":\"XOF\",\"balance\":\"14800\"}",
+                            false,
+                            None,
+                        ),
+                        std::time::Duration::ZERO,
+                    )
+                }
+            } else if path.contains("date=2026-01-16") {
+                (
+                    200,
+                    wave_page(
+                        "{\"timestamp\":\"2026-01-16T09:00:00Z\",\"transaction_id\":\"tx-c\",\"amount\":\"1000\",\"fee\":\"0\",\"currency\":\"XOF\",\"balance\":\"15800\"}",
+                        false,
+                        None,
+                    ),
+                    std::time::Duration::ZERO,
+                )
+            } else {
+                (200, wave_page("", false, None), std::time::Duration::ZERO)
+            }
+        })
+        .await?;
+        let (app, pool, tokens, path) = wave_test_app(WaveConfig::new(
+            true,
+            Some("cle-fictive-wave"),
+            Some(&fake.url),
+        ))
+        .await?;
+        // Interruption page 2 : erreur portée par le résumé, curseur
+        // de reprise, jour suivant non traité (aucun trou silencieux).
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-15",
+            "2026-01-16",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["days"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["days"][0]["error"], "SOURCE_HTTP_ERROR");
+        assert_eq!(value["days"][0]["resume_cursor"], "curseur-reprise");
+        assert!(!value.to_string().contains("corps fictif"));
+        let requests_before = fake.requests.lock().expect("lock").len();
+        assert!(
+            fake.requests
+                .lock()
+                .expect("lock")
+                .iter()
+                .all(|request| !request.contains("date=2026-01-16")),
+            "jour suivant non lu après erreur"
+        );
+        // Relance : reprise au curseur (une seule fois), puis jour
+        // suivant ; résultat final complet, zéro doublon.
+        let (status, value) = wave_post(
+            app.clone(),
+            &tokens.hitl_a,
+            "tenant-a",
+            "fa-wave-a",
+            "2026-01-15",
+            "2026-01-16",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["days"].as_array().map(Vec::len), Some(2));
+        assert_eq!(value["days"][0]["status"], "COMPLETED");
+        assert_eq!(value["days"][1]["status"], "COMPLETED");
+        let requests = fake.requests.lock().expect("lock").clone();
+        assert!(
+            requests[requests_before].contains("after=curseur-reprise"),
+            "reprise au curseur, pas de relecture du début : {}",
+            requests[requests_before]
+        );
+        let refs: Vec<String> = sqlx::query_scalar(
+            "SELECT bank_ref FROM statement_lines WHERE is_fee = 0 ORDER BY bank_ref",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            refs,
+            vec![
+                "WAVE:tx-a:MOVEMENT".to_owned(),
+                "WAVE:tx-b:MOVEMENT".to_owned(),
+                "WAVE:tx-c:MOVEMENT".to_owned()
+            ]
+        );
+        fake.handle.abort();
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
         Ok(())
     }
 }

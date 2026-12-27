@@ -1,16 +1,17 @@
 //! Synchronisation lecture seule Wave vers le rapprochement
 //! existant (#169).
 //!
-//! Périmètre strict : aucun compte marchand réel, aucun secret, aucun
-//! transport live câblé dans le binaire (ni route, ni planification,
-//! ni interface), aucun autre opérateur, ni TG, ni pack pays. Ce
-//! module fournit l'entrée interne testable
+//! Périmètre strict : aucun compte marchand réel, aucune clé réelle,
+//! aucune activation — la route (#174) reste derrière le flag fermé
+//! `OHADA_WAVE_ENABLED`, sans planification ni autre opérateur, ni
+//! TG, ni pack pays. Ce module fournit l'entrée interne testable
 //! [`sync_wave`] (un jour ou une courte plage bornée, à la demande),
 //! l'interface étroite [`StatementSource`] et l'adaptateur
 //! [`WaveHttpSource`] reproduisant le contrat documenté
 //! `GET /v1/transactions?date=YYYY-MM-DD&after=cursor`
 //! (docs.wave.com/balance-api, vérifié le 2026-12-27). Il n'est
-//! construit nulle part dans `main`/le routeur.
+//! construit par la route que flag ouvert et clé d'environnement
+//! présente (`OHADA_WAVE_API_KEY` / `OHADA_WAVE_BASE_URL`).
 //!
 //! Équation des montants (XOF, `i64` vérifié, aucun flottant) :
 //! le montant Wave est l'effet portefeuille, importé tel quel comme
@@ -133,9 +134,10 @@ pub trait StatementSource: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<StatementPage, SyncError>> + Send + 'a>>;
 }
 
-/// Adaptateur Wave (`GET /v1/transactions`). Jamais construit par le
-/// binaire de production dans ce périmètre : aucun accès marchand
-/// réel n'est câblé. La clé n'est ni journalisée ni exposée
+/// Adaptateur Wave (`GET /v1/transactions`). Construit par la route
+/// uniquement flag `OHADA_WAVE_ENABLED` ouvert et clé présente ;
+/// l'activation réelle reste un feu vert séparé (go/no-go
+/// `docs/wave-sync.md`). La clé n'est ni journalisée ni exposée
 /// (`Debug` manuel expurgé).
 pub struct WaveHttpSource {
     client: reqwest::Client,
@@ -565,41 +567,69 @@ impl From<sqlx::Error> for PageTxError {
     }
 }
 
+/// Rejeu de page réservé aux gardes prévues par la conception
+/// (#174, revue #173) : verrou SQLite / deadlock / sérialisation, et
+/// violations d'unicité des gardes déterministes du moteur
+/// (provenance, références de lignes, candidats, lots, documents).
+/// Toute autre violation d'unicité est une erreur explicite
+/// (`PERSISTENCE_ERROR` immédiat), jamais dix essais en silence.
 fn is_retryable(error: &sqlx::Error) -> bool {
-    if let Some(database_error) = error.as_database_error() {
-        if database_error.kind() == sqlx::error::ErrorKind::UniqueViolation {
-            return true;
-        }
-        let message = database_error.message().to_ascii_lowercase();
-        return message.contains("locked")
-            || message.contains("busy")
-            || message.contains("deadlock")
-            || message.contains("serialization");
+    let Some(database_error) = error.as_database_error() else {
+        return false;
+    };
+    let message = database_error.message().to_ascii_lowercase();
+    if message.contains("locked")
+        || message.contains("busy")
+        || message.contains("deadlock")
+        || message.contains("serialization")
+    {
+        return true;
     }
-    false
+    if database_error.kind() != sqlx::error::ErrorKind::UniqueViolation {
+        return false;
+    }
+    // Le message porte la table/contrainte fautive sur SQLite
+    // (« UNIQUE constraint failed: statement_lines.bank_ref ») comme
+    // sur PostgreSQL (« duplicate key ... "statement_lines_..." »).
+    [
+        "statement_line_provenance",
+        "statement_lines",
+        "statement_sync_candidates",
+        "statement_sync_batches",
+        "source_documents",
+        "match_suggestions",
+        "match_entry_claims",
+    ]
+    .iter()
+    .any(|guard| message.contains(guard))
 }
 
-/// Synchronise un jour ou une courte plage bornée (7 jours max) pour
-/// un compte Wave CI/SN, à la demande. `now` est l'horodatage ISO
-/// fourni par l'appelant (traçabilité, déterminisme des tests).
-///
-/// Les erreurs de demande (pays, compte, plage) sont rendues en
-/// `Err` ; les erreurs de source/page sont portées par le résumé du
-/// jour concerné, avec le curseur de reprise, et arrêtent la plage.
-pub async fn sync_wave(
-    pool: &AnyPool,
-    source: &dyn StatementSource,
-    request: &WaveSyncRequest,
-    now: &str,
-) -> Result<WaveSyncSummary, SyncError> {
-    let from_days = parse_date_days(&request.from_date)?;
-    let to_days = parse_date_days(&request.to_date)?;
+/// Jours opérateur d'une plage valide (bornes incluses, 7 jours
+/// maximum) : source unique de la validation de plage, partagée par
+/// le moteur et la revendication de la route (#174).
+pub(crate) fn sync_range_dates(from_date: &str, to_date: &str) -> Result<Vec<String>, SyncError> {
+    let from_days = parse_date_days(from_date)?;
+    let to_days = parse_date_days(to_date)?;
     if to_days < from_days {
         return Err(SyncError::new("INVALID_DATE_RANGE"));
     }
     if to_days - from_days + 1 > MAX_SYNC_DAYS {
         return Err(SyncError::new("RANGE_TOO_LARGE"));
     }
+    Ok((0..=(to_days - from_days))
+        .map(|offset| format_date_days(from_days + offset))
+        .collect())
+}
+
+/// Valide une demande avant tout appel sortant : plage, pays du
+/// tenant (CI/SN), propriété/type/activité du compte. Rend les jours
+/// à synchroniser. La route l'appelle avant de revendiquer les
+/// jours, le moteur la rejoue (défense en profondeur, même codes).
+pub(crate) async fn validate_sync_request(
+    pool: &AnyPool,
+    request: &WaveSyncRequest,
+) -> Result<Vec<String>, SyncError> {
+    let dates = sync_range_dates(&request.from_date, &request.to_date)?;
     // Pays depuis le tenant, jamais un défaut : TG et tout autre pays
     // sont refusés dans ce périmètre (Wave CI/SN uniquement).
     let country: Option<String> =
@@ -637,6 +667,23 @@ pub async fn sync_wave(
     if is_active == 0 {
         return Err(SyncError::new("ACCOUNT_INACTIVE"));
     }
+    Ok(dates)
+}
+
+/// Synchronise un jour ou une courte plage bornée (7 jours max) pour
+/// un compte Wave CI/SN, à la demande. `now` est l'horodatage ISO
+/// fourni par l'appelant (traçabilité, déterminisme des tests).
+///
+/// Les erreurs de demande (pays, compte, plage) sont rendues en
+/// `Err` ; les erreurs de source/page sont portées par le résumé du
+/// jour concerné, avec le curseur de reprise, et arrêtent la plage.
+pub async fn sync_wave(
+    pool: &AnyPool,
+    source: &dyn StatementSource,
+    request: &WaveSyncRequest,
+    now: &str,
+) -> Result<WaveSyncSummary, SyncError> {
+    let dates = validate_sync_request(pool, request).await?;
 
     let mut summary = WaveSyncSummary {
         days: Vec::new(),
@@ -644,9 +691,8 @@ pub async fn sync_wave(
         already_present: 0,
         to_verify: 0,
     };
-    for offset in 0..=(to_days - from_days) {
-        let date = format_date_days(from_days + offset);
-        let day = sync_day(pool, source, request, &date, now).await?;
+    for date in &dates {
+        let day = sync_day(pool, source, request, date, now).await?;
         summary.imported += day.imported;
         summary.already_present += day.already_present;
         summary.to_verify += day.to_verify;
@@ -915,6 +961,16 @@ async fn mark_error(
     error: SyncError,
     now: &str,
 ) -> WaveSyncDaySummary {
+    // Même règle qu'en finalisation : le compteur égale les lignes
+    // candidates présentes, y compris celles d'une exécution
+    // précédente du même jour.
+    let candidate_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM statement_sync_candidates WHERE sync_batch_id = $1",
+    )
+    .bind(&batch.batch_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(counts.to_verify);
     for attempt in 0..8 {
         let result = sqlx::query(
             "UPDATE statement_sync_batches \
@@ -927,7 +983,7 @@ async fn mark_error(
         .bind(&resume_cursor)
         .bind(counts.imported)
         .bind(counts.already_present)
-        .bind(counts.to_verify)
+        .bind(candidate_rows)
         .bind(error.code())
         .bind(now)
         .execute(pool)
@@ -945,7 +1001,7 @@ async fn mark_error(
         status: "ERROR".to_owned(),
         imported: counts.imported,
         already_present: counts.already_present,
-        to_verify: counts.to_verify,
+        to_verify: candidate_rows,
         error: Some(error.code().to_owned()),
         resume_cursor,
     }
@@ -1008,6 +1064,12 @@ async fn finalize_day_once(
     } else {
         "COMPLETED"
     };
+    // Compteur `to_verify` du lot = lignes candidates présentes
+    // (#174) : au rejeu, aucun candidat n'est réinséré
+    // (`ON CONFLICT DO NOTHING`) et le compteur reste égal aux
+    // lignes, jamais remis à zéro sous un lot TO_VERIFY. Le résumé
+    // porte le même nombre : l'écran ne peut pas annoncer « 0 à
+    // vérifier » sur un lot qui en porte.
     sqlx::query(
         "UPDATE statement_sync_batches \
          SET status = $2, cursor = NULL, imported_count = $3, \
@@ -1019,7 +1081,7 @@ async fn finalize_day_once(
     .bind(status)
     .bind(counts.imported)
     .bind(counts.already_present)
-    .bind(counts.to_verify)
+    .bind(candidates)
     .bind(now)
     .execute(&mut *tx)
     .await?;
@@ -1029,7 +1091,7 @@ async fn finalize_day_once(
         status: status.to_owned(),
         imported: counts.imported,
         already_present: counts.already_present,
-        to_verify: counts.to_verify,
+        to_verify: candidates,
         error: None,
         resume_cursor: None,
     })
@@ -1225,7 +1287,7 @@ async fn insert_candidate(
         "wsc",
         &[&batch.batch_id, &event.principal_key(), reason_code],
     );
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO statement_sync_candidates \
          (id, sync_batch_id, tenant_id, financial_account_id, event_key, \
           transaction_id, event_kind, wallet_amount_xof, fee_component_xof, \
@@ -1250,7 +1312,12 @@ async fn insert_candidate(
     .bind(now)
     .execute(&mut **tx)
     .await?;
-    counts.to_verify += 1;
+    // Compteur exact (#174) : seuls les candidats réellement insérés
+    // comptent. Au rejeu ou en concurrence, `ON CONFLICT DO NOTHING`
+    // n'insère rien et le compteur du lot égale les lignes présentes.
+    if inserted.rows_affected() > 0 {
+        counts.to_verify += 1;
+    }
     Ok(())
 }
 
@@ -1470,13 +1537,26 @@ async fn classify_event(
     }
 
     // 2. Fichier prouvé : même compte, référence opérateur reconnue
-    //    (brute ou préfixée) et type principal/frais concordant.
+    //    et type principal/frais concordant. Une référence fichier
+    //    brute (identifiant seul, ou `<id>-FEE`) ne vaut que pour le
+    //    mouvement : une extourne ne se compare qu'à la référence
+    //    explicite `WAVE:<id>:REVERSAL` (#174, revue #173), sinon un
+    //    relevé fichier ne contenant que le paiement faisait
+    //    ressortir l'extourne API en faux `AMOUNT_MISMATCH_REF`.
     let transaction_id = &event.movement.transaction_id;
-    let principal_refs = vec![transaction_id.clone(), event.bank_ref()];
-    let fee_refs = vec![
-        format!("{transaction_id}-FEE"),
-        format!("{}:FEE", event.bank_ref()),
-    ];
+    let principal_refs = if event.movement.is_reversal {
+        vec![event.bank_ref()]
+    } else {
+        vec![transaction_id.clone(), event.bank_ref()]
+    };
+    let fee_refs = if event.movement.is_reversal {
+        vec![format!("{}:FEE", event.bank_ref())]
+    } else {
+        vec![
+            format!("{transaction_id}-FEE"),
+            format!("{}:FEE", event.bank_ref()),
+        ]
+    };
     let principal_lines = lines_by_refs(tx, batch, &principal_refs, 0).await?;
     let fee_lines = lines_by_refs(tx, batch, &fee_refs, 1).await?;
 
@@ -1649,7 +1729,7 @@ async fn classify_event(
            AND l.value_date = $3 AND l.is_fee = 0 \
            AND (l.amount_xof = $4 OR l.amount_xof = $5) \
            AND l.document_id <> $6 \
-           AND (l.bank_ref IS NULL OR (l.bank_ref <> $7 AND l.bank_ref <> $8)) \
+           AND (l.bank_ref IS NULL OR l.bank_ref NOT IN ($7, $8, $9, $10)) \
            AND NOT EXISTS (SELECT 1 FROM statement_line_provenance p \
                            WHERE p.tenant_id = l.tenant_id \
                              AND p.statement_line_id = l.id) \
@@ -1663,6 +1743,8 @@ async fn classify_event(
     .bind(&batch.document_id)
     .bind(transaction_id)
     .bind(event.bank_ref())
+    .bind(format!("WAVE:{transaction_id}:MOVEMENT"))
+    .bind(format!("WAVE:{transaction_id}:REVERSAL"))
     .fetch_optional(&mut **tx)
     .await?;
     if let Some(existing_line_id) = unproven {
@@ -1733,6 +1815,290 @@ async fn has_allocations(
     .fetch_one(&mut **tx)
     .await?;
     Ok(count > 0)
+}
+
+// ---------------------------------------------------------------------
+// Routes HTTP (#174) : déclenchement manuel et lecture des lots.
+// Flag fermé ou clé absente = 503 à code stable, aucun appel
+// sortant. Le tenant vient du principal, jamais du corps. Aucune
+// réponse, erreur ou journal ne porte la clé, un corps Wave, un nom
+// ou un numéro de contrepartie, ni un identifiant d'opération.
+// ---------------------------------------------------------------------
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+/// Durée de vie d'une revendication de jour (migration 0030),
+/// renouvelée pendant la synchronisation : un processus interrompu
+/// ne bloque le compte que jusqu'à cette échéance.
+const CLAIM_TTL_SECONDS: i64 = 180;
+const CLAIM_RENEW_SECONDS: u64 = 60;
+
+#[derive(Deserialize)]
+pub(crate) struct WaveSyncBody {
+    from_date: String,
+    to_date: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WaveBatchesQuery {
+    batch_id: Option<String>,
+}
+
+/// Erreur de demande du moteur -> statut HTTP, code stable conservé
+/// comme message (le frontend le traduit, aucun détail sensible).
+fn sync_request_error(error: SyncError) -> crate::ApiError {
+    let status = match error.code() {
+        "ACCOUNT_NOT_FOUND" | "TENANT_NOT_FOUND" => StatusCode::NOT_FOUND,
+        "ACCOUNT_INACTIVE" => StatusCode::CONFLICT,
+        "COUNTRY_NOT_SUPPORTED" | "ACCOUNT_NOT_WAVE" => StatusCode::UNPROCESSABLE_ENTITY,
+        "PERSISTENCE_ERROR" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    crate::ApiError::new(status, error.code())
+}
+
+/// Revendique atomiquement tous les jours de la plage pour ce
+/// compte (migration 0030) : insertion ou reprise d'une
+/// revendication expirée, en une transaction — tout ou rien, donc
+/// aucun import partiel avant un 409. `false` = un autre lot est en
+/// vol sur au moins un jour (même instance ou autre instance).
+async fn acquire_sync_claims(
+    pool: &AnyPool,
+    tenant_id: &str,
+    financial_account_id: &str,
+    dates: &[String],
+    claim_token: &str,
+    now_unix: i64,
+) -> Result<bool, SyncError> {
+    let mut tx = pool.begin().await.map_err(|_| persistence_error())?;
+    for date in dates {
+        let claimed: Option<String> = sqlx::query_scalar(
+            "INSERT INTO statement_sync_claims \
+             (tenant_id, financial_account_id, operator, operator_date, \
+              claim_token, claimed_at, expires_at) \
+             VALUES ($1, $2, 'WAVE', $3, $4, $5, $6) \
+             ON CONFLICT (tenant_id, financial_account_id, operator, operator_date) \
+             DO UPDATE SET claim_token = excluded.claim_token, \
+                           claimed_at = excluded.claimed_at, \
+                           expires_at = excluded.expires_at \
+             WHERE statement_sync_claims.expires_at <= $5 \
+             RETURNING claim_token",
+        )
+        .bind(tenant_id)
+        .bind(financial_account_id)
+        .bind(date)
+        .bind(claim_token)
+        .bind(now_unix)
+        .bind(now_unix + CLAIM_TTL_SECONDS)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| persistence_error())?;
+        if claimed.as_deref() != Some(claim_token) {
+            // Rollback par abandon de la transaction : aucun jour
+            // de cette plage ne reste revendiqué.
+            return Ok(false);
+        }
+    }
+    tx.commit().await.map_err(|_| persistence_error())?;
+    Ok(true)
+}
+
+async fn renew_sync_claims(pool: &AnyPool, claim_token: &str, now_unix: i64) {
+    let _ = sqlx::query("UPDATE statement_sync_claims SET expires_at = $2 WHERE claim_token = $1")
+        .bind(claim_token)
+        .bind(now_unix + CLAIM_TTL_SECONDS)
+        .execute(pool)
+        .await;
+}
+
+async fn release_sync_claims(pool: &AnyPool, claim_token: &str) {
+    // Libération bornée au jeton de cette exécution : jamais la
+    // revendication d'un autre lot, même expirée puis reprise.
+    let _ = sqlx::query("DELETE FROM statement_sync_claims WHERE claim_token = $1")
+        .bind(claim_token)
+        .execute(pool)
+        .await;
+}
+
+/// `POST /tenants/{tenant_id}/financial-accounts/{id}/wave-sync` :
+/// scope Hitl, plage de 7 jours maximum, résumé `WaveSyncSummary`.
+/// Un seul lot en vol par compte et par jour : second appel
+/// concurrent = 409 `SYNC_IN_PROGRESS`, sans appel sortant.
+pub(crate) async fn post_wave_sync(
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, financial_account_id)): Path<(String, String)>,
+    Json(body): Json<WaveSyncBody>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let principal = crate::authenticate(&headers, &state, crate::ApiScope::Hitl).await?;
+    crate::require_tenant_path(&principal, &tenant_id)?;
+    let config = state.wave_config();
+    if !config.enabled {
+        return Err(crate::ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WAVE_SYNC_DISABLED",
+        ));
+    }
+    let (Some(api_key), Some(base_url)) = (config.api_key(), config.base_url()) else {
+        return Err(crate::ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WAVE_SYNC_NOT_CONFIGURED",
+        ));
+    };
+    let request = WaveSyncRequest {
+        tenant_id: tenant_id.clone(),
+        financial_account_id: financial_account_id.clone(),
+        from_date: body.from_date,
+        to_date: body.to_date,
+    };
+    // Validation complète avant revendication et avant tout appel
+    // sortant : pays, compte, plage.
+    let dates = validate_sync_request(&state.pool, &request)
+        .await
+        .map_err(sync_request_error)?;
+    let claim_token = uuid::Uuid::new_v4().to_string();
+    let now_unix = crate::unix_timestamp()?;
+    let claimed = acquire_sync_claims(
+        &state.pool,
+        &tenant_id,
+        &financial_account_id,
+        &dates,
+        &claim_token,
+        now_unix,
+    )
+    .await
+    .map_err(sync_request_error)?;
+    if !claimed {
+        return Err(crate::ApiError::new(
+            StatusCode::CONFLICT,
+            "SYNC_IN_PROGRESS",
+        ));
+    }
+    // Renouvellement de l'échéance pendant l'exécution : une longue
+    // plage ne perd pas sa revendication, un crash la libère par
+    // expiration (reprise par curseur ensuite).
+    let renewal = {
+        let pool = state.pool.clone();
+        let claim_token = claim_token.clone();
+        tokio::spawn(async move {
+            // Borné (4 h) : même si l'exécution mourait sans passer
+            // par la libération, la revendication finit par expirer.
+            for _ in 0..240 {
+                tokio::time::sleep(std::time::Duration::from_secs(CLAIM_RENEW_SECONDS)).await;
+                if let Ok(now) = crate::unix_timestamp() {
+                    renew_sync_claims(&pool, &claim_token, now).await;
+                }
+            }
+        })
+    };
+    let source = WaveHttpSource::new(base_url, api_key);
+    let result = match source {
+        Ok(source) => sync_wave(&state.pool, &source, &request, &crate::ingestion::now_iso()).await,
+        Err(error) => Err(error),
+    };
+    renewal.abort();
+    release_sync_claims(&state.pool, &claim_token).await;
+    let summary = result.map_err(sync_request_error)?;
+    Ok(Json(
+        serde_json::to_value(&summary).map_err(|_| crate::ApiError::internal())?,
+    ))
+}
+
+/// `GET .../wave-sync/batches` : lots du compte du plus récent au
+/// plus ancien (31 derniers), candidats à vérifier embarqués par
+/// lot, ou un seul lot via `?batch_id=`. Lecture seule, scope Read,
+/// disponible flag fermé (historique et arbitrage). Aucun
+/// identifiant d'opération ni contrepartie.
+pub(crate) async fn list_wave_sync_batches(
+    State(state): State<crate::AppState>,
+    headers: HeaderMap,
+    Path((tenant_id, financial_account_id)): Path<(String, String)>,
+    Query(query): Query<WaveBatchesQuery>,
+) -> Result<Json<Value>, crate::ApiError> {
+    let principal = crate::authenticate(&headers, &state, crate::ApiScope::Read).await?;
+    crate::require_tenant_path(&principal, &tenant_id)?;
+    let account_exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM financial_accounts WHERE tenant_id = $1 AND id = $2")
+            .bind(&tenant_id)
+            .bind(&financial_account_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if account_exists.is_none() {
+        return Err(crate::ApiError::new(
+            StatusCode::NOT_FOUND,
+            "ACCOUNT_NOT_FOUND",
+        ));
+    }
+    let rows = sqlx::query(
+        "SELECT id, operator_date, status, imported_count, already_present_count, \
+                to_verify_count, last_error_code, cursor, updated_at \
+         FROM statement_sync_batches \
+         WHERE tenant_id = $1 AND financial_account_id = $2 AND operator = 'WAVE' \
+           AND ($3 IS NULL OR id = $3) \
+         ORDER BY operator_date DESC, id DESC LIMIT 31",
+    )
+    .bind(&tenant_id)
+    .bind(&financial_account_id)
+    .bind(query.batch_id.as_deref())
+    .fetch_all(&state.pool)
+    .await?;
+    if query.batch_id.is_some() && rows.is_empty() {
+        return Err(crate::ApiError::new(
+            StatusCode::NOT_FOUND,
+            "BATCH_NOT_FOUND",
+        ));
+    }
+    let mut batches = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let batch_id: String = row.try_get("id")?;
+        let operator_date: String = row.try_get("operator_date")?;
+        let candidates = sqlx::query(
+            "SELECT id, event_kind, reason_code, wallet_amount_xof, \
+                    fee_component_xof, principal_amount_xof, status \
+             FROM statement_sync_candidates \
+             WHERE tenant_id = $1 AND financial_account_id = $2 AND sync_batch_id = $3 \
+             ORDER BY created_at, id",
+        )
+        .bind(&tenant_id)
+        .bind(&financial_account_id)
+        .bind(&batch_id)
+        .fetch_all(&state.pool)
+        .await?;
+        let candidates = candidates
+            .iter()
+            .map(|candidate| {
+                Ok(json!({
+                    "id": candidate.try_get::<String, _>("id")?,
+                    "operator_date": operator_date,
+                    "event_kind": candidate.try_get::<String, _>("event_kind")?,
+                    "reason_code": candidate.try_get::<String, _>("reason_code")?,
+                    "wallet_amount_xof": candidate.try_get::<i64, _>("wallet_amount_xof")?.to_string(),
+                    "fee_component_xof": candidate.try_get::<i64, _>("fee_component_xof")?.to_string(),
+                    "principal_amount_xof": candidate.try_get::<i64, _>("principal_amount_xof")?.to_string(),
+                    "status": candidate.try_get::<String, _>("status")?,
+                }))
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        batches.push(json!({
+            "id": batch_id,
+            "operator_date": operator_date,
+            "status": row.try_get::<String, _>("status")?,
+            "imported": row.try_get::<i64, _>("imported_count")?,
+            "already_present": row.try_get::<i64, _>("already_present_count")?,
+            "to_verify": row.try_get::<i64, _>("to_verify_count")?,
+            "last_error_code": row.try_get::<Option<String>, _>("last_error_code")?,
+            "resume_cursor": row.try_get::<Option<String>, _>("cursor")?,
+            "updated_at": row.try_get::<String, _>("updated_at")?,
+            "candidates": candidates,
+        }));
+    }
+    Ok(Json(json!({ "batches": batches })))
 }
 
 #[cfg(test)]
@@ -3244,6 +3610,216 @@ mod tests {
                 "en-tête Bearer absent"
             );
         }
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// #174 (revue #173) : relevé fichier ne contenant que le
+    /// paiement (références brutes), puis synchro API du paiement et
+    /// de son extourne même identifiant. L'extourne est importée,
+    /// aucun faux `AMOUNT_MISMATCH_REF` : une référence brute ne vaut
+    /// que pour `MOVEMENT`.
+    #[tokio::test]
+    async fn file_payment_only_then_api_reversal_imported_no_false_candidate() -> Result<()> {
+        let (pool, path) = test_pool("file-reversal").await?;
+        seed_tenant(&pool, "tenant-ci", "CI").await?;
+        seed_wave_account(&pool, "tenant-ci", "fa-wave-ci").await?;
+        // Fichier : principal brut + frais séparés, références brutes.
+        seed_file_line(
+            &pool,
+            "doc-fichier-r",
+            "sl-r-principal",
+            1,
+            DAY,
+            10000,
+            Some("tx-r"),
+            0,
+        )
+        .await?;
+        seed_file_line(
+            &pool,
+            "doc-fichier-r",
+            "sl-r-frais",
+            2,
+            DAY,
+            -100,
+            Some("tx-r-FEE"),
+            1,
+        )
+        .await?;
+
+        let source = FakeSource::new(vec![(
+            (DAY, None),
+            Ok(page(
+                vec![
+                    movement("tx-r", 9900, 100, Some(9900), false),
+                    movement("tx-r", -9900, -100, Some(0), true),
+                ],
+                None,
+            )),
+        )]);
+        let summary = sync_wave(
+            &pool,
+            &source,
+            &request("tenant-ci", "fa-wave-ci", DAY, DAY),
+            NOW,
+        )
+        .await
+        .expect("sync fichier + extourne");
+        assert_eq!(
+            (summary.imported, summary.already_present, summary.to_verify),
+            (1, 1, 0),
+            "paiement déjà présent (fichier), extourne importée, aucun candidat"
+        );
+        assert_eq!(summary.days[0].status, "COMPLETED");
+        assert_eq!(
+            scalar_i64(&pool, "SELECT COUNT(*) FROM statement_sync_candidates").await?,
+            0,
+            "aucun faux AMOUNT_MISMATCH_REF"
+        );
+        let reversal: (i64, String) = sqlx::query_as(
+            "SELECT amount_xof, match_status FROM statement_lines \
+             WHERE bank_ref = 'WAVE:tx-r:REVERSAL'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(reversal, (-9900, "UNMATCHED".to_owned()));
+        let reversal_fee: i64 = sqlx::query_scalar(
+            "SELECT amount_xof FROM statement_lines WHERE bank_ref = 'WAVE:tx-r:REVERSAL:FEE'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(reversal_fee, 100, "frais retournés conservés");
+        // Historique fichier intact.
+        let file_amounts: Vec<i64> = sqlx::query_scalar(
+            "SELECT amount_xof FROM statement_lines WHERE id IN ('sl-r-principal', 'sl-r-frais') ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(file_amounts, vec![-100, 10000]);
+
+        // Rejeu du même jour : zéro doublon, compteurs exacts.
+        let lines_before = scalar_i64(&pool, "SELECT COUNT(*) FROM statement_lines").await?;
+        let summary = sync_wave(
+            &pool,
+            &source,
+            &request("tenant-ci", "fa-wave-ci", DAY, DAY),
+            NOW,
+        )
+        .await
+        .expect("rejeu");
+        assert_eq!(
+            (summary.imported, summary.already_present, summary.to_verify),
+            (0, 2, 0)
+        );
+        assert_eq!(
+            scalar_i64(&pool, "SELECT COUNT(*) FROM statement_lines").await?,
+            lines_before
+        );
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// #174 : au rejeu d'un lot à candidat, le compteur `to_verify`
+    /// (résumé et lot) égale les lignes candidates présentes ; le
+    /// candidat n'est pas réinséré ni compté deux fois.
+    #[tokio::test]
+    async fn candidate_replay_to_verify_counter_equals_rows() -> Result<()> {
+        let (pool, path) = test_pool("candidate-replay").await?;
+        seed_tenant(&pool, "tenant-ci", "CI").await?;
+        seed_wave_account(&pool, "tenant-ci", "fa-wave-ci").await?;
+        seed_file_line(
+            &pool,
+            "doc-fichier-v",
+            "sl-v-sans-ref",
+            1,
+            DAY,
+            9900,
+            None,
+            0,
+        )
+        .await?;
+        let source = FakeSource::new(vec![(
+            (DAY, None),
+            Ok(page(
+                vec![movement("tx-v", 9900, 100, Some(9900), false)],
+                None,
+            )),
+        )]);
+        for run in 0..3 {
+            let summary = sync_wave(
+                &pool,
+                &source,
+                &request("tenant-ci", "fa-wave-ci", DAY, DAY),
+                NOW,
+            )
+            .await
+            .expect("sync candidat");
+            assert_eq!(summary.days[0].status, "TO_VERIFY", "run {run}");
+            assert_eq!(summary.to_verify, 1, "run {run} : résumé = lignes");
+            assert_eq!(summary.imported, 0, "run {run}");
+            let (rows, counter): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM statement_sync_candidates), \
+                        (SELECT to_verify_count FROM statement_sync_batches)",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                (rows, counter),
+                (1, 1),
+                "run {run} : compteur du lot = lignes"
+            );
+        }
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// #174 (revue #173) : `is_retryable` ne rejoue que les gardes
+    /// prévues ; une violation d'unicité étrangère au moteur est une
+    /// erreur explicite immédiate, pas dix essais.
+    #[tokio::test]
+    async fn retryable_only_for_designed_guards() -> Result<()> {
+        let (pool, path) = test_pool("retryable").await?;
+        seed_tenant(&pool, "tenant-ci", "CI").await?;
+        let foreign = sqlx::query(
+            "INSERT INTO tenants (id, name, country_code, created_at) \
+             VALUES ('tenant-ci', 'Doublon', 'CI', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .expect_err("unicité tenants");
+        assert!(
+            !is_retryable(&foreign),
+            "garde étrangère non rejouée : {foreign}"
+        );
+
+        seed_wave_account(&pool, "tenant-ci", "fa-wave-ci").await?;
+        seed_file_line(
+            &pool,
+            "doc-fichier-g",
+            "sl-g",
+            1,
+            DAY,
+            9900,
+            Some("tx-g"),
+            0,
+        )
+        .await?;
+        let guard = sqlx::query(
+            "INSERT INTO statement_lines \
+             (id, tenant_id, financial_account_id, document_id, line_no, value_date, \
+              label, amount_xof, bank_ref, is_fee, match_status, created_at) \
+             VALUES ('sl-g', 'tenant-ci', 'fa-wave-ci', 'doc-fichier-g', 2, $1, \
+                     'Doublon', 9900, 'tx-g2', 0, 'UNMATCHED', 'now')",
+        )
+        .bind(DAY)
+        .execute(&pool)
+        .await
+        .expect_err("unicité statement_lines");
+        assert!(is_retryable(&guard), "garde du moteur rejouée : {guard}");
         pool.close().await;
         let _ = std::fs::remove_file(&path);
         Ok(())

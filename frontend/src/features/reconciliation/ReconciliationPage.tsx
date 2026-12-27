@@ -42,6 +42,8 @@ import { formatXof, parseXof } from "@/lib/money"
 import { loadTenantSettings, tenantSettingsKey } from "../settings/settingsQuery"
 import { getJournalEntry, type JournalEntryView } from "../ledger/entries.ts"
 import { loadFinancialAccounts, loadStatementLines, type StatementLineFilters } from "./accounts"
+import { WaveSyncPanel } from "./WaveSyncPanel"
+import { isActiveWaveAccount } from "./waveSync"
 import {
   allocateStatementLine,
   loadPostedEntries,
@@ -1119,6 +1121,30 @@ function Reconciliation({ tenantId, canWrite }: { tenantId: string; canWrite: bo
           </p>
         )}
       </section>
+
+      {account && isActiveWaveAccount(account) && (
+        <WaveSyncPanel
+          key={`${tenantId}:${account.id}`}
+          tenantId={tenantId}
+          account={account}
+          canWrite={canWrite}
+          waveEnabled={settings.data?.wave_enabled}
+          waveConfigured={settings.data?.wave_configured}
+          onSettled={(outcome) => {
+            // Succès (même partiel avec erreur de jour) : relire
+            // lignes et lots, même si le compte affiché a changé.
+            // Erreur 503/409/4xx : la liste affichée reste intacte,
+            // seuls les lots sont relus.
+            if (outcome.summary !== null) {
+              void queryClient.invalidateQueries({ queryKey: rootKey })
+            } else {
+              void queryClient.invalidateQueries({
+                queryKey: [...rootKey, "wave-batches"],
+              })
+            }
+          }}
+        />
+      )}
 
       {notice && (
         <p
