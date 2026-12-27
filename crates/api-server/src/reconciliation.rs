@@ -14,7 +14,9 @@
 //!   relevé, portant exactement une ligne `PRINCIPAL` sur le compte
 //!   de trésorerie de ce compte financier ;
 //! - le mouvement signé de cette ligne (`débit - crédit`) égale
-//!   exactement le montant signé importé : le montant TTC d'une
+//!   exactement le principal net des frais déjà séparés (montant
+//!   importé moins les lignes de frais liées, #169 ; sans frais
+//!   séparés, le montant signé importé) : le montant TTC d'une
 //!   facture (compte fournisseur) ne suffit donc jamais, il faut
 //!   l'écriture de paiement comptabilisée ;
 //! - dates dans la fenêtre de rapprochement du tenant ;
@@ -146,6 +148,30 @@ pub(crate) async fn generate_for_document_tx(
         let amount_xof: i64 = line
             .try_get("amount_xof")
             .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+        // Principal net des frais déjà séparés (#169) : le montant
+        // importé est l'effet portefeuille total (principal +
+        // composante frais signée, ligne `is_fee = 1` liée par
+        // `fee_source_line_id`). La suggestion vise le principal
+        // brut, comme la confirmation 1:1 et les allocations.
+        // Sans frais séparés, cible inchangée.
+        let separated_fees: i64 = sqlx::query_scalar(
+            "SELECT CAST(COALESCE(SUM(amount_xof), 0) AS BIGINT) \
+             FROM statement_lines \
+             WHERE tenant_id = $1 AND fee_source_line_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(&line_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+        let amount_xof = amount_xof
+            .checked_sub(separated_fees)
+            .ok_or_else(|| PERSISTENCE_ERROR.to_owned())?;
+        if amount_xof == 0 {
+            // Frais séparés égaux au montant importé : aucun
+            // principal à proposer, la ligne reste à l'humain.
+            continue;
+        }
         let value_date: String = line
             .try_get("value_date")
             .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
