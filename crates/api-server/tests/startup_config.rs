@@ -330,3 +330,110 @@ fn whatsapp_intake_disabled_or_valid_passes_config_control() {
         );
     }
 }
+
+#[test]
+fn whatsapp_meta_invalid_config_refused_before_database() {
+    // #179 : flag illisible, ou flag ouvert sans App Secret, verify
+    // token (>= 32 caractères), access token, tenant ou secret
+    // d'intake #176 bloquent le démarrage, avant toute opération
+    // DB, sans journaliser aucun secret.
+    let valid: Vec<(&str, &str)> = vec![
+        ("OHADA_WHATSAPP_META_ENABLED", "true"),
+        ("OHADA_WHATSAPP_META_APP_SECRET", "app-secret-fictif-179"),
+        (
+            "OHADA_WHATSAPP_META_VERIFY_TOKEN",
+            "verify-token-fictif-179-32-caracteres",
+        ),
+        (
+            "OHADA_WHATSAPP_META_ACCESS_TOKEN",
+            "access-token-fictif-179",
+        ),
+        ("OHADA_WHATSAPP_META_TENANT_ID", "tenant-a"),
+        (
+            "OHADA_WHATSAPP_INTAKE_SECRET",
+            "secret-intake-fictif-32-octets-minimum",
+        ),
+    ];
+    let mut cases: Vec<Vec<(&str, &str)>> = vec![vec![("OHADA_WHATSAPP_META_ENABLED", "oui")]];
+    for missing in [
+        "OHADA_WHATSAPP_META_APP_SECRET",
+        "OHADA_WHATSAPP_META_VERIFY_TOKEN",
+        "OHADA_WHATSAPP_META_ACCESS_TOKEN",
+        "OHADA_WHATSAPP_META_TENANT_ID",
+        "OHADA_WHATSAPP_INTAKE_SECRET",
+    ] {
+        cases.push(
+            valid
+                .iter()
+                .copied()
+                .filter(|(name, _)| *name != missing)
+                .collect(),
+        );
+    }
+    let mut short_verify = valid.clone();
+    short_verify[2].1 = "court-fictif";
+    cases.push(short_verify);
+    for envs in cases {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(stderr.contains("OHADA_WHATSAPP"), "{envs:?} : {stderr}");
+        for secret in [
+            "app-secret-fictif",
+            "verify-token-fictif",
+            "access-token-fictif",
+            "secret-intake-fictif",
+            "court-fictif",
+        ] {
+            assert!(!stderr.contains(secret), "secret journalisé : {stderr}");
+        }
+    }
+}
+
+#[test]
+fn whatsapp_meta_disabled_or_valid_passes_config_control() {
+    // Rollback par flag : désactivé, le reste est ignoré ; activé
+    // avec la configuration complète fictive, l'échec vient ensuite
+    // de la DB injoignable, pas du contrôle de config.
+    for envs in [
+        vec![
+            ("OHADA_WHATSAPP_META_ENABLED", "false"),
+            ("OHADA_WHATSAPP_META_VERIFY_TOKEN", "court"),
+        ],
+        vec![
+            ("OHADA_WHATSAPP_META_ENABLED", "true"),
+            ("OHADA_WHATSAPP_META_APP_SECRET", "app-secret-fictif-179"),
+            (
+                "OHADA_WHATSAPP_META_VERIFY_TOKEN",
+                "verify-token-fictif-179-32-caracteres",
+            ),
+            (
+                "OHADA_WHATSAPP_META_ACCESS_TOKEN",
+                "access-token-fictif-179",
+            ),
+            ("OHADA_WHATSAPP_META_TENANT_ID", "tenant-a"),
+            (
+                "OHADA_WHATSAPP_INTAKE_SECRET",
+                "secret-intake-fictif-32-octets-minimum",
+            ),
+            ("OHADA_WHATSAPP_META_PHONE_NUMBER_ID", "123456789"),
+            ("OHADA_WHATSAPP_META_ALLOWED_SENDERS", "+22890000000"),
+        ],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(
+            !stderr.contains("fictif-179"),
+            "secret journalisé : {stderr}"
+        );
+    }
+}

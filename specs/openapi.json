@@ -1020,6 +1020,130 @@
         }
       }
     },
+    "/webhooks/whatsapp": {
+      "get": {
+        "operationId": "whatsappWebhookVerify",
+        "summary": "Verification d'URL du webhook WhatsApp Meta (#179)",
+        "description": "Sans session, sans CORS : hub.mode=subscribe et hub.verify_token compare a temps constant au token configure. Succes : 200 text/plain, corps = hub.challenge exactement. Token faux : 403. Parametre manquant ou mode autre : 400. Flag OHADA_WHATSAPP_META_ENABLED ferme (defaut) : 503, route montee en permanence.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "hub.mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "subscribe"
+              ]
+            }
+          },
+          {
+            "name": "hub.verify_token",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Token choisi par nous, recopie dans le panneau Meta ; jamais journalise"
+          },
+          {
+            "name": "hub.challenge",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Renvoye tel quel en text/plain si le token est bon"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Challenge renvoye exactement",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Parametre manquant ou hub.mode autre que subscribe"
+          },
+          "403": {
+            "description": "hub.verify_token faux"
+          },
+          "503": {
+            "description": "Connecteur Meta desactive (flag ferme)"
+          }
+        }
+      },
+      "post": {
+        "operationId": "whatsappWebhookReceive",
+        "summary": "Evenements WhatsApp Meta : pieces document/image vers l'intake (#179)",
+        "description": "Sans session, sans CORS, sans CSRF : authentifie par X-Hub-Signature-256 (HMAC-SHA256 du corps brut avec l'App Secret, comparaison a temps constant ; absent/mal forme/different : 401, rien cree ni telecharge). Corps application/json limite a 4 Mio (413 au-dela). Seuls document/image (pdf/png/jpeg/webp, 20 Mio max) sont telecharges via Graph API puis remis a l'intake #176 (meme quota, deduplication sha256, audit DOCUMENT_RECEIVED, canal WHATSAPP, aucun financial_account_id) ; text/statuses/autres evenements ignores et comptes, expediteur sans numero (BSUID seul), hors liste, phone_number_id different, MIME/taille/sha256 refuses : acquittes 200 sans ingestion. Echec transitoire (reseau, 5xx/401/403/429 Graph, quota intake) : 500, Meta reessaie jusqu'a 7 jours. Reponse sans detail, token ni numero. Flag ferme : 503.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^sha256=[0-9a-f]{64}$"
+            },
+            "description": "HMAC-SHA256 du corps brut avec l'App Secret"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Payload webhook Meta (object=whatsapp_business_account, entry[].changes[] field=messages)"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Chaque message ingere, deduplique, refuse definitivement ou ignore",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Content-Type autre que application/json"
+          },
+          "401": {
+            "description": "Signature absente, mal formee ou differente"
+          },
+          "413": {
+            "description": "Corps au-dela de 4 Mio"
+          },
+          "500": {
+            "description": "Au moins un echec transitoire : Meta reessaiera"
+          },
+          "503": {
+            "description": "Connecteur Meta desactive (flag ferme)"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/documents": {
       "get": {
         "operationId": "listReceivedDocuments",

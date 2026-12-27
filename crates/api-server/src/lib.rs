@@ -46,6 +46,7 @@ mod suggestions;
 pub mod test_support;
 pub mod wave_sync;
 pub mod whatsapp_intake;
+pub mod whatsapp_meta;
 pub use suggestions::build_vertex_catalog_snapshot;
 
 pub use auth::{
@@ -54,6 +55,9 @@ pub use auth::{
 };
 pub use migrations::run_migrations;
 pub use whatsapp_intake::{parse_whatsapp_intake_config, WhatsAppIntakeConfig};
+pub use whatsapp_meta::{
+    ensure_whatsapp_meta_tenant, parse_whatsapp_meta_config, WhatsAppMetaConfig,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -93,6 +97,12 @@ pub struct AppState {
     /// #176 : canal WhatsApp (intake normalisée), fermé par
     /// défaut ; secret d'environnement uniquement, jamais exposé.
     whatsapp_intake: WhatsAppIntakeConfig,
+    /// #179 : connecteur Meta Cloud API, fermé par défaut ;
+    /// secrets d'environnement uniquement, jamais exposés. La
+    /// source média est derrière un trait (fausse en tests,
+    /// aucun appel Meta en CI).
+    whatsapp_meta: WhatsAppMetaConfig,
+    whatsapp_meta_source: Arc<dyn whatsapp_meta::WhatsAppMediaSource>,
     /// Connexion Google / sessions navigateur (#163), désactivée par
     /// défaut : le cookie de session n'authentifie alors pas.
     browser_auth: auth::BrowserAuth,
@@ -316,6 +326,8 @@ impl AppState {
             sn_enabled: false,
             wave: WaveConfig::disabled(),
             whatsapp_intake: WhatsAppIntakeConfig::disabled(),
+            whatsapp_meta: WhatsAppMetaConfig::disabled(),
+            whatsapp_meta_source: Arc::new(whatsapp_meta::MetaMediaSource::new()),
             browser_auth: auth::BrowserAuth::disabled(),
         })
     }
@@ -370,6 +382,23 @@ impl AppState {
     /// `parse_whatsapp_intake_config` ; défaut fermé.
     pub fn with_whatsapp_intake(mut self, config: WhatsAppIntakeConfig) -> Self {
         self.whatsapp_intake = config;
+        self
+    }
+
+    /// Configure le connecteur Meta (#179) depuis
+    /// `parse_whatsapp_meta_config` ; défaut fermé.
+    pub fn with_whatsapp_meta(mut self, config: WhatsAppMetaConfig) -> Self {
+        self.whatsapp_meta = config;
+        self
+    }
+
+    /// Injecte une source média factice (#179, tests) ; le binaire
+    /// de production garde `MetaMediaSource` (Graph API).
+    pub fn with_whatsapp_meta_source(
+        mut self,
+        source: Arc<dyn whatsapp_meta::WhatsAppMediaSource>,
+    ) -> Self {
+        self.whatsapp_meta_source = source;
         self
     }
 
@@ -1208,6 +1237,7 @@ pub const API_ROUTES: &[&str] = &[
     "/documents/:id",
     "/documents/:id/resume",
     "/intake/whatsapp/:tenant_id",
+    "/webhooks/whatsapp",
     "/tenants/:tenant_id/documents",
     "/me",
     "/hitl",
@@ -2345,7 +2375,31 @@ pub fn router(state: AppState) -> Router {
             post(allocate_statement_line).get(list_statement_line_allocations),
         )
         .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, csrf_guard))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            csrf_guard,
+        ));
+    // #179 : webhook Meta public, sans session — ni csrf_guard,
+    // ni CORS, ni authenticate. Monté en permanence (flag fermé :
+    // 503), corps POST limité à 4 Mio par route. Le CORS ne
+    // s'applique qu'au routeur API ci-dessus.
+    let webhook = Router::new()
+        .route(
+            "/webhooks/whatsapp",
+            get(whatsapp_meta::verify_webhook)
+                .post(whatsapp_meta::receive_webhook)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    whatsapp_meta::WEBHOOK_BODY_LIMIT,
+                )),
+        )
+        .with_state(state.clone());
+    let router = if cors_origins.is_empty() {
+        router
+    } else {
+        router.layer(cors_layer(&cors_origins))
+    };
+    let router = router
+        .merge(webhook)
         .layer(axum::middleware::from_fn(private_no_store));
     // Frontend meme origine : tout GET hors prefixes API sert dist/
     // (assets) ou index.html (routes SPA). Les routes API ci-dessus
@@ -2357,13 +2411,7 @@ pub fn router(state: AppState) -> Router {
         }),
         None => router,
     };
-    // Sans origine configuree, aucune couche CORS : les preflights
-    // n'obtiennent pas d'en-tete et le navigateur bloque l'appel.
-    if cors_origins.is_empty() {
-        router
-    } else {
-        router.layer(cors_layer(&cors_origins))
-    }
+    router
 }
 
 /// Prefixes reserves a l'API : jamais servis par le fallback SPA,
@@ -2372,6 +2420,7 @@ const API_PREFIXES: &[&str] = &[
     "/auth",
     "/documents",
     "/intake",
+    "/webhooks",
     "/me",
     "/hitl",
     "/entries",
@@ -19766,6 +19815,12 @@ rules:
             response.headers()[header::CACHE_CONTROL],
             HeaderValue::from_static("public, max-age=31536000, immutable")
         );
+        // #179 : /webhooks est un préfixe API, jamais le HTML SPA
+        // (la vérification GET Meta doit atteindre le routeur).
+        assert_eq!(
+            get("/webhooks/inconnu").await?.status(),
+            StatusCode::NOT_FOUND
+        );
         // Asset absent : 404, pas le HTML SPA.
         assert_eq!(
             get("/assets/absent.js").await?.status(),
@@ -20827,6 +20882,886 @@ rules:
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
+        Ok(())
+    }
+
+    // --- #179 : connecteur Meta Cloud API (webhook signé) ---
+
+    const META_APP_SECRET: &str = "app-secret-fictif-179";
+    const META_VERIFY_TOKEN: &str = "verify-token-fictif-179-32-caracteres";
+    const META_ACCESS_TOKEN: &str = "access-token-fictif-179";
+
+    struct FakeMediaSource {
+        calls: std::sync::Mutex<Vec<String>>,
+        responses: std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::collections::VecDeque<
+                    Result<whatsapp_meta::MediaDownload, whatsapp_meta::MediaError>,
+                >,
+            >,
+        >,
+    }
+
+    impl FakeMediaSource {
+        fn new(
+            responses: Vec<(
+                &str,
+                Vec<Result<whatsapp_meta::MediaDownload, whatsapp_meta::MediaError>>,
+            )>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                responses: std::sync::Mutex::new(
+                    responses
+                        .into_iter()
+                        .map(|(id, queue)| (id.to_owned(), queue.into()))
+                        .collect(),
+                ),
+            })
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    impl whatsapp_meta::WhatsAppMediaSource for FakeMediaSource {
+        fn fetch<'a>(
+            &'a self,
+            media_id: &'a str,
+            access_token: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<whatsapp_meta::MediaDownload, whatsapp_meta::MediaError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            assert_eq!(
+                access_token, META_ACCESS_TOKEN,
+                "Bearer transmis à la source"
+            );
+            self.calls.lock().expect("calls").push(media_id.to_owned());
+            let response = self
+                .responses
+                .lock()
+                .expect("responses")
+                .get_mut(media_id)
+                .and_then(std::collections::VecDeque::pop_front)
+                .unwrap_or(Err(whatsapp_meta::MediaError::Definitive(
+                    "MEDIA_NOT_SCRIPTED",
+                )));
+            Box::pin(async move { response })
+        }
+    }
+
+    fn meta_b64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let value = chunk
+                .iter()
+                .fold(0u32, |acc, byte| (acc << 8) | u32::from(*byte))
+                << (8 * (3 - chunk.len()));
+            for index in 0..4 {
+                if index <= chunk.len() {
+                    out.push(ALPHABET[(value >> (18 - 6 * index)) as usize & 63] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    fn meta_download(bytes: &[u8], mime_type: &str) -> whatsapp_meta::MediaDownload {
+        whatsapp_meta::MediaDownload {
+            bytes: bytes.to_vec(),
+            content_type: Some(mime_type.to_owned()),
+            announced_mime_type: Some(mime_type.to_owned()),
+            announced_sha256: Some(meta_b64(&<Sha256 as sha2::Digest>::digest(bytes))),
+            announced_file_size: Some(bytes.len() as u64),
+        }
+    }
+
+    fn meta_config(
+        phone_number_id: Option<&str>,
+        allowed_senders: Option<&str>,
+    ) -> WhatsAppMetaConfig {
+        parse_whatsapp_meta_config(|name| match name {
+            "OHADA_WHATSAPP_META_ENABLED" => Some("true".to_owned()),
+            "OHADA_WHATSAPP_META_APP_SECRET" => Some(META_APP_SECRET.to_owned()),
+            "OHADA_WHATSAPP_META_VERIFY_TOKEN" => Some(META_VERIFY_TOKEN.to_owned()),
+            "OHADA_WHATSAPP_META_ACCESS_TOKEN" => Some(META_ACCESS_TOKEN.to_owned()),
+            "OHADA_WHATSAPP_META_TENANT_ID" => Some("tenant-a".to_owned()),
+            "OHADA_WHATSAPP_INTAKE_SECRET" => Some(WHATSAPP_TEST_SECRET.to_owned()),
+            "OHADA_WHATSAPP_META_PHONE_NUMBER_ID" => phone_number_id.map(str::to_owned),
+            "OHADA_WHATSAPP_META_ALLOWED_SENDERS" => allowed_senders.map(str::to_owned),
+            _ => None,
+        })
+        .expect("config Meta fictive")
+    }
+
+    async fn meta_app(
+        ingestion: Option<Ingestion>,
+        max_per_hour: i64,
+        config: Option<WhatsAppMetaConfig>,
+        source: Arc<FakeMediaSource>,
+    ) -> Result<(Router, AnyPool)> {
+        let (_app, pool, _tokens, state) = test_app_with_ingestion_state(ingestion).await?;
+        // Les documents seedés ne comptent pas dans le quota horaire.
+        sqlx::query("UPDATE source_documents SET received_at = '2020-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await?;
+        let mut state = state
+            .with_whatsapp_intake(WhatsAppIntakeConfig::new(
+                true,
+                Some(WHATSAPP_TEST_SECRET.as_bytes().to_vec()),
+                max_per_hour,
+            )?)
+            .with_whatsapp_meta_source(source);
+        if let Some(config) = config {
+            state = state.with_whatsapp_meta(config);
+        }
+        Ok((router(state), pool))
+    }
+
+    fn meta_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("horloge")
+            .as_secs()
+    }
+
+    fn meta_message(
+        wamid: &str,
+        from: Option<&str>,
+        kind: &str,
+        media_id: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Value {
+        let mut message = json!({
+            "id": wamid,
+            "from_user_id": "bsuid-fictif",
+            "timestamp": meta_now().to_string(),
+            "type": kind,
+        });
+        if let Some(from) = from {
+            message["from"] = json!(from);
+        }
+        message[kind] = json!({
+            "id": media_id,
+            "mime_type": mime_type,
+            "sha256": meta_b64(&<Sha256 as sha2::Digest>::digest(bytes)),
+        });
+        message
+    }
+
+    fn meta_payload(messages: Vec<Value>, phone_number_id: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "object": "whatsapp_business_account",
+            "entry": [{
+                "id": "waba-fictif",
+                "changes": [{
+                    "field": "messages",
+                    "value": {
+                        "messaging_product": "whatsapp",
+                        "metadata": {
+                            "display_phone_number": "22890000001",
+                            "phone_number_id": phone_number_id,
+                        },
+                        "messages": messages,
+                    },
+                }],
+            }],
+        }))
+        .expect("payload")
+    }
+
+    fn meta_signature(body: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(META_APP_SECRET.as_bytes()).expect("hmac");
+        mac.update(body);
+        let hex: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("sha256={hex}")
+    }
+
+    async fn meta_post(
+        app: Router,
+        body: Vec<u8>,
+        signature: Option<String>,
+        content_type: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/webhooks/whatsapp")
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ORIGIN, "https://frontend.example");
+        if let Some(signature) = signature {
+            builder = builder.header("x-hub-signature-256", signature);
+        }
+        let response = app
+            .oneshot(builder.body(Body::from(body)).expect("webhook request"))
+            .await
+            .expect("router response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let text = String::from_utf8_lossy(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .into_owned();
+        (status, headers, text)
+    }
+
+    async fn meta_signed_post(app: Router, body: Vec<u8>) -> (StatusCode, HeaderMap, String) {
+        let signature = meta_signature(&body);
+        meta_post(app, body, Some(signature), "application/json").await
+    }
+
+    async fn meta_docs(pool: &AnyPool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM source_documents WHERE channel = 'WHATSAPP'")
+            .fetch_one(pool)
+            .await
+            .expect("compte documents")
+    }
+
+    #[tokio::test]
+    async fn whatsapp_meta_verify_flag_closed_and_signature_gate() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        // Flag fermé par défaut : routes montées, 503, aucun appel.
+        let source = FakeMediaSource::new(vec![]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            None,
+            source.clone(),
+        )
+        .await?;
+        let body = meta_payload(vec![], "123456789");
+        let (status, _, _) = meta_signed_post(app.clone(), body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token={META_VERIFY_TOKEN}&hub.challenge=abc123"
+                    ))
+                    .body(Body::empty())
+                    .expect("get"),
+            )
+            .await
+            .expect("router");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(meta_docs(&pool).await, 0);
+        assert!(source.calls().is_empty());
+
+        // Flag ouvert : vérification GET exacte.
+        let source = FakeMediaSource::new(vec![]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            Some(meta_config(None, None)),
+            source.clone(),
+        )
+        .await?;
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .body(Body::empty())
+                            .expect("get"),
+                    )
+                    .await
+                    .expect("router");
+                let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let text = String::from_utf8_lossy(
+                    &to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .expect("body"),
+                )
+                .into_owned();
+                (status, content_type, text)
+            }
+        };
+        let (status, content_type, text) = get(format!(
+            "/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token={META_VERIFY_TOKEN}&hub.challenge=challenge-fictif-42"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(
+            text, "challenge-fictif-42",
+            "challenge exactement, sans JSON"
+        );
+        let (status, _, _) = get(
+            "/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=faux&hub.challenge=x"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = get("/webhooks/whatsapp?hub.mode=subscribe".to_owned()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, _) = get(format!(
+            "/webhooks/whatsapp?hub.mode=autre&hub.verify_token={META_VERIFY_TOKEN}&hub.challenge=x"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Signature absente, fausse ou majuscule : 401, rien créé,
+        // aucun téléchargement, aucun CORS, aucun secret en réponse.
+        let bytes = b"%PDF-1.4 meta signature".to_vec();
+        let body = meta_payload(
+            vec![meta_message(
+                "wamid.sig",
+                Some("22890000000"),
+                "document",
+                "media-sig",
+                "application/pdf",
+                &bytes,
+            )],
+            "123456789",
+        );
+        for signature in [
+            None,
+            Some(
+                "sha256=0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_owned(),
+            ),
+            Some(
+                meta_signature(&body)
+                    .to_uppercase()
+                    .replace("SHA256=", "sha256="),
+            ),
+        ] {
+            let (status, headers, text) =
+                meta_post(app.clone(), body.clone(), signature, "application/json").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+            assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+            assert!(!text.contains(META_APP_SECRET));
+        }
+        // Content-Type autre que JSON, signature valide : 400.
+        let signature = meta_signature(&body);
+        let (status, _, _) = meta_post(app.clone(), body, Some(signature), "text/plain").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(meta_docs(&pool).await, 0);
+        assert!(
+            source.calls().is_empty(),
+            "aucun téléchargement sans signature"
+        );
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_meta_ingests_multi_entry_duplicate_and_audit() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let pdf = b"%PDF-1.4 facture meta 179".to_vec();
+        let jpeg = b"\xff\xd8\xff image meta 179".to_vec();
+        let source = FakeMediaSource::new(vec![
+            (
+                "media-pdf",
+                vec![
+                    Ok(meta_download(&pdf, "application/pdf")),
+                    Ok(meta_download(&pdf, "application/pdf")),
+                ],
+            ),
+            (
+                "media-jpeg",
+                vec![
+                    Ok(meta_download(&jpeg, "image/jpeg")),
+                    Ok(meta_download(&jpeg, "image/jpeg")),
+                ],
+            ),
+        ]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            Some(meta_config(Some("123456789"), None)),
+            source.clone(),
+        )
+        .await?;
+        // Deux entry, document + image + text + statuses : seuls les
+        // deux médias sont ingérés, le reste ignoré sans 500.
+        let payload = serde_json::to_vec(&json!({
+            "object": "whatsapp_business_account",
+            "entry": [
+                {"id": "waba-1", "changes": [{"field": "messages", "value": {
+                    "metadata": {"phone_number_id": "123456789"},
+                    "messages": [
+                        meta_message("wamid.pdf", Some("22890000000"), "document", "media-pdf", "application/pdf", &pdf),
+                        {"id": "wamid.txt", "from": "22890000000", "timestamp": meta_now().to_string(),
+                         "type": "text", "text": {"body": "bonjour"}},
+                    ],
+                    "statuses": [{"id": "wamid.pdf", "status": "delivered"}],
+                }}]},
+                {"id": "waba-2", "changes": [{"field": "messages", "value": {
+                    "metadata": {"phone_number_id": "123456789"},
+                    "messages": [
+                        meta_message("wamid.jpeg", Some("22890000000"), "image", "media-jpeg", "image/jpeg", &jpeg),
+                    ],
+                }}]},
+            ],
+        }))?;
+        let (status, _, text) = meta_signed_post(app.clone(), payload.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(text, r#"{"status":"ok"}"#, "réponse sans détail");
+        assert_eq!(meta_docs(&pool).await, 2);
+        assert_eq!(source.calls(), vec!["media-pdf", "media-jpeg"]);
+        let rows = sqlx::query(
+            "SELECT id, tenant_id, channel, mime_type, financial_account_id \
+             FROM source_documents WHERE channel = 'WHATSAPP' ORDER BY mime_type",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.try_get::<String, _>("tenant_id")?, "tenant-a");
+            assert_eq!(row.try_get::<String, _>("channel")?, "WHATSAPP");
+            assert!(row
+                .try_get::<Option<String>, _>("financial_account_id")?
+                .is_none());
+            let document_id: String = row.try_get("id")?;
+            wait_for_count(
+                &pool,
+                "SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1",
+                &document_id,
+                1,
+            )
+            .await?;
+        }
+        let audit = sqlx::query(
+            "SELECT detail_json FROM audit_log WHERE action = 'DOCUMENT_RECEIVED' \
+             ORDER BY detail_json",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(audit.len(), 2);
+        let details: Vec<Value> = audit
+            .iter()
+            .map(|row| {
+                serde_json::from_str(&row.try_get::<String, _>("detail_json").expect("detail"))
+                    .expect("json")
+            })
+            .collect();
+        assert!(details.iter().any(|detail| {
+            detail["sender"] == "+22890000000"
+                && detail["provider_message_id"] == "wamid.pdf"
+                && detail["channel"] == "WHATSAPP"
+        }));
+        for detail in &details {
+            let rendered = detail.to_string();
+            assert!(!rendered.contains(META_APP_SECRET));
+            assert!(!rendered.contains(META_ACCESS_TOKEN));
+            assert!(!rendered.contains(WHATSAPP_TEST_SECRET));
+        }
+        // Renvoi Meta du même lot : 200, aucun doublon, aucun audit en plus.
+        let (status, _, _) = meta_signed_post(app, payload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(meta_docs(&pool).await, 2);
+        let audits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'DOCUMENT_RECEIVED'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(audits, 2);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_meta_definitive_refusals_ack_200_without_download() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let bytes = b"%PDF-1.4 refus meta".to_vec();
+        // Chaque cas : 200, rien en base, aucun téléchargement.
+        let cases: Vec<(Option<WhatsAppMetaConfig>, Vec<u8>)> = vec![
+            // BSUID seul, from absent.
+            (
+                Some(meta_config(None, None)),
+                meta_payload(
+                    vec![meta_message(
+                        "wamid.bsuid",
+                        None,
+                        "document",
+                        "m1",
+                        "application/pdf",
+                        &bytes,
+                    )],
+                    "123456789",
+                ),
+            ),
+            // Expéditeur hors liste.
+            (
+                Some(meta_config(None, Some("+33612345678"))),
+                meta_payload(
+                    vec![meta_message(
+                        "wamid.liste",
+                        Some("22890000000"),
+                        "document",
+                        "m2",
+                        "application/pdf",
+                        &bytes,
+                    )],
+                    "123456789",
+                ),
+            ),
+            // phone_number_id différent du configuré.
+            (
+                Some(meta_config(Some("999999999"), None)),
+                meta_payload(
+                    vec![meta_message(
+                        "wamid.numero",
+                        Some("22890000000"),
+                        "document",
+                        "m3",
+                        "application/pdf",
+                        &bytes,
+                    )],
+                    "123456789",
+                ),
+            ),
+            // wamid trop long : jamais tronqué.
+            (
+                Some(meta_config(None, None)),
+                meta_payload(
+                    vec![meta_message(
+                        &"w".repeat(129),
+                        Some("22890000000"),
+                        "document",
+                        "m4",
+                        "application/pdf",
+                        &bytes,
+                    )],
+                    "123456789",
+                ),
+            ),
+            // MIME hors liste (docx) annoncé par le webhook.
+            (
+                Some(meta_config(None, None)),
+                meta_payload(
+                    vec![meta_message(
+                        "wamid.docx",
+                        Some("22890000000"),
+                        "document",
+                        "m5",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        &bytes,
+                    )],
+                    "123456789",
+                ),
+            ),
+            // document absent du message.
+            (
+                Some(meta_config(None, None)),
+                meta_payload(
+                    vec![json!({"id": "wamid.sans-doc", "from": "22890000000",
+                                "timestamp": meta_now().to_string(), "type": "document"})],
+                    "123456789",
+                ),
+            ),
+            // Payload d'essai / inconnu et JSON illisible signés : 200.
+            (
+                Some(meta_config(None, None)),
+                br#"{"sample":true}"#.to_vec(),
+            ),
+            (Some(meta_config(None, None)), b"pas du json".to_vec()),
+        ];
+        for (config, body) in cases {
+            let source = FakeMediaSource::new(vec![]);
+            let (app, pool) = meta_app(
+                Some(invoice_ingestion(storage_dir.clone())),
+                60,
+                config,
+                source.clone(),
+            )
+            .await?;
+            let (status, _, text) = meta_signed_post(app, body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert_eq!(meta_docs(&pool).await, 0);
+            assert!(source.calls().is_empty(), "refus avant téléchargement");
+        }
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_meta_download_retry_transient_and_mismatch() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let bytes = b"%PDF-1.4 telechargement meta".to_vec();
+        let payload = || {
+            meta_payload(
+                vec![meta_message(
+                    "wamid.dl",
+                    Some("22890000000"),
+                    "document",
+                    "media-dl",
+                    "application/pdf",
+                    &bytes,
+                )],
+                "123456789",
+            )
+        };
+        // 404 puis succès : une nouvelle tentative, ingéré.
+        let source = FakeMediaSource::new(vec![(
+            "media-dl",
+            vec![
+                Err(whatsapp_meta::MediaError::NotFound),
+                Ok(meta_download(&bytes, "application/pdf")),
+            ],
+        )]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            Some(meta_config(None, None)),
+            source.clone(),
+        )
+        .await?;
+        let (status, _, _) = meta_signed_post(app, payload()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(meta_docs(&pool).await, 1);
+        assert_eq!(
+            source.calls().len(),
+            2,
+            "404 : une seule nouvelle tentative"
+        );
+
+        // 404 deux fois : abandon acquitté 200, rien en base.
+        let source = FakeMediaSource::new(vec![(
+            "media-dl",
+            vec![
+                Err(whatsapp_meta::MediaError::NotFound),
+                Err(whatsapp_meta::MediaError::NotFound),
+            ],
+        )]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            Some(meta_config(None, None)),
+            source.clone(),
+        )
+        .await?;
+        let (status, _, _) = meta_signed_post(app, payload()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(meta_docs(&pool).await, 0);
+        assert_eq!(source.calls().len(), 2);
+
+        // Transitoire (réseau/5xx/401 Graph) : 500, Meta réessaiera.
+        let source = FakeMediaSource::new(vec![(
+            "media-dl",
+            vec![Err(whatsapp_meta::MediaError::Transient)],
+        )]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            Some(meta_config(None, None)),
+            source,
+        )
+        .await?;
+        let (status, _, text) = meta_signed_post(app, payload()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+        assert!(!text.contains("22890000000"), "aucun numéro en réponse");
+        assert_eq!(meta_docs(&pool).await, 0);
+
+        // Refus définitifs après téléchargement : 200, rien en base.
+        let mut wrong_mime = meta_download(&bytes, "application/pdf");
+        wrong_mime.content_type = Some("image/png".to_owned());
+        let mut wrong_sha = meta_download(&bytes, "application/pdf");
+        wrong_sha.announced_sha256 = Some(meta_b64(&[0u8; 32]));
+        let mut too_large = meta_download(&bytes, "application/pdf");
+        too_large.announced_file_size = Some(21 * 1024 * 1024);
+        let mut refused_mime = meta_download(&bytes, "application/pdf");
+        refused_mime.announced_mime_type = Some("text/plain".to_owned());
+        for download in [wrong_mime, wrong_sha, too_large, refused_mime] {
+            let source = FakeMediaSource::new(vec![("media-dl", vec![Ok(download)])]);
+            let (app, pool) = meta_app(
+                Some(invoice_ingestion(storage_dir.clone())),
+                60,
+                Some(meta_config(None, None)),
+                source,
+            )
+            .await?;
+            let (status, _, _) = meta_signed_post(app, payload()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(meta_docs(&pool).await, 0);
+        }
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_meta_quota_500_body_limit_and_concurrent_duplicate() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        // Quota intake dépassé : 500 (Meta réessaiera), aucun document en plus.
+        let first = b"%PDF-1.4 quota meta 1".to_vec();
+        let second = b"%PDF-1.4 quota meta 2".to_vec();
+        let source = FakeMediaSource::new(vec![
+            (
+                "media-q1",
+                vec![Ok(meta_download(&first, "application/pdf"))],
+            ),
+            (
+                "media-q2",
+                vec![Ok(meta_download(&second, "application/pdf"))],
+            ),
+        ]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            1,
+            Some(meta_config(None, None)),
+            source,
+        )
+        .await?;
+        let (status, _, _) = meta_signed_post(
+            app.clone(),
+            meta_payload(
+                vec![meta_message(
+                    "wamid.q1",
+                    Some("22890000000"),
+                    "document",
+                    "media-q1",
+                    "application/pdf",
+                    &first,
+                )],
+                "123456789",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = meta_signed_post(
+            app,
+            meta_payload(
+                vec![meta_message(
+                    "wamid.q2",
+                    Some("22890000000"),
+                    "document",
+                    "media-q2",
+                    "application/pdf",
+                    &second,
+                )],
+                "123456789",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "quota : 500");
+        assert_eq!(meta_docs(&pool).await, 1);
+
+        // Corps de 2,5 Mio accepté (plafond axum 2 Mio inapplicable
+        // à cette route), au-delà de 4 Mio : 413.
+        let bytes = b"%PDF-1.4 gros payload meta".to_vec();
+        let source = FakeMediaSource::new(vec![(
+            "media-big",
+            vec![Ok(meta_download(&bytes, "application/pdf"))],
+        )]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            Some(meta_config(None, None)),
+            source,
+        )
+        .await?;
+        let mut payload: Value = serde_json::from_slice(&meta_payload(
+            vec![meta_message(
+                "wamid.big",
+                Some("22890000000"),
+                "document",
+                "media-big",
+                "application/pdf",
+                &bytes,
+            )],
+            "123456789",
+        ))?;
+        payload["pad"] = json!("x".repeat(2_500_000));
+        let body = serde_json::to_vec(&payload)?;
+        assert!(body.len() > 2 * 1024 * 1024 && body.len() < 4 * 1024 * 1024);
+        let (status, _, text) = meta_signed_post(app.clone(), body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(meta_docs(&pool).await, 1);
+        payload["pad"] = json!("x".repeat(4_500_000));
+        let body = serde_json::to_vec(&payload)?;
+        let (status, _, _) = meta_signed_post(app, body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(meta_docs(&pool).await, 1);
+
+        // Même message en parallèle : un document, un audit, deux 200.
+        let bytes = b"%PDF-1.4 concurrence meta".to_vec();
+        let source = FakeMediaSource::new(vec![(
+            "media-conc",
+            vec![
+                Ok(meta_download(&bytes, "application/pdf")),
+                Ok(meta_download(&bytes, "application/pdf")),
+            ],
+        )]);
+        let (app, pool) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            Some(meta_config(None, None)),
+            source,
+        )
+        .await?;
+        let body = meta_payload(
+            vec![meta_message(
+                "wamid.conc",
+                Some("22890000000"),
+                "document",
+                "media-conc",
+                "application/pdf",
+                &bytes,
+            )],
+            "123456789",
+        );
+        let first = meta_signed_post(app.clone(), body.clone());
+        let second = meta_signed_post(app, body);
+        let ((status_a, _, _), (status_b, _, _)) = tokio::join!(first, second);
+        assert_eq!(status_a, StatusCode::OK);
+        assert_eq!(status_b, StatusCode::OK);
+        assert_eq!(meta_docs(&pool).await, 1);
+        let audits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'DOCUMENT_RECEIVED'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(audits, 1);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_meta_startup_tenant_must_exist() -> Result<()> {
+        let (_app, pool, _tokens, _state) = test_app_with_ingestion_state(None).await?;
+        // Tenant configuré présent : démarrage accepté.
+        ensure_whatsapp_meta_tenant(&pool, &meta_config(None, None)).await?;
+        // Tenant inconnu : démarrage refusé, sans secret dans l'erreur.
+        let unknown = parse_whatsapp_meta_config(|name| match name {
+            "OHADA_WHATSAPP_META_TENANT_ID" => Some("tenant-inconnu".to_owned()),
+            "OHADA_WHATSAPP_META_ENABLED" => Some("true".to_owned()),
+            "OHADA_WHATSAPP_META_APP_SECRET" => Some(META_APP_SECRET.to_owned()),
+            "OHADA_WHATSAPP_META_VERIFY_TOKEN" => Some(META_VERIFY_TOKEN.to_owned()),
+            "OHADA_WHATSAPP_META_ACCESS_TOKEN" => Some(META_ACCESS_TOKEN.to_owned()),
+            "OHADA_WHATSAPP_INTAKE_SECRET" => Some(WHATSAPP_TEST_SECRET.to_owned()),
+            _ => None,
+        })?;
+        let error = ensure_whatsapp_meta_tenant(&pool, &unknown)
+            .await
+            .expect_err("tenant inconnu refusé");
+        assert!(!error.to_string().contains(META_APP_SECRET));
+        // Flag fermé : aucun contrôle.
+        ensure_whatsapp_meta_tenant(&pool, &WhatsAppMetaConfig::disabled()).await?;
         Ok(())
     }
 

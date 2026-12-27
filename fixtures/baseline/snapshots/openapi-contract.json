@@ -150,6 +150,10 @@
     ],
     "/tenants/{tenant_id}/third-parties": [
       "get"
+    ],
+    "/webhooks/whatsapp": [
+      "get",
+      "post"
     ]
   },
   "schemas": [
@@ -243,5 +247,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "a5bb4a2255df75a7c35313b99ea1dbfebcb093606478e238462bd7c1b635891a"
+  "sha256_canonical": "b9df22cb5675949ccfb9df4f39778c26588b00511c619c8919c182464a0ddb5e"
 }
