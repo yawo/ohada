@@ -47,8 +47,10 @@ en chaînes.
   route revendique atomiquement tous les jours de la plage en base
   (migration `0030_wave_sync_claims`, jeton d'exécution + échéance
   renouvelée) avant tout appel sortant ; tout ou rien, donc aucun
-  import partiel avant un `409 SYNC_IN_PROGRESS`. Un processus
-  interrompu libère par expiration, la reprise repart du curseur.
+  import partiel avant un `409 SYNC_IN_PROGRESS`. Requête coupée
+  ou processus interrompu : libération par la garde d'annulation,
+  sinon expiration à 180 s (voir « Lots, reprise, concurrence »),
+  la reprise repart du curseur.
 - `GET .../wave-sync/batches` (scope `read`, disponible flag fermé) :
   lots du compte du plus récent au plus ancien (31 derniers),
   candidats à vérifier embarqués par lot (`?batch_id=` pour un lot
@@ -137,7 +139,17 @@ Limites assumées :
 - Rejeu même jour/page après interruption : aucun doublon. Deux
   lancements concurrents même compte par la route : la revendication
   0030 tranche avant tout appel, le second reçoit
-  `409 SYNC_IN_PROGRESS` (voir ci-dessus). Au niveau moteur seul, les
+  `409 SYNC_IN_PROGRESS` (voir ci-dessus). La revendication a une
+  échéance de 180 s, renouvelée toutes les 60 s pendant
+  l'exécution (borne 4 h pour une synchro réellement vivante).
+  Une garde RAII lie renouvellement et libération à la vie du
+  handler : succès, erreur, panique ou requête coupée (fermeture
+  d'onglet, timeout de proxy, coupure réseau — le futur du handler
+  est annulé) libèrent la revendication, bornée au jeton de
+  l'exécution, donc un relancement passe aussitôt au lieu
+  d'attendre. Si le processus s'arrête avant la libération,
+  l'expiration à 180 s reste le filet : une revendication morte
+  ne bloque jamais plus de 180 s. Au niveau moteur seul, les
   gardes d'unicité (provenance, références, identifiants
   déterministes) restent la défense en profondeur : la page perdante
   est rejouée sur l'état persisté, chaque événement est importé

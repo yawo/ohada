@@ -1838,6 +1838,9 @@ use serde_json::{json, Value};
 /// ne bloque le compte que jusqu'à cette échéance.
 const CLAIM_TTL_SECONDS: i64 = 180;
 const CLAIM_RENEW_SECONDS: u64 = 60;
+/// Borne du renouvellement : 240 × 60 s = 4 h, pour une exécution
+/// réellement vivante seulement (voir `SyncClaimGuard`).
+const CLAIM_MAX_RENEWALS: usize = 240;
 
 #[derive(Deserialize)]
 pub(crate) struct WaveSyncBody {
@@ -1909,12 +1912,22 @@ async fn acquire_sync_claims(
     Ok(true)
 }
 
-async fn renew_sync_claims(pool: &AnyPool, claim_token: &str, now_unix: i64) {
-    let _ = sqlx::query("UPDATE statement_sync_claims SET expires_at = $2 WHERE claim_token = $1")
+/// Renouvelle l'échéance des lignes encore détenues par ce jeton.
+/// `false` si plus aucune ligne ne lui appartient (libérée ou
+/// reprise après expiration par une autre exécution) : le
+/// renouvellement s'arrête au lieu de prolonger la ligne d'autrui.
+async fn renew_sync_claims(pool: &AnyPool, claim_token: &str, now_unix: i64) -> bool {
+    match sqlx::query("UPDATE statement_sync_claims SET expires_at = $2 WHERE claim_token = $1")
         .bind(claim_token)
         .bind(now_unix + CLAIM_TTL_SECONDS)
         .execute(pool)
-        .await;
+        .await
+    {
+        Ok(result) => result.rows_affected() > 0,
+        // Erreur transitoire : l'exécution est vivante, on réessaiera
+        // à la fenêtre suivante ; l'échéance de 180 s couvre 3 essais.
+        Err(_) => true,
+    }
 }
 
 async fn release_sync_claims(pool: &AnyPool, claim_token: &str) {
@@ -1924,6 +1937,91 @@ async fn release_sync_claims(pool: &AnyPool, claim_token: &str) {
         .bind(claim_token)
         .execute(pool)
         .await;
+}
+
+/// Garde RAII de la revendication (#178) : possède la tâche de
+/// renouvellement et le jeton. Quelle que soit la fin du handler —
+/// succès, erreur, retour anticipé, panique, annulation du futur
+/// quand le client coupe la requête — le `Drop` annule le
+/// renouvellement puis libère la revendication, bornée au jeton.
+/// Sans elle, le `JoinHandle` détaché prolongeait une exécution
+/// morte jusqu'à la borne de 4 h au lieu des 180 s documentées.
+/// Si le runtime s'arrête et que la libération détachée ne part
+/// pas, l'expiration à 180 s reste le filet accepté.
+struct SyncClaimGuard {
+    renewal: Option<tokio::task::JoinHandle<()>>,
+    pool: AnyPool,
+    claim_token: Option<String>,
+}
+
+impl SyncClaimGuard {
+    fn new(pool: AnyPool, claim_token: String) -> Self {
+        Self::with_renewal(
+            pool,
+            claim_token,
+            std::time::Duration::from_secs(CLAIM_RENEW_SECONDS),
+            CLAIM_MAX_RENEWALS,
+        )
+    }
+
+    fn with_renewal(
+        pool: AnyPool,
+        claim_token: String,
+        renew_every: std::time::Duration,
+        max_renewals: usize,
+    ) -> Self {
+        let renewal = {
+            let pool = pool.clone();
+            let claim_token = claim_token.clone();
+            tokio::spawn(async move {
+                for _ in 0..max_renewals {
+                    tokio::time::sleep(renew_every).await;
+                    if let Ok(now) = crate::unix_timestamp() {
+                        if !renew_sync_claims(&pool, &claim_token, now).await {
+                            return;
+                        }
+                    }
+                }
+            })
+        };
+        Self {
+            renewal: Some(renewal),
+            pool,
+            claim_token: Some(claim_token),
+        }
+    }
+
+    /// Fin normale : annule le renouvellement et libère en ligne,
+    /// avant la réponse. Idempotent : le `Drop` suivant ne refait
+    /// rien (jeton consommé), même si la revendication a été
+    /// reprise entre-temps par un autre jeton.
+    async fn release(&mut self) {
+        if let Some(renewal) = self.renewal.take() {
+            renewal.abort();
+        }
+        if let Some(claim_token) = self.claim_token.take() {
+            release_sync_claims(&self.pool, &claim_token).await;
+        }
+    }
+}
+
+impl Drop for SyncClaimGuard {
+    fn drop(&mut self) {
+        if let Some(renewal) = self.renewal.take() {
+            renewal.abort();
+        }
+        if let Some(claim_token) = self.claim_token.take() {
+            // Un Drop ne peut pas attendre : libération détachée,
+            // bornée au jeton, sans jamais bloquer. Runtime déjà
+            // arrêté = pas de tâche, l'expiration à 180 s tranche.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let pool = self.pool.clone();
+                handle.spawn(async move {
+                    release_sync_claims(&pool, &claim_token).await;
+                });
+            }
+        }
+    }
 }
 
 /// `POST /tenants/{tenant_id}/financial-accounts/{id}/wave-sync` :
@@ -1980,30 +2078,16 @@ pub(crate) async fn post_wave_sync(
             "SYNC_IN_PROGRESS",
         ));
     }
-    // Renouvellement de l'échéance pendant l'exécution : une longue
-    // plage ne perd pas sa revendication, un crash la libère par
-    // expiration (reprise par curseur ensuite).
-    let renewal = {
-        let pool = state.pool.clone();
-        let claim_token = claim_token.clone();
-        tokio::spawn(async move {
-            // Borné (4 h) : même si l'exécution mourait sans passer
-            // par la libération, la revendication finit par expirer.
-            for _ in 0..240 {
-                tokio::time::sleep(std::time::Duration::from_secs(CLAIM_RENEW_SECONDS)).await;
-                if let Ok(now) = crate::unix_timestamp() {
-                    renew_sync_claims(&pool, &claim_token, now).await;
-                }
-            }
-        })
-    };
+    // Garde RAII (#178) : renouvellement pendant l'exécution, et
+    // libération sur tous les chemins de sortie, annulation du
+    // futur comprise (client coupé, proxy, fermeture d'onglet).
+    let mut guard = SyncClaimGuard::new(state.pool.clone(), claim_token);
     let source = WaveHttpSource::new(base_url, api_key);
     let result = match source {
         Ok(source) => sync_wave(&state.pool, &source, &request, &crate::ingestion::now_iso()).await,
         Err(error) => Err(error),
     };
-    renewal.abort();
-    release_sync_claims(&state.pool, &claim_token).await;
+    guard.release().await;
     let summary = result.map_err(sync_request_error)?;
     Ok(Json(
         serde_json::to_value(&summary).map_err(|_| crate::ApiError::internal())?,
@@ -3820,6 +3904,323 @@ mod tests {
         .await
         .expect_err("unicité statement_lines");
         assert!(is_retryable(&guard), "garde du moteur rejouée : {guard}");
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    async fn claim_tokens(pool: &AnyPool) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT claim_token FROM statement_sync_claims ORDER BY operator_date",
+        )
+        .fetch_all(pool)
+        .await?)
+    }
+
+    async fn wait_claim_tokens(pool: &AnyPool, expected: &[&str]) -> Result<Vec<String>> {
+        let mut tokens = Vec::new();
+        for _ in 0..200 {
+            tokens = claim_tokens(pool).await?;
+            if tokens.iter().map(String::as_str).collect::<Vec<_>>() == expected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(tokens)
+    }
+
+    /// #178, garde unitaire : drop sans fin normale = libération ;
+    /// fin normale puis drop = pas de double libération (la ligne
+    /// reprise par un autre jeton reste) ; revendication reprise
+    /// avant le drop = ligne de l'autre jeton intacte ; panique =
+    /// libération au déroulement.
+    #[tokio::test]
+    async fn sync_claim_guard_drop_release_takeover_and_panic() -> Result<()> {
+        let (pool, path) = test_pool("claim-guard").await?;
+        seed_tenant(&pool, "tenant-ci", "CI").await?;
+        seed_wave_account(&pool, "tenant-ci", "fa-wave-ci").await?;
+        let now = crate::unix_timestamp().expect("horloge");
+        for (date, token) in [
+            (DAY, "jeton-drop"),
+            ("2026-01-16", "jeton-autre"),
+            ("2026-01-17", "jeton-normal"),
+            ("2026-01-18", "jeton-repris"),
+            ("2026-01-19", "jeton-panique"),
+        ] {
+            assert!(
+                acquire_sync_claims(
+                    &pool,
+                    "tenant-ci",
+                    "fa-wave-ci",
+                    &[date.to_owned()],
+                    token,
+                    now,
+                )
+                .await?
+            );
+        }
+
+        // Drop sans fin normale : seule sa ligne part.
+        drop(SyncClaimGuard::new(pool.clone(), "jeton-drop".to_owned()));
+        assert_eq!(
+            wait_claim_tokens(
+                &pool,
+                &[
+                    "jeton-autre",
+                    "jeton-normal",
+                    "jeton-repris",
+                    "jeton-panique"
+                ]
+            )
+            .await?,
+            [
+                "jeton-autre",
+                "jeton-normal",
+                "jeton-repris",
+                "jeton-panique"
+            ]
+        );
+
+        // Fin normale puis drop : idempotent, et la ligne reprise
+        // entre-temps par un autre jeton n'est pas supprimée.
+        let mut guard = SyncClaimGuard::new(pool.clone(), "jeton-normal".to_owned());
+        guard.release().await;
+        sqlx::query(
+            "INSERT INTO statement_sync_claims \
+             (tenant_id, financial_account_id, operator, operator_date, \
+              claim_token, claimed_at, expires_at) \
+             VALUES ('tenant-ci', 'fa-wave-ci', 'WAVE', '2026-01-17', \
+                     'jeton-successeur', $1, $2)",
+        )
+        .bind(now)
+        .bind(now + CLAIM_TTL_SECONDS)
+        .execute(&pool)
+        .await?;
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            claim_tokens(&pool).await?,
+            [
+                "jeton-autre",
+                "jeton-successeur",
+                "jeton-repris",
+                "jeton-panique"
+            ]
+        );
+
+        // Reprise par un autre jeton avant le drop : intacte.
+        sqlx::query(
+            "UPDATE statement_sync_claims SET claim_token = 'jeton-repreneur' \
+             WHERE claim_token = 'jeton-repris'",
+        )
+        .execute(&pool)
+        .await?;
+        drop(SyncClaimGuard::new(pool.clone(), "jeton-repris".to_owned()));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            claim_tokens(&pool).await?,
+            [
+                "jeton-autre",
+                "jeton-successeur",
+                "jeton-repreneur",
+                "jeton-panique"
+            ]
+        );
+
+        // Panique pendant l'exécution : Drop au déroulement.
+        let panicking = {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let _guard = SyncClaimGuard::new(pool, "jeton-panique".to_owned());
+                panic!("panique fictive pendant la synchro");
+            })
+        };
+        assert!(panicking.await.expect_err("panique").is_panic());
+        assert_eq!(
+            wait_claim_tokens(
+                &pool,
+                &["jeton-autre", "jeton-successeur", "jeton-repreneur"]
+            )
+            .await?,
+            ["jeton-autre", "jeton-successeur", "jeton-repreneur"]
+        );
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// #178 : le renouvellement vit avec l'exécution et meurt avec
+    /// elle. Horloge simulée : échéance prolongée après 60 s tant
+    /// que la garde vit ; après le drop, plus aucune prolongation
+    /// au-delà de 180 s et de plusieurs fenêtres de 60 s (ligne
+    /// sentinelle au même jeton, jamais touchée).
+    #[tokio::test]
+    async fn sync_claim_guard_renewal_stops_on_drop() -> Result<()> {
+        let (pool, path) = test_pool("claim-renewal").await?;
+        seed_tenant(&pool, "tenant-ci", "CI").await?;
+        seed_wave_account(&pool, "tenant-ci", "fa-wave-ci").await?;
+        let now = crate::unix_timestamp().expect("horloge");
+        assert!(
+            acquire_sync_claims(
+                &pool,
+                "tenant-ci",
+                "fa-wave-ci",
+                &[DAY.to_owned()],
+                "jeton-renouvellement",
+                now,
+            )
+            .await?
+        );
+        sqlx::query("UPDATE statement_sync_claims SET expires_at = 1")
+            .execute(&pool)
+            .await?;
+        // Horloge simulée seulement après les migrations et la
+        // revendication : le pool sqlx a ses propres délais.
+        tokio::time::pause();
+        let guard = SyncClaimGuard::new(pool.clone(), "jeton-renouvellement".to_owned());
+        // Laisser la tâche enregistrer son échéance de 60 s avant
+        // d'avancer l'horloge simulée.
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        // Relecture en horloge réelle : l'auto-avance de l'horloge
+        // simulée ferait expirer les délais du pool sqlx.
+        tokio::time::resume();
+        let mut expires_at = 1;
+        for _ in 0..1000 {
+            expires_at = scalar_i64(&pool, "SELECT expires_at FROM statement_sync_claims").await?;
+            if expires_at > 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(expires_at > 1, "échéance prolongée pendant l'exécution");
+
+        tokio::time::pause();
+        drop(guard);
+        tokio::time::resume();
+        let mut claims = -1;
+        for _ in 0..1000 {
+            claims = scalar_i64(&pool, "SELECT COUNT(*) FROM statement_sync_claims").await?;
+            if claims == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(claims, 0, "libérée au drop");
+        // Sentinelle au même jeton : si le renouvellement survivait,
+        // il prolongerait cette échéance.
+        sqlx::query(
+            "INSERT INTO statement_sync_claims \
+             (tenant_id, financial_account_id, operator, operator_date, \
+              claim_token, claimed_at, expires_at) \
+             VALUES ('tenant-ci', 'fa-wave-ci', 'WAVE', $1, \
+                     'jeton-renouvellement', $2, 2)",
+        )
+        .bind(DAY)
+        .bind(now)
+        .execute(&pool)
+        .await?;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        tokio::time::resume();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            scalar_i64(&pool, "SELECT expires_at FROM statement_sync_claims").await?,
+            2,
+            "aucune prolongation après la mort de l'exécution"
+        );
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// #178 : requête coupée pendant l'appel Wave lent. La
+    /// revendication doit être libérée par la garde d'annulation,
+    /// pas prolongée par le renouvellement détaché : un second POST
+    /// concurrent reçoit 409, puis le même POST passe après abandon.
+    #[tokio::test]
+    async fn wave_route_cancelled_request_releases_claim() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    let call = recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if call == 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                    let body =
+                        r#"{"items":[],"page_info":{"has_next_page":false,"end_cursor":null}}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let (pool, path) = test_pool("cancel-route").await?;
+        seed_tenant(&pool, "tenant-ci", "CI").await?;
+        seed_wave_account(&pool, "tenant-ci", "fa-wave-ci").await?;
+        let state = crate::AppState::new(pool.clone(), vec![7u8; 32])?.with_wave_config(
+            crate::WaveConfig::new(
+                true,
+                Some("cle-fictive-wave"),
+                Some(&format!("http://{address}")),
+            ),
+        );
+        state
+            .bootstrap_tokens(vec![crate::TenantCredential {
+                tenant_id: "tenant-ci".to_owned(),
+                actor_id: "acteur-fictif".to_owned(),
+                token: "jeton-fictif-wave".to_owned(),
+                scopes: vec![crate::ApiScope::Hitl],
+                country_code: None,
+            }])
+            .await?;
+        let app = crate::router(state);
+        let uri = "/tenants/tenant-ci/financial-accounts/fa-wave-ci/wave-sync";
+        let body = r#"{"from_date":"2026-01-15","to_date":"2026-01-15"}"#;
+        let first = {
+            let app = app.clone();
+            tokio::spawn(async move { http_json(app, "POST", uri, body).await })
+        };
+        for _ in 0..100 {
+            if requests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let (status, value) = http_json(app.clone(), "POST", uri, body).await?;
+        assert_eq!(status, axum::http::StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "SYNC_IN_PROGRESS");
+
+        first.abort();
+        assert!(first.await.expect_err("requête annulée").is_cancelled());
+        let mut claims = -1;
+        for _ in 0..100 {
+            claims = scalar_i64(&pool, "SELECT COUNT(*) FROM statement_sync_claims").await?;
+            if claims == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(claims, 0, "revendication libérée après annulation");
+        let (status, value) = http_json(app, "POST", uri, body).await?;
+        assert_eq!(status, axum::http::StatusCode::OK, "{value}");
+        assert_eq!(value["imported"], 0);
+        server.abort();
         pool.close().await;
         let _ = std::fs::remove_file(&path);
         Ok(())
