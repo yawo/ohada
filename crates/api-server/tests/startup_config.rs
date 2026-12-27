@@ -265,3 +265,68 @@ fn wave_disabled_or_open_unconfigured_passes_config_control() {
         assert!(!stderr.contains("cle-fictive-wave"), "clé journalisée");
     }
 }
+
+#[test]
+fn whatsapp_intake_invalid_config_refused_before_database() {
+    // #176 : flag illisible, quota illisible/non positif, flag
+    // ouvert sans secret ou secret < 32 octets bloquent le
+    // démarrage, avant toute opération DB, sans journaliser le
+    // secret.
+    for envs in [
+        vec![("OHADA_WHATSAPP_INTAKE_ENABLED", "oui")],
+        vec![("OHADA_WHATSAPP_INTAKE_ENABLED", "true")],
+        vec![
+            ("OHADA_WHATSAPP_INTAKE_ENABLED", "true"),
+            ("OHADA_WHATSAPP_INTAKE_SECRET", "secret-court-fictif"),
+        ],
+        vec![("OHADA_WHATSAPP_INTAKE_MAX_PER_HOUR", "beaucoup")],
+        vec![("OHADA_WHATSAPP_INTAKE_MAX_PER_HOUR", "0")],
+        vec![("OHADA_WHATSAPP_INTAKE_MAX_PER_HOUR", "-1")],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(
+            stderr.contains("OHADA_WHATSAPP_INTAKE"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(!stderr.contains("secret-court-fictif"), "secret journalisé");
+    }
+}
+
+#[test]
+fn whatsapp_intake_disabled_or_valid_passes_config_control() {
+    // Rollback par flag : désactivé, le secret est ignoré ;
+    // activé avec secret >= 32 octets, l'échec vient ensuite de
+    // la DB injoignable, pas du contrôle de config.
+    for envs in [
+        vec![
+            ("OHADA_WHATSAPP_INTAKE_ENABLED", "false"),
+            ("OHADA_WHATSAPP_INTAKE_SECRET", "court"),
+        ],
+        vec![
+            ("OHADA_WHATSAPP_INTAKE_ENABLED", "true"),
+            (
+                "OHADA_WHATSAPP_INTAKE_SECRET",
+                "secret-intake-fictif-32-octets-minimum",
+            ),
+            ("OHADA_WHATSAPP_INTAKE_MAX_PER_HOUR", "30"),
+        ],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(
+            !stderr.contains("secret-intake-fictif"),
+            "secret journalisé"
+        );
+    }
+}

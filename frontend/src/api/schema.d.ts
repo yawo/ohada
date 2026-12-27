@@ -288,6 +288,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/intake/whatsapp/{tenant_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Intake WhatsApp normalisee d'une piece (#176)
+         * @description Sans session : authentifiee par l'en-tete X-Intake-Secret (secret partage du connecteur, comparaison a temps constant), jamais par cookie. Corps binaire brut, Content-Type = type MIME (application/pdf, image/png, image/jpeg, image/webp ; 20 Mio max). Aucun financial_account_id : un expediteur ne choisit pas le compte, un releve sans compte reste a rattacher. Flag OHADA_WHATSAPP_INTAKE_ENABLED ferme par defaut : 503 WHATSAPP_INTAKE_DISABLED, aucun document cree. Accepte : 202, document WHATSAPP, pipeline lance apres la reponse. Meme sha256 deja present (tout canal) : 200 duplicate:true, canal existant inchange. Quota OHADA_WHATSAPP_INTAKE_MAX_PER_HOUR (defaut 60) compte les documents du tenant recus depuis 60 minutes, tous canaux : 429 INTAKE_RATE_LIMITED, aucun document cree. Aucun appel sortant.
+         */
+        post: operations["whatsappIntake"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/documents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Pieces recues du tenant (#176)
+         * @description Exige le scope read. Tenant du chemin = tenant du principal (403 sinon). De la plus recente a la plus ancienne. sender vient de l'audit DOCUMENT_RECEIVED (WhatsApp), null pour un import manuel. Un releve sans financial_account_id est a rattacher via POST /documents/{id}/resume?financial_account_id=.
+         */
+        get: operations["listReceivedDocuments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me": {
         parameters: {
             query?: never;
@@ -1483,6 +1523,41 @@ export interface components {
         DocumentResponse: {
             document: components["schemas"]["Document"];
         };
+        WhatsAppIntakeResponse: {
+            document_id: string;
+            /** @enum {string} */
+            channel: "WHATSAPP";
+            /** @enum {boolean} */
+            duplicate: false;
+        };
+        WhatsAppIntakeDuplicateResponse: {
+            document_id: string;
+            /** @enum {boolean} */
+            duplicate: true;
+        };
+        ReceivedDocument: {
+            id: string;
+            /** @description Horodatage ISO-8601 UTC */
+            received_at: string;
+            /** @enum {string} */
+            channel: "WHATSAPP" | "EMAIL" | "UPLOAD" | "BANK_STATEMENT" | "MOBILE_MONEY_STATEMENT";
+            /** @description Expediteur E.164 (audit DOCUMENT_RECEIVED), null pour un import */
+            sender: string | null;
+            /** @enum {string} */
+            mime_type: "application/pdf" | "image/png" | "image/jpeg" | "image/webp";
+            /** @enum {string|null} */
+            doc_type: "PURCHASE_INVOICE" | "SALES_INVOICE" | "BANK_STATEMENT" | "MOBILE_MONEY_STATEMENT" | null;
+            /** @enum {string} */
+            status: "RECEIVED" | "ACCEPTED" | "IGNORED" | "EXTRACTED" | "PENDING_HITL" | "BLOCKED" | "POSTED" | "REJECTED" | "ERROR";
+            /** @enum {string|null} */
+            complexity: "SIMPLE" | "COMPLEX" | null;
+            financial_account_id: string | null;
+            statement_lines_count: number;
+            error_message: string | null;
+        };
+        ReceivedDocumentListResponse: {
+            documents: components["schemas"]["ReceivedDocument"][];
+        };
         MeResponse: {
             /** @description Acteur resolu (jeton ou identite navigateur preautorisee) */
             actor: string;
@@ -2429,6 +2504,146 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+        };
+    };
+    whatsappIntake: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Secret partage du connecteur ; absent ou faux : 401 INTAKE_UNAUTHORIZED, sans detail */
+                "X-Intake-Secret": string;
+                /** @description Expediteur au format E.164 */
+                "X-Intake-Sender": string;
+                /** @description Identifiant opaque du message chez le fournisseur */
+                "X-Intake-Message-Id": string;
+                /** @description Reception ISO-8601 avec fuseau explicite (Z ou decalage), normalisee en UTC ; defaut : maintenant */
+                "X-Intake-Received-At"?: string;
+            };
+            path: {
+                /** @description Identifiant TEXT du tenant destinataire */
+                tenant_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/pdf": string;
+                "image/png": string;
+                "image/jpeg": string;
+                "image/webp": string;
+            };
+        };
+        responses: {
+            /** @description Doublon acquitte : document existant, aucun document cree */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhatsAppIntakeDuplicateResponse"];
+                };
+            };
+            /** @description Piece acceptee, pipeline lance apres la reponse */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhatsAppIntakeResponse"];
+                };
+            };
+            /** @description Corps vide ou en-tete manquant/invalide : INVALID_INTAKE_REQUEST */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description INTAKE_UNAUTHORIZED : secret absent ou faux, sans detail */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description TENANT_NOT_FOUND : tenant inconnu */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description PAYLOAD_TOO_LARGE : plus de 20 Mio */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description UNSUPPORTED_MEDIA_TYPE : type MIME non accepte */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description INTAKE_RATE_LIMITED : quota horaire du tenant atteint, aucun document cree */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description WHATSAPP_INTAKE_DISABLED (flag ferme) ou ingestion non configuree */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listReceivedDocuments: {
+        parameters: {
+            query?: {
+                limit?: number;
+                channel?: "WHATSAPP" | "EMAIL" | "UPLOAD" | "BANK_STATEMENT" | "MOBILE_MONEY_STATEMENT";
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pieces recues */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReceivedDocumentListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
         };
     };
     getMe: {

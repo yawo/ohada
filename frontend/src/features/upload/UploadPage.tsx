@@ -9,6 +9,14 @@ import { ConfidenceBadge } from "@/components/ocr/ConfidenceBadge"
 import { formatXof } from "@/lib/money"
 import { loadFinancialAccounts } from "../reconciliation/accounts"
 import { ACCEPTED_MIME_TYPES, isTerminalDocumentStatus, validateUploadFile } from "./uploadDocument"
+import {
+  channelLabel,
+  documentTypeLabel,
+  formatReceivedAt,
+  isStatementToAttach,
+  receivedStatusLabel,
+  type ReceivedDocument,
+} from "./receivedDocuments"
 
 type Document = components["schemas"]["Document"]
 type EntryProposal = components["schemas"]["EntryProposal"]
@@ -84,7 +92,131 @@ function EntryProposalView({ proposal }: { proposal: EntryProposal }) {
   </div>
 }
 
+
+// Pièces reçues (#176) : 50 dernières pièces du tenant, import
+// manuel et canal WhatsApp confondus, de la plus récente à la
+// plus ancienne. Un relevé sans compte se rattache ici via la
+// route resume existante, puis la liste est relue. Une erreur ne
+// vide jamais la liste déjà affichée ; aucune relance automatique.
+function ReceivedDocuments({ tenantId }: { tenantId: string }) {
+  const queryClient = useQueryClient()
+  const [selectedAccounts, setSelectedAccounts] = useState<Record<string, string>>({})
+  const [attachError, setAttachError] = useState<string | null>(null)
+  const documents = useQuery({
+    queryKey: ["tenant", tenantId, "documents", "received"],
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    queryFn: ({ signal }) =>
+      callApi(
+        api().GET("/tenants/{tenant_id}/documents", {
+          params: { path: { tenant_id: tenantId }, query: { limit: 50 } },
+          signal,
+        }),
+      ),
+  })
+  const accounts = useQuery({
+    queryKey: ["tenant", tenantId, "reconciliation", "accounts"],
+    retry: false,
+    queryFn: ({ signal }) => loadFinancialAccounts(tenantId, signal),
+  })
+  const attach = useMutation({
+    mutationFn: ({ documentId, financialAccountId }: { documentId: string; financialAccountId: string }) =>
+      callApi(
+        api().POST("/documents/{id}/resume", {
+          params: { path: { id: documentId }, query: { financial_account_id: financialAccountId } },
+        }),
+      ),
+    onSuccess: async () => {
+      setAttachError(null)
+      await queryClient.invalidateQueries({ queryKey: ["tenant", tenantId, "documents", "received"] })
+    },
+    onError: (error) => setAttachError(error.message),
+  })
+  const activeAccounts = accounts.data?.financial_accounts.filter((account) => account.is_active) ?? []
+  const rows: ReceivedDocument[] = documents.data?.documents ?? []
+  return (
+    <section className="space-y-3 rounded-lg border p-4" aria-labelledby="received-title">
+      <h2 id="received-title" className="text-lg font-semibold">Pièces reçues</h2>
+      {documents.isPending && <p className="text-sm text-muted-foreground">Chargement des pièces reçues…</p>}
+      {documents.isError && (
+        <div className="space-y-2">
+          <p role="alert" className="text-sm text-destructive">
+            Pièces reçues indisponibles : {documents.error.message}
+          </p>
+          <Button type="button" variant="outline" size="sm" disabled={documents.isFetching} onClick={() => void documents.refetch()}>
+            Réessayer
+          </Button>
+        </div>
+      )}
+      {attachError && <p role="alert" className="text-sm text-destructive">Rattachement impossible : {attachError}</p>}
+      {documents.isSuccess && rows.length === 0 && (
+        <p className="text-sm text-muted-foreground">Aucune pièce reçue pour le moment. Les pièces importées ou reçues par WhatsApp apparaîtront ici.</p>
+      )}
+      {rows.length > 0 && (
+        <ul className="space-y-3">
+          {rows.map((document) => {
+            const toAttach = isStatementToAttach(document)
+            const selected = selectedAccounts[document.id] ?? ""
+            return (
+              <li key={document.id} className="space-y-2 rounded-md border p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full border px-2 py-0.5 text-xs font-medium">{channelLabel(document.channel)}</span>
+                  <span className="text-sm font-medium">{documentTypeLabel(document.doc_type)}</span>
+                  <span className="text-sm text-muted-foreground">{receivedStatusLabel(document.status)}</span>
+                </div>
+                <p className="text-sm text-muted-foreground">
+                  Reçue le {formatReceivedAt(document.received_at)}
+                  {document.sender ? <> · Expéditeur : <span className="break-all">{document.sender}</span></> : null}
+                </p>
+                {document.statement_lines_count > 0 && (
+                  <p className="text-sm text-muted-foreground">{document.statement_lines_count} ligne{document.statement_lines_count > 1 ? "s" : ""} de relevé</p>
+                )}
+                {document.error_message && document.status === "ERROR" && (
+                  <p className="text-sm text-destructive">Le traitement de cette pièce a échoué. Le fichier reste enregistré.</p>
+                )}
+                {toAttach && (
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium">Relevé à rattacher à un compte financier</p>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end">
+                      <label className="grid min-w-0 flex-1 gap-1 text-sm">
+                        <span className="font-medium">Compte financier</span>
+                        <select
+                          className="w-full min-w-0 rounded-md border bg-background px-3 py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          value={selected}
+                          disabled={attach.isPending}
+                          onChange={(event) =>
+                            setSelectedAccounts((current) => ({ ...current, [document.id]: event.target.value }))
+                          }
+                        >
+                          <option value="">Choisir un compte…</option>
+                          {activeAccounts.map((account) => (
+                            <option key={account.id} value={account.id}>{account.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <Button
+                        type="button"
+                        disabled={!selected || attach.isPending}
+                        onClick={() => attach.mutate({ documentId: document.id, financialAccountId: selected })}
+                      >
+                        {attach.isPending && attach.variables?.documentId === document.id ? "Rattachement…" : "Rattacher"}
+                      </Button>
+                    </div>
+                    {accounts.isError && <p role="alert" className="text-sm text-destructive">Comptes indisponibles : {accounts.error.message}</p>}
+                  </div>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+}
+
 function UploadForm({ tenantId }: { tenantId: string }) {
+  const queryClient = useQueryClient()
   const [file, setFile] = useState<File | null>(null)
   const [accountId, setAccountId] = useState("")
   const [fileError, setFileError] = useState<string | null>(null)
@@ -101,6 +233,7 @@ function UploadForm({ tenantId }: { tenantId: string }) {
       } }))
     },
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["tenant", tenantId, "documents", "received"] })
       setFile(null)
       if (input.current) input.current.value = ""
     },
@@ -137,6 +270,7 @@ function UploadForm({ tenantId }: { tenantId: string }) {
       {upload.isError && <p role="alert" className="text-sm text-destructive">{upload.error.message}</p>}
     </form>
     {upload.isSuccess && <UploadTracker key={upload.data.document.id} initial={upload.data.document} fileName={upload.variables.selected.name} tenantId={tenantId} />}
+    <ReceivedDocuments tenantId={tenantId} />
   </>
 }
 

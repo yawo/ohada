@@ -45,6 +45,7 @@ mod suggestions;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod wave_sync;
+pub mod whatsapp_intake;
 pub use suggestions::build_vertex_catalog_snapshot;
 
 pub use auth::{
@@ -52,6 +53,7 @@ pub use auth::{
     GoogleAuthConfig,
 };
 pub use migrations::run_migrations;
+pub use whatsapp_intake::{parse_whatsapp_intake_config, WhatsAppIntakeConfig};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -88,6 +90,9 @@ pub struct AppState {
     /// d'environnement et URL de base portés par l'état, jamais en
     /// base ni dans une réponse.
     wave: WaveConfig,
+    /// #176 : canal WhatsApp (intake normalisée), fermé par
+    /// défaut ; secret d'environnement uniquement, jamais exposé.
+    whatsapp_intake: WhatsAppIntakeConfig,
     /// Connexion Google / sessions navigateur (#163), désactivée par
     /// défaut : le cookie de session n'authentifie alors pas.
     browser_auth: auth::BrowserAuth,
@@ -310,6 +315,7 @@ impl AppState {
             country_pack_resolver: None,
             sn_enabled: false,
             wave: WaveConfig::disabled(),
+            whatsapp_intake: WhatsAppIntakeConfig::disabled(),
             browser_auth: auth::BrowserAuth::disabled(),
         })
     }
@@ -358,6 +364,13 @@ impl AppState {
 
     pub(crate) fn wave_config(&self) -> &WaveConfig {
         &self.wave
+    }
+
+    /// Configure le canal WhatsApp (#176) depuis
+    /// `parse_whatsapp_intake_config` ; défaut fermé.
+    pub fn with_whatsapp_intake(mut self, config: WhatsAppIntakeConfig) -> Self {
+        self.whatsapp_intake = config;
+        self
     }
 
     /// Active la connexion Google (#163) si une configuration est
@@ -1194,6 +1207,8 @@ pub const API_ROUTES: &[&str] = &[
     "/documents",
     "/documents/:id",
     "/documents/:id/resume",
+    "/intake/whatsapp/:tenant_id",
+    "/tenants/:tenant_id/documents",
     "/me",
     "/hitl",
     "/hitl/count",
@@ -2248,6 +2263,14 @@ pub fn router(state: AppState) -> Router {
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))
         .route("/documents/:id/resume", post(ingestion::resume_document))
+        .route(
+            "/intake/whatsapp/:tenant_id",
+            post(whatsapp_intake::whatsapp_intake),
+        )
+        .route(
+            "/tenants/:tenant_id/documents",
+            get(whatsapp_intake::list_received_documents),
+        )
         .route("/me", get(files_settings::get_me))
         .route(
             "/tenants/:tenant_id/documents/:doc_id/file",
@@ -2348,6 +2371,7 @@ pub fn router(state: AppState) -> Router {
 const API_PREFIXES: &[&str] = &[
     "/auth",
     "/documents",
+    "/intake",
     "/me",
     "/hitl",
     "/entries",
@@ -19762,6 +19786,11 @@ rules:
             get("/settings/demo-links/inconnu").await?.status(),
             StatusCode::NOT_FOUND
         );
+        // #176 : /intake est un préfixe API, jamais le fallback SPA.
+        assert_eq!(
+            get("/intake/inconnu").await?.status(),
+            StatusCode::NOT_FOUND
+        );
         let response = get("/tenants/inconnu/route").await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = to_bytes(response.into_body(), usize::MAX).await?;
@@ -20026,6 +20055,767 @@ rules:
             }
             std::fs::remove_dir_all(storage_dir)?;
         }
+        Ok(())
+    }
+
+    // --- #176 : canal WhatsApp (intake + pièces reçues) ---
+
+    const WHATSAPP_TEST_SECRET: &str = "secret-intake-fictif-32-octets-minimum";
+
+    async fn whatsapp_app(
+        ingestion: Option<Ingestion>,
+        max_per_hour: i64,
+    ) -> Result<(Router, AnyPool, TestTokens)> {
+        let (_app, pool, tokens, state) = test_app_with_ingestion_state(ingestion).await?;
+        let state = state.with_whatsapp_intake(WhatsAppIntakeConfig::new(
+            true,
+            Some(WHATSAPP_TEST_SECRET.as_bytes().to_vec()),
+            max_per_hour,
+        )?);
+        Ok((router(state), pool, tokens))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn intake(
+        app: Router,
+        tenant_id: &str,
+        secret: Option<&str>,
+        sender: Option<&str>,
+        message_id: Option<&str>,
+        received_at: Option<&str>,
+        mime_type: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(format!("/intake/whatsapp/{tenant_id}"))
+            .header(header::CONTENT_TYPE, mime_type);
+        if let Some(secret) = secret {
+            builder = builder.header("x-intake-secret", secret);
+        }
+        if let Some(sender) = sender {
+            builder = builder.header("x-intake-sender", sender);
+        }
+        if let Some(message_id) = message_id {
+            builder = builder.header("x-intake-message-id", message_id);
+        }
+        if let Some(received_at) = received_at {
+            builder = builder.header("x-intake-received-at", received_at);
+        }
+        let response = app
+            .oneshot(builder.body(Body::from(body)).expect("intake request"))
+            .await
+            .expect("router response");
+        let status = response.status();
+        let value: Value = serde_json::from_slice(
+            &to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body"),
+        )
+        .expect("response is JSON");
+        (status, value)
+    }
+
+    async fn wait_for_count(pool: &AnyPool, sql: &str, bind: &str, expected: i64) -> Result<()> {
+        for _ in 0..200 {
+            let count: i64 = sqlx::query_scalar(sql).bind(bind).fetch_one(pool).await?;
+            if count == expected {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let count: i64 = sqlx::query_scalar(sql).bind(bind).fetch_one(pool).await?;
+        anyhow::bail!("compte attendu {expected}, obtenu {count} : {sql}");
+    }
+
+    #[tokio::test]
+    async fn whatsapp_intake_flag_closed_and_bad_secret_create_nothing() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        // Flag fermé par défaut : 503 stable, aucun document.
+        let (app, pool, _tokens) =
+            test_app_with_ingestion(Some(invoice_ingestion(storage_dir.clone()))).await?;
+        let (status, value) = intake(
+            app,
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.fictif-1"),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 whatsapp ferme".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+        assert_eq!(value["error"], "WHATSAPP_INTAKE_DISABLED");
+        let whatsapp_docs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM source_documents WHERE channel = 'WHATSAPP'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(whatsapp_docs, 0);
+        assert!(!storage_dir.join("tenant-a").exists());
+
+        // Flag ouvert : secret absent ou faux = même 401, rien en
+        // base, et le tenant inconnu ne se révèle qu'après le secret.
+        let (app, pool, _tokens) =
+            whatsapp_app(Some(invoice_ingestion(storage_dir.clone())), 60).await?;
+        for secret in [None, Some("mauvais-secret-fictif-32-octets-min")] {
+            let (status, value) = intake(
+                app.clone(),
+                "tenant-inconnu",
+                secret,
+                Some("+22890000000"),
+                Some("wamid.fictif-2"),
+                None,
+                "application/pdf",
+                b"%PDF-1.4 whatsapp secret".to_vec(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+            assert_eq!(value["error"], "INTAKE_UNAUTHORIZED");
+        }
+        let (status, value) = intake(
+            app,
+            "tenant-inconnu",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.fictif-3"),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 whatsapp secret".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+        assert_eq!(value["error"], "TENANT_NOT_FOUND");
+        let whatsapp_docs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM source_documents WHERE channel = 'WHATSAPP'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(whatsapp_docs, 0);
+        let audits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'DOCUMENT_RECEIVED'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(audits, 0);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_intake_rejects_invalid_requests_with_stable_codes() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, _tokens) =
+            whatsapp_app(Some(invoice_ingestion(storage_dir.clone())), 60).await?;
+        type IntakeCase = (
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+            &'static str,
+            Vec<u8>,
+            StatusCode,
+            &'static str,
+        );
+        let cases: Vec<IntakeCase> = vec![
+            // Corps vide.
+            (
+                Some("+22890000000"),
+                Some("wamid.vide"),
+                None,
+                "application/pdf",
+                Vec::new(),
+                StatusCode::BAD_REQUEST,
+                "uploaded file is empty",
+            ),
+            // Type refusé.
+            (
+                Some("+22890000000"),
+                Some("wamid.texte"),
+                None,
+                "text/plain",
+                b"bonjour".to_vec(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "UNSUPPORTED_MEDIA_TYPE",
+            ),
+            // Expéditeur manquant puis invalide (non E.164).
+            (
+                None,
+                Some("wamid.sans-expediteur"),
+                None,
+                "application/pdf",
+                b"%PDF-1.4 x".to_vec(),
+                StatusCode::BAD_REQUEST,
+                "INVALID_INTAKE_REQUEST",
+            ),
+            (
+                Some("090000000"),
+                Some("wamid.expediteur-invalide"),
+                None,
+                "application/pdf",
+                b"%PDF-1.4 x".to_vec(),
+                StatusCode::BAD_REQUEST,
+                "INVALID_INTAKE_REQUEST",
+            ),
+            // Identifiant de message manquant.
+            (
+                Some("+22890000000"),
+                None,
+                None,
+                "application/pdf",
+                b"%PDF-1.4 x".to_vec(),
+                StatusCode::BAD_REQUEST,
+                "INVALID_INTAKE_REQUEST",
+            ),
+            // Date de réception illisible.
+            (
+                Some("+22890000000"),
+                Some("wamid.date"),
+                Some("hier soir"),
+                "application/pdf",
+                b"%PDF-1.4 x".to_vec(),
+                StatusCode::BAD_REQUEST,
+                "INVALID_INTAKE_REQUEST",
+            ),
+            // 21 Mio : trop gros.
+            (
+                Some("+22890000000"),
+                Some("wamid.gros"),
+                None,
+                "application/pdf",
+                vec![b'x'; 21 * 1024 * 1024],
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "PAYLOAD_TOO_LARGE",
+            ),
+        ];
+        for (sender, message_id, received_at, mime, body, expected_status, expected_error) in cases
+        {
+            let (status, value) = intake(
+                app.clone(),
+                "tenant-a",
+                Some(WHATSAPP_TEST_SECRET),
+                sender,
+                message_id,
+                received_at,
+                mime,
+                body,
+            )
+            .await;
+            assert_eq!(status, expected_status, "{value}");
+            assert_eq!(value["error"], expected_error, "{value}");
+        }
+        // Identifiant de message trop long (> 128).
+        let long_id = "w".repeat(129);
+        let (status, value) = intake(
+            app,
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some(&long_id),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 x".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"], "INVALID_INTAKE_REQUEST");
+        let whatsapp_docs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM source_documents WHERE channel = 'WHATSAPP'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(whatsapp_docs, 0);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_invoice_reaches_hitl_duplicate_acked_and_listed() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            whatsapp_app(Some(invoice_ingestion(storage_dir.clone())), 60).await?;
+        // Les documents seedés ne doivent pas masquer l'ordre réel.
+        sqlx::query("UPDATE source_documents SET received_at = '2020-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await?;
+        // Un import manuel d'abord : sender null dans la liste.
+        let (status, imported) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 import manuel 176".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+        let imported_id = imported["document"]["id"].as_str().unwrap().to_owned();
+
+        let bytes = b"%PDF-1.4 facture whatsapp 176".to_vec();
+        let (status, value) = intake(
+            app.clone(),
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.fictif-facture"),
+            Some("2026-12-27T17:54:45+01:00"),
+            "application/pdf",
+            bytes.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{value}");
+        assert_eq!(value["channel"], "WHATSAPP");
+        assert_eq!(value["duplicate"], false);
+        let document_id = value["document_id"].as_str().unwrap().to_owned();
+
+        // Pipeline après la réponse : une seule tâche HITL.
+        wait_for_count(
+            &pool,
+            "SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1",
+            &document_id,
+            1,
+        )
+        .await?;
+        let row = sqlx::query(
+            "SELECT channel, storage_uri, received_at, doc_type FROM source_documents \
+             WHERE id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row.try_get::<String, _>("channel")?, "WHATSAPP");
+        assert_eq!(
+            row.try_get::<String, _>("received_at")?,
+            "2026-12-27T16:54:45Z",
+            "reçu normalisé en UTC"
+        );
+        let storage_uri: String = row.try_get("storage_uri")?;
+        assert_eq!(
+            std::fs::read(storage_dir.join(&storage_uri))?,
+            bytes,
+            "fichier sous STORAGE_DIR/<tenant>/<sha256>"
+        );
+        let steps: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM ingestion_steps WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(steps, 4);
+        let audit = sqlx::query(
+            "SELECT actor, detail_json FROM audit_log \
+             WHERE action = 'DOCUMENT_RECEIVED' AND entity_id = $1",
+        )
+        .bind(&document_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            audit.try_get::<String, _>("actor")?,
+            "system:whatsapp-intake"
+        );
+        let detail: String = audit.try_get("detail_json")?;
+        let detail: Value = serde_json::from_str(&detail)?;
+        assert_eq!(detail["channel"], "WHATSAPP");
+        assert_eq!(detail["sender"], "+22890000000");
+        assert_eq!(detail["provider_message_id"], "wamid.fictif-facture");
+        assert_eq!(detail["received_at"], "2026-12-27T16:54:45Z");
+        assert!(
+            !detail.to_string().contains(WHATSAPP_TEST_SECRET),
+            "aucun secret dans l'audit"
+        );
+
+        // Renvoi du connecteur : acquitté, même document, rien en plus.
+        let (status, value) = intake(
+            app.clone(),
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.fictif-facture-renvoi"),
+            None,
+            "application/pdf",
+            bytes.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["duplicate"], true);
+        assert_eq!(value["document_id"], document_id);
+        let docs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM source_documents WHERE tenant_id = 'tenant-a' AND channel = 'WHATSAPP'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(docs, 1);
+        let audits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'DOCUMENT_RECEIVED'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(audits, 1);
+        let tasks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(tasks, 1);
+
+        // Doublon inter-canal, sens import -> WhatsApp : le canal
+        // existant (UPLOAD) n'est pas modifié, aucun audit ajouté.
+        let (status, value) = intake(
+            app.clone(),
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.fictif-doublon-import"),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 import manuel 176".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["duplicate"], true);
+        assert_eq!(value["document_id"], imported_id);
+        let channel: String =
+            sqlx::query_scalar("SELECT channel FROM source_documents WHERE id = $1")
+                .bind(&imported_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(channel, "UPLOAD");
+
+        // Liste : scope read, récent -> ancien, sender WhatsApp /
+        // null import, champs exacts.
+        let (status, list) = fetch_json(
+            app.clone(),
+            &tokens.read_a,
+            "/tenants/tenant-a/documents?limit=50",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let documents = list["documents"].as_array().unwrap();
+        let whatsapp = documents
+            .iter()
+            .find(|doc| doc["id"] == document_id)
+            .expect("pièce WhatsApp listée");
+        assert_eq!(whatsapp["channel"], "WHATSAPP");
+        assert_eq!(whatsapp["sender"], "+22890000000");
+        assert_eq!(whatsapp["mime_type"], "application/pdf");
+        assert_eq!(whatsapp["status"], "PENDING_HITL");
+        let mut keys: Vec<&str> = whatsapp
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "channel",
+                "complexity",
+                "doc_type",
+                "error_message",
+                "financial_account_id",
+                "id",
+                "mime_type",
+                "received_at",
+                "sender",
+                "statement_lines_count",
+                "status",
+            ]
+        );
+        let imported_row = documents
+            .iter()
+            .find(|doc| doc["id"] == imported_id)
+            .expect("import listé");
+        assert_eq!(imported_row["channel"], "UPLOAD");
+        assert_eq!(imported_row["sender"], Value::Null);
+        let received: Vec<&str> = documents
+            .iter()
+            .map(|doc| doc["received_at"].as_str().unwrap())
+            .collect();
+        let mut sorted = received.clone();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(received, sorted, "du plus récent au plus ancien");
+        // Filtre canal.
+        let (status, filtered) = fetch_json(
+            app.clone(),
+            &tokens.read_a,
+            "/tenants/tenant-a/documents?limit=50&channel=WHATSAPP",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert!(filtered["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|doc| doc["channel"] == "WHATSAPP"));
+        // Autre tenant : 403. Scope hitl seul : 403.
+        let (status, _) = fetch_json(app.clone(), &tokens.b, "/tenants/tenant-a/documents").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let hitl_token = "jeton-hitl-seul-176";
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+             VALUES ('token-hitl-176', 'tenant-a', 'hitl-seul', $1, 'hitl', 'now')",
+        )
+        .bind(hash_token(&tokens.hash_key, hitl_token)?)
+        .execute(&pool)
+        .await?;
+        let (status, _) = fetch_json(app, hitl_token, "/tenants/tenant-a/documents").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_statement_deferred_then_resume_attaches_account() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            whatsapp_app(Some(statement_ingestion(storage_dir.clone())), 60).await?;
+        insert_two_financial_accounts(&pool).await?;
+        let (status, value) = intake(
+            app.clone(),
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000001"),
+            Some("wamid.fictif-releve"),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 releve whatsapp 176".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{value}");
+        let document_id = value["document_id"].as_str().unwrap().to_owned();
+        // STATEMENT_LINES différé sans compte : aucune ligne, aucune
+        // écriture, document « à rattacher » dans la liste.
+        wait_for_count(
+            &pool,
+            "SELECT COUNT(*) FROM ingestion_steps \
+             WHERE document_id = $1 AND step = 'STATEMENT_LINES' AND status = 'FAILED'",
+            &document_id,
+            1,
+        )
+        .await?;
+        let lines: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM statement_lines WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(lines, 0);
+        let entries: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(entries, 0);
+        let (status, list) = fetch_json(
+            app.clone(),
+            &tokens.read_a,
+            "/tenants/tenant-a/documents?limit=50&channel=WHATSAPP",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let document = &list["documents"][0];
+        assert_eq!(document["id"], document_id);
+        assert_eq!(document["doc_type"], "BANK_STATEMENT");
+        assert_eq!(document["financial_account_id"], Value::Null);
+        assert_eq!(document["statement_lines_count"], 0);
+        assert_eq!(document["sender"], "+22890000001");
+
+        // Rattachement par la route existante, puis relecture.
+        let (status, resumed) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/documents/{document_id}/resume?financial_account_id=fa-a"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{resumed}");
+        assert_eq!(resumed["document"]["statement_lines_count"], 1);
+        let (status, list) = fetch_json(
+            app,
+            &tokens.read_a,
+            "/tenants/tenant-a/documents?limit=50&channel=WHATSAPP",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["documents"][0]["financial_account_id"], "fa-a");
+        assert_eq!(list["documents"][0]["statement_lines_count"], 1);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_intake_quota_counts_all_channels_and_creates_nothing() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            whatsapp_app(Some(invoice_ingestion(storage_dir.clone())), 2).await?;
+        sqlx::query("UPDATE source_documents SET received_at = '2020-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await?;
+        // Un import manuel compte dans le quota (tous canaux).
+        let (status, _) = upload(
+            app.clone(),
+            &tokens.a,
+            "/documents",
+            "application/pdf",
+            b"%PDF-1.4 quota import".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, accepted) = intake(
+            app.clone(),
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.quota-1"),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 quota whatsapp 1".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        // Quota atteint (2/2) : 429 stable, aucun document, aucun fichier.
+        let refused_bytes = b"%PDF-1.4 quota whatsapp 2".to_vec();
+        let (status, value) = intake(
+            app.clone(),
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.quota-2"),
+            None,
+            "application/pdf",
+            refused_bytes.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{value}");
+        assert_eq!(value["error"], "INTAKE_RATE_LIMITED");
+        let sha = ingestion::sha256_hex(&refused_bytes);
+        let docs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM source_documents WHERE sha256 = $1")
+                .bind(&sha)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(docs, 0);
+        assert!(!storage_dir.join("tenant-a").join(&sha).exists());
+        // Un renvoi du document accepté reste acquitté quota plein.
+        let (status, value) = intake(
+            app,
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.quota-1-renvoi"),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 quota whatsapp 1".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["duplicate"], true);
+        assert_eq!(value["document_id"], accepted["document_id"]);
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_intake_concurrent_quota_and_duplicate_single_winner() -> Result<()> {
+        // Quota 1, deux pièces distinctes en parallèle : exactement
+        // une acceptée, une refusée 429, un seul document.
+        let storage_dir = test_storage_dir();
+        let (app, pool, _tokens) =
+            whatsapp_app(Some(invoice_ingestion(storage_dir.clone())), 1).await?;
+        sqlx::query("UPDATE source_documents SET received_at = '2020-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await?;
+        let first = intake(
+            app.clone(),
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.concurrence-a"),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 concurrence quota a".to_vec(),
+        );
+        let second = intake(
+            app,
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.concurrence-b"),
+            None,
+            "application/pdf",
+            b"%PDF-1.4 concurrence quota b".to_vec(),
+        );
+        let ((status_a, _), (status_b, _)) = tokio::join!(first, second);
+        let mut statuses = vec![status_a, status_b];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            vec![StatusCode::ACCEPTED, StatusCode::TOO_MANY_REQUESTS]
+        );
+        let docs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM source_documents WHERE channel = 'WHATSAPP'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(docs, 1);
+        let _ = std::fs::remove_dir_all(&storage_dir);
+
+        // Mêmes octets en parallèle (unicité réelle du schéma) :
+        // un 202, un acquittement doublon 200, même identifiant,
+        // un document, un audit, une tâche HITL.
+        let storage_dir = test_storage_dir();
+        let (app, pool, _tokens) =
+            whatsapp_app(Some(invoice_ingestion(storage_dir.clone())), 60).await?;
+        sqlx::raw_sql(
+            "CREATE UNIQUE INDEX uq_test_source_documents_tenant_sha \
+             ON source_documents (tenant_id, sha256) WHERE sha256 <> ''",
+        )
+        .execute(&pool)
+        .await?;
+        let bytes = b"%PDF-1.4 concurrence doublon".to_vec();
+        let first = intake(
+            app.clone(),
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.concurrence-doublon-a"),
+            None,
+            "application/pdf",
+            bytes.clone(),
+        );
+        let second = intake(
+            app,
+            "tenant-a",
+            Some(WHATSAPP_TEST_SECRET),
+            Some("+22890000000"),
+            Some("wamid.concurrence-doublon-b"),
+            None,
+            "application/pdf",
+            bytes,
+        );
+        let ((status_a, value_a), (status_b, value_b)) = tokio::join!(first, second);
+        let mut statuses = vec![status_a, status_b];
+        statuses.sort();
+        assert_eq!(statuses, vec![StatusCode::OK, StatusCode::ACCEPTED]);
+        assert_eq!(value_a["document_id"], value_b["document_id"]);
+        let document_id = value_a["document_id"].as_str().unwrap().to_owned();
+        let docs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM source_documents WHERE channel = 'WHATSAPP'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(docs, 1);
+        let audits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'DOCUMENT_RECEIVED'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(audits, 1);
+        wait_for_count(
+            &pool,
+            "SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1",
+            &document_id,
+            1,
+        )
+        .await?;
+        let tasks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM hitl_tasks WHERE document_id = $1")
+                .bind(&document_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(tasks, 1);
+        let _ = std::fs::remove_dir_all(storage_dir);
         Ok(())
     }
 

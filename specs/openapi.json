@@ -841,6 +841,252 @@
         }
       }
     },
+    "/intake/whatsapp/{tenant_id}": {
+      "post": {
+        "operationId": "whatsappIntake",
+        "summary": "Intake WhatsApp normalisee d'une piece (#176)",
+        "description": "Sans session : authentifiee par l'en-tete X-Intake-Secret (secret partage du connecteur, comparaison a temps constant), jamais par cookie. Corps binaire brut, Content-Type = type MIME (application/pdf, image/png, image/jpeg, image/webp ; 20 Mio max). Aucun financial_account_id : un expediteur ne choisit pas le compte, un releve sans compte reste a rattacher. Flag OHADA_WHATSAPP_INTAKE_ENABLED ferme par defaut : 503 WHATSAPP_INTAKE_DISABLED, aucun document cree. Accepte : 202, document WHATSAPP, pipeline lance apres la reponse. Meme sha256 deja present (tout canal) : 200 duplicate:true, canal existant inchange. Quota OHADA_WHATSAPP_INTAKE_MAX_PER_HOUR (defaut 60) compte les documents du tenant recus depuis 60 minutes, tous canaux : 429 INTAKE_RATE_LIMITED, aucun document cree. Aucun appel sortant.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant TEXT du tenant destinataire"
+          },
+          {
+            "name": "X-Intake-Secret",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Secret partage du connecteur ; absent ou faux : 401 INTAKE_UNAUTHORIZED, sans detail"
+          },
+          {
+            "name": "X-Intake-Sender",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\\+[1-9][0-9]{6,14}$"
+            },
+            "description": "Expediteur au format E.164"
+          },
+          {
+            "name": "X-Intake-Message-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "description": "Identifiant opaque du message chez le fournisseur"
+          },
+          {
+            "name": "X-Intake-Received-At",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "description": "Reception ISO-8601 avec fuseau explicite (Z ou decalage), normalisee en UTC ; defaut : maintenant"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/pdf": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/png": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/jpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Piece acceptee, pipeline lance apres la reponse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhatsAppIntakeResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Doublon acquitte : document existant, aucun document cree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WhatsAppIntakeDuplicateResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Corps vide ou en-tete manquant/invalide : INVALID_INTAKE_REQUEST",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "INTAKE_UNAUTHORIZED : secret absent ou faux, sans detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "TENANT_NOT_FOUND : tenant inconnu",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "PAYLOAD_TOO_LARGE : plus de 20 Mio",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "UNSUPPORTED_MEDIA_TYPE : type MIME non accepte",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "INTAKE_RATE_LIMITED : quota horaire du tenant atteint, aucun document cree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "WHATSAPP_INTAKE_DISABLED (flag ferme) ou ingestion non configuree",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/documents": {
+      "get": {
+        "operationId": "listReceivedDocuments",
+        "summary": "Pieces recues du tenant (#176)",
+        "description": "Exige le scope read. Tenant du chemin = tenant du principal (403 sinon). De la plus recente a la plus ancienne. sender vient de l'audit DOCUMENT_RECEIVED (WhatsApp), null pour un import manuel. Un releve sans financial_account_id est a rattacher via POST /documents/{id}/resume?financial_account_id=.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "channel",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "WHATSAPP",
+                "EMAIL",
+                "UPLOAD",
+                "BANK_STATEMENT",
+                "MOBILE_MONEY_STATEMENT"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pieces recues",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceivedDocumentListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/me": {
       "get": {
         "operationId": "getMe",
@@ -4851,6 +5097,157 @@
         "properties": {
           "document": {
             "$ref": "#/components/schemas/Document"
+          }
+        }
+      },
+      "WhatsAppIntakeResponse": {
+        "type": "object",
+        "required": [
+          "document_id",
+          "channel",
+          "duplicate"
+        ],
+        "properties": {
+          "document_id": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "WHATSAPP"
+            ]
+          },
+          "duplicate": {
+            "type": "boolean",
+            "enum": [
+              false
+            ]
+          }
+        }
+      },
+      "WhatsAppIntakeDuplicateResponse": {
+        "type": "object",
+        "required": [
+          "document_id",
+          "duplicate"
+        ],
+        "properties": {
+          "document_id": {
+            "type": "string"
+          },
+          "duplicate": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          }
+        }
+      },
+      "ReceivedDocument": {
+        "type": "object",
+        "required": [
+          "id",
+          "received_at",
+          "channel",
+          "sender",
+          "mime_type",
+          "doc_type",
+          "status",
+          "complexity",
+          "financial_account_id",
+          "statement_lines_count",
+          "error_message"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "received_at": {
+            "type": "string",
+            "description": "Horodatage ISO-8601 UTC"
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "WHATSAPP",
+              "EMAIL",
+              "UPLOAD",
+              "BANK_STATEMENT",
+              "MOBILE_MONEY_STATEMENT"
+            ]
+          },
+          "sender": {
+            "type": "string",
+            "nullable": true,
+            "description": "Expediteur E.164 (audit DOCUMENT_RECEIVED), null pour un import"
+          },
+          "mime_type": {
+            "type": "string",
+            "enum": [
+              "application/pdf",
+              "image/png",
+              "image/jpeg",
+              "image/webp"
+            ]
+          },
+          "doc_type": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "PURCHASE_INVOICE",
+              "SALES_INVOICE",
+              "BANK_STATEMENT",
+              "MOBILE_MONEY_STATEMENT",
+              null
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "RECEIVED",
+              "ACCEPTED",
+              "IGNORED",
+              "EXTRACTED",
+              "PENDING_HITL",
+              "BLOCKED",
+              "POSTED",
+              "REJECTED",
+              "ERROR"
+            ]
+          },
+          "complexity": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "SIMPLE",
+              "COMPLEX",
+              null
+            ]
+          },
+          "financial_account_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "statement_lines_count": {
+            "type": "integer"
+          },
+          "error_message": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ReceivedDocumentListResponse": {
+        "type": "object",
+        "required": [
+          "documents"
+        ],
+        "properties": {
+          "documents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReceivedDocument"
+            }
           }
         }
       },

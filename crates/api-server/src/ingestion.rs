@@ -107,7 +107,8 @@ use uuid::Uuid;
 /// Max upload size, 20 MiB (Gemini prompt limit for inline media).
 pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 
-const ALLOWED_MIME_TYPES: [&str; 4] = ["application/pdf", "image/png", "image/jpeg", "image/webp"];
+pub(crate) const ALLOWED_MIME_TYPES: [&str; 4] =
+    ["application/pdf", "image/png", "image/jpeg", "image/webp"];
 
 pub(crate) type EntryStageFuture<'a> = Pin<
     Box<dyn std::future::Future<Output = Result<Option<EntryStageOutcome>, ApiError>> + Send + 'a>,
@@ -1000,7 +1001,7 @@ pub(crate) fn today_iso() -> String {
     now_iso().chars().take(10).collect()
 }
 
-fn format_iso(total_seconds: u64) -> String {
+pub(crate) fn format_iso(total_seconds: u64) -> String {
     let days = (total_seconds / 86_400) as i64;
     let seconds_of_day = total_seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
@@ -1152,7 +1153,7 @@ async fn load_tenant_settings(
     }))
 }
 
-async fn persist_error(
+pub(crate) async fn persist_error(
     pool: &AnyPool,
     tenant_id: &str,
     document_id: &str,
@@ -1204,7 +1205,7 @@ fn now_epoch_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-fn iso_offset_seconds(offset: i64) -> String {
+pub(crate) fn iso_offset_seconds(offset: i64) -> String {
     let epoch = i64::try_from(now_epoch_seconds()).unwrap_or(0);
     format_iso(u64::try_from(epoch.saturating_add(offset)).unwrap_or(0))
 }
@@ -4186,6 +4187,180 @@ async fn insert_statement_lines(
     Ok(())
 }
 
+/// Demande d'ingestion normalisée partagée (#176) : import manuel
+/// (`UPLOAD`) et intake WhatsApp (`WHATSAPP`) passent par la même
+/// persistance — sha256, idempotence `(tenant_id, sha256)`, fichier
+/// sous `STORAGE_DIR/<tenant>/<sha256>`, `source_documents` et les
+/// quatre lignes `ingestion_steps` dans une seule transaction.
+pub(crate) struct IngestBytes<'a> {
+    pub tenant_id: &'a str,
+    pub channel: &'a str,
+    pub bytes: &'a [u8],
+    pub mime_type: &'a str,
+    pub financial_account_id: Option<&'a str>,
+    pub received_at: &'a str,
+    /// Provenance optionnelle écrite dans la même transaction :
+    /// `(actor, detail)` pour `DOCUMENT_RECEIVED` (#176). Jamais de
+    /// secret dans le détail.
+    pub audit: Option<(&'a str, Value)>,
+    /// Quota optionnel `(maximum, reçu depuis)` (#176) : compté
+    /// dans la transaction, sous le verrou de la ligne tenant,
+    /// après le contrôle de doublon et avant toute écriture de
+    /// fichier — un refus ne crée ni document ni fichier.
+    pub quota: Option<(i64, &'a str)>,
+}
+
+pub(crate) enum IngestBytesOutcome {
+    Created(String),
+    /// Même `(tenant_id, sha256)` déjà présent, quel que soit son
+    /// canal : aucun document, aucun fichier, aucun audit en plus,
+    /// le canal existant n'est jamais modifié.
+    Duplicate(String),
+    QuotaExceeded,
+}
+
+async fn existing_document_id(
+    pool: &AnyPool,
+    tenant_id: &str,
+    sha256: &str,
+) -> Result<Option<String>, ApiError> {
+    let existing =
+        sqlx::query("SELECT id FROM source_documents WHERE tenant_id = $1 AND sha256 = $2")
+            .bind(tenant_id)
+            .bind(sha256)
+            .fetch_optional(pool)
+            .await?;
+    existing
+        .map(|row| row.try_get::<String, _>("id").map_err(ApiError::from))
+        .transpose()
+}
+
+pub(crate) async fn ingest_bytes(
+    ingestion: &Ingestion,
+    pool: &AnyPool,
+    request: IngestBytes<'_>,
+) -> Result<IngestBytesOutcome, ApiError> {
+    let sha256 = sha256_hex(request.bytes);
+    if let Some(existing) = existing_document_id(pool, request.tenant_id, &sha256).await? {
+        return Ok(IngestBytesOutcome::Duplicate(existing));
+    }
+    let document_id = Uuid::new_v4().to_string();
+    let storage_uri = format!("{}/{sha256}", request.tenant_id);
+    let storage_path = ingestion.storage_dir.join(request.tenant_id).join(&sha256);
+    // Document + durable step rows (#107) in one transaction: a kill
+    // after this commit always leaves a resumable document. The
+    // tenant row lock serializes quota counting and insertion per
+    // tenant (#176): two concurrent intakes cannot both pass the
+    // quota, and a concurrent duplicate is re-read under the lock.
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE tenants SET id = id WHERE id = $1")
+        .bind(request.tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let duplicate: Option<String> =
+        sqlx::query_scalar("SELECT id FROM source_documents WHERE tenant_id = $1 AND sha256 = $2")
+            .bind(request.tenant_id)
+            .bind(&sha256)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(existing) = duplicate {
+        let _ = tx.rollback().await;
+        return Ok(IngestBytesOutcome::Duplicate(existing));
+    }
+    if let Some((maximum, since)) = request.quota {
+        let received: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM source_documents \
+             WHERE tenant_id = $1 AND received_at >= $2",
+        )
+        .bind(request.tenant_id)
+        .bind(since)
+        .fetch_one(&mut *tx)
+        .await?;
+        if received >= maximum {
+            let _ = tx.rollback().await;
+            return Ok(IngestBytesOutcome::QuotaExceeded);
+        }
+    }
+    if let Some(parent) = storage_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|_| ApiError::internal())?;
+    }
+    if !storage_path.exists() {
+        let temp_path = storage_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
+        tokio::fs::write(&temp_path, request.bytes)
+            .await
+            .map_err(|_| ApiError::internal())?;
+        if tokio::fs::rename(&temp_path, &storage_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            // Un écrivain concurrent du même contenu a gagné la
+            // course du fichier : le contenu est identique par
+            // construction (nom = sha256), on continue si le
+            // fichier est là, sinon erreur interne.
+            if !storage_path.exists() {
+                let _ = tx.rollback().await;
+                return Err(ApiError::internal());
+            }
+        }
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO source_documents \
+         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, \
+          doc_type, triage_status, complexity, mm_operator, error_message, \
+          financial_account_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'RECEIVED', NULL, NULL, NULL, $8)",
+    )
+    .bind(&document_id)
+    .bind(request.tenant_id)
+    .bind(request.channel)
+    .bind(&storage_uri)
+    .bind(&sha256)
+    .bind(request.mime_type)
+    .bind(request.received_at)
+    .bind(request.financial_account_id)
+    .execute(&mut *tx)
+    .await;
+    if let Err(error) = inserted {
+        let _ = tx.rollback().await;
+        // Concurrent upload of the same bytes won the (tenant, sha256)
+        // uniqueness: same answer as the sequential duplicate.
+        if is_unique_violation(&error) {
+            if let Some(existing) = existing_document_id(pool, request.tenant_id, &sha256).await? {
+                return Ok(IngestBytesOutcome::Duplicate(existing));
+            }
+        }
+        return Err(ApiError::internal());
+    }
+    for step in INGESTION_STEPS {
+        sqlx::query(
+            "INSERT INTO ingestion_steps \
+             (tenant_id, document_id, step, status, attempt, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'PENDING', 0, $4, $4)",
+        )
+        .bind(request.tenant_id)
+        .bind(&document_id)
+        .bind(step)
+        .bind(request.received_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    }
+    if let Some((actor, detail)) = &request.audit {
+        write_audit_for_tenant(
+            &mut tx,
+            request.tenant_id,
+            actor,
+            "DOCUMENT_RECEIVED",
+            "SOURCE_DOCUMENT",
+            &document_id,
+            detail.clone(),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(IngestBytesOutcome::Created(document_id))
+}
+
 pub(crate) async fn upload_document(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4234,98 +4409,32 @@ pub(crate) async fn upload_document(
             ));
         }
     }
-    let sha256 = sha256_hex(&uploaded.bytes);
-    if let Some(existing) =
-        sqlx::query("SELECT id FROM source_documents WHERE tenant_id = $1 AND sha256 = $2")
-            .bind(&tenant_id)
-            .bind(&sha256)
-            .fetch_optional(&state.pool)
-            .await?
-    {
-        let document_id: String = existing.try_get("id")?;
-        return Ok((
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "duplicate document", "document_id": document_id })),
-        ));
-    }
-    let document_id = Uuid::new_v4().to_string();
-    let received_at = now_iso();
-    let storage_uri = format!("{tenant_id}/{sha256}");
-    let storage_path = ingestion.storage_dir.join(&tenant_id).join(&sha256);
-    if let Some(parent) = storage_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|_| ApiError::internal())?;
-    }
-    if !storage_path.exists() {
-        let temp_path = storage_path.with_extension(format!("tmp-{}", Uuid::new_v4().simple()));
-        tokio::fs::write(&temp_path, &uploaded.bytes)
-            .await
-            .map_err(|_| ApiError::internal())?;
-        if let Err(error) = tokio::fs::rename(&temp_path, &storage_path).await {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(match error.kind() {
-                std::io::ErrorKind::AlreadyExists => ApiError::internal(),
-                _ => ApiError::internal(),
-            });
-        }
-    }
-    // Document + durable step rows (#107) in one transaction: a kill
-    // after this commit always leaves a resumable document.
-    let mut tx = state.pool.begin().await?;
-    let inserted = sqlx::query(
-        "INSERT INTO source_documents \
-         (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at, \
-          doc_type, triage_status, complexity, mm_operator, error_message, \
-          financial_account_id) \
-         VALUES ($1, $2, 'UPLOAD', $3, $4, $5, $6, NULL, 'RECEIVED', NULL, NULL, NULL, $7)",
+    let document_id = match ingest_bytes(
+        &ingestion,
+        &state.pool,
+        IngestBytes {
+            tenant_id: &tenant_id,
+            channel: "UPLOAD",
+            bytes: &uploaded.bytes,
+            mime_type: &uploaded.mime_type,
+            financial_account_id: uploaded.financial_account_id.as_deref(),
+            received_at: &now_iso(),
+            audit: None,
+            quota: None,
+        },
     )
-    .bind(&document_id)
-    .bind(&tenant_id)
-    .bind(&storage_uri)
-    .bind(&sha256)
-    .bind(&uploaded.mime_type)
-    .bind(&received_at)
-    .bind(&uploaded.financial_account_id)
-    .execute(&mut *tx)
-    .await;
-    if let Err(error) = inserted {
-        let _ = tx.rollback().await;
-        // Concurrent upload of the same bytes won the (tenant, sha256)
-        // uniqueness: same answer as the sequential duplicate.
-        if is_unique_violation(&error) {
-            if let Some(existing) =
-                sqlx::query("SELECT id FROM source_documents WHERE tenant_id = $1 AND sha256 = $2")
-                    .bind(&tenant_id)
-                    .bind(&sha256)
-                    .fetch_optional(&state.pool)
-                    .await?
-            {
-                let existing_id: String = existing.try_get("id")?;
-                return Ok((
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": "duplicate document", "document_id": existing_id })),
-                ));
-            }
+    .await?
+    {
+        IngestBytesOutcome::Created(document_id) => document_id,
+        IngestBytesOutcome::Duplicate(document_id) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "duplicate document", "document_id": document_id })),
+            ));
         }
-        return Err(ApiError::internal());
-    }
-    for step in INGESTION_STEPS {
-        sqlx::query(
-            "INSERT INTO ingestion_steps \
-             (tenant_id, document_id, step, status, attempt, created_at, updated_at) \
-             VALUES ($1, $2, $3, 'PENDING', 0, $4, $4)",
-        )
-        .bind(&tenant_id)
-        .bind(&document_id)
-        .bind(step)
-        .bind(&received_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| ApiError::internal())?;
-    }
-    tx.commit().await?;
-
+        // Aucun quota sur l'import manuel : variante inatteignable.
+        IngestBytesOutcome::QuotaExceeded => return Err(ApiError::internal()),
+    };
     let command = IngestionCommand {
         tenant_id: tenant_id.clone(),
         document_id: document_id.clone(),
