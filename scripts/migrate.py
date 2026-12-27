@@ -39,6 +39,7 @@ MIGRATIONS = {
         ROOT / "migrations/0025_browser_binding.sql",
         ROOT / "migrations/0026_browser_binding_locks.sql",
         ROOT / "migrations/0027_demo_link_operators.sql",
+        ROOT / "migrations/sqlite/0028_demo_link_operator_targets_cascade.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -69,6 +70,7 @@ MIGRATIONS = {
         ROOT / "migrations/0025_browser_binding.sql",
         ROOT / "migrations/0026_browser_binding_locks.sql",
         ROOT / "migrations/0027_demo_link_operators.sql",
+        ROOT / "migrations/pg/0028_demo_link_operator_targets_cascade.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
@@ -128,6 +130,7 @@ def apply_sqlite(database_url):
                 "0004_tenant_isolation.sql",
                 "0009_authentication.sql",
                 "0021_senegal_draft_tenant_config.sql",
+                "0028_demo_link_operator_targets_cascade.sql",
             )
             try:
                 if rebuilds_tables:
@@ -271,6 +274,7 @@ def check_schema(database_url):
                 "0004_tenant_isolation.sql",
                 "0009_authentication.sql",
                 "0021_senegal_draft_tenant_config.sql",
+                "0028_demo_link_operator_targets_cascade.sql",
             )
             if rebuilds_tables:
                 sqlite_connection.execute("PRAGMA foreign_keys = OFF")

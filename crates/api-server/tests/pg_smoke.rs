@@ -3354,7 +3354,7 @@ async fn pg_smoke_demo_links_settings() -> Result<()> {
     .execute(&pool)
     .await?;
     let app = router(state.clone());
-    let app2 = router(state);
+    let app2 = router(state.clone());
 
     async fn raw(
         app: Router,
@@ -3566,9 +3566,61 @@ async fn pg_smoke_demo_links_settings() -> Result<()> {
         assert_eq!(me["scopes"], serde_json::json!(["read"]));
     }
 
-    // Révocation sur l'autre instance : cascade complète.
-    let (status, _, body) = raw(
+    // Quota d'échanges durables réussis partagé entre instances :
+    // 2 déjà comptés, 58 de plus, le 61e refusé sans enfant.
+    for index in 0..58 {
+        let instance = if index % 2 == 0 { &app } else { &app2 };
+        let (status, _, body) = raw(
+            instance.clone(),
+            "POST",
+            "/auth/demo/exchange",
+            &[("origin", origin), ("content-type", "application/json")],
+            &format!(r#"{{"code":"{code}"}}"#),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{index}: {body}");
+    }
+    let (status, _, _) = raw(
         app2.clone(),
+        "POST",
+        "/auth/demo/exchange",
+        &[("origin", origin), ("content-type", "application/json")],
+        &format!(r#"{{"code":"{code}"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "quota durable PG");
+    let children: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM demo_invitations WHERE parent_invitation_id = $1")
+            .bind(&invitation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(children, 60, "refus sans enfant PG");
+
+    // Tenant retiré de OHADA_DEMO_TENANT_IDS : plus émissible,
+    // mais durable listé et révocable depuis Réglages.
+    let demo_env_removed = api_server::parse_demo_auth_config(|name| match name {
+        "OHADA_DEMO_LINK_ENABLED" => Some("true".to_owned()),
+        "OHADA_PUBLIC_ORIGIN" => Some(origin.to_owned()),
+        "OHADA_DEMO_TENANT_IDS" => Some(other_demo_tenant.clone()),
+        _ => None,
+    })?;
+    let app_env_removed = router(state.clone().with_demo_auth(demo_env_removed)?);
+    let (status, _, body) = raw(
+        app_env_removed.clone(),
+        "GET",
+        "/settings/demo-links",
+        &[("cookie", &session)],
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let list: Value = serde_json::from_str(&body)?;
+    assert_eq!(list["tenant_ids"], serde_json::json!([]));
+    assert_eq!(list["durable_links"][0]["invitation_id"], invitation_id);
+
+    // Révocation env retiré, sur l'autre instance : cascade complète.
+    let (status, _, body) = raw(
+        app_env_removed.clone(),
         "POST",
         &format!("/settings/demo-links/{invitation_id}/revoke"),
         &auth_headers,
@@ -3667,5 +3719,43 @@ async fn pg_smoke_demo_links_settings() -> Result<()> {
     .fetch_one(&pool)
     .await?;
     assert_eq!(issued_count, 20);
+
+    // Suppression du droit : cibles en cascade, réaccord du seul
+    // droit sans résurrection.
+    sqlx::query("DELETE FROM demo_link_operators WHERE identity_id = $1")
+        .bind(&identity_id)
+        .execute(&pool)
+        .await?;
+    let targets_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM demo_link_operator_targets WHERE identity_id = $1",
+    )
+    .bind(&identity_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(targets_left, 0, "cibles en cascade PG");
+    sqlx::query(
+        "INSERT INTO demo_link_operators (identity_id, disabled_at, created_at, updated_at) \
+         VALUES ($1, NULL, $2, $2)",
+    )
+    .bind(&identity_id)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let (status, _, body) = raw(
+        app.clone(),
+        "GET",
+        "/settings/demo-links",
+        &[("cookie", &session)],
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let list: Value = serde_json::from_str(&body)?;
+    assert_eq!(
+        list["tenant_ids"],
+        serde_json::json!([]),
+        "rien ne ressuscite"
+    );
+    assert_eq!(list["durable_links"], serde_json::json!([]));
     Ok(())
 }

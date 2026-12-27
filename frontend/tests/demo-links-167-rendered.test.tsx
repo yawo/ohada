@@ -315,3 +315,59 @@ test("réponse tardive après changement de mode : aucun lien ancien", async () 
   )
   expect(document.body.textContent).not.toContain(fakeLink("disposable"))
 })
+
+test("génération en cours : quitter/revenir Réglages ne perd ni ne double la mutation", async () => {
+  let release!: () => void
+  const hold = new Promise<void>((resolve) => { release = resolve })
+  const { seen } = mockApi({ holdIssue: hold })
+  expect(await screen.findByRole("heading", { name: "Liens de démo" })).toBeTruthy()
+  fireEvent.click(generateButton())
+  await waitFor(() =>
+    expect(seen.filter((call) => call === "POST /settings/demo-links")).toHaveLength(1),
+  )
+  fireEvent.click(screen.getAllByRole("link", { name: "Accueil" })[0])
+  expect(await screen.findByRole("heading", { name: /Tableau de bord|Accueil/ })).toBeTruthy()
+  fireEvent.click(screen.getAllByRole("link", { name: "Réglages" })[0])
+  expect(await screen.findByRole("heading", { name: "Liens de démo" })).toBeTruthy()
+  expect(generateButton().disabled).toBe(true)
+  fireEvent.click(generateButton())
+  expect(seen.filter((call) => call === "POST /settings/demo-links")).toHaveLength(1)
+  fireEvent.click(screen.getAllByRole("link", { name: "Accueil" })[0])
+  release()
+  fireEvent.click(screen.getAllByRole("link", { name: "Réglages" })[0])
+  expect(await screen.findByText("Lien jetable prêt à copier")).toBeTruthy()
+  expect(seen.filter((call) => call === "POST /settings/demo-links")).toHaveLength(1)
+})
+
+test("révocation en cours : quitter/revenir Réglages ne perd ni ne double la mutation", async () => {
+  let release!: () => void
+  const hold = new Promise<void>((resolve) => { release = resolve })
+  const { seen } = mockApi({
+    holdRevoke: hold,
+    durable: [{
+      invitation_id: "invitation-durable-navigation-167",
+      tenant_id: "demo-lome",
+      created_at: now() - 86400,
+      last_used_at: null,
+      issued_by_actor: "operatrice",
+    }],
+  })
+  expect(await screen.findByRole("heading", { name: "Liens de démo" })).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: /Révoquer le lien durable/ }))
+  fireEvent.click(screen.getByRole("button", { name: "Confirmer la révocation" }))
+  await waitFor(() =>
+    expect(seen.filter((call) => call.includes("/revoke"))).toHaveLength(1),
+  )
+  fireEvent.click(screen.getAllByRole("link", { name: "Accueil" })[0])
+  fireEvent.click(screen.getAllByRole("link", { name: "Réglages" })[0])
+  expect(await screen.findByRole("heading", { name: "Liens de démo" })).toBeTruthy()
+  const confirm = await screen.findByRole("button", { name: /Révocation…|Confirmer la révocation/ }) as HTMLButtonElement
+  expect(confirm.disabled).toBe(true)
+  fireEvent.click(confirm)
+  expect(seen.filter((call) => call.includes("/revoke"))).toHaveLength(1)
+  fireEvent.click(screen.getAllByRole("link", { name: "Accueil" })[0])
+  release()
+  fireEvent.click(screen.getAllByRole("link", { name: "Réglages" })[0])
+  expect(await screen.findByText(/Aucun lien durable actif/)).toBeTruthy()
+  expect(seen.filter((call) => call.includes("/revoke"))).toHaveLength(1)
+})

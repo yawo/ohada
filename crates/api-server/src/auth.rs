@@ -59,8 +59,12 @@
 //! courte, listé et révocable manuellement ; chaque échange d'un
 //! lien durable crée une invitation enfant jetable portant claim
 //! et session du parcours #166, la révocation du parent ferme
-//! enfants et sessions en cascade. La session démo reste `read`
-//! 60 min max sur le tenant fictif choisi.
+//! enfants et sessions en cascade. Échanges durables réussis
+//! bornés par lien (quota partagé en base). Supprimer le droit
+//! opérateur supprime ses cibles en cascade ; retirer un tenant
+//! de la liste globale bloque émission/échange sans empêcher de
+//! lister/révoquer les durables des cibles accordées. La session
+//! démo reste `read` 60 min max sur le tenant fictif choisi.
 
 use crate::{
     audit_auth_event, audit_browser_event, audit_demo_event, decode_scopes, hash_token,
@@ -146,6 +150,13 @@ pub(crate) const DEMO_DURABLE_EXPIRES_AT: i64 = 253_402_300_799;
 const DEMO_LINK_ISSUE_LIMIT: i64 = 20;
 const DEMO_LINK_ISSUE_WINDOW_SECONDS: i64 = 3600;
 const DEMO_LINK_ISSUE_QUOTA_KEY_PREFIX: &str = "demo-link-issue:";
+/// Quota d'échanges réussis d'un lien durable (#167 audit) : par
+/// lien parent, compteur en base partagé entre instances. Un lien
+/// durable fuité ne peut pas flooder sessions/écritures sans
+/// borne ; au-delà, refus 429 sans enfant, session ni audit.
+const DEMO_DURABLE_EXCHANGE_LIMIT: i64 = 60;
+const DEMO_DURABLE_EXCHANGE_WINDOW_SECONDS: i64 = 3600;
+const DEMO_DURABLE_EXCHANGE_QUOTA_KEY_PREFIX: &str = "demo-durable-exchange:";
 /// Rétention des enregistrements démo terminaux avant nettoyage.
 const DEMO_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 /// Quota d'échecs d'échange démo par source (partagé entre
@@ -1796,7 +1807,11 @@ fn demo_refusal(status: StatusCode) -> Response {
 struct DemoOperator {
     identity_id: String,
     actor_id: String,
+    /// Cibles émissibles : accordées ∩ `OHADA_DEMO_TENANT_IDS`.
     targets: Vec<String>,
+    /// Cibles accordées en base, env ou non : liste et révocation
+    /// des durables restent possibles après retrait de l'env.
+    granted_targets: Vec<String>,
 }
 
 /// Autorisation commune des routes Réglages « Liens de démo ».
@@ -1849,8 +1864,12 @@ async fn authorize_demo_operator(
                 .flatten()
         })
         .collect();
-    // Ordre de la liste globale, intersection stricte : une cible
-    // accordée mais retirée de OHADA_DEMO_TENANT_IDS disparaît.
+    // Ordre de la liste globale, intersection stricte pour
+    // émettre : une cible accordée mais retirée de
+    // OHADA_DEMO_TENANT_IDS n'est plus émissible. Elle reste
+    // accordée pour lister/révoquer ses liens durables, sinon
+    // réactiver l'env ressusciterait un lien jamais révocable
+    // depuis Réglages.
     let targets = demo
         .tenant_ids
         .iter()
@@ -1863,6 +1882,7 @@ async fn authorize_demo_operator(
             identity_id,
             actor_id: principal.actor_id,
             targets,
+            granted_targets: granted,
         },
     ))
 }
@@ -1898,21 +1918,18 @@ async fn lock_demo_operator_target(
     Ok(target.is_some())
 }
 
-/// Réserve une émission dans le quota par opérateur (compteur en
-/// base partagé entre instances, clé hachée préfixée), dans la
-/// transaction d'émission : au-delà de la limite, l'appelant
-/// annule tout (compteur inchangé, aucune invitation créée).
-async fn reserve_demo_link_issue(
+/// Réserve une unité dans un compteur en base partagé entre
+/// instances (clé hachée préfixée), dans la transaction de
+/// l'appelant : au-delà de la limite, l'appelant annule tout
+/// (compteur inchangé, aucune écriture persistée).
+async fn reserve_demo_quota(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    state: &AppState,
-    identity_id: &str,
+    quota_key: &str,
     now: i64,
+    limit: i64,
+    window_seconds: i64,
 ) -> Result<bool, ApiError> {
-    let quota_key = format!(
-        "{DEMO_LINK_ISSUE_QUOTA_KEY_PREFIX}{}",
-        hash_secret(&state.token_hash_key, "demo-link-operator", identity_id)?
-    );
-    let issued: i64 = sqlx::query_scalar(
+    let count: i64 = sqlx::query_scalar(
         "INSERT INTO api_auth_state \
          (token_hash, failures, failure_window_start, locked_until, rate_window_start, request_count, updated_at) \
          VALUES ($1, 0, $2, NULL, $2, 1, $2) \
@@ -1924,12 +1941,60 @@ async fn reserve_demo_link_issue(
            updated_at = $2 \
          RETURNING request_count",
     )
-    .bind(&quota_key)
+    .bind(quota_key)
     .bind(now)
-    .bind(DEMO_LINK_ISSUE_WINDOW_SECONDS)
+    .bind(window_seconds)
     .fetch_one(&mut **tx)
     .await?;
-    Ok(issued <= DEMO_LINK_ISSUE_LIMIT)
+    Ok(count <= limit)
+}
+
+/// Quota d'émission par opérateur (#167).
+async fn reserve_demo_link_issue(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    state: &AppState,
+    identity_id: &str,
+    now: i64,
+) -> Result<bool, ApiError> {
+    let quota_key = format!(
+        "{DEMO_LINK_ISSUE_QUOTA_KEY_PREFIX}{}",
+        hash_secret(&state.token_hash_key, "demo-link-operator", identity_id)?
+    );
+    reserve_demo_quota(
+        tx,
+        &quota_key,
+        now,
+        DEMO_LINK_ISSUE_LIMIT,
+        DEMO_LINK_ISSUE_WINDOW_SECONDS,
+    )
+    .await
+}
+
+/// Quota d'échanges réussis par lien durable (#167 audit) :
+/// borné par lien parent, donc un lien fuité ne floode ni
+/// sessions ni écritures, quelle que soit la source.
+async fn reserve_demo_durable_exchange(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    state: &AppState,
+    parent_invitation_id: &str,
+    now: i64,
+) -> Result<bool, ApiError> {
+    let quota_key = format!(
+        "{DEMO_DURABLE_EXCHANGE_QUOTA_KEY_PREFIX}{}",
+        hash_secret(
+            &state.token_hash_key,
+            "demo-durable-exchange",
+            parent_invitation_id,
+        )?
+    );
+    reserve_demo_quota(
+        tx,
+        &quota_key,
+        now,
+        DEMO_DURABLE_EXCHANGE_LIMIT,
+        DEMO_DURABLE_EXCHANGE_WINDOW_SECONDS,
+    )
+    .await
 }
 
 /// `GET /settings/demo-links` (#167) : confirmation serveur de
@@ -1942,8 +2007,10 @@ pub(crate) async fn list_demo_links(
 ) -> Result<Response, ApiError> {
     let (_demo, operator) = authorize_demo_operator(&state, &headers).await?;
     let mut durable_links = Vec::new();
-    if !operator.targets.is_empty() {
-        let placeholders = (0..operator.targets.len())
+    // Cibles accordées, même retirées de l'env : leurs durables
+    // doivent rester visibles et révocables.
+    if !operator.granted_targets.is_empty() {
+        let placeholders = (0..operator.granted_targets.len())
             .map(|index| format!("${}", index + 1))
             .collect::<Vec<_>>()
             .join(", ");
@@ -1956,7 +2023,7 @@ pub(crate) async fn list_demo_links(
              ORDER BY created_at DESC, id DESC"
         );
         let mut query = sqlx::query(&sql);
-        for tenant_id in &operator.targets {
+        for tenant_id in &operator.granted_targets {
             query = query.bind(tenant_id);
         }
         for row in query.fetch_all(&state.pool).await? {
@@ -2164,7 +2231,9 @@ pub(crate) async fn revoke_demo_link(
     }
     let tenant_id: String = row.try_get("tenant_id")?;
     let kind: String = row.try_get("kind")?;
-    if !operator.targets.iter().any(|id| id == &tenant_id) {
+    // Cible accordée suffit pour révoquer, même si le tenant a
+    // été retiré de OHADA_DEMO_TENANT_IDS entre-temps.
+    if !operator.granted_targets.iter().any(|id| id == &tenant_id) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
     }
     let now = unix_timestamp()?;
@@ -2340,16 +2409,19 @@ async fn purge_demo_records(state: &AppState, now: i64) -> Result<(), ApiError> 
     .bind(now)
     .execute(&state.pool)
     .await?;
-    // Compteurs d'émission opérateur (#167) : même rétention
-    // bornée, préfixe propre, hors chemin public.
+    // Compteurs d'émission opérateur et d'échange durable
+    // (#167) : même rétention bornée, préfixes propres, hors
+    // chemin public.
     sqlx::query(
         "DELETE FROM api_auth_state \
-         WHERE token_hash LIKE $1 AND updated_at < $2 \
+         WHERE (token_hash LIKE $1 OR token_hash LIKE $4) \
+           AND updated_at < $2 \
            AND (locked_until IS NULL OR locked_until <= $3)",
     )
     .bind(format!("{DEMO_LINK_ISSUE_QUOTA_KEY_PREFIX}%"))
     .bind(now - DEMO_QUOTA_RETENTION_SECONDS)
     .bind(now)
+    .bind(format!("{DEMO_DURABLE_EXCHANGE_QUOTA_KEY_PREFIX}%"))
     .execute(&state.pool)
     .await?;
     // Verrous de liaison (#166 tour 6) : le callback Google et la
@@ -2761,6 +2833,14 @@ pub(crate) async fn demo_exchange(
                 )
                 .await?;
                 return Ok(demo_refusal(StatusCode::UNAUTHORIZED));
+            }
+            // Quota d'échanges réussis par lien, réservé dans la
+            // même transaction avant toute création : au-delà,
+            // rollback complet (ni enfant, ni session, ni audit,
+            // `last_used_at` inchangé), refus 429 générique.
+            if !reserve_demo_durable_exchange(&mut tx, &state, &parent_id, now).await? {
+                tx.rollback().await?;
+                return Ok(demo_refusal(StatusCode::TOO_MANY_REQUESTS));
             }
             // Enfant jetable : identité dédiée `read`, code interne
             // aléatoire immédiatement oublié (seul son HMAC est
@@ -5897,12 +5977,16 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
     // --- Émission depuis Réglages (#167) ---
 
     fn demo_links_app(test: &TestApp) -> axum::Router {
+        demo_links_app_with_tenants(test, &["tenant-a", "tenant-b"])
+    }
+
+    fn demo_links_app_with_tenants(test: &TestApp, tenant_ids: &[&str]) -> axum::Router {
         router(
             test.state
                 .clone()
                 .with_demo_auth(Some(DemoAuthConfig {
                     public_origin: ORIGIN.to_owned(),
-                    tenant_ids: vec!["tenant-a".to_owned(), "tenant-b".to_owned()],
+                    tenant_ids: tenant_ids.iter().map(|id| (*id).to_owned()).collect(),
                     trust_x_forwarded_for: true,
                 }))
                 .expect("demo config"),
@@ -6384,9 +6468,52 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         );
         grant_demo_operator(&test, "id-1", &["tenant-a"]).await;
 
-        // Révocation manuelle : futures ouvertures et sessions fermées.
-        let (status, _, body) =
-            demo_links_call(&app, "POST", &revoke_uri, Some(&session), Some(&csrf), "{}").await;
+        // Tenant retiré de OHADA_DEMO_TENANT_IDS : plus émissible,
+        // mais le lien durable accordé reste listé et révocable
+        // depuis Réglages (sinon réactiver l'env le ressuscite).
+        let app_env_removed = demo_links_app_with_tenants(&test, &["tenant-b"]);
+        let (status, _, body) = demo_links_call(
+            &app_env_removed,
+            "GET",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: Value = serde_json::from_str(&body).expect("list env removed");
+        assert_eq!(list["tenant_ids"], json!([]), "plus émissible hors env");
+        assert_eq!(
+            list["durable_links"].as_array().expect("links").len(),
+            1,
+            "durable encore listé pour révocation"
+        );
+        let (status, _, _) = demo_links_call(
+            &app_env_removed,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            Some(&csrf),
+            r#"{"tenant_id":"tenant-a","kind":"durable"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "émission hors env refusée");
+        let (status, _, _) =
+            exchange(&app_env_removed, &format!(r#"{{"code":"{code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "échange hors env refusé");
+
+        // Révocation manuelle (env retiré) : futures ouvertures et
+        // sessions fermées, réactivation env sans résurrection.
+        let (status, _, body) = demo_links_call(
+            &app_env_removed,
+            "POST",
+            &revoke_uri,
+            Some(&session),
+            Some(&csrf),
+            "{}",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let revoked: Value = serde_json::from_str(&body).expect("revoked");
         assert_eq!(revoked["status"], "revoked");
@@ -6458,6 +6585,13 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
             .execute(&test.pool)
             .await
             .expect("delete operator");
+        let targets_left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM demo_link_operator_targets WHERE identity_id = 'id-1'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("targets after delete");
+        assert_eq!(targets_left, 0, "cibles supprimées en cascade");
         let (status, _, _) = demo_links_call(
             &app,
             "GET",
@@ -6468,6 +6602,29 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        // Réaccord du seul droit, sans cible : rien ne ressuscite.
+        let now = unix_timestamp().expect("now");
+        sqlx::query(
+            "INSERT INTO demo_link_operators (identity_id, disabled_at, created_at, updated_at) \
+             VALUES ('id-1', NULL, $1, $1)",
+        )
+        .bind(now)
+        .execute(&test.pool)
+        .await
+        .expect("regrant operator only");
+        let (status, _, body) = demo_links_call(
+            &app,
+            "GET",
+            "/settings/demo-links",
+            Some(&session),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let list: Value = serde_json::from_str(&body).expect("list regrant");
+        assert_eq!(list["tenant_ids"], json!([]), "aucune cible ressuscitée");
+        assert_eq!(list["durable_links"], json!([]));
 
         // Invitation préexistante #164 (sans kind explicite) :
         // révocable par l'opérateur, échange ensuite refusé.
@@ -6553,6 +6710,90 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "quota partagé");
         assert_eq!(invitation_count(&test).await, DEMO_LINK_ISSUE_LIMIT);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn demo_links_durable_exchange_quota_bounds_leaked_link() {
+        let test = test_app("read").await;
+        let app = demo_links_app(&test);
+        let app2 = demo_links_app(&test);
+        let (session, csrf) = operator_session(&app).await;
+        grant_demo_operator(&test, "id-1", &["tenant-a"]).await;
+        let (status, _, body) = demo_links_call(
+            &app,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            Some(&csrf),
+            r#"{"tenant_id":"tenant-a","kind":"durable"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let issued: Value = serde_json::from_str(&body).expect("issued");
+        let invitation_id = issued["invitation_id"].as_str().expect("id").to_owned();
+        let code = code_from_link(issued["link"].as_str().expect("link"));
+        let exchange_body = format!(r#"{{"code":"{code}"}}"#);
+        // 60 échanges réussis par heure et par lien, instances
+        // confondues ; le 61e est refusé sans enfant/session/audit.
+        for index in 0..60 {
+            let instance = if index % 2 == 0 { &app } else { &app2 };
+            let (status, _, body) = exchange(instance, &exchange_body, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{index}: {body}");
+        }
+        let counts = |pool: sqlx::AnyPool, invitation_id: String| async move {
+            let children: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM demo_invitations WHERE parent_invitation_id = $1",
+            )
+            .bind(&invitation_id)
+            .fetch_one(&pool)
+            .await
+            .expect("children");
+            let sessions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM browser_sessions s \
+                 JOIN demo_invitations d ON d.identity_id = s.identity_id \
+                 WHERE d.parent_invitation_id = $1",
+            )
+            .bind(&invitation_id)
+            .fetch_one(&pool)
+            .await
+            .expect("sessions");
+            let audits: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log \
+                 WHERE entity_id = $1 AND action = 'DEMO_EXCHANGE'",
+            )
+            .bind(&invitation_id)
+            .fetch_one(&pool)
+            .await
+            .expect("audits");
+            (children, sessions, audits)
+        };
+        assert_eq!(
+            counts(test.pool.clone(), invitation_id.clone()).await,
+            (60, 60, 60)
+        );
+        let (status, _, _) = exchange(&app2, &exchange_body, &[]).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "quota durable");
+        assert_eq!(
+            counts(test.pool.clone(), invitation_id.clone()).await,
+            (60, 60, 60),
+            "refus sans écriture persistée"
+        );
+        // Un autre lien durable n'est pas bloqué par ce compteur.
+        let (status, _, body) = demo_links_call(
+            &app,
+            "POST",
+            "/settings/demo-links",
+            Some(&session),
+            Some(&csrf),
+            r#"{"tenant_id":"tenant-a","kind":"durable"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let other: Value = serde_json::from_str(&body).expect("other issued");
+        let other_code = code_from_link(other["link"].as_str().expect("link"));
+        let (status, _, body) = exchange(&app, &format!(r#"{{"code":"{other_code}"}}"#), &[]).await;
+        assert_eq!(status, StatusCode::OK, "autre lien libre: {body}");
         let _ = std::fs::remove_file(&test.db_path);
     }
 

@@ -215,12 +215,18 @@ ordinaires seuls sont refusés ; flag fermé = 404, carte absente.
 Il choisit uniquement parmi les tenants fictifs **accordés à son
 identité** et présents dans `OHADA_DEMO_TENANT_IDS` (intersection
 relue à chaque requête : retrait du droit ou d'une cible effectif à
-la requête suivante), puis le type :
+la requête suivante), puis le type. Retirer un tenant de
+`OHADA_DEMO_TENANT_IDS` bloque émission et échange, mais les liens
+durables des cibles accordées restent listés et révocables depuis
+Réglages : réactiver l'env ne ressuscite pas un lien révoqué.
 
 - **jetable** : code 15 min, usage unique à la confirmation ;
 - **durable** : réutilisable sans expiration courte, listé dans
   Réglages (identifiant non secret, tenant, dates, émetteur — jamais
   code ni lien) et révocable manuellement, cascade comprise.
+  Échanges réussis bornés à **60 par heure et par lien** (compteur
+  en base partagé entre instances, 429 au-delà sans enfant, session
+  ni audit) : un lien fuité ne floode ni sessions ni écritures.
 
 `POST /settings/demo-links` (même origine exacte, CSRF de session)
 génère le code côté serveur, le stocke en HMAC, construit le lien
@@ -233,7 +239,9 @@ la session opérateur. Le lien complet n'existe que dans la réponse
 `private, no-store` et en mémoire de l'onglet : copie explicite
 (repli manuel si refusée), aucune ouverture automatique, aucun
 stockage navigateur/log/télémétrie/capture, effacé à la fermeture,
-à l'expiration du jetable ou au changement de session.
+à l'expiration du jetable ou au changement de session. Le suivi
+d'une génération/révocation survit au départ/retour dans Réglages
+au sein de la même session (aucun double POST, résultat retrouvé).
 `POST /settings/demo-links/{invitation_id}/revoke` révoque durable
 (ou jetable par identifiant) de façon idempotente, avec audit
 seulement si quelque chose se ferme effectivement.
@@ -263,8 +271,11 @@ UPDATE demo_link_operators SET disabled_at = <epoch>, updated_at = <epoch>
 --  WHERE identity_id = '<identity_id>'; (cibles en cascade)
 ```
 
-Le tenant accordé doit aussi figurer dans `OHADA_DEMO_TENANT_IDS`,
-sinon il n'est ni listé ni émissible. Ne jamais accorder un tenant
+Le tenant accordé doit aussi figurer dans `OHADA_DEMO_TENANT_IDS`
+pour émettre ; hors liste, ses liens durables restent listés et
+révocables, mais ni émissibles ni échangeables. Supprimer le droit
+supprime ses cibles en cascade : réaccorder le seul droit ne
+ressuscite aucune cible. Ne jamais accorder un tenant
 réel : la session invitée est `read`, mais sur tout l'espace choisi.
 
 ### Script opérateur (secours)
