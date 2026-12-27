@@ -1,7 +1,7 @@
 import { useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Link } from "react-router-dom"
-import { api, callApi } from "@/api/client"
+import { Link, useNavigate } from "react-router-dom"
+import { api, callApi, logoutBrowserSession } from "@/api/client"
 import { useTenant } from "@/api/tenant"
 import type { components, operations } from "@/api/schema.d.ts"
 import { Button } from "@/components/ui/button"
@@ -140,11 +140,43 @@ function UploadForm({ tenantId }: { tenantId: string }) {
   </>
 }
 
+// Démo en lecture seule (#170) : reconnue par auth_method
+// confirmé par /me, jamais par le nom du tenant ni le seul
+// droit read. Quitter la démo = déconnexion serveur d'abord
+// (même parcours que l'en-tête, App.tsx), puis /connexion ;
+// un lien direct renverrait à l'accueil démo encore active.
+function DemoReadOnlyNotice() {
+  const navigate = useNavigate()
+  const [leaving, setLeaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  async function leaveDemo() {
+    if (leaving) return
+    setLeaving(true)
+    setError(null)
+    try {
+      await logoutBrowserSession()
+      navigate("/connexion", { replace: true })
+    } catch {
+      setError("Impossible de quitter la démo : la session démo est toujours active. Réessayez.")
+      setLeaving(false)
+    }
+  }
+  return <div className="space-y-3 rounded-lg border p-4">
+    <p>La démo est en lecture seule. Pour importer un document, connectez-vous avec un compte Google autorisé à importer.</p>
+    <Button type="button" disabled={leaving} onClick={() => void leaveDemo()} className="h-auto max-w-full whitespace-normal text-left">
+      {leaving ? "Sortie de la démo…" : "Quitter la démo et accéder à la connexion Google"}
+    </Button>
+    {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+  </div>
+}
+
 export default function UploadPage() {
   const tenant = useTenant()
+  const canImport = tenant.scopes.some((scope) => scope === "hitl" || scope === "admin")
   return <section className="max-w-2xl space-y-4">
     <h1 className="text-2xl font-semibold">Upload de pièces</h1>
     {!tenant.tenantId ? <p className="text-sm">{tenant.isConfigured && tenant.isLoading ? "Vérification de la connexion…" : tenant.error?.message ?? "Connectez l’API pour envoyer une pièce."} <Link to="/settings" className="underline">Ouvrir les réglages</Link></p>
-      : !tenant.scopes.some((scope) => scope === "hitl" || scope === "admin") ? <p>Le scope hitl est requis pour envoyer un document.</p> : <UploadForm key={tenant.tenantId} tenantId={tenant.tenantId} />}
+      : tenant.authMethod === "demo_session" ? <DemoReadOnlyNotice />
+      : !canImport ? <p>Vous n'avez pas l'autorisation d'importer des documents</p> : <UploadForm key={tenant.tenantId} tenantId={tenant.tenantId} />}
   </section>
 }

@@ -285,3 +285,50 @@ for (const width of [320, 390, 480, 1440]) {
     await assertNoOverflow(page, width)
   })
 }
+
+test("dates jj/mm/aaaa en navigateur en-US, période inversée sans requête (#170)", async ({ browser }) => {
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1440, height: 1000 } })
+  const page = await context.newPage()
+  const lineUrls: string[] = []
+  page.on("request", (request) => {
+    if (request.url().includes("/statement-lines?")) lineUrls.push(request.url())
+  })
+  await mockApi(page)
+  await page.goto(`${FRONTEND}/reconciliation`)
+  await expect(page.getByRole("heading", { name: "Rapprochement bancaire" })).toBeVisible()
+  const from = page.getByLabel("Du", { exact: true })
+  const to = page.getByLabel("Au", { exact: true })
+  await from.click()
+  await from.pressSequentially("21122026")
+  await expect(from).toHaveValue("21/12/2026")
+  await expect.poll(() => lineUrls.some((url) => url.includes("from=2026-12-21"))).toBe(true)
+  await to.fill("23/12/2026")
+  await expect.poll(() => lineUrls.some((url) => url.includes("to=2026-12-23"))).toBe(true)
+  // Impossible : aucune requête sur la valeur refusée.
+  const beforeInvalid = lineUrls.length
+  await to.fill("31/02/2026")
+  await to.blur()
+  await expect(page.getByText(/Date invalide/)).toBeVisible()
+  expect(lineUrls.slice(beforeInvalid).some((url) => url.includes("2026-02"))).toBe(false)
+  // Période inversée : contrôle conservé, aucune requête.
+  await to.fill("23/12/2026")
+  await expect.poll(() => lineUrls.at(-1)?.includes("to=2026-12-23")).toBe(true)
+  const beforeInverted = lineUrls.length
+  await from.fill("24/12/2026")
+  await expect(page.getByText(/Période inversée/)).toBeVisible()
+  expect(lineUrls.length).toBe(beforeInverted)
+  // Effacer Du retire la borne et relance.
+  await from.fill("")
+  await expect.poll(() => {
+    const last = lineUrls.at(-1) ?? ""
+    return last.includes("to=2026-12-23") && !last.includes("from=")
+  }).toBe(true)
+  await page.setViewportSize({ width: 320, height: 900 })
+  const widths = await page.evaluate(() => ({
+    doc: document.documentElement.scrollWidth,
+    body: document.body.scrollWidth,
+  }))
+  expect(widths.doc).toBeLessThanOrEqual(320)
+  expect(widths.body).toBeLessThanOrEqual(320)
+  await context.close()
+})

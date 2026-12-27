@@ -166,6 +166,7 @@ test.beforeAll(async () => {
         <a href="/decision?state=${state}&choix=approuver">Approuver</a>
         <a href="/decision?state=${state}&choix=annuler">Annuler</a>
         <a href="/decision?state=${state}&choix=inconnu">Compte inconnu</a>
+        <a href="/decision?state=${state}&choix=erreur">Erreur fournisseur</a>
       </body></html>`)
       return
     }
@@ -180,6 +181,8 @@ test.beforeAll(async () => {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
       if (choix === "annuler") {
         response.end(formPostPage(entry.redirectUri, { error: "access_denied", state }))
+      } else if (choix === "erreur") {
+        response.end(formPostPage(entry.redirectUri, { error: "server_error", state }))
       } else {
         const code = choix === "inconnu" ? `inconnu:${state}` : `bon:${state}`
         response.end(formPostPage(entry.redirectUri, { code, state }))
@@ -338,7 +341,7 @@ test("connexion, rafraîchissement, second onglet, déconnexion", async ({
   await expect(second.getByText(TENANT)).toHaveCount(0)
 })
 
-test("annulation et compte non autorisé", async ({ page }) => {
+test("annulation, compte non autorisé, erreur générique, retour à relancer (#170)", async ({ page, context }) => {
   await page.goto(`${APP}/connexion`)
   await page.screenshot({ path: "test-results/auth-163/connexion.png" })
   await page.getByRole("button", { name: /Se connecter avec Google/ }).click()
@@ -348,6 +351,50 @@ test("annulation et compte non autorisé", async ({ page }) => {
   await page.getByRole("link", { name: "Compte inconnu" }).click()
   await expect(page.getByText("Compte non autorisé")).toBeVisible()
   await expect(page.getByText(TENANT)).toHaveCount(0)
+  // Erreur fournisseur après transaction valide : générique.
+  await page.getByRole("button", { name: /Se connecter avec Google/ }).click()
+  await page.getByRole("link", { name: "Erreur fournisseur" }).click()
+  await expect(page.getByText("La connexion a échoué")).toBeVisible()
+  await expect(page.getByText("Connexion Google à relancer")).toHaveCount(0)
+  // Retour sans transaction utilisable (absente/rejouée) : état
+  // neutre « à relancer », aucun cookie de session déposé.
+  await page.evaluate(() => {
+    const form = document.createElement("form")
+    form.method = "post"
+    form.action = "/auth/google/callback"
+    for (const [name, value] of [["code", "fictif"], ["state", "fictif"]]) {
+      const input = document.createElement("input")
+      input.type = "hidden"
+      input.name = name
+      input.value = value
+      form.append(input)
+    }
+    document.body.append(form)
+    form.submit()
+  })
+  await expect(page.getByText("Connexion Google à relancer")).toBeVisible()
+  await expect(
+    page.getByText("Recommencez avec le bouton Se connecter avec Google."),
+  ).toBeVisible()
+  await expect(page.getByText("Session expirée")).toHaveCount(0)
+  await expect(page.getByText("Compte non autorisé")).toHaveCount(0)
+  const cookies = await context.cookies(APP)
+  expect(cookies.some((cookie) => cookie.name === "__Host-ohada_session")).toBe(false)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.screenshot({ path: "../docs/correctifs-170/retour-google-relancer-1440.png" })
+  await page.setViewportSize({ width: 320, height: 800 })
+  await page.screenshot({ path: "../docs/correctifs-170/retour-google-relancer-320.png" })
+  const widths = await page.evaluate(() => ({
+    doc: document.documentElement.scrollWidth,
+    body: document.body.scrollWidth,
+  }))
+  expect(widths.doc).toBeLessThanOrEqual(320)
+  expect(widths.body).toBeLessThanOrEqual(320)
+  // Nouvelle connexion après relance : succès.
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.getByRole("button", { name: /Se connecter avec Google/ }).click()
+  await page.getByRole("link", { name: "Approuver" }).click()
+  await expect(page.getByText(TENANT).first()).toBeVisible()
 })
 
 test("expiration de session : retour connexion sans ancien tenant", async ({

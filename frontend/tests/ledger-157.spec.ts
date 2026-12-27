@@ -332,3 +332,104 @@ for (const width of [390, 320]) {
     expect(report.bodyWidth).toBeLessThanOrEqual(width)
   })
 }
+
+test("dates jj/mm/aaaa en navigateur en-US, ISO envoyé, invalide sans requête (#170)", async ({ browser }) => {
+  const context = await browser.newContext({ locale: "en-US", viewport: { width: 1440, height: 1000 } })
+  const page = await context.newPage()
+  const listUrls: string[] = []
+  const posts: string[] = []
+  page.on("request", (request) => {
+    if (request.url().includes("/journal-entries?")) listUrls.push(request.url())
+    if (request.method() === "POST") posts.push(request.url())
+  })
+  await mockApi(page)
+  await page.goto(`${FRONTEND}/ledger`)
+  await expect(page.getByRole("heading", { name: "Grand livre" })).toBeVisible()
+  const from = page.getByLabel("Du", { exact: true })
+  const to = page.getByLabel("Au", { exact: true })
+  await expect(from).toHaveAttribute("placeholder", "jj/mm/aaaa")
+  // Saisie clavier chiffres seuls : masque jj/mm/aaaa, ISO à l'API.
+  await from.click()
+  await from.pressSequentially("22122026")
+  await expect(from).toHaveValue("22/12/2026")
+  await expect.poll(() => listUrls.some((url) => url.includes("from=2026-12-22"))).toBe(true)
+  // Date impossible : erreur accessible, aucune requête sur cette valeur.
+  const beforeInvalid = listUrls.length
+  await to.fill("31/02/2026")
+  await to.blur()
+  await expect(page.getByText(/Date invalide/)).toBeVisible()
+  await expect(to).toHaveAttribute("aria-invalid", "true")
+  expect(listUrls.slice(beforeInvalid).some((url) => url.includes("to="))).toBe(false)
+  // Date valide puis effacement de la borne Du.
+  await to.fill("24/12/2026")
+  await expect.poll(() => listUrls.some((url) => url.includes("to=2026-12-24"))).toBe(true)
+  await from.fill("")
+  await expect.poll(() => {
+    const last = listUrls.at(-1) ?? ""
+    return last.includes("to=2026-12-24") && !last.includes("from=")
+  }).toBe(true)
+  await page.screenshot({ path: "../docs/correctifs-170/grand-livre-filtres-1440.png", fullPage: true })
+  // Date de saisie : même format, invalide refusée sans POST.
+  await page.getByRole("button", { name: /Nouvelle écriture/ }).click()
+  const entryDate = page.getByLabel("Date", { exact: true })
+  await expect(entryDate).toHaveValue(/^\d{2}\/\d{2}\/\d{4}$/)
+  await entryDate.fill("31/02/2026")
+  await entryDate.blur()
+  await expect(page.getByText(/Date invalide/).last()).toBeVisible()
+  expect(posts).toEqual([])
+  await entryDate.fill("")
+  await entryDate.blur()
+  await expect(page.getByText(/Date obligatoire/)).toBeVisible()
+  expect(posts).toEqual([])
+  await page.setViewportSize({ width: 320, height: 900 })
+  await page.screenshot({ path: "../docs/correctifs-170/grand-livre-filtres-320.png", fullPage: true })
+  const widths = await page.evaluate(() => ({
+    doc: document.documentElement.scrollWidth,
+    body: document.body.scrollWidth,
+  }))
+  expect(widths.doc).toBeLessThanOrEqual(320)
+  expect(widths.body).toBeLessThanOrEqual(320)
+  await context.close()
+})
+
+test("montants détail alignés à droite à 320 px, 9 chiffres (#170)", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 900 })
+  await mockApi(page)
+  await page.goto(`${FRONTEND}/ledger`)
+  const row = page.getByRole("button", { name: /Maintenance · Atelier fictif/ })
+  await row.click()
+  const detail = page.getByLabel("Détail de l'écriture")
+  await expect(detail.getByText("123\u00a0456\u00a0789")).toBeVisible()
+  const report = await page.evaluate(() => {
+    const cells = [...document.querySelectorAll(".ledger-lines td.review-amount")]
+    return cells.map((cell) => {
+      const rect = cell.getBoundingClientRect()
+      return {
+        text: (cell.textContent ?? "").trim(),
+        align: getComputedStyle(cell).textAlign,
+        label: cell.getAttribute("data-label"),
+        inFoot: cell.closest("tfoot") !== null,
+        left: rect.left,
+        right: rect.right,
+        scrollWidth: cell.scrollWidth,
+        clientWidth: cell.clientWidth,
+      }
+    })
+  })
+  expect(report.length).toBeGreaterThanOrEqual(8)
+  for (const cell of report) {
+    expect(cell.align, `${cell.label} ${cell.text}`).toBe("right")
+    expect(cell.scrollWidth, cell.text).toBeLessThanOrEqual(cell.clientWidth + 1)
+    expect(cell.right, cell.text).toBeLessThanOrEqual(321)
+  }
+  // Totaux présents et alignés, débit à gauche du crédit.
+  const footDebit = report.find((cell) => cell.inFoot && cell.label === "Débit")
+  const footCredit = report.find((cell) => cell.inFoot && cell.label === "Crédit")
+  expect(footDebit?.text).toContain("145")
+  expect(footCredit?.text).toContain("145")
+  expect((footDebit?.right ?? 0)).toBeLessThan(footCredit?.right ?? 0)
+  await assertNoOverflow(page, 320)
+  await page.screenshot({ path: "../docs/correctifs-170/grand-livre-detail-320.png", fullPage: true })
+  await page.getByRole("button", { name: "Retour à la liste" }).click()
+  await expect(row).toBeVisible()
+})

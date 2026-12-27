@@ -23,6 +23,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react"
 import { Button } from "@/components/ui/button.tsx"
+import { DateField } from "@/components/DateField.tsx"
 import { isApiError } from "@/api/client.ts"
 import { useTenant } from "@/api/tenant.ts"
 import { cn } from "@/lib/utils.ts"
@@ -409,32 +410,28 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
               ))}
             </select>
           </label>
-          <label className={fieldLabelClass}>
-            Du
-            <input
-              type="date"
-              value={fromFilter}
-              onChange={(event) => {
-                setFromFilter(event.target.value)
-                setOffset(0)
-                noteNavigation()
-              }}
-              className={cn(fieldControlClass, "w-[145px]")}
-            />
-          </label>
-          <label className={fieldLabelClass}>
-            Au
-            <input
-              type="date"
-              value={toFilter}
-              onChange={(event) => {
-                setToFilter(event.target.value)
-                setOffset(0)
-                noteNavigation()
-              }}
-              className={cn(fieldControlClass, "w-[145px]")}
-            />
-          </label>
+          <DateField
+            label="Du"
+            value={fromFilter}
+            onChange={(iso) => {
+              setFromFilter(iso)
+              setOffset(0)
+              noteNavigation()
+            }}
+            labelClassName={fieldLabelClass}
+            inputClassName={cn(fieldControlClass, "w-[145px]")}
+          />
+          <DateField
+            label="Au"
+            value={toFilter}
+            onChange={(iso) => {
+              setToFilter(iso)
+              setOffset(0)
+              noteNavigation()
+            }}
+            labelClassName={fieldLabelClass}
+            inputClassName={cn(fieldControlClass, "w-[145px]")}
+          />
           <details
             className="sm:ml-auto"
             open={pageFiltersOpen}

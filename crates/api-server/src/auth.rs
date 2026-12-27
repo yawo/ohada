@@ -1094,9 +1094,13 @@ pub(crate) async fn google_callback(
     };
     // Lien au navigateur : sans le cookie de transaction, on ne
     // consomme rien (un state volé ne doit ni ouvrir ni brûler la
-    // transaction d'un autre navigateur).
+    // transaction d'un autre navigateur). #170 : transaction
+    // absente/périmée/déjà utilisée = état neutre « relancer »,
+    // commun à toutes ces causes, sans rien révéler de précis —
+    // à distinguer du refus d'identité (« non-autorise ») et des
+    // autres échecs de vérification (« erreur »).
     let Some(transaction_id) = cookie_value(&headers, TRANSACTION_COOKIE) else {
-        return Ok(failure("erreur"));
+        return Ok(failure("relancer"));
     };
     let id_hash = hash_secret(&state.token_hash_key, "oidc-tx", &transaction_id)?;
     let row = sqlx::query(
@@ -1107,7 +1111,7 @@ pub(crate) async fn google_callback(
     .fetch_optional(&state.pool)
     .await?;
     let Some(row) = row else {
-        return Ok(failure("erreur"));
+        return Ok(failure("relancer"));
     };
     let now = unix_timestamp()?;
     let expires_at: i64 = row.try_get("expires_at")?;
@@ -1124,7 +1128,7 @@ pub(crate) async fn google_callback(
         || expires_at <= now
         || !constant_time_eq(&expected_state_hash, &presented_state_hash)
     {
-        return Ok(failure("erreur"));
+        return Ok(failure("relancer"));
     }
     if let Some(error) = form.error.as_deref() {
         return Ok(failure(if error == "access_denied" {
@@ -3947,34 +3951,72 @@ gGwMSWdAmVagaFQ8/fSzCNnFvGfkSp61LuAI9kLQnxQHAwBOOWia
             headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
             Some("/connexion?etat=annulee")
         );
-        // Rejeu de la même transaction : refusé.
+        // Rejeu de la même transaction : déjà utilisée, état
+        // neutre « relancer » (#170), aucun cookie de session.
         let (_, headers, _) =
             callback(&test.app, Some(&tx), &format!("code=good&state={state}")).await;
         assert_eq!(
             headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
-            Some("/connexion?etat=erreur")
+            Some("/connexion?etat=relancer")
         );
+        assert!(cookie_pair(&set_cookies(&headers), SESSION_COOKIE)
+            .map_or(true, |pair| pair.ends_with('=')));
         // Mauvais navigateur : sans cookie, rien n'est consommé ;
         // le bon navigateur peut encore terminer.
         let (state, tx) = start(&test.app).await;
         let (_, headers, _) = callback(&test.app, None, &format!("code=good&state={state}")).await;
         assert_eq!(
             headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
-            Some("/connexion?etat=erreur")
+            Some("/connexion?etat=relancer")
         );
+        assert!(cookie_pair(&set_cookies(&headers), SESSION_COOKIE)
+            .map_or(true, |pair| pair.ends_with('=')));
         let (_, headers, _) =
             callback(&test.app, Some(&tx), &format!("code=good&state={state}")).await;
         assert_eq!(
             headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
             Some("/")
         );
-        // State invalide.
+        // State invalide : transaction inutilisable, même état
+        // neutre, aucun cookie de session.
         let (_state, tx) = start(&test.app).await;
         let (_, headers, _) = callback(&test.app, Some(&tx), "code=good&state=forgé").await;
         assert_eq!(
             headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/connexion?etat=relancer")
+        );
+        assert!(cookie_pair(&set_cookies(&headers), SESSION_COOKIE)
+            .map_or(true, |pair| pair.ends_with('=')));
+        // Transaction périmée : même état neutre.
+        let (state, tx) = start(&test.app).await;
+        sqlx::query("UPDATE oidc_transactions SET expires_at = 1")
+            .execute(&test.pool)
+            .await
+            .expect("expire tx");
+        let (_, headers, _) =
+            callback(&test.app, Some(&tx), &format!("code=good&state={state}")).await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/connexion?etat=relancer")
+        );
+        assert!(cookie_pair(&set_cookies(&headers), SESSION_COOKIE)
+            .map_or(true, |pair| pair.ends_with('=')));
+        // Échec de vérification après transaction valide (code
+        // refusé par le fournisseur) : erreur générique, pas
+        // « relancer » ni « non-autorise ».
+        let (state, tx) = start(&test.app).await;
+        let (_, headers, _) = callback(
+            &test.app,
+            Some(&tx),
+            &format!("code=bad-code&state={state}"),
+        )
+        .await;
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
             Some("/connexion?etat=erreur")
         );
+        assert!(cookie_pair(&set_cookies(&headers), SESSION_COOKIE)
+            .map_or(true, |pair| pair.ends_with('=')));
         // Inconnu, désactivé, même courriel autre sub : non autorisé.
         for code in ["unknown", "disabled", "other-sub"] {
             let (state, tx) = start(&test.app).await;

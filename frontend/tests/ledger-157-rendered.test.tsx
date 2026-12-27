@@ -307,9 +307,9 @@ test("filtres serveur journal/dates/statut et tri croissant sans sort, retour of
   await waitFor(() =>
     expect(listCalls(seen).at(-1)).toContain("journal_code=HA"),
   )
-  fireEvent.change(screen.getByLabelText("Du"), { target: { value: "2026-12-22" } })
+  fireEvent.change(screen.getByLabelText("Du"), { target: { value: "22/12/2026" } })
   await waitFor(() => expect(listCalls(seen).at(-1)).toContain("from=2026-12-22"))
-  fireEvent.change(screen.getByLabelText("Au"), { target: { value: "2026-12-23" } })
+  fireEvent.change(screen.getByLabelText("Au"), { target: { value: "23/12/2026" } })
   await waitFor(() => expect(listCalls(seen).at(-1)).toContain("to=2026-12-23"))
   await userEvent.selectOptions(screen.getByLabelText("Tri des écritures"), "asc")
   await waitFor(() => expect(listCalls(seen).at(-1)).not.toContain("sort="))
