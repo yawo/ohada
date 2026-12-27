@@ -1,4 +1,8 @@
-//! Génération des suggestions de rapprochement 1:1 à l'import d'un relevé (#114).
+//! Génération des suggestions de rapprochement 1:1 à l'import d'un relevé (#114),
+//! et recalcul borné quand une écriture passe `POSTED` ou est extournée (#184) :
+//! même moteur, mêmes règles, seuls les documents du même journal dont une
+//! ligne `UNMATCHED` tombe dans la fenêtre de dates de l'écriture sont
+//! régénérés, dans la transaction de comptabilisation/extourne.
 //!
 //! Le moteur pur existant (`core_accounting::reconcile`) décide ; ce
 //! module ne fait que lui présenter des candidats issus de la base et
@@ -121,20 +125,22 @@ pub(crate) async fn generate_for_document_tx(
         if is_fee != 0 || match_status != "UNMATCHED" {
             continue;
         }
-        // Idempotence : une suggestion existante (générée ou semée)
-        // n'est ni dupliquée ni remplacée par une relance.
-        let existing: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM match_suggestions \
+        // Idempotence par couple (ligne, écriture) : une suggestion
+        // déjà persistée pour le candidat retenu n'est ni dupliquée
+        // ni réactivée par une relance. En revanche l'historique
+        // append-only (0007) d'une suggestion désactivée — ligne
+        // redevenue UNMATCHED après extourne du candidat (#184) —
+        // ne bloque pas une nouvelle proposition vers une autre
+        // écriture : seul le couple déjà connu est écarté, plus bas.
+        let existing_candidates: Vec<String> = sqlx::query_scalar(
+            "SELECT candidate_entry_id FROM match_suggestions \
              WHERE tenant_id = $1 AND statement_line_id = $2",
         )
         .bind(tenant_id)
         .bind(&line_id)
-        .fetch_one(&mut **tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
-        if existing > 0 {
-            continue;
-        }
 
         let financial_account_id: String = line
             .try_get("financial_account_id")
@@ -287,6 +293,12 @@ pub(crate) async fn generate_for_document_tx(
         // aussi à une autre ligne n'est proposée à aucune.
         match reconcile(&statement, &candidates, window_days) {
             Ok(ReconciliationResult::AutoMatch(suggestion)) => {
+                // Couple déjà persisté (historique désactivé) : pas
+                // de doublon, et il ne compte pas dans l'ambiguïté
+                // inter-lignes puisqu'il n'est pas proposé.
+                if existing_candidates.contains(&suggestion.candidate_entry_id) {
+                    continue;
+                }
                 *lines_per_entry
                     .entry(suggestion.candidate_entry_id.clone())
                     .or_insert(0) += 1;
@@ -358,6 +370,38 @@ pub(crate) async fn generate_for_document_tx(
             continue;
         }
 
+        // La ligne arbitre la course entre recalculs concurrents
+        // (#184 : deux écritures identiques comptabilisées en même
+        // temps, chacune invisible pour l'autre, proposent la même
+        // ligne) : seul le premier passage UNMATCHED -> SUGGESTED
+        // gagne, le perdant libère sa réservation et s'arrête sans
+        // avorter sa transaction — la comptabilisation qui a
+        // déclenché le recalcul ne doit jamais échouer pour une
+        // suggestion perdue. Même comportement à l'import.
+        let updated = sqlx::query(
+            "UPDATE statement_lines SET match_status = 'SUGGESTED' \
+             WHERE tenant_id = $1 AND id = $2 AND match_status = 'UNMATCHED'",
+        )
+        .bind(tenant_id)
+        .bind(&line_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+        if updated.rows_affected() == 0 {
+            sqlx::query(
+                "DELETE FROM match_entry_claims \
+                 WHERE tenant_id = $1 AND candidate_entry_id = $2 \
+                   AND statement_line_id = $3",
+            )
+            .bind(tenant_id)
+            .bind(&suggestion.candidate_entry_id)
+            .bind(&line_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+            continue;
+        }
+
         sqlx::query(
             "INSERT INTO match_suggestions \
              (id, tenant_id, statement_line_id, candidate_entry_id, score, rule_applied, created_at) \
@@ -377,9 +421,71 @@ pub(crate) async fn generate_for_document_tx(
         .execute(&mut **tx)
         .await
         .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+        generated += 1;
+    }
+    Ok(generated)
+}
+
+/// Recalcul borné après comptabilisation (#184) : régénère les
+/// suggestions des seuls documents du tenant portant une ligne
+/// `UNMATCHED` non-frais, sur un compte financier du journal de
+/// l'écriture, dont la date de valeur tombe dans la fenêtre de
+/// rapprochement autour de la date d'écriture. Mêmes règles 1:1
+/// que l'import (`generate_for_document_tx`) : lignes rapprochées
+/// ou ignorées jamais touchées, idempotent par couple
+/// (ligne, écriture). À appeler dans la transaction qui passe
+/// l'écriture `POSTED`, après la transition. Une extourne elle-même
+/// ne déclenche rien ici : c'est `recalculate_for_reversed_entry_tx`
+/// qui traite l'écriture extournée.
+pub(crate) async fn recalculate_for_posted_entry_tx(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    entry_id: &str,
+    now: &str,
+) -> Result<usize, String> {
+    let documents = bounded_documents(tx, tenant_id, entry_id).await?;
+    let mut generated = 0usize;
+    for document_id in documents {
+        generated += generate_for_document_tx(tx, tenant_id, &document_id, now).await?;
+    }
+    Ok(generated)
+}
+
+/// Recalcul borné après extourne d'une écriture comptabilisée
+/// (#184) : la suggestion née de cette écriture est retirée —
+/// les suggestions étant append-only (0007), retrait signifie
+/// ligne `SUGGESTED -> UNMATCHED` et réservation libérée, la ligne
+/// d'historique reste mais ne ressort plus (le GET exclut les
+/// candidats extournés, la génération aussi). Une ligne déjà
+/// rapprochée (`MATCHED`) n'est pas touchée : seul l'humain
+/// désapproche. Puis recalcul borné comme après comptabilisation,
+/// documents des lignes désactivées inclus : une autre écriture
+/// correspondante peut être proposée immédiatement. À appeler dans
+/// la transaction qui crée l'extourne, après son insertion.
+pub(crate) async fn recalculate_for_reversed_entry_tx(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    entry_id: &str,
+    now: &str,
+) -> Result<usize, String> {
+    let suggested: Vec<(String, String)> = sqlx::query_as(
+        "SELECT l.id, l.document_id FROM match_suggestions s \
+         JOIN statement_lines l \
+           ON l.tenant_id = s.tenant_id AND l.id = s.statement_line_id \
+         WHERE s.tenant_id = $1 AND s.candidate_entry_id = $2 \
+           AND l.match_status = 'SUGGESTED' \
+         ORDER BY l.id",
+    )
+    .bind(tenant_id)
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+    let mut documents: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (line_id, document_id) in suggested {
         let updated = sqlx::query(
-            "UPDATE statement_lines SET match_status = 'SUGGESTED' \
-             WHERE tenant_id = $1 AND id = $2 AND match_status = 'UNMATCHED'",
+            "UPDATE statement_lines SET match_status = 'UNMATCHED' \
+             WHERE tenant_id = $1 AND id = $2 AND match_status = 'SUGGESTED'",
         )
         .bind(tenant_id)
         .bind(&line_id)
@@ -387,11 +493,140 @@ pub(crate) async fn generate_for_document_tx(
         .await
         .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
         if updated.rows_affected() == 0 {
-            return Err(PERSISTENCE_ERROR.to_owned());
+            // Course perdue (ligne rapprochée/ignorée entre-temps) :
+            // l'état humain gagne, rien à désactiver.
+            continue;
         }
-        generated += 1;
+        sqlx::query(
+            "DELETE FROM match_entry_claims \
+             WHERE tenant_id = $1 AND candidate_entry_id = $2 \
+               AND statement_line_id = $3",
+        )
+        .bind(tenant_id)
+        .bind(entry_id)
+        .bind(&line_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+        documents.insert(document_id);
+    }
+    documents.extend(bounded_documents(tx, tenant_id, entry_id).await?);
+    let mut generated = 0usize;
+    for document_id in documents {
+        generated += generate_for_document_tx(tx, tenant_id, &document_id, now).await?;
     }
     Ok(generated)
+}
+
+/// Documents bornés au dossier et à la période concernés (#184) :
+/// même tenant, ligne `UNMATCHED` non-frais, compte financier du
+/// journal de l'écriture, date de valeur dans la fenêtre du tenant
+/// autour de la date d'écriture. Écriture absente, non `POSTED`,
+/// extourne elle-même ou date illisible : aucun document (le
+/// recalcul ne bloque jamais la comptabilisation pour une donnée
+/// historique hors format ; l'import garde son comportement).
+async fn bounded_documents(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    entry_id: &str,
+) -> Result<Vec<String>, String> {
+    let entry: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT journal_code, entry_date, status, reverses_entry_id \
+         FROM journal_entries WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(entry_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+    let Some((journal_code, entry_date, status, reverses_entry_id)) = entry else {
+        return Ok(Vec::new());
+    };
+    if status != "POSTED" || reverses_entry_id.is_some() {
+        return Ok(Vec::new());
+    }
+    let window_days: i32 =
+        sqlx::query_scalar("SELECT reconciliation_date_window_days FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| PERSISTENCE_ERROR.to_owned())?
+            .ok_or_else(|| PERSISTENCE_ERROR.to_owned())?;
+    let Some((from_date, to_date)) = date_window(&entry_date, i64::from(window_days)) else {
+        return Ok(Vec::new());
+    };
+    let documents: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT l.document_id FROM statement_lines l \
+         JOIN financial_accounts fa \
+           ON fa.id = l.financial_account_id AND fa.tenant_id = l.tenant_id \
+         WHERE l.tenant_id = $1 AND l.match_status = 'UNMATCHED' AND l.is_fee = 0 \
+           AND fa.journal_code = $2 \
+           AND l.value_date >= $3 AND l.value_date <= $4 \
+         ORDER BY l.document_id",
+    )
+    .bind(tenant_id)
+    .bind(&journal_code)
+    .bind(&from_date)
+    .bind(&to_date)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| PERSISTENCE_ERROR.to_owned())?;
+    Ok(documents)
+}
+
+/// Bornes ISO `entry_date ± window_days`, `None` si la date n'est
+/// pas un `YYYY-MM-DD` valide.
+fn date_window(entry_date: &str, window_days: i64) -> Option<(String, String)> {
+    let days = parse_iso_date(entry_date)?;
+    Some((
+        format_iso_date(days.checked_sub(window_days)?),
+        format_iso_date(days.checked_add(window_days)?),
+    ))
+}
+
+fn parse_iso_date(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = value[0..4].parse().ok()?;
+    let month: i64 = value[5..7].parse().ok()?;
+    let day: i64 = value[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Algorithme civil -> jours (Howard Hinnant), sans dépendance.
+    let shifted_year = if month <= 2 { year - 1 } else { year };
+    let era = shifted_year.div_euclid(400);
+    let year_of_era = shifted_year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    // Rejette les dates impossibles (31 février) par aller-retour.
+    if format_iso_date(days) != value {
+        return None;
+    }
+    Some(days)
+}
+
+fn format_iso_date(days: i64) -> String {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Identifiant déterministe du couple (ligne, candidat) : la clé

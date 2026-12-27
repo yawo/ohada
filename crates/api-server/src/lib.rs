@@ -1376,10 +1376,11 @@ async fn list_match_suggestions(
     if line_exists.is_none() {
         return Err(not_found());
     }
-    // Seules les ecritures POSTED sont candidates, meme si une suggestion plus
-    // ancienne pointe vers une ecriture depuis rejetee.
+    // Seules les ecritures POSTED non extournees sont candidates, meme si une
+    // suggestion plus ancienne (append-only, #184) pointe vers une ecriture
+    // depuis rejetee ou annulee : l'historique desactive ne ressort pas.
     let rows = sqlx::query(
-        "SELECT s.id, s.statement_line_id, s.candidate_entry_id, s.score, s.rule_applied,          s.created_at FROM match_suggestions s          JOIN journal_entries e ON e.id = s.candidate_entry_id AND e.tenant_id = s.tenant_id          WHERE s.tenant_id = $1 AND s.statement_line_id = $2 AND e.status = 'POSTED'          ORDER BY s.score DESC, s.created_at, s.id",
+        "SELECT s.id, s.statement_line_id, s.candidate_entry_id, s.score, s.rule_applied,          s.created_at FROM match_suggestions s          JOIN journal_entries e ON e.id = s.candidate_entry_id AND e.tenant_id = s.tenant_id          WHERE s.tenant_id = $1 AND s.statement_line_id = $2 AND e.status = 'POSTED'            AND NOT EXISTS (SELECT 1 FROM journal_entries r              WHERE r.tenant_id = e.tenant_id AND r.reverses_entry_id = e.id                AND r.status = 'POSTED')          ORDER BY s.score DESC, s.created_at, s.id",
     )
     .bind(&tenant_id)
     .bind(&query.statement_line_id)
@@ -3581,6 +3582,16 @@ async fn approve_task(
     .bind(&entry_id)
     .execute(&mut *tx)
     .await?;
+    // #184 : recalcul borné des suggestions dans la même
+    // transaction (relevé importé avant la comptabilisation).
+    crate::reconciliation::recalculate_for_posted_entry_tx(
+        &mut tx,
+        &principal.tenant_id,
+        &entry_id,
+        &ingestion::now_iso(),
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
     write_audit(
         &mut tx,
         &principal,
@@ -3738,6 +3749,15 @@ async fn correct_task(
         .bind(&entry_id)
         .execute(&mut *tx)
         .await?;
+        // #184 : recalcul borné, même transaction.
+        crate::reconciliation::recalculate_for_posted_entry_tx(
+            &mut tx,
+            &principal.tenant_id,
+            &entry_id,
+            &ingestion::now_iso(),
+        )
+        .await
+        .map_err(|_| ApiError::internal())?;
         write_audit(
             &mut tx,
             &principal,
@@ -4296,6 +4316,17 @@ async fn create_reversal(
     .bind(reversal_id)
     .execute(&mut **tx)
     .await?;
+    // #184 : l'annulation retire la suggestion née de l'originale
+    // et recalcule borné, dans la même transaction (couvre
+    // l'extourne seule et la correction d'écriture POSTED).
+    crate::reconciliation::recalculate_for_reversed_entry_tx(
+        tx,
+        tenant_id,
+        original_id,
+        &ingestion::now_iso(),
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
     Ok(ReversalOutcome {
         reversal_id: reversal_id.to_owned(),
         entry_date: reversed_draft.entry_date.clone(),
@@ -4401,6 +4432,16 @@ async fn create_posted_correction(
     .bind(replacement_id)
     .execute(&mut **tx)
     .await?;
+    // #184 : le remplacement comptabilisé peut être proposé à la
+    // ligne que l'extourne vient de libérer.
+    crate::reconciliation::recalculate_for_posted_entry_tx(
+        tx,
+        tenant_id,
+        replacement_id,
+        &ingestion::now_iso(),
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
     Ok(())
 }
 
@@ -5720,6 +5761,15 @@ async fn submit_journal_entry(
         .bind(&entry.id)
         .execute(&mut *tx)
         .await?;
+        // #184 : recalcul borné, même transaction.
+        crate::reconciliation::recalculate_for_posted_entry_tx(
+            &mut tx,
+            &tenant_id,
+            &entry.id,
+            &ingestion::now_iso(),
+        )
+        .await
+        .map_err(|_| ApiError::internal())?;
     } else {
         sqlx::query(
             "UPDATE journal_entries SET status = 'PENDING_HITL' \
@@ -12680,6 +12730,434 @@ mod tests {
         .fetch_one(&pool)
         .await?;
         assert_eq!(candidate, "entry-recon-claimed");
+        Ok(())
+    }
+
+    // --- Recalcul après comptabilisation (#184) -------------------
+    //
+    // Import d'abord, écriture comptabilisée ensuite : la suggestion
+    // doit apparaître sans réimport, par les vrais endpoints. Les
+    // suggestions sont append-only (0007) : l'annulation (extourne)
+    // désactive la suggestion (ligne UNMATCHED, réservation libérée,
+    // GET vide), elle ne supprime pas la ligne d'historique.
+
+    fn recon_payment_entry_json(amount: i64) -> String {
+        format!(
+            r#"{{"confidence_bp": 10000, "description": "Paiement fictif #184",
+                 "entry_date": "2026-01-07", "journal_code": "BQ",
+                 "lines": [
+                   {{"account_code": "401", "amount_xof": "{amount}",
+                     "line_role": "THIRD_PARTY", "side": "DEBIT"}},
+                   {{"account_code": "521", "amount_xof": "{amount}",
+                     "line_role": "PRINCIPAL", "side": "CREDIT"}}]}}"#
+        )
+    }
+
+    async fn recon_get_suggestions(app: Router, token: &str, line_id: &str) -> Vec<Value> {
+        let (status, value) = fetch_json(
+            app,
+            token,
+            &format!("/tenants/tenant-b/match-suggestions?statement_line_id={line_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        value["suggestions"]
+            .as_array()
+            .expect("suggestions array")
+            .clone()
+    }
+
+    async fn recon_line_status(pool: &AnyPool, line_id: &str) -> Result<String> {
+        Ok(
+            sqlx::query_scalar("SELECT match_status FROM statement_lines WHERE id = $1")
+                .bind(line_id)
+                .fetch_one(pool)
+                .await?,
+        )
+    }
+
+    #[tokio::test]
+    async fn reconciliation_recalculated_when_entry_posted_after_import() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let (app, pool, tokens) =
+            test_app_with_ingestion(Some(pilot_togo_ingestion(storage_dir.clone())?)).await?;
+
+        // 1. Import du relevé d'abord : aucune écriture candidate,
+        //    ligne « sans suggestion ».
+        let (status, value) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents?financial_account_id=fa-bank-tenant-b",
+            "application/pdf",
+            PILOT_TOGO_STATEMENT_BYTES.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let statement_document_id = value["document"]["id"]
+            .as_str()
+            .expect("statement document id")
+            .to_owned();
+        let (status, lines) = fetch_json(
+            app.clone(),
+            &tokens.b,
+            "/tenants/tenant-b/financial-accounts/fa-bank-tenant-b/statement-lines",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let line = lines["lines"]
+            .as_array()
+            .expect("statement lines")
+            .iter()
+            .find(|line| line["document_id"] == statement_document_id)
+            .expect("imported statement line")
+            .clone();
+        let line_id = line["id"].as_str().expect("line id").to_owned();
+        assert_eq!(line["match_status"], "UNMATCHED");
+        assert!(recon_get_suggestions(app.clone(), &tokens.b, &line_id)
+            .await
+            .is_empty());
+
+        // 2. Comptabilisation ensuite, sans réimport : la suggestion
+        //    apparaît et le compteur dashboard (SUGGESTED =
+        //    « avec suggestion ») suit.
+        sqlx::query(
+            "INSERT INTO third_parties \
+             (id, tenant_id, kind, name, tax_id, is_resident, created_at) \
+             VALUES ('tp-fournisseur-fictif-tg-114', 'tenant-b', 'SUPPLIER', \
+                     'Fournisseur Fictif Pilote Togo', 'NIF-FICTIF-TG-114', 1, 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, payment) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            PILOT_TOGO_PAYMENT_ENTRY,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{payment}");
+        assert_eq!(payment["status"], "POSTED");
+        let payment_entry_id = payment["id"].as_str().expect("payment id").to_owned();
+
+        let suggestions = recon_get_suggestions(app.clone(), &tokens.b, &line_id).await;
+        assert_eq!(suggestions.len(), 1, "{suggestions:?}");
+        assert_eq!(suggestions[0]["candidate_entry_id"], payment_entry_id);
+        assert_eq!(suggestions[0]["score"], 9000);
+        assert_eq!(recon_line_status(&pool, &line_id).await?, "SUGGESTED");
+
+        // 3. Idempotence : second recalcul (écriture sans rapport
+        //    comptabilisée) et réimport du même relevé refusé : une
+        //    seule suggestion, une seule réservation.
+        let (status, other) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            &recon_payment_entry_json(50000),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{other}");
+        let (status, _) = upload(
+            app.clone(),
+            &tokens.b,
+            "/documents?financial_account_id=fa-bank-tenant-b",
+            "application/pdf",
+            PILOT_TOGO_STATEMENT_BYTES.to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            recon_get_suggestions(app.clone(), &tokens.b, &line_id)
+                .await
+                .len(),
+            1
+        );
+        let suggestion_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM match_suggestions \
+             WHERE tenant_id = 'tenant-b' AND statement_line_id = $1",
+        )
+        .bind(&line_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(suggestion_rows, 1);
+        let claims: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM match_entry_claims WHERE tenant_id = 'tenant-b'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(claims, 1);
+
+        // 4. Annulation (extourne) de l'écriture : la suggestion
+        //    née d'elle est retirée, ligne « sans suggestion »,
+        //    réservation libérée. L'historique append-only reste.
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/entries/{payment_entry_id}/reverse"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        assert_eq!(recon_line_status(&pool, &line_id).await?, "UNMATCHED");
+        assert!(recon_get_suggestions(app.clone(), &tokens.b, &line_id)
+            .await
+            .is_empty());
+        let claims: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM match_entry_claims WHERE tenant_id = 'tenant-b'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(claims, 0);
+
+        // 5. Écriture de remplacement comptabilisée : nouvelle
+        //    suggestion vers elle, l'historique désactivé ne bloque
+        //    pas le recalcul.
+        let (status, replacement) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            PILOT_TOGO_PAYMENT_ENTRY,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{replacement}");
+        let replacement_id = replacement["id"]
+            .as_str()
+            .expect("replacement id")
+            .to_owned();
+        assert_ne!(replacement_id, payment_entry_id);
+        let suggestions = recon_get_suggestions(app.clone(), &tokens.b, &line_id).await;
+        assert_eq!(suggestions.len(), 1, "{suggestions:?}");
+        assert_eq!(suggestions[0]["candidate_entry_id"], replacement_id);
+        assert_eq!(recon_line_status(&pool, &line_id).await?, "SUGGESTED");
+
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconciliation_recalc_no_match_ignored_and_matched_lines_untouched() -> Result<()> {
+        // Écriture sans correspondance : aucune suggestion.
+        let (app, pool, tokens) = test_app().await?;
+        let _document_id = recon_seed_statement_line(&pool, "recalc-nomatch").await?;
+        let (status, entry) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            &recon_payment_entry_json(50000),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{entry}");
+        assert_eq!(
+            recon_line_status(&pool, "sl-recon-recalc-nomatch").await?,
+            "UNMATCHED"
+        );
+        assert!(
+            recon_get_suggestions(app, &tokens.b, "sl-recon-recalc-nomatch")
+                .await
+                .is_empty()
+        );
+
+        // Ligne ignorée : pas de nouvelle suggestion, même exacte.
+        let (app, pool, tokens) = test_app().await?;
+        let _document_id = recon_seed_statement_line(&pool, "recalc-ignored").await?;
+        let response = request(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-recon-recalc-ignored/ignore",
+            r#"{"note":"ignorée fictive #184"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let (status, entry) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            &recon_payment_entry_json(118000),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{entry}");
+        assert_eq!(
+            recon_line_status(&pool, "sl-recon-recalc-ignored").await?,
+            "IGNORED"
+        );
+        assert!(
+            recon_get_suggestions(app, &tokens.b, "sl-recon-recalc-ignored")
+                .await
+                .is_empty()
+        );
+
+        // Ligne déjà rapprochée : le recalcul ne la touche pas et
+        // ne crée pas de seconde suggestion.
+        let (app, pool, tokens) = test_app().await?;
+        recon_seed_entry(
+            &pool,
+            "entry-recon-recalc-matched",
+            "tenant-b",
+            "POSTED",
+            RECON_PAYMENT_LINES,
+        )
+        .await?;
+        let document_id = recon_seed_statement_line(&pool, "recalc-matched").await?;
+        let generated = crate::reconciliation::generate_for_document(
+            &pool,
+            "tenant-b",
+            &document_id,
+            "2026-01-07T00:00:00Z",
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(generated, 1);
+        let suggestion_id: String = sqlx::query_scalar(
+            "SELECT id FROM match_suggestions \
+             WHERE tenant_id = 'tenant-b' AND statement_line_id = 'sl-recon-recalc-matched'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let (status, matched) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-recon-recalc-matched/match",
+            &format!(r#"{{"suggestion_id":"{suggestion_id}"}}"#),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{matched}");
+        let (status, entry) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            &recon_payment_entry_json(118000),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{entry}");
+        let line: (String, Option<String>) = sqlx::query_as(
+            "SELECT match_status, matched_entry_id FROM statement_lines \
+             WHERE id = 'sl-recon-recalc-matched'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            line,
+            (
+                "MATCHED".to_owned(),
+                Some("entry-recon-recalc-matched".to_owned())
+            )
+        );
+        let suggestion_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM match_suggestions \
+             WHERE tenant_id = 'tenant-b' AND statement_line_id = 'sl-recon-recalc-matched'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(suggestion_rows, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconciliation_recalculated_on_hitl_approve_and_posted_correction() -> Result<()> {
+        // Approbation HITL : l'écriture passe POSTED après l'import.
+        let (app, pool, tokens) = test_app().await?;
+        let _document_id = recon_seed_statement_line(&pool, "recalc-approve").await?;
+        recon_seed_entry(
+            &pool,
+            "entry-recon-recalc-approve",
+            "tenant-b",
+            "PENDING_HITL",
+            RECON_PAYMENT_LINES,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at) \
+             VALUES ('task-recon-recalc-approve', 'tenant-b', \
+                     'entry-recon-recalc-approve', 'OPEN', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(
+            recon_get_suggestions(app.clone(), &tokens.b, "sl-recon-recalc-approve")
+                .await
+                .is_empty()
+        );
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/hitl/task-recon-recalc-approve/approve",
+            r#"{"note":"validé fictif #184"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        let suggestions =
+            recon_get_suggestions(app.clone(), &tokens.b, "sl-recon-recalc-approve").await;
+        assert_eq!(suggestions.len(), 1, "{suggestions:?}");
+        assert_eq!(
+            suggestions[0]["candidate_entry_id"],
+            "entry-recon-recalc-approve"
+        );
+        assert_eq!(
+            recon_line_status(&pool, "sl-recon-recalc-approve").await?,
+            "SUGGESTED"
+        );
+
+        // Correction d'une écriture POSTED déjà suggérée : extourne
+        // + remplacement, la suggestion suit le remplacement.
+        let (app, pool, tokens) = test_app().await?;
+        recon_seed_entry(
+            &pool,
+            "entry-recon-recalc-correct",
+            "tenant-b",
+            "POSTED",
+            RECON_PAYMENT_LINES,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO hitl_tasks \
+             (id, tenant_id, entry_id, status, created_at, resolved_by, resolved_at) \
+             VALUES ('task-recon-recalc-correct', 'tenant-b', \
+                     'entry-recon-recalc-correct', 'APPROVED', 'now', 'test', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let document_id = recon_seed_statement_line(&pool, "recalc-correct").await?;
+        let generated = crate::reconciliation::generate_for_document(
+            &pool,
+            "tenant-b",
+            &document_id,
+            "2026-01-07T00:00:00Z",
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(generated, 1);
+        let (status, corrected) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/hitl/task-recon-recalc-correct/correct",
+            r#"{"note":"correction fictive #184","lines":[
+                {"account_code":"401","debit":"118000","credit":"0","line_role":"THIRD_PARTY"},
+                {"account_code":"521","debit":"0","credit":"118000","line_role":"PRINCIPAL"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        let replacement_id = corrected["replacement_entry_id"]
+            .as_str()
+            .expect("replacement id")
+            .to_owned();
+        let suggestions = recon_get_suggestions(app, &tokens.b, "sl-recon-recalc-correct").await;
+        assert_eq!(suggestions.len(), 1, "{suggestions:?}");
+        assert_eq!(suggestions[0]["candidate_entry_id"], replacement_id);
+        assert_eq!(
+            recon_line_status(&pool, "sl-recon-recalc-correct").await?,
+            "SUGGESTED"
+        );
         Ok(())
     }
 
