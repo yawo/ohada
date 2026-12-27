@@ -968,6 +968,16 @@ pub(crate) async fn persist_entry_generation(
         .bind(&draft.id)
         .execute(&mut *tx)
         .await?;
+        // #184 : recalcul borné, même transaction (chemin test-only
+        // aujourd'hui, même règle si un entry stage le réactive).
+        crate::reconciliation::recalculate_for_posted_entry_tx(
+            &mut tx,
+            tenant_id,
+            &draft.id,
+            &now_iso(),
+        )
+        .await
+        .map_err(|_| ApiError::internal())?;
     } else if target_status == "PENDING_HITL" {
         sqlx::query(
             "UPDATE journal_entries SET status = 'PENDING_HITL' \
