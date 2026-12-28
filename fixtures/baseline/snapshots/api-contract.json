@@ -147,6 +147,17 @@
         "error": null,
         "kind": "NONE"
       },
+      "fiscal_identity": {
+        "ambiguous_third_party_ids": [],
+        "document_supplier_name": null,
+        "document_tax_ids": [],
+        "proposed_tax_id": null,
+        "tenant_legal_address": null,
+        "tenant_tax_id": null,
+        "tenant_vat_liable": null,
+        "tenant_vat_liable_label": "non déclarée",
+        "third_party_file": null
+      },
       "imputation": [],
       "imputation_suggestion": null,
       "lines": [
@@ -217,6 +228,17 @@
         "approvable": true,
         "error": null,
         "kind": "NONE"
+      },
+      "fiscal_identity": {
+        "ambiguous_third_party_ids": [],
+        "document_supplier_name": null,
+        "document_tax_ids": [],
+        "proposed_tax_id": null,
+        "tenant_legal_address": null,
+        "tenant_tax_id": null,
+        "tenant_vat_liable": null,
+        "tenant_vat_liable_label": "non déclarée",
+        "third_party_file": null
       },
       "imputation": [],
       "imputation_suggestion": null,
@@ -562,8 +584,14 @@
       "expert_confirmation_status": "PENDING",
       "hitl_amount_threshold_xof": "1000000",
       "hitl_confidence_threshold_bp": 8500,
+      "legal_address": null,
       "reconciliation_date_window_days": 3,
+      "tax_id": null,
       "tenant_id": "baseline-ci-<suffix>",
+      "vat_liable": null,
+      "vat_liable_label": "non déclarée",
+      "vat_liable_note": null,
+      "vat_liable_since": null,
       "wave_configured": false,
       "wave_enabled": false
     },
@@ -578,8 +606,14 @@
       "expert_confirmation_status": "CONFIRMED",
       "hitl_amount_threshold_xof": "1000000",
       "hitl_confidence_threshold_bp": 8500,
+      "legal_address": null,
       "reconciliation_date_window_days": 3,
+      "tax_id": null,
       "tenant_id": "baseline-tg-<suffix>",
+      "vat_liable": null,
+      "vat_liable_label": "non déclarée",
+      "vat_liable_note": null,
+      "vat_liable_since": null,
       "wave_configured": false,
       "wave_enabled": false
     },

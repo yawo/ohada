@@ -143,6 +143,29 @@ function VatTab({ report, period }: { report: VatReport; period: ReportPeriod })
     report.collected_xof === "0" && report.recoverable_total_xof === "0"
   return (
     <div className="grid gap-4">
+      {report.vat_liable === false ? (
+        <div
+          role="alert"
+          className="rounded-lg bg-[var(--review-red-bg)] px-4 py-3 text-sm text-[var(--review-red)]"
+        >
+          <p className="font-bold">
+            Dossier déclaré non assujetti à la TVA
+          </p>
+          <p className="mt-0.5">
+            Des pièces portant de la TVA figurent dans cet état : les chiffres
+            restent ceux des pièces, à relire avec le cabinet. Situation
+            déclarée dans Réglages, identité fiscale.
+          </p>
+        </div>
+      ) : report.vat_liable === null ? (
+        <div className="rounded-lg bg-[var(--review-amber-bg)] px-4 py-3 text-sm text-[var(--review-gold-ink)]">
+          <p className="font-bold">Situation TVA non déclarée</p>
+          <p className="mt-0.5">
+            Déclarez l'assujettissement du dossier dans Réglages, identité
+            fiscale. Les chiffres restent ceux des pièces.
+          </p>
+        </div>
+      ) : null}
       {report.unverified_mappings.length > 0 ? (
         <div
           role="alert"

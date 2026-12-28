@@ -181,6 +181,8 @@ export interface AnnexeRow {
 
 export interface WithholdingAttestation {
   cabinet_name: string | null
+  cabinet_tax_id: string | null
+  cabinet_legal_address: string | null
   supplier: { id: string; name: string; tax_id: string | null }
   from: string
   to: string

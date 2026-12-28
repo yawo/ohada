@@ -20,7 +20,7 @@ import {
 } from "@/api/config"
 import { useTenant } from "@/api/tenant"
 import { cn } from "@/lib/utils"
-import { TenantCountryCard, TenantSettingsCard } from "./TenantSettingsPanel"
+import { FiscalIdentityCard, TenantCountryCard, TenantSettingsCard } from "./TenantSettingsPanel"
 import { DemoLinksCard } from "./DemoLinksCard"
 import { WaveSettingsCard } from "./WaveSettingsCard"
 
@@ -299,6 +299,8 @@ export default function SettingsPage() {
       </section>
 
       <TenantCountryCard />
+
+      <FiscalIdentityCard />
 
       <div className="grid grid-cols-1 items-start gap-[18px] lg:grid-cols-[minmax(0,1.48fr)_minmax(0,1fr)]">
         <TenantSettingsCard />

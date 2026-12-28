@@ -797,3 +797,354 @@ export default function TenantSettingsPanel() {
     </div>
   )
 }
+
+// ---------------------------------------------------------------------------
+// Carte « Identité fiscale » (#197) : situation TVA déclarée par le
+// cabinet (non déclarée ≠ non assujetti), NIF, adresse, date, note.
+// Brouillon distingué de la valeur confirmée, PATCH partiel limité
+// aux champs modifiés, même garde d'envoi unique que les seuils.
+// Aucun montant n'est modifié par cette déclaration.
+// ---------------------------------------------------------------------------
+
+type FiscalDraft = {
+  vatLiable: "" | "true" | "false"
+  vatLiableSince: string
+  taxId: string
+  legalAddress: string
+  vatLiableNote: string
+}
+
+function fiscalDraftFrom(settings: Settings): FiscalDraft {
+  return {
+    vatLiable:
+      settings.vat_liable == null ? "" : settings.vat_liable ? "true" : "false",
+    vatLiableSince: settings.vat_liable_since ?? "",
+    taxId: settings.tax_id ?? "",
+    legalAddress: settings.legal_address ?? "",
+    vatLiableNote: settings.vat_liable_note ?? "",
+  }
+}
+
+function vatLiableLabel(value: boolean | null): string {
+  if (value === null) return "Non déclarée"
+  return value ? "Assujetti à la TVA" : "Non assujetti à la TVA"
+}
+
+const fiscalInputClass =
+  "mt-1.5 w-full min-w-0 rounded-lg border border-[#ddd3ca] bg-white px-3.5 py-2.5 text-[15px] outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]"
+
+function FiscalIdentityEditor({
+  settings,
+  tenantId,
+}: {
+  settings: Settings
+  tenantId: string
+}) {
+  const queryClient = useQueryClient()
+  const [confirmed, setConfirmed] = useState<Settings>(settings)
+  const [draft, setDraft] = useState<FiscalDraft>(() => fiscalDraftFrom(settings))
+  const [status, setStatus] = useState<SaveStatus>(null)
+  const pending = usePatchPending(tenantId)
+  const mountedRef = useRef(true)
+  const draftRef = useRef(draft)
+  useEffect(() => {
+    draftRef.current = draft
+  })
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  // Relecture externe : la référence confirmée suit le serveur, les
+  // champs non modifiés adoptent la relecture, le brouillon reste.
+  const settingsKey = JSON.stringify(fiscalDraftFrom(settings))
+  const [seenKey, setSeenKey] = useState(settingsKey)
+  if (settingsKey !== seenKey) {
+    setSeenKey(settingsKey)
+    const previous = fiscalDraftFrom(confirmed)
+    const next = fiscalDraftFrom(settings)
+    setConfirmed(settings)
+    setDraft((current) => {
+      const merged: FiscalDraft = { ...current }
+      for (const field of Object.keys(next) as Array<keyof FiscalDraft>) {
+        if (current[field] === previous[field])
+          (merged as Record<string, string>)[field] = next[field]
+      }
+      return merged
+    })
+  }
+  const confirmedDraft = fiscalDraftFrom(confirmed)
+  const dirtyFields = (Object.keys(draft) as Array<keyof FiscalDraft>).filter(
+    (field) => draft[field].trim() !== confirmedDraft[field].trim(),
+  )
+  const dirty = dirtyFields.length > 0
+
+  function edit(field: keyof FiscalDraft, value: string) {
+    setDraft((current) => ({ ...current, [field]: value }) as FiscalDraft)
+    if (!pending) setStatus(null)
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault()
+    if (!dirty || pendingPatches.has(patchKey(tenantId, getSessionVersion())))
+      return
+    const body: SettingsPatchBody = {}
+    if (dirtyFields.includes("vatLiable"))
+      body.vat_liable = draft.vatLiable === "" ? null : draft.vatLiable === "true"
+    if (dirtyFields.includes("vatLiableSince"))
+      body.vat_liable_since = draft.vatLiableSince.trim() || null
+    if (dirtyFields.includes("taxId")) body.tax_id = draft.taxId.trim() || null
+    if (dirtyFields.includes("legalAddress"))
+      body.legal_address = draft.legalAddress.trim() || null
+    if (dirtyFields.includes("vatLiableNote"))
+      body.vat_liable_note = draft.vatLiableNote.trim() || null
+    const submitted = { ...draft }
+    const sessionVersion = getSessionVersion()
+    const key = patchKey(tenantId, sessionVersion)
+    if (!acquirePatch(key)) return
+    setStatus(null)
+    try {
+      const next = await callApi(
+        api().PATCH("/tenants/{tenant_id}/settings", {
+          params: { path: { tenant_id: tenantId } },
+          body,
+        }),
+      )
+      if (getSessionVersion() !== sessionVersion || next.tenant_id !== tenantId)
+        return
+      await queryClient.cancelQueries({
+        queryKey: tenantSettingsKey(tenantId, sessionVersion),
+      })
+      if (getSessionVersion() !== sessionVersion) return
+      queryClient.setQueryData(tenantSettingsKey(tenantId, sessionVersion), next)
+      if (!mountedRef.current) return
+      setConfirmed(next)
+      const nextDraft = fiscalDraftFrom(next)
+      setDraft((current) => {
+        const merged: FiscalDraft = { ...current }
+        for (const field of Object.keys(nextDraft) as Array<keyof FiscalDraft>) {
+          if (current[field] === submitted[field])
+            (merged as Record<string, string>)[field] = nextDraft[field]
+        }
+        return merged
+      })
+      const stillDirty = (Object.keys(nextDraft) as Array<keyof FiscalDraft>).some(
+        (field) => draftRef.current[field].trim() !== nextDraft[field].trim(),
+      )
+      setStatus(stillDirty ? { kind: "saved-dirty" } : { kind: "saved" })
+    } catch (error) {
+      if (!mountedRef.current || getSessionVersion() !== sessionVersion) return
+      setStatus({
+        kind: "error",
+        message: `Enregistrement impossible : ${
+          error instanceof Error ? error.message : "erreur inconnue"
+        }. Vos modifications sont conservées.`,
+      })
+    } finally {
+      releasePatch(key)
+    }
+  }
+
+  const field = (
+    name: keyof FiscalDraft,
+    label: string,
+    control: React.ReactNode,
+    savedLabel: string,
+  ) => (
+    <div className="min-w-0">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        <label htmlFor={`fiscal-${name}`} className="text-[13px] font-bold">
+          {label}
+        </label>
+        {dirtyFields.includes(name) ? (
+          <span className="rounded-full bg-[var(--review-amber-bg)] px-2.5 py-0.5 text-[11.5px] font-bold text-[var(--review-gold-ink)]">
+            Valeur enregistrée : {savedLabel || "non renseignée"}
+          </span>
+        ) : null}
+      </div>
+      {control}
+    </div>
+  )
+
+  return (
+    <form onSubmit={(event) => void submit(event)} noValidate className="space-y-5">
+      <p className="text-[13px] text-[var(--review-dim)]">
+        Situation déclarée par le cabinet, jamais déduite des pièces. Elle ne
+        modifie aucun montant : elle produit des avertissements en revue et un
+        bandeau sur l'état TVA.
+      </p>
+      <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
+        {field(
+          "vatLiable",
+          "Situation TVA",
+          <select
+            id="fiscal-vatLiable"
+            className={fiscalInputClass}
+            value={draft.vatLiable}
+            onChange={(event) => edit("vatLiable", event.target.value)}
+          >
+            <option value="">Non déclarée</option>
+            <option value="true">Assujetti à la TVA</option>
+            <option value="false">Non assujetti à la TVA</option>
+          </select>,
+          vatLiableLabel(confirmed.vat_liable),
+        )}
+        {field(
+          "vatLiableSince",
+          "Date d'effet",
+          <input
+            id="fiscal-vatLiableSince"
+            type="date"
+            className={fiscalInputClass}
+            value={draft.vatLiableSince}
+            onChange={(event) => edit("vatLiableSince", event.target.value)}
+          />,
+          confirmed.vat_liable_since ?? "",
+        )}
+        {field(
+          "taxId",
+          "NIF du dossier",
+          <input
+            id="fiscal-taxId"
+            type="text"
+            autoComplete="off"
+            className={fiscalInputClass}
+            value={draft.taxId}
+            onChange={(event) => edit("taxId", event.target.value)}
+          />,
+          confirmed.tax_id ?? "",
+        )}
+        {field(
+          "legalAddress",
+          "Adresse légale",
+          <input
+            id="fiscal-legalAddress"
+            type="text"
+            autoComplete="off"
+            className={fiscalInputClass}
+            value={draft.legalAddress}
+            onChange={(event) => edit("legalAddress", event.target.value)}
+          />,
+          confirmed.legal_address ?? "",
+        )}
+      </div>
+      {field(
+        "vatLiableNote",
+        "Note / justificatif",
+        <textarea
+          id="fiscal-vatLiableNote"
+          className={fiscalInputClass}
+          rows={2}
+          value={draft.vatLiableNote}
+          onChange={(event) => edit("vatLiableNote", event.target.value)}
+        />,
+        confirmed.vat_liable_note ?? "",
+      )}
+      <div className="flex flex-col gap-3 border-t border-[var(--review-rule)] pt-4 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-4">
+        <p role="status" aria-live="polite" className="min-w-0 text-[13px] sm:flex-1">
+          {pending ? (
+            <span className="font-semibold">Enregistrement de l'identité fiscale…</span>
+          ) : status?.kind === "error" ? (
+            <span role="alert" className="font-semibold text-[var(--review-red)]">
+              {status.message}
+            </span>
+          ) : dirty ? (
+            <span className="font-semibold">
+              {status?.kind === "saved-dirty"
+                ? "Identité fiscale enregistrée. Vos modifications plus récentes ne sont pas encore enregistrées."
+                : "Modification non enregistrée"}
+            </span>
+          ) : status !== null ? (
+            <span className="inline-flex items-center gap-2 font-semibold text-[var(--review-green-ink)]">
+              <Check className="size-4 flex-none" aria-hidden />
+              Identité fiscale enregistrée.
+            </span>
+          ) : (
+            <span className="text-[var(--review-dim)]">
+              Situation enregistrée : {vatLiableLabel(confirmed.vat_liable)}
+              {confirmed.tax_id ? ` · NIF ${confirmed.tax_id}` : ""}
+            </span>
+          )}
+        </p>
+        {dirty ? (
+          <button
+            type="button"
+            onClick={() => {
+              setDraft(fiscalDraftFrom(confirmed))
+              setStatus(null)
+            }}
+            className="rounded-lg px-3 py-2.5 text-sm font-semibold text-[var(--review-pine)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]"
+          >
+            Annuler
+          </button>
+        ) : null}
+        <button
+          type="submit"
+          disabled={!dirty || pending}
+          className="rounded-lg bg-[var(--review-pine)] px-5 py-2.5 text-sm font-bold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823] disabled:bg-[#efe9e3] disabled:text-[var(--review-soft)]"
+        >
+          {pending ? "Enregistrement de l'identité…" : "Enregistrer l'identité fiscale"}
+        </button>
+      </div>
+    </form>
+  )
+}
+
+export function FiscalIdentityCard() {
+  const state = useSettingsState()
+  const canEdit =
+    state.tenant.scopes.includes("admin") || state.tenant.scopes.includes("settings")
+  const data = state.data
+  return (
+    <section aria-labelledby="fiscal-identity-heading" className={cardClass}>
+      <CardHeader
+        headingId="fiscal-identity-heading"
+        icon={<Building2 className="size-5" aria-hidden />}
+        title="Identité fiscale"
+        subtitle="Situation TVA, NIF et adresse du dossier, déclarés par le cabinet"
+        chip={
+          data ? (
+            <NeutralChip>{canEdit ? "Identité modifiable" : "Identité en lecture seule"}</NeutralChip>
+          ) : undefined
+        }
+      />
+      <div className="px-5 py-5 sm:px-6">
+        {data && state.tenant.tenantId !== null ? (
+          canEdit ? (
+            <FiscalIdentityEditor
+              key={`${state.tenant.tenantId}:${getSessionVersion()}`}
+              settings={data}
+              tenantId={state.tenant.tenantId}
+            />
+          ) : (
+            <div className="space-y-3">
+              <dl className="grid grid-cols-1 gap-4 min-[360px]:grid-cols-2 sm:grid-cols-3">
+                {[
+                  ["Situation TVA", vatLiableLabel(data.vat_liable)],
+                  ["Date d'effet", data.vat_liable_since ?? "Non renseignée"],
+                  ["NIF du dossier", data.tax_id ?? "Non renseigné"],
+                  ["Adresse légale", data.legal_address ?? "Non renseignée"],
+                  ["Note / justificatif", data.vat_liable_note ?? "Non renseignée"],
+                ].map(([label, value]) => (
+                  <div key={label} className="min-w-0">
+                    <dt className="text-xs font-bold text-[var(--review-dim)]">{label}</dt>
+                    <dd className="mt-1 text-[15px] font-bold [overflow-wrap:anywhere]">
+                      {value}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+              <p className="text-[13px] text-[var(--review-dim)]">
+                Lecture seule : le droit settings (ou un jeton admin) est
+                requis pour modifier l'identité fiscale.
+              </p>
+            </div>
+          )
+        ) : (
+          <StateMessage state={state} subject="l'identité fiscale du dossier" />
+        )}
+      </div>
+    </section>
+  )
+}

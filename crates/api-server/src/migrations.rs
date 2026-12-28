@@ -175,6 +175,14 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0032_hitl_reason_withholding_review_sqlite.sql",
         include_str!("../../../migrations/sqlite/0032_hitl_reason_withholding_review_sqlite.sql"),
     ),
+    (
+        "0033_tenant_fiscal_identity.sql",
+        include_str!("../../../migrations/0033_tenant_fiscal_identity.sql"),
+    ),
+    (
+        "0034_hitl_reason_fiscal_identity_sqlite.sql",
+        include_str!("../../../migrations/sqlite/0034_hitl_reason_fiscal_identity_sqlite.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -311,6 +319,14 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0032_hitl_reason_withholding_review_pg.sql",
         include_str!("../../../migrations/pg/0032_hitl_reason_withholding_review_pg.sql"),
+    ),
+    (
+        "0033_tenant_fiscal_identity.sql",
+        include_str!("../../../migrations/0033_tenant_fiscal_identity.sql"),
+    ),
+    (
+        "0034_hitl_reason_fiscal_identity_pg.sql",
+        include_str!("../../../migrations/pg/0034_hitl_reason_fiscal_identity_pg.sql"),
     ),
 ];
 
@@ -592,6 +608,99 @@ mod tests {
         .execute(&pool)
         .await;
         assert!(bogus.is_err(), "unknown reason code must stay refused");
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
+    /// #197 : historique pré-0033 semé sur le schéma 0032 (dossier TG
+    /// et tiers existants, motif WITHHOLDING_REVIEW), puis 0033/0034 :
+    /// vat_liable reste NULL (« non déclarée », pas false), aucun
+    /// backfill, les deux nouveaux motifs sont acceptés, un code
+    /// inconnu reste refusé et l'append-only survit à la reconstruction.
+    #[tokio::test]
+    async fn sqlite_fiscal_identity_migration_over_existing_history() -> Result<()> {
+        let dir = std::env::temp_dir().join("ohada-migration-0033-0034-test.db");
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS {MIGRATION_TABLE} (version TEXT PRIMARY KEY)"
+        ))
+        .execute(&pool)
+        .await?;
+        for (version, sql) in SQLITE_MIGRATIONS {
+            if *version > "0032_hitl_reason_withholding_review_sqlite.sql"
+                || *version == SQLITE_VEC_MIGRATION
+            {
+                continue;
+            }
+            sqlx::raw_sql(&migration_sql(version, sql))
+                .execute(&pool)
+                .await?;
+        }
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-tg-197', 'Cabinet fictif TG', 'TG', 'now');
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-tg-197', 'HA', 'Journal des achats', 'PURCHASES');
+             INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, created_at)
+             VALUES ('tp-197', 'tenant-tg-197', 'SUPPLIER', 'Fournisseur Fictif', 'NIF-FICTIF-197', 'now');
+             INSERT INTO journal_entries
+               (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('entry-197', 'tenant-tg-197', 'HA', '2026-06-15', 'facture fictive',
+                     'PENDING_HITL', 'now');
+             INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at)
+             VALUES ('task-197', 'tenant-tg-197', 'entry-197', 'OPEN', 'now');
+             INSERT INTO hitl_reasons
+               (id, tenant_id, task_id, reason_code, severity)
+             VALUES ('reason-old-197', 'tenant-tg-197', 'task-197', 'WITHHOLDING_REVIEW', 'WARNING');",
+        )
+        .execute(&pool)
+        .await?;
+        drop(pool);
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let vat_liable: Option<i32> =
+            sqlx::query_scalar("SELECT vat_liable FROM tenants WHERE id = 'tenant-tg-197'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(vat_liable, None, "NULL = non déclarée, jamais false");
+        let attestation: Option<String> =
+            sqlx::query_scalar("SELECT attestation_ref FROM third_parties WHERE id = 'tp-197'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(attestation, None);
+        sqlx::raw_sql(
+            "INSERT INTO hitl_reasons (id, tenant_id, task_id, reason_code, severity)
+             VALUES ('reason-vat-197', 'tenant-tg-197', 'task-197',
+                     'VAT_ON_NON_LIABLE_TENANT', 'BLOCKING'),
+                    ('reason-mismatch-197', 'tenant-tg-197', 'task-197',
+                     'THIRD_PARTY_FILE_MISMATCH', 'WARNING');",
+        )
+        .execute(&pool)
+        .await?;
+        let bogus = sqlx::query(
+            "INSERT INTO hitl_reasons (id, tenant_id, task_id, reason_code, severity)
+             VALUES ('reason-bogus-197', 'tenant-tg-197', 'task-197', 'CODE_INCONNU', 'WARNING')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(bogus.is_err());
+        let update =
+            sqlx::query("UPDATE hitl_reasons SET severity = 'WARNING' WHERE id = 'reason-vat-197'")
+                .execute(&pool)
+                .await;
+        assert!(update.is_err(), "append-only trigger must survive 0034");
         let _ = std::fs::remove_file(&dir);
         Ok(())
     }

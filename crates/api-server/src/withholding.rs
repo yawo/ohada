@@ -10,8 +10,7 @@
 //! généré depuis les mêmes lignes agrégées que l'écran.
 
 use crate::{
-    authenticate, bad_request, not_found, require_tenant_path, write_audit, ApiError, ApiScope,
-    AppState,
+    authenticate, bad_request, not_found, require_tenant_path, ApiError, ApiScope, AppState,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -23,109 +22,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::collections::BTreeMap;
-
-// ---------------------------------------------------------------------------
-// PATCH tiers : is_resident + withholding_subject (cabinet, scope hitl)
-// ---------------------------------------------------------------------------
-
-/// Corps limité aux deux champs cabinet : tout autre champ est
-/// refusé (`deny_unknown_fields`), l'IA ne marque jamais un tiers.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ThirdPartyPatch {
-    /// `Some(Some(bool))` = renseigner, `Some(None)` = effacer
-    /// (retour inconnu), `None` = inchangé.
-    #[serde(default, deserialize_with = "double_option")]
-    is_resident: Option<Option<bool>>,
-    #[serde(default, deserialize_with = "double_option")]
-    withholding_subject: Option<Option<bool>>,
-}
-
-fn double_option<'de, D>(deserializer: D) -> Result<Option<Option<bool>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Some(Option::<bool>::deserialize(deserializer)?))
-}
-
-fn bool_json(value: Option<i32>) -> Value {
-    match value {
-        Some(v) => json!(v != 0),
-        None => Value::Null,
-    }
-}
-
-pub(crate) async fn patch_third_party(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((tenant_id, third_party_id)): Path<(String, String)>,
-    Json(request): Json<ThirdPartyPatch>,
-) -> Result<Json<Value>, ApiError> {
-    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
-    require_tenant_path(&principal, &tenant_id)?;
-    if request.is_resident.is_none() && request.withholding_subject.is_none() {
-        return Err(bad_request(
-            "is_resident and/or withholding_subject is required",
-        ));
-    }
-    let mut tx = state.pool.begin().await?;
-    let before = sqlx::query(
-        "SELECT id, kind, name, tax_id, is_resident, withholding_subject \
-         FROM third_parties WHERE tenant_id = $1 AND id = $2",
-    )
-    .bind(&tenant_id)
-    .bind(&third_party_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(not_found)?;
-    let before_resident: Option<i32> = before.try_get("is_resident")?;
-    let before_subject: Option<i32> = before.try_get("withholding_subject")?;
-    let new_resident = match request.is_resident {
-        Some(value) => value.map(i32::from),
-        None => before_resident,
-    };
-    let new_subject = match request.withholding_subject {
-        Some(value) => value.map(i32::from),
-        None => before_subject,
-    };
-    sqlx::query(
-        "UPDATE third_parties SET is_resident = $1, withholding_subject = $2 \
-         WHERE tenant_id = $3 AND id = $4",
-    )
-    .bind(new_resident)
-    .bind(new_subject)
-    .bind(&tenant_id)
-    .bind(&third_party_id)
-    .execute(&mut *tx)
-    .await?;
-    write_audit(
-        &mut tx,
-        &principal,
-        "THIRD_PARTY_WITHHOLDING_MARKING",
-        "THIRD_PARTY",
-        &third_party_id,
-        json!({
-            "before": {
-                "is_resident": bool_json(before_resident),
-                "withholding_subject": bool_json(before_subject),
-            },
-            "after": {
-                "is_resident": bool_json(new_resident),
-                "withholding_subject": bool_json(new_subject),
-            },
-        }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(json!({
-        "id": before.try_get::<String, _>("id")?,
-        "kind": before.try_get::<String, _>("kind")?,
-        "name": before.try_get::<String, _>("name")?,
-        "tax_id": before.try_get::<Option<String>, _>("tax_id")?,
-        "is_resident": bool_json(new_resident),
-        "withholding_subject": bool_json(new_subject),
-    })))
-}
 
 // ---------------------------------------------------------------------------
 // Récap mensuel + CSV + attestation
@@ -421,10 +317,26 @@ pub(crate) async fn withholding_attestation(
             return Err(bad_request("nature must be ART99 or ART98"));
         }
     }
-    let tenant_name: Option<String> = sqlx::query_scalar("SELECT name FROM tenants WHERE id = $1")
+    // #197 : identité du déclarant (nom + NIF + adresse légale du
+    // dossier) sur l'attestation ; aucun autre changement.
+    let tenant_row = sqlx::query("SELECT name, tax_id, legal_address FROM tenants WHERE id = $1")
         .bind(&tenant_id)
         .fetch_optional(&state.pool)
         .await?;
+    let tenant_name: Option<String> = tenant_row
+        .as_ref()
+        .map(|row| row.try_get("name"))
+        .transpose()?;
+    let tenant_tax_id: Option<String> = tenant_row
+        .as_ref()
+        .map(|row| row.try_get("tax_id"))
+        .transpose()?
+        .flatten();
+    let tenant_legal_address: Option<String> = tenant_row
+        .as_ref()
+        .map(|row| row.try_get("legal_address"))
+        .transpose()?
+        .flatten();
     let supplier =
         sqlx::query("SELECT id, name, tax_id FROM third_parties WHERE tenant_id = $1 AND id = $2")
             .bind(&tenant_id)
@@ -463,6 +375,8 @@ pub(crate) async fn withholding_attestation(
         .collect();
     Ok(Json(json!({
         "cabinet_name": tenant_name,
+        "cabinet_tax_id": tenant_tax_id,
+        "cabinet_legal_address": tenant_legal_address,
         "supplier": {
             "id": supplier.try_get::<String, _>("id")?,
             "name": supplier.try_get::<String, _>("name")?,

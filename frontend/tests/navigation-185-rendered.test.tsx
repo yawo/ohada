@@ -19,6 +19,7 @@ const EXPECTED = [
   { label: "États", href: "/etats" },
   { label: "Rapprochement", href: "/reconciliation" },
   { label: "Retenues TG", href: "/withholdings" },
+  { label: "Tiers", href: "/tiers" },
   { label: "Importer", href: "/upload" },
   { label: "Réglages", href: "/settings" },
 ]
