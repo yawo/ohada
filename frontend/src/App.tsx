@@ -17,24 +17,11 @@ import { useTenant } from "@/api/tenant"
 import { CopilotDrawer } from "@/components/copilot/CopilotDrawer"
 import { cn } from "@/lib/utils"
 
-// Routes declarees dans le scaffold (issue #61). Les issues d'ecrans de la
-// vague 2 (#63, #64, #65) remplissent leur dossier features/ sans toucher
-// a ce fichier. Exception #155 : l'accueil (tableau de bord) a son
-// habillage d'en-tête propre (vert pin, maquette validée) ; les autres
-// écrans gardent l'en-tête historique, destinations inchangées.
-// #157/#158 Grand livre, #159 Rapprochement et #161 Réglages
-// réutilisent le même en-tête pin, limité à leur route.
+// Navigation unique (#185) : une seule définition, un seul en-tête
+// vert pin (maquette #155) sur toutes les routes authentifiées,
+// libellés français, même ordre, entrée active marquée pareil.
+// Routes et comportement des écrans inchangés.
 const navItems = [
-  { to: "/", label: "Accueil", end: true },
-  { to: "/ledger", label: "Ledger", end: false },
-  { to: "/reconciliation", label: "Rapprochement", end: false },
-  { to: "/invoices", label: "Factures / HITL", end: false },
-  { to: "/upload", label: "Upload", end: false },
-  { to: "/settings", label: "Réglages", end: false },
-]
-
-// Libellés de la maquette d'accueil (#155), mêmes destinations.
-const homeNavItems = [
   { to: "/", label: "Accueil", end: true },
   { to: "/invoices", label: "Factures / HITL", end: false },
   { to: "/ledger", label: "Grand livre", end: false },
@@ -44,11 +31,11 @@ const homeNavItems = [
 ]
 
 /**
- * Indicateur de pays de l'en-tête d'accueil : même provenance que la
+ * Indicateur de pays de l'en-tête : même provenance que la
  * carte périmètre (réglages du tenant, country_code). Pays inconnu :
  * aucun indicateur, jamais CI par défaut.
  */
-function HomeCountryIndicator({ alwaysVisible = false }: { alwaysVisible?: boolean }) {
+function CountryIndicator() {
   const tenant = useTenant()
   const settings = useQuery({
     queryKey: tenantSettingsKey(tenant.tenantId ?? ""),
@@ -59,7 +46,7 @@ function HomeCountryIndicator({ alwaysVisible = false }: { alwaysVisible?: boole
   const active = activeCountryCode(settings.data?.country_code)
   if (active === null) return null
   return (
-    <span className={cn("ml-auto items-center gap-2 text-[13px] text-[#edf3ef]", alwaysVisible ? "inline-flex" : "hidden sm:inline-flex")}>
+    <span className="ml-auto inline-flex items-center gap-2 text-[13px] text-[#edf3ef]">
       <span className="grid h-[25px] w-[27px] place-items-center rounded-[5px] border border-[#7e9a8f] text-[11px] font-bold tracking-wide text-[#f0d195]">
         {active}
       </span>
@@ -73,7 +60,7 @@ function HomeCountryIndicator({ alwaysVisible = false }: { alwaysVisible?: boole
  * en mode navigateur. En mode manuel, le jeton se gère dans
  * Réglages. Aucune identité affichée avant /me.
  */
-function AccountControl({ pine = false }: { pine?: boolean }) {
+function AccountControl() {
   const tenant = useTenant()
   const navigate = useNavigate()
   const [loggingOut, setLoggingOut] = useState(false)
@@ -83,8 +70,7 @@ function AccountControl({ pine = false }: { pine?: boolean }) {
       <Link
         to="/connexion"
         className={cn(
-          "shrink-0 rounded-lg px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]",
-          pine ? "text-[#f8f5ef] hover:bg-[#31554a]" : "hover:bg-accent",
+          "shrink-0 rounded-lg px-3 py-2 text-sm font-semibold text-[#f8f5ef] hover:bg-[#31554a] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823]",
         )}
       >
         Se connecter
@@ -104,7 +90,7 @@ function AccountControl({ pine = false }: { pine?: boolean }) {
   }
   return (
     <span className="flex shrink-0 flex-wrap items-center gap-2 text-[13px]">
-      <span aria-label={`Espace ${tenant.tenantId}`} className={pine ? "text-[#edf3ef]" : undefined}>
+      <span aria-label={`Espace ${tenant.tenantId}`} className="text-[#edf3ef]">
         {tenant.tenantId}
       </span>
       {tenant.authMode === "browser" ? (
@@ -113,8 +99,7 @@ function AccountControl({ pine = false }: { pine?: boolean }) {
           onClick={() => void logout()}
           disabled={loggingOut}
           className={cn(
-            "rounded-lg px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823] disabled:opacity-50",
-            pine ? "text-[#f8f5ef] hover:bg-[#31554a]" : "hover:bg-accent",
+            "rounded-lg px-3 py-2 text-sm font-semibold text-[#f8f5ef] hover:bg-[#31554a] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823] disabled:opacity-50",
           )}
         >
           {loggingOut ? "Déconnexion…" : "Se déconnecter"}
@@ -165,7 +150,7 @@ function Protected({ children }: { children: ReactNode }) {
   return <Navigate to="/connexion" replace />
 }
 
-function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean }) {
+function AppHeader() {
   const tenant = useTenant()
   const authenticated = tenant.tenantId !== null
   return (
@@ -182,7 +167,7 @@ function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean
           aria-label="Navigation principale"
           className="order-last flex w-full flex-wrap items-center gap-1 lg:order-none lg:w-auto"
         >
-          {homeNavItems.map((item) => (
+          {navItems.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -199,8 +184,8 @@ function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean
           ))}
         </nav>
         ) : null}
-        {authenticated ? <HomeCountryIndicator alwaysVisible={alwaysShowCountry} /> : null}
-        <AccountControl pine />
+        {authenticated ? <CountryIndicator /> : null}
+        <AccountControl />
         {/* Copilot accessible à toute largeur, Grand livre compris :
             l'en-tête se replie (flex-wrap) sans le masquer < 1024 px. */}
         {authenticated ? (
@@ -212,55 +197,22 @@ function HomeHeader({ alwaysShowCountry = false }: { alwaysShowCountry?: boolean
 }
 
 export default function App() {
-  const tenant = useTenant()
-  const authenticated = tenant.tenantId !== null
   const location = useLocation()
-  const isHome = location.pathname === "/"
-  const isLedger = location.pathname === "/ledger"
-  const isReconciliation = location.pathname === "/reconciliation"
-  const isSettings = location.pathname === "/settings"
-  const pineHeader = isHome || isLedger || isReconciliation || isSettings || location.pathname === "/connexion" || location.pathname === "/connexion/demo"
+  // Largeur/fond de page inchangés par écran (#185 ne touche que la
+  // barre) : Factures et Importer gardent leur colonne historique.
+  const wideLayout = !["/invoices", "/upload"].includes(location.pathname)
   return (
     <div
       className={cn(
         "min-h-screen text-foreground",
-        pineHeader ? "bg-[#f4efec]" : "bg-background",
+        wideLayout ? "bg-[#f4efec]" : "bg-background",
       )}
     >
-      {pineHeader ? (
-        <HomeHeader alwaysShowCountry={isLedger || isReconciliation || isSettings} />
-      ) : (
-        <header className="border-b">
-          <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3">
-            <span className="font-semibold">Ohada</span>
-            {authenticated ? (
-            <nav aria-label="Navigation principale" className="order-last flex w-full flex-wrap items-center gap-1 sm:order-none sm:w-auto sm:flex-1">
-              {navItems.map((item) => (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  end={item.end}
-                  className={({ isActive }) =>
-                    cn(
-                      "rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground",
-                      isActive && "bg-accent text-foreground",
-                    )
-                  }
-                >
-                  {item.label}
-                </NavLink>
-              ))}
-            </nav>
-            ) : null}
-            <AccountControl />
-            {authenticated ? <CopilotDrawer /> : null}
-          </div>
-        </header>
-      )}
+      <AppHeader />
       <main
         className={cn(
           "mx-auto w-full px-4 py-6",
-          pineHeader ? "max-w-[1280px] sm:px-6 sm:py-8" : "max-w-6xl",
+          wideLayout ? "max-w-[1280px] sm:px-6 sm:py-8" : "max-w-6xl",
         )}
       >
         <Routes>

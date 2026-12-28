@@ -1,0 +1,104 @@
+// Navigation #185 rendue : une seule barre (vert pin) sur les six
+// routes authentifiées, mêmes entrées françaises dans le même ordre,
+// logo, pays, nom du dossier et badge Copilot partout, une seule
+// entrée active, la bonne. App entière, fetch mocké au contrat.
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { cleanup, render, screen, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
+import { MemoryRouter } from "react-router-dom"
+import { afterEach, expect, test, vi } from "vitest"
+import { resetApiClient } from "../src/api/client.ts"
+import { clearToken, setApiConfig } from "../src/api/config.ts"
+import App from "../src/App.tsx"
+
+const TENANT = "ohada-tg-demo-pilote"
+const EXPECTED = [
+  { label: "Accueil", href: "/" },
+  { label: "Factures / HITL", href: "/invoices" },
+  { label: "Grand livre", href: "/ledger" },
+  { label: "Rapprochement", href: "/reconciliation" },
+  { label: "Importer", href: "/upload" },
+  { label: "Réglages", href: "/settings" },
+]
+
+function mockApi(route: string) {
+  setApiConfig("ohada_test", "https://navigation.invalid")
+  resetApiClient()
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init)
+    const path = new URL(request.url).pathname
+    if (path === "/me")
+      return Response.json({ tenant_id: TENANT, actor: "admin", scopes: ["read", "hitl", "settings"] })
+    if (path === `/tenants/${TENANT}/settings`)
+      return Response.json({
+        tenant_id: TENANT,
+        country_code: "TG",
+        country_pack_id: "tg-2026-v2-1",
+        accounting_regime: "NORMAL",
+        country_pack_effective_from: "2026-01-01",
+        expert_confirmation_status: "CONFIRMED",
+        hitl_amount_threshold_xof: "1000000",
+        hitl_confidence_threshold_bp: 8500,
+        reconciliation_date_window_days: 3,
+      })
+    if (path === "/hitl")
+      return Response.json({ tasks: [], counts: { open: 0, blocked: 0, total: 0 } })
+    if (path === `/tenants/${TENANT}/financial-accounts`)
+      return Response.json({ financial_accounts: [] })
+    if (path === `/tenants/${TENANT}/journal-entries`)
+      return Response.json({ entries: [] })
+    if (path === `/tenants/${TENANT}/journals`)
+      return Response.json({ journals: [] })
+    return Response.json({ error: "not found" }, { status: 404 })
+  }))
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={[route]}>
+        <App />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  )
+}
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+  resetApiClient()
+  clearToken()
+})
+
+async function expectUnifiedBar(activeLabel: string) {
+  const nav = await screen.findByRole("navigation", { name: "Navigation principale" })
+  const links = within(nav).getAllByRole("link")
+  expect(links.map((link) => link.textContent)).toEqual(EXPECTED.map((item) => item.label))
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(EXPECTED.map((item) => item.href))
+  expect(nav.textContent).not.toContain("Ledger")
+  expect(nav.textContent).not.toContain("Upload")
+  const active = links.filter((link) => link.getAttribute("aria-current") === "page")
+  expect(active).toHaveLength(1)
+  expect(active[0].textContent).toBe(activeLabel)
+  // Même barre vert pin, logo, pays (jamais masqué), dossier, Copilot.
+  const header = nav.closest("header") as HTMLElement
+  expect(header.className).toContain("bg-[#123a33]")
+  expect(within(header).getByText("Ohada")).toBeTruthy()
+  const country = await within(header).findByText("Togo")
+  expect(country.closest("span")?.className).not.toContain("hidden")
+  expect(within(header).getByText("TG", { exact: true })).toBeTruthy()
+  expect(within(header).getByText(TENANT)).toBeTruthy()
+  expect(within(header).getByRole("button", { name: /Copilot \(Phase 3\)/ })).toBeTruthy()
+  return nav
+}
+
+test.each(EXPECTED)("route $href : barre unifiée, entrée active $label", async ({ label, href }) => {
+  mockApi(href)
+  await expectUnifiedBar(label)
+})
+
+test("Grand livre → Importer → Factures : la barre ne change ni d'ordre ni de repères", async () => {
+  mockApi("/ledger")
+  let nav = await expectUnifiedBar("Grand livre")
+  await userEvent.click(within(nav).getByRole("link", { name: "Importer" }))
+  nav = await expectUnifiedBar("Importer")
+  await userEvent.click(within(nav).getByRole("link", { name: "Factures / HITL" }))
+  await expectUnifiedBar("Factures / HITL")
+})
