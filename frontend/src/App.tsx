@@ -12,6 +12,7 @@ import DashboardPage from "@/features/dashboard/DashboardPage"
 import WithholdingsPage from "@/features/withholding/WithholdingsPage"
 import ThirdPartiesPage from "@/features/third-parties/ThirdPartiesPage"
 import PeriodsPage from "@/features/periods/PeriodsPage"
+import VatDeclarationPage from "@/features/vat-declaration/VatDeclarationPage"
 import ConnexionPage from "@/features/auth/ConnexionPage"
 import DemoPage from "@/features/auth/DemoPage"
 import { logoutBrowserSession } from "@/api/client"
@@ -29,7 +30,8 @@ const navItems = [
   { to: "/", label: "Accueil", end: true },
   { to: "/invoices", label: "Factures / HITL", end: false },
   { to: "/ledger", label: "Grand livre", end: false },
-  { to: "/etats", label: "États", end: false },
+  { to: "/etats", label: "États", end: true },
+  { to: "/etats/tva", label: "TVA", end: false },
   { to: "/reconciliation", label: "Rapprochement", end: false },
   { to: "/withholdings", label: "Retenues TG", end: false },
   { to: "/tiers", label: "Tiers", end: false },
@@ -229,6 +231,7 @@ export default function App() {
           <Route path="/" element={<Protected><DashboardPage /></Protected>} />
           <Route path="/ledger" element={<Protected><LedgerPage /></Protected>} />
           <Route path="/etats" element={<Protected><ReportsPage /></Protected>} />
+          <Route path="/etats/tva" element={<Protected><VatDeclarationPage /></Protected>} />
           <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />
           <Route path="/withholdings" element={<Protected><WithholdingsPage /></Protected>} />
           <Route path="/tiers" element={<Protected><ThirdPartiesPage /></Protected>} />

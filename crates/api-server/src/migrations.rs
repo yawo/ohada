@@ -191,6 +191,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0035_accounting_periods.sql",
         include_str!("../../../migrations/0035_accounting_periods.sql"),
     ),
+    (
+        "0036_vat_filings.sql",
+        include_str!("../../../migrations/0036_vat_filings.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -343,6 +347,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0035_accounting_periods.sql",
         include_str!("../../../migrations/0035_accounting_periods.sql"),
+    ),
+    (
+        "0036_vat_filings.sql",
+        include_str!("../../../migrations/0036_vat_filings.sql"),
     ),
 ];
 

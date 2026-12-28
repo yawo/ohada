@@ -17,6 +17,7 @@ const EXPECTED = [
   { label: "Factures / HITL", href: "/invoices" },
   { label: "Grand livre", href: "/ledger" },
   { label: "États", href: "/etats" },
+  { label: "TVA", href: "/etats/tva" },
   { label: "Rapprochement", href: "/reconciliation" },
   { label: "Retenues TG", href: "/withholdings" },
   { label: "Tiers", href: "/tiers" },
@@ -55,6 +56,28 @@ function mockApi(route: string) {
       return Response.json({
         tenant_id: TENANT, country_code: "TG", from: "2026-12-01", to: "2026-12-31",
         accounts: [], total_debit_xof: "0", total_credit_xof: "0", has_opening_entry: false,
+      })
+    if (path.includes("/vat/declarations/") && path.endsWith("/register"))
+      return Response.json({ tenant_id: TENANT, period: "2026-12", rows: [], total_count: 0, next_cursor: null })
+    if (path.includes("/vat/declarations/"))
+      return Response.json({
+        tenant_id: TENANT, tenant_name: "Cabinet fictif", period: "2026-12",
+        period_start: "2026-12-01", period_end: "2026-12-31", status: "PROVISIONAL",
+        period_status: "OPEN", country_code: "TG", pack_id: "tg-2026-v2-2",
+        pack_version: "2.2.0", pack_content_hash: "sha256:fictif",
+        vat_liable: true, vat_liable_label: "assujetti",
+        totals: {
+          collected_xof: "0",
+          collected_role: { role: "VAT_COLLECTED", account_code: "4431", label: "TVA facturée", verified: true, amount_xof: "0", base_xof: null, base_complete: false },
+          recoverable_total_xof: "0", recoverable_by_nature: [],
+          prior_credit_xof: "0", prior_credit_account_code: "4449",
+          prior_credit_account_label: "Crédit de TVA à reporter",
+          prior_credit_origin: { kind: "CREDIT_ACCOUNT_BALANCE", as_of: "2026-11-30", previous_period: "2026-11", previous_period_credit_to_carry_xof: "0", booked: true, unbooked_credit_xof: "0", excess_credit_xof: "0" },
+          net_before_prior_credit_xof: "0", net_due_xof: "0", credit_to_carry_xof: "0",
+          side: "ZERO", net_account_code: "4441", net_account_label: "TVA due",
+        },
+        rate_split: [], register_line_count: 0, controls: [],
+        proposed_carry_entry: null, latest_filing: null, filings: [],
       })
     if (path === `/tenants/${TENANT}/journals`)
       return Response.json({ journals: [] })

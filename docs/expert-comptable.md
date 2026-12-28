@@ -28,7 +28,7 @@ vôtre, exactement comme avec un collaborateur qui préparerait les saisies.
 
 ### Les écrans, en un coup d'œil
 
-La navigation compte sept entrées, qui correspondent à vos gestes :
+La navigation correspond à vos gestes :
 
 - **Accueil** — point d'entrée.
 - **Upload** — envoyer une pièce justificative ou un relevé.
@@ -38,6 +38,7 @@ La navigation compte sept entrées, qui correspondent à vos gestes :
 - **Rapprochement** — rapprocher les lignes de relevés bancaires et Mobile
   Money des écritures comptabilisées.
 - **Clôture** — boucler un mois : contrôles, verrouillage, paquet de remise.
+- **TVA** — déclarer la TVA du mois : registre, report du crédit, dépôt.
 - **Réglages** — les seuils qui décident de ce qui remonte jusqu'à vous.
 
 ### Qui peut faire quoi
@@ -418,6 +419,48 @@ Si une pièce tardive doit malgré tout entrer dans un mois clos, un
 utilisateur **settings** peut **réouvrir** le mois, avec un motif
 obligatoire. La réouverture est auditée (acteur, date, motif) ; après
 correction, refermez le mois par le même parcours de contrôles.
+
+## Déclarer la TVA du mois
+
+L'écran **TVA** (sous États) prépare la déclaration du mois choisi. Elle
+est **calculée, jamais figée** : TVA collectée et récupérable ventilée par
+nature depuis les écritures comptabilisées du mois — les mêmes chiffres que
+l'état TVA des États sur la même période —, ventilation par taux du pack
+pays (une ligne sans règle connue du pack paraît dans un seau « règle
+inconnue », jamais fusionnée dans un taux), et **crédit antérieur** lu au
+solde du compte de crédit du pack à la veille du mois. Aucune mémoire de
+déclaration ne se substitue à ce solde : si le mois précédent s'est terminé
+en crédit sans que la liquidation soit comptabilisée, l'écran l'avertit et
+propose l'écriture de report **en brouillon** — à relire et à saisir
+manuellement dans le Grand livre, rien n'est créé ni comptabilisé
+automatiquement. Tant que ce brouillon n'est pas comptabilisé, le crédit ne
+se reporte pas.
+
+Le **registre** liste chaque opération TVA du mois (date, tiers, référence
+de facture, base HT quand elle est reprise des lignes principales, taux,
+TVA, sens, compte, état vérifié), filtrable par sens et par recherche. Les
+pièces encore en attente de validation sont exclues du calcul mais
+**nommées** dans les contrôles, avec un lien vers l'écran concerné. Un
+dossier déclaré non assujetti affiche un bandeau explicite et les mêmes
+chiffres, jamais un écran vide ; un mois sans TVA affiche une déclaration
+à zéro explicite.
+
+Tant que le mois est ouvert, la déclaration est **provisoire**. Une fois le
+mois clôturé dans **Clôture**, elle devient **arrêtée** — la déclaration ne
+clôture jamais le mois elle-même. Le dépôt reste **manuel** sur le portail
+de l'administration (OTR au Togo) : l'application ne transmet rien. Après
+le dépôt, enregistrez-le dans l'écran TVA (date, référence, note ; droit
+**Validation**) : les totaux tels que déposés sont conservés avec l'acteur.
+Un second dépôt actif est refusé ; pour corriger, un utilisateur
+**Réglages** révoque d'abord le dépôt avec un motif, puis un nouveau dépôt
+peut être enregistré. Si le mois est ensuite rouvert et corrigé, l'écran
+signale l'**écart** entre les totaux déposés et les totaux recalculés,
+champ par champ, avec la date du dépôt.
+
+La déclaration s'exporte en CSV, le registre aussi — mêmes chiffres que
+l'écran — et la page imprimable reprend totaux et ventilation par taux.
+Hors périmètre : télédéclaration, format officiel du portail, crédit
+remboursable (report seulement) et déclaration annuelle.
 
 ## 8. Justifier : la piste d'audit
 

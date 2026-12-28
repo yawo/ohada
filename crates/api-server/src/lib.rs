@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use core_accounting::tax::{TaxError, TaxRuleBook};
@@ -46,6 +46,7 @@ pub(crate) mod reconciliation;
 mod suggestions;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub(crate) mod vat_declaration;
 pub mod wave_sync;
 pub mod whatsapp_intake;
 pub mod whatsapp_meta;
@@ -1285,6 +1286,12 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/periods/:period/close",
     "/tenants/:tenant_id/periods/:period/reopen",
     "/tenants/:tenant_id/periods/:period/package",
+    "/tenants/:tenant_id/vat/declarations/:period",
+    "/tenants/:tenant_id/vat/declarations/:period/register",
+    "/tenants/:tenant_id/vat/declarations/:period/declaration.csv",
+    "/tenants/:tenant_id/vat/declarations/:period/register.csv",
+    "/tenants/:tenant_id/vat/declarations/:period/filing",
+    "/tenants/:tenant_id/vat/declarations/:period/filing/:filing_id",
 ];
 
 async fn openapi_spec() -> impl IntoResponse {
@@ -2431,6 +2438,30 @@ pub fn router(state: AppState) -> Router {
             "/tenants/:tenant_id/periods/:period/package",
             get(periods::period_package),
         )
+        .route(
+            "/tenants/:tenant_id/vat/declarations/:period",
+            get(vat_declaration::get_declaration),
+        )
+        .route(
+            "/tenants/:tenant_id/vat/declarations/:period/register",
+            get(vat_declaration::get_register),
+        )
+        .route(
+            "/tenants/:tenant_id/vat/declarations/:period/declaration.csv",
+            get(vat_declaration::get_declaration_csv),
+        )
+        .route(
+            "/tenants/:tenant_id/vat/declarations/:period/register.csv",
+            get(vat_declaration::get_register_csv),
+        )
+        .route(
+            "/tenants/:tenant_id/vat/declarations/:period/filing",
+            post(vat_declaration::post_filing),
+        )
+        .route(
+            "/tenants/:tenant_id/vat/declarations/:period/filing/:filing_id",
+            delete(vat_declaration::delete_filing),
+        )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -2769,7 +2800,7 @@ fn queue_summary_invoice_date(value: &Value) -> Option<String> {
 /// persistée jointe par tenant : v1 = payload brut, v2 = normalisé
 /// versionné uniquement (jamais le brut v2, jamais de repli).
 /// Fournisseur, référence et date absents ou illisibles = `null`.
-fn queue_summary_identity(
+pub(crate) fn queue_summary_identity(
     schema_version: Option<&str>,
     payload_json: Option<&str>,
     normalized_json: Option<&str>,
@@ -6820,6 +6851,14 @@ mod tests {
                  closed_note TEXT, closed_warnings_json TEXT, reopened_at TEXT,
                  reopened_by TEXT, reopen_note TEXT, UNIQUE (tenant_id, period_key)
              );
+             CREATE TABLE vat_filings (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, period_key TEXT NOT NULL,
+                 filed_at TEXT NOT NULL, filed_by TEXT NOT NULL, reference TEXT,
+                 note TEXT, totals_json TEXT NOT NULL, created_at TEXT NOT NULL,
+                 revoked_at TEXT, revoked_by TEXT, revoke_note TEXT
+             );
+             CREATE UNIQUE INDEX uq_vat_filings_active
+                 ON vat_filings (tenant_id, period_key) WHERE revoked_at IS NULL;
              CREATE TABLE exemption_traces (
                  id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, exemption TEXT NOT NULL,
                  basis TEXT, created_at TEXT NOT NULL
@@ -15966,6 +16005,676 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{balance}");
         assert_eq!(balance["total_debit_xof"], "11800");
         assert_eq!(balance["total_credit_xof"], "11800");
+        Ok(())
+    }
+
+    /// #201 bout en bout sur état persisté (dossier TG fictif) :
+    /// crédit de janvier non comptabilisé (avertissement + brouillon
+    /// de report équilibré, aucune écriture créée), report après
+    /// comptabilisation manuelle de la liquidation, déclaration
+    /// provisoire de février identique à l'état TVA #193, registre
+    /// sommé par rôle, règle inconnue en seau séparé, pièces en
+    /// attente exclues mais nommées, dépôt refusé mois ouvert (409),
+    /// clôture #196, dépôt, double envoi refusé, révocation motivée
+    /// (scope settings), nouveau dépôt, réouverture + correction =
+    /// écart signalé avec gap et date de dépôt, CSV identiques,
+    /// non-assujetti en bandeau chiffres inchangés, mois vide à zéro
+    /// explicite, scopes et isolation sur les six routes.
+    #[tokio::test]
+    async fn vat_declaration_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        sqlx::raw_sql(
+            "INSERT INTO accounts (code, label, class, normal_balance, is_postable) VALUES \
+             ('4441', 'État, TVA due', 4, 'CREDIT', 1), \
+             ('4449', 'État, crédit de TVA à reporter', 4, 'DEBIT', 1) \
+             ON CONFLICT (code) DO NOTHING;",
+        )
+        .execute(&pool)
+        .await?;
+        for (id, actor, token, scopes) in [
+            ("tok-vat-read-b", "reader-b", "token-vat-read-b", "read"),
+            ("tok-vat-hitl-b", "hitl-b", "token-vat-hitl-b", "hitl"),
+            (
+                "tok-vat-settings-b",
+                "settings-b",
+                "token-vat-settings-b",
+                "settings",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+                 VALUES ($1, 'tenant-b', $2, $3, $4, 'now')",
+            )
+            .bind(id)
+            .bind(actor)
+            .bind(hash_token(&tokens.hash_key, token)?)
+            .bind(scopes)
+            .execute(&pool)
+            .await?;
+        }
+        let read_b = "token-vat-read-b";
+        let hitl_b = "token-vat-hitl-b";
+        let settings_b = "token-vat-settings-b";
+        let declaration_uri = "/tenants/tenant-b/vat/declarations/2026-02";
+        let control_codes = |value: &Value| -> Vec<String> {
+            value["controls"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row["code"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Janvier : achat base 100 000 (TVA 18 000), vente base
+        // 50 000 (TVA 9 000) : crédit de 9 000 à reporter.
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "v201-jan-purchase",
+            "HA",
+            "2026-01-10",
+            "POSTED",
+            None,
+            &[
+                ("604", 100000, 0, "PRINCIPAL"),
+                ("4452", 18000, 0, "VAT_INPUT"),
+                ("401", 0, 118000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "v201-jan-sale",
+            "VE",
+            "2026-01-20",
+            "POSTED",
+            None,
+            &[
+                ("411", 59000, 0, "THIRD_PARTY"),
+                ("701", 0, 50000, "PRINCIPAL"),
+                ("4431", 0, 9000, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE journal_lines SET tax_rule_id = 'TG_VAT_STANDARD' \
+             WHERE tenant_id = 'tenant-b' AND account_code IN ('4431', '4452')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "UPDATE journal_lines SET third_party_id = 'tp-supplier-tenant-b' \
+             WHERE tenant_id = 'tenant-b' AND line_role = 'THIRD_PARTY'",
+        )
+        .execute(&pool)
+        .await?;
+
+        // Février avant liquidation de janvier : crédit antérieur lu
+        // au solde (0), avertissement + brouillon proposé, et
+        // surtout aucune écriture créée par la lecture.
+        let entries_before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE tenant_id = 'tenant-b'")
+                .fetch_one(&pool)
+                .await?;
+        let (status, february) =
+            fetch_json_req(app.clone(), read_b, "GET", declaration_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{february}");
+        assert_eq!(february["status"], "PROVISIONAL");
+        assert_eq!(february["totals"]["prior_credit_xof"], "0");
+        assert_eq!(
+            february["totals"]["prior_credit_origin"]["unbooked_credit_xof"],
+            "9000"
+        );
+        assert_eq!(february["totals"]["prior_credit_origin"]["booked"], false);
+        assert!(control_codes(&february).contains(&"PRIOR_CREDIT_NOT_BOOKED".to_owned()));
+        let draft = &february["proposed_carry_entry"];
+        assert_eq!(draft["status"], "DRAFT_PROPOSED");
+        assert_eq!(draft["amount_xof"], "9000");
+        assert_eq!(draft["entry_date"], "2026-01-31");
+        assert_eq!(draft["total_debit_xof"], draft["total_credit_xof"]);
+        let draft_lines = draft["lines"].as_array().expect("lignes brouillon");
+        assert!(draft_lines
+            .iter()
+            .any(|line| line["account_code"] == "4449" && line["debit_xof"] == "9000"));
+        let entries_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM journal_entries WHERE tenant_id = 'tenant-b'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(entries_before, entries_after, "aucune écriture créée");
+
+        // Liquidation de janvier comptabilisée manuellement (le
+        // brouillon, posté par l'humain) : le crédit se reporte.
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "v201-jan-liquidation",
+            "OD",
+            "2026-01-31",
+            "POSTED",
+            None,
+            &[
+                ("4431", 9000, 0, "OTHER"),
+                ("4449", 9000, 0, "OTHER"),
+                ("4452", 0, 18000, "OTHER"),
+            ],
+        )
+        .await?;
+
+        // Février : vente 200 000/36 000, achat 50 000/9 000, achat
+        // règle inconnue 10 000/1 800, pièce en attente exclue.
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "v201-feb-sale",
+            "VE",
+            "2026-02-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 236000, 0, "THIRD_PARTY"),
+                ("701", 0, 200000, "PRINCIPAL"),
+                ("4431", 0, 36000, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "v201-feb-purchase",
+            "HA",
+            "2026-02-10",
+            "POSTED",
+            None,
+            &[
+                ("604", 50000, 0, "PRINCIPAL"),
+                ("4452", 9000, 0, "VAT_INPUT"),
+                ("401", 0, 59000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "v201-feb-unknown",
+            "HA",
+            "2026-02-12",
+            "POSTED",
+            None,
+            &[
+                ("604", 10000, 0, "PRINCIPAL"),
+                ("4452", 1800, 0, "VAT_INPUT"),
+                ("401", 0, 11800, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "v201-feb-pending",
+            "VE",
+            "2026-02-15",
+            "PENDING_HITL",
+            None,
+            &[
+                ("411", 999000, 0, "THIRD_PARTY"),
+                ("4431", 0, 999000, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE journal_lines SET tax_rule_id = 'TG_VAT_STANDARD' \
+             WHERE tenant_id = 'tenant-b' AND entry_id IN ('v201-feb-sale', 'v201-feb-purchase') \
+               AND account_code IN ('4431', '4452')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "UPDATE journal_lines SET tax_rule_id = 'REGLE_INCONNUE' \
+             WHERE tenant_id = 'tenant-b' AND entry_id = 'v201-feb-unknown' \
+               AND account_code = '4452'",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "UPDATE journal_lines SET third_party_id = 'tp-supplier-tenant-b' \
+             WHERE tenant_id = 'tenant-b' AND line_role = 'THIRD_PARTY'",
+        )
+        .execute(&pool)
+        .await?;
+
+        let (status, february) =
+            fetch_json_req(app.clone(), read_b, "GET", declaration_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{february}");
+        assert_eq!(february["status"], "PROVISIONAL");
+        assert_eq!(february["pack_id"], "tg-2026-v2-2");
+        assert!(february["pack_content_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.starts_with("sha256:")));
+        assert_eq!(february["totals"]["collected_xof"], "36000");
+        assert_eq!(february["totals"]["recoverable_total_xof"], "10800");
+        assert_eq!(february["totals"]["prior_credit_xof"], "9000");
+        assert_eq!(
+            february["totals"]["prior_credit_origin"]["as_of"],
+            "2026-01-31"
+        );
+        assert_eq!(february["totals"]["net_due_xof"], "16200");
+        assert_eq!(february["totals"]["credit_to_carry_xof"], "0");
+        assert_eq!(february["proposed_carry_entry"], Value::Null);
+        let codes = control_codes(&february);
+        assert!(codes.contains(&"UNKNOWN_TAX_RULE".to_owned()), "{codes:?}");
+        assert!(codes.contains(&"UNPOSTED_ENTRIES".to_owned()), "{codes:?}");
+        assert!(!codes.contains(&"PRIOR_CREDIT_NOT_BOOKED".to_owned()));
+        // Ventilation : taux du pack + seau règle inconnue séparé.
+        let split = february["rate_split"].as_array().expect("ventilation");
+        let unknown = split
+            .iter()
+            .find(|bucket| bucket["unknown_rule"] == true)
+            .expect("seau inconnu");
+        assert_eq!(unknown["amount_xof"], "1800");
+        assert_eq!(unknown["rate_bp"], Value::Null);
+        let standard = split
+            .iter()
+            .find(|bucket| bucket["direction"] == "COLLECTED")
+            .expect("collectée 18 %");
+        assert_eq!(standard["rate_bp"], 1800);
+        assert_eq!(standard["base_xof"], "200000");
+
+        // Mêmes chiffres que l'état TVA #193 sur la même période.
+        let (status, vat_report) = fetch_json_req(
+            app.clone(),
+            read_b,
+            "GET",
+            "/tenants/tenant-b/reports/vat?from=2026-02-01&to=2026-02-28",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{vat_report}");
+        assert_eq!(
+            vat_report["collected_xof"],
+            february["totals"]["collected_xof"]
+        );
+        assert_eq!(
+            vat_report["recoverable_total_xof"],
+            february["totals"]["recoverable_total_xof"]
+        );
+
+        // Registre : somme par rôle = totaux, pagination, filtres.
+        let (status, register) = fetch_json_req(
+            app.clone(),
+            read_b,
+            "GET",
+            &format!("{declaration_uri}/register?limit=2"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{register}");
+        assert_eq!(register["total_count"], 3);
+        assert_eq!(register["rows"].as_array().map(Vec::len), Some(2));
+        let cursor = register["next_cursor"]
+            .as_str()
+            .expect("curseur")
+            .to_owned();
+        let (status, register_page2) = fetch_json_req(
+            app.clone(),
+            read_b,
+            "GET",
+            &format!("{declaration_uri}/register?limit=2&cursor={cursor}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{register_page2}");
+        assert_eq!(register_page2["rows"].as_array().map(Vec::len), Some(1));
+        assert_eq!(register_page2["next_cursor"], Value::Null);
+        let (status, deductible) = fetch_json_req(
+            app.clone(),
+            read_b,
+            "GET",
+            &format!("{declaration_uri}/register?direction=DEDUCTIBLE"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{deductible}");
+        let deductible_sum: i64 = deductible["rows"]
+            .as_array()
+            .expect("lignes")
+            .iter()
+            .filter_map(|row| row["amount_xof"].as_str()?.parse::<i64>().ok())
+            .sum();
+        assert_eq!(deductible_sum, 10800);
+        assert!(deductible["rows"]
+            .as_array()
+            .expect("lignes")
+            .iter()
+            .any(|row| row["unknown_rule"] == true
+                && row["tax_rule_id"] == "REGLE_INCONNUE"
+                && row["third_party_name"] == "Fournisseur test"));
+
+        // Dépôt mois ouvert : 409 nommé ; scopes stricts.
+        let filing_body = r#"{"filed_at":"2026-03-10","reference":"OTR-FICTIF-1"}"#;
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            hitl_b,
+            "POST",
+            &format!("{declaration_uri}/filing"),
+            filing_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "vat_declaration_not_final");
+        for token in [read_b, settings_b] {
+            let (status, _) = fetch_json_req(
+                app.clone(),
+                token,
+                "POST",
+                &format!("{declaration_uri}/filing"),
+                filing_body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        for token in [hitl_b, settings_b] {
+            let (status, _) =
+                fetch_json_req(app.clone(), token, "GET", declaration_uri, "").await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "lecture scope read seul");
+        }
+
+        // Clôture de février (#196) : lever la pièce en attente
+        // (fixture), acquitter les avertissements présents.
+        sqlx::query("DELETE FROM journal_lines WHERE entry_id = 'v201-feb-pending'")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM journal_entries WHERE id = 'v201-feb-pending'")
+            .execute(&pool)
+            .await?;
+        let (status, controls) = fetch_json_req(
+            app.clone(),
+            read_b,
+            "GET",
+            "/tenants/tenant-b/periods/2026-02/controls",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{controls}");
+        let warnings: Vec<String> = controls["controls"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .filter(|row| row["severity"] == "WARNING" && row["count"].as_i64() != Some(0))
+            .filter_map(|row| row["code"].as_str().map(str::to_owned))
+            .collect();
+        let close_body = json!({ "acknowledged_warnings": warnings }).to_string();
+        let (status, closed) = fetch_json_req(
+            app.clone(),
+            settings_b,
+            "POST",
+            "/tenants/tenant-b/periods/2026-02/close",
+            &close_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+
+        // Arrêtée, chiffres identiques avant/après clôture et dépôt.
+        let (status, final_declaration) =
+            fetch_json_req(app.clone(), read_b, "GET", declaration_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{final_declaration}");
+        assert_eq!(final_declaration["status"], "FINAL");
+        assert_eq!(final_declaration["totals"], february["totals"]);
+        let (status, filed) = fetch_json_req(
+            app.clone(),
+            hitl_b,
+            "POST",
+            &format!("{declaration_uri}/filing"),
+            filing_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{filed}");
+        assert_eq!(filed["totals"], february["totals"]);
+        assert_eq!(filed["latest_filing"]["filed_at"], "2026-03-10");
+        assert_eq!(filed["latest_filing"]["filed_by"], "hitl-b");
+        assert_eq!(filed["latest_filing"]["reference"], "OTR-FICTIF-1");
+        assert_eq!(filed["latest_filing"]["totals"]["net_due_xof"], "16200");
+        assert_eq!(filed["latest_filing"]["drift"]["has_drift"], false);
+        let filing_id = filed["latest_filing"]["id"]
+            .as_str()
+            .expect("filing id")
+            .to_owned();
+        // Double envoi : refusé, un seul dépôt actif.
+        let (status, duplicate) = fetch_json_req(
+            app.clone(),
+            hitl_b,
+            "POST",
+            &format!("{declaration_uri}/filing"),
+            filing_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+        assert_eq!(duplicate["code"], "vat_filing_exists");
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM vat_filings WHERE tenant_id = 'tenant-b' AND revoked_at IS NULL",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(active, 1);
+
+        // CSV : mêmes chiffres que l'écran.
+        let csv_response = request(
+            app.clone(),
+            read_b,
+            "GET",
+            &format!("{declaration_uri}/declaration.csv"),
+            "",
+        )
+        .await;
+        assert_eq!(csv_response.status(), StatusCode::OK);
+        let csv_text = String::from_utf8(
+            to_bytes(csv_response.into_body(), usize::MAX)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(csv_text.contains("tva_nette_due_xof;16200"), "{csv_text}");
+        assert!(csv_text.contains("credit_anterieur_xof;9000"), "{csv_text}");
+        let register_csv_response = request(
+            app.clone(),
+            read_b,
+            "GET",
+            &format!("{declaration_uri}/register.csv"),
+            "",
+        )
+        .await;
+        let register_csv_text = String::from_utf8(
+            to_bytes(register_csv_response.into_body(), usize::MAX)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(
+            register_csv_text.contains("regle_inconnue"),
+            "{register_csv_text}"
+        );
+        assert_eq!(register_csv_text.lines().count(), 4);
+
+        // Révocation : scope settings + motif obligatoire, auditée.
+        for token in [read_b, hitl_b] {
+            let (status, _) = fetch_json_req(
+                app.clone(),
+                token,
+                "DELETE",
+                &format!("{declaration_uri}/filing/{filing_id}"),
+                r#"{"note":"erreur de référence"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            settings_b,
+            "DELETE",
+            &format!("{declaration_uri}/filing/{filing_id}"),
+            r#"{"note":"  "}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, revoked) = fetch_json_req(
+            app.clone(),
+            settings_b,
+            "DELETE",
+            &format!("{declaration_uri}/filing/{filing_id}"),
+            r#"{"note":"erreur de référence"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{revoked}");
+        assert_eq!(revoked["latest_filing"], Value::Null);
+        assert_eq!(revoked["filings"][0]["revoked_by"], "settings-b");
+        // Déjà révoqué : 409 ; inconnu : 404.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            settings_b,
+            "DELETE",
+            &format!("{declaration_uri}/filing/{filing_id}"),
+            r#"{"note":"encore"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            settings_b,
+            "DELETE",
+            &format!("{declaration_uri}/filing/inconnu"),
+            r#"{"note":"encore"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Nouveau dépôt après révocation.
+        let (status, refiled) = fetch_json_req(
+            app.clone(),
+            hitl_b,
+            "POST",
+            &format!("{declaration_uri}/filing"),
+            r#"{"filed_at":"2026-03-12","reference":"OTR-FICTIF-2"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{refiled}");
+        assert_eq!(refiled["latest_filing"]["reference"], "OTR-FICTIF-2");
+        // Horodatages à la seconde : compter par action plutôt
+        // qu'ordonner (dépôt, révocation, nouveau dépôt).
+        for (action, expected) in [
+            ("VAT_DECLARATION_FILED", 2),
+            ("VAT_DECLARATION_FILING_REVOKED", 1),
+        ] {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-b' AND action = $1",
+            )
+            .bind(action)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(count, expected, "{action}");
+        }
+
+        // Réouverture + correction : écart signalé, gap et date.
+        let (status, reopened) = fetch_json_req(
+            app.clone(),
+            settings_b,
+            "POST",
+            "/tenants/tenant-b/periods/2026-02/reopen",
+            r#"{"note":"vente oubliée"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reopened}");
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "v201-feb-correction",
+            "VE",
+            "2026-02-20",
+            "POSTED",
+            None,
+            &[
+                ("411", 59000, 0, "THIRD_PARTY"),
+                ("701", 0, 50000, "PRINCIPAL"),
+                ("4431", 0, 9000, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        let (status, drifted) =
+            fetch_json_req(app.clone(), read_b, "GET", declaration_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{drifted}");
+        assert_eq!(drifted["status"], "PROVISIONAL");
+        assert_eq!(drifted["totals"]["net_due_xof"], "25200");
+        assert_eq!(drifted["latest_filing"]["filed_at"], "2026-03-12");
+        assert_eq!(drifted["latest_filing"]["drift"]["has_drift"], true);
+        let differences = drifted["latest_filing"]["drift"]["differences"]
+            .as_array()
+            .expect("écarts");
+        let net_gap = differences
+            .iter()
+            .find(|difference| difference["field"] == "net_due_xof")
+            .expect("écart net");
+        assert_eq!(net_gap["filed_xof"], "16200");
+        assert_eq!(net_gap["current_xof"], "25200");
+        assert_eq!(net_gap["gap_xof"], "9000");
+        assert!(control_codes(&drifted).contains(&"FILING_DRIFT".to_owned()));
+
+        // Non-assujetti : bandeau explicite, chiffres inchangés.
+        sqlx::query("UPDATE tenants SET vat_liable = 0 WHERE id = 'tenant-b'")
+            .execute(&pool)
+            .await?;
+        let (status, non_liable) =
+            fetch_json_req(app.clone(), read_b, "GET", declaration_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{non_liable}");
+        assert_eq!(non_liable["vat_liable"], false);
+        assert_eq!(non_liable["vat_liable_label"], "non assujetti");
+        assert_eq!(non_liable["totals"], drifted["totals"]);
+        assert!(control_codes(&non_liable).contains(&"VAT_NOT_LIABLE".to_owned()));
+
+        // Mois sans TVA (dossier CI) : zéro explicite, pas un vide.
+        let (status, empty) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/vat/declarations/2026-02",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["totals"]["collected_xof"], "0");
+        assert_eq!(empty["totals"]["recoverable_total_xof"], "0");
+        assert_eq!(empty["totals"]["net_due_xof"], "0");
+        assert_eq!(empty["totals"]["side"], "ZERO");
+        assert_eq!(empty["register_line_count"], 0);
+        assert_eq!(empty["rate_split"].as_array().map(Vec::len), Some(0));
+
+        // Isolation tenant sur les six routes.
+        for (method, uri, body) in [
+            ("GET", declaration_uri.to_owned(), ""),
+            ("GET", format!("{declaration_uri}/register"), ""),
+            ("GET", format!("{declaration_uri}/declaration.csv"), ""),
+            ("GET", format!("{declaration_uri}/register.csv"), ""),
+            (
+                "POST",
+                format!("{declaration_uri}/filing"),
+                r#"{"filed_at":"2026-03-10"}"#,
+            ),
+            (
+                "DELETE",
+                format!("{declaration_uri}/filing/{filing_id}"),
+                r#"{"note":"intrusion"}"#,
+            ),
+        ] {
+            let response = request(app.clone(), &tokens.a, method, &uri, body).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        // Période invalide refusée.
+        let (status, _) = fetch_json_req(
+            app,
+            read_b,
+            "GET",
+            "/tenants/tenant-b/vat/declarations/2026-13",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         Ok(())
     }
 

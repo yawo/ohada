@@ -1208,6 +1208,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/vat/declarations/{period}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Déclaration TVA du mois
+         * @description Exige le scope read, tenant du principal seulement. Déclaration calculée, jamais figée : écritures POSTED du mois (rôles du pack, mêmes chiffres que l'état TVA #193 sur la même période) plus solde du compte de crédit du pack à la veille du mois (crédit antérieur, jamais une mémoire de déclaration). PROVISIONAL si le mois est ouvert, FINAL (arrêtée) s'il est clos (#196) ; la déclaration ne clôture jamais le mois. Ventilation par taux via tax_rule_id du pack, seau règle inconnue jamais fusionné. Contrôles structurés (pièces en attente exclues mais nommées, crédit antérieur non comptabilisé avec brouillon de report proposé, écart de dépôt). Dossier non assujetti (#197) : bandeau, chiffres inchangés. Mois sans TVA : déclaration à zéro explicite.
+         */
+        get: operations["getVatDeclaration"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/vat/declarations/{period}/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Registre TVA du mois
+         * @description Exige le scope read. Une ligne par opération TVA POSTED du mois (date, document, tiers, référence facture, base HT reprise des lignes principales ou null, taux du pack via tax_rule_id ou règle inconnue, TVA signée, sens, compte et rôle du pack, état vérifié). Pagination par curseur (dernier id de ligne rendu), filtres direction et q. La somme du registre par rôle égale les totaux de la déclaration.
+         */
+        get: operations["getVatRegister"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/vat/declarations/{period}/declaration.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Déclaration TVA du mois en CSV
+         * @description Exige le scope read. Mêmes chiffres que l'écran, générés depuis le même calcul.
+         */
+        get: operations["getVatDeclarationCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/vat/declarations/{period}/register.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Registre TVA du mois en CSV
+         * @description Exige le scope read. Registre complet, mêmes lignes que l'écran.
+         */
+        get: operations["getVatRegisterCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/vat/declarations/{period}/filing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enregistrer le dépôt manuel de la déclaration
+         * @description Exige le scope hitl. Le dépôt reste manuel (portail OTR) : rien n'est transmis, l'application enregistre date, acteur, référence, note et totaux tels que déposés. 409 vat_declaration_not_final si le mois n'est pas clos, 409 vat_filing_exists si un dépôt actif existe déjà (double envoi ; révoquer d'abord). Audit VAT_DECLARATION_FILED. Renvoie la déclaration recalculée avec le dépôt.
+         */
+        post: operations["postVatFiling"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/vat/declarations/{period}/filing/{filing_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Révoquer un dépôt de déclaration TVA
+         * @description Exige le scope settings, motif obligatoire. Révocation tracée (audit VAT_DECLARATION_FILING_REVOKED), 404 hors dossier/mois, 409 si déjà révoqué. Après révocation, un nouveau dépôt peut être enregistré. Renvoie la déclaration recalculée.
+         */
+        delete: operations["deleteVatFiling"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2466,6 +2586,235 @@ export interface components {
             closed_by: string | null;
             closed_at: string | null;
             exports: components["schemas"]["PeriodPackageExport"][];
+        };
+        VatDeclarationRoleTotal: {
+            /** @enum {string} */
+            role: "VAT_COLLECTED" | "VAT_RECOVERABLE_FIXED_ASSETS" | "VAT_RECOVERABLE_PURCHASES" | "VAT_RECOVERABLE_OTHER_1" | "VAT_RECOVERABLE_OTHER_2";
+            account_code: string;
+            label: string;
+            verified: boolean;
+            /** @description Montant i64 XOF en string */
+            amount_xof: string;
+            /** @description Montant i64 XOF en string */
+            base_xof: string | null;
+            base_complete: boolean;
+        };
+        VatPriorCreditOrigin: {
+            /** @enum {string} */
+            kind: "CREDIT_ACCOUNT_BALANCE";
+            /** Format: date */
+            as_of: string;
+            previous_period: string;
+            /** @description Montant i64 XOF en string */
+            previous_period_credit_to_carry_xof: string;
+            booked: boolean;
+            /** @description Montant i64 XOF en string */
+            unbooked_credit_xof: string;
+            /** @description Montant i64 XOF en string */
+            excess_credit_xof: string;
+        };
+        VatDeclarationTotals: {
+            /** @description Montant i64 XOF en string */
+            collected_xof: string;
+            collected_role: components["schemas"]["VatDeclarationRoleTotal"];
+            /** @description Montant i64 XOF en string */
+            recoverable_total_xof: string;
+            recoverable_by_nature: components["schemas"]["VatDeclarationRoleTotal"][];
+            /** @description Montant i64 XOF en string */
+            prior_credit_xof: string;
+            prior_credit_account_code: string;
+            prior_credit_account_label: string;
+            prior_credit_origin: components["schemas"]["VatPriorCreditOrigin"];
+            /** @description Montant i64 XOF en string */
+            net_before_prior_credit_xof: string;
+            /** @description Montant i64 XOF en string */
+            net_due_xof: string;
+            /** @description Montant i64 XOF en string */
+            credit_to_carry_xof: string;
+            /** @enum {string} */
+            side: "DUE" | "CREDIT_CARRY_FORWARD" | "ZERO";
+            net_account_code: string;
+            net_account_label: string;
+        };
+        VatRateSplitBucket: {
+            /** @enum {string} */
+            direction: "COLLECTED" | "DEDUCTIBLE";
+            /** @enum {string} */
+            role: "VAT_COLLECTED" | "VAT_RECOVERABLE_FIXED_ASSETS" | "VAT_RECOVERABLE_PURCHASES" | "VAT_RECOVERABLE_OTHER_1" | "VAT_RECOVERABLE_OTHER_2";
+            account_code: string;
+            account_label: string;
+            tax_rule_id: string | null;
+            /**
+             * Format: int64
+             * @description Taux du pack via tax_rule_id, jamais un taux libre ; null = règle inconnue
+             */
+            rate_bp: number | null;
+            rule_verified: boolean | null;
+            unknown_rule: boolean;
+            /** @description Montant i64 XOF en string */
+            base_xof: string | null;
+            base_complete: boolean;
+            /** @description Montant i64 XOF en string */
+            amount_xof: string;
+            /** Format: int64 */
+            line_count: number;
+        };
+        VatDeclarationControl: {
+            /** @enum {string} */
+            code: "PENDING_HITL_PIECES" | "UNPOSTED_ENTRIES" | "BLOCKED_PIECES" | "UNKNOWN_TAX_RULE" | "UNVERIFIED_TAX_RULE" | "BASE_NOT_ALLOCATED" | "UNVERIFIED_VAT_MAPPINGS" | "VAT_NOT_LIABLE" | "VAT_SITUATION_UNDECLARED" | "PRIOR_CREDIT_NOT_BOOKED" | "PRIOR_CREDIT_EXCESS" | "CREDIT_ACCOUNT_CREDIT_BALANCE" | "FILING_DRIFT";
+            /** @enum {string} */
+            severity: "WARNING";
+            /** Format: int64 */
+            count: number;
+            /** @enum {string} */
+            screen: "hitl" | "ledger" | "reports" | "settings" | "vat";
+            items: string[];
+        };
+        VatProposedCarryLine: {
+            account_code: string;
+            label: string;
+            /** @description Montant i64 XOF en string */
+            debit_xof: string;
+            /** @description Montant i64 XOF en string */
+            credit_xof: string;
+            /** @enum {string} */
+            line_role: "OTHER";
+        };
+        VatProposedCarryEntry: {
+            /** @enum {string} */
+            status: "DRAFT_PROPOSED";
+            /** Format: date */
+            entry_date: string;
+            journal_code: string;
+            description: string;
+            /** @description Montant i64 XOF en string */
+            amount_xof: string;
+            lines: components["schemas"]["VatProposedCarryLine"][];
+            /** @description Montant i64 XOF en string */
+            total_debit_xof: string;
+            /** @description Montant i64 XOF en string */
+            total_credit_xof: string;
+        };
+        VatFiledTotals: {
+            /** @description Montant i64 XOF en string */
+            collected_xof: string;
+            /** @description Montant i64 XOF en string */
+            recoverable_total_xof: string;
+            /** @description Montant i64 XOF en string */
+            prior_credit_xof: string;
+            /** @description Montant i64 XOF en string */
+            net_due_xof: string;
+            /** @description Montant i64 XOF en string */
+            credit_to_carry_xof: string;
+        };
+        VatFilingDifference: {
+            field: string;
+            /** @description Montant i64 XOF en string */
+            filed_xof: string;
+            /** @description Montant i64 XOF en string */
+            current_xof: string;
+            /** @description Montant i64 XOF en string */
+            gap_xof: string | null;
+        };
+        VatFilingDrift: {
+            has_drift: boolean;
+            differences: components["schemas"]["VatFilingDifference"][];
+        };
+        VatFiling: {
+            id: string;
+            /** Format: date */
+            filed_at: string;
+            filed_by: string;
+            reference: string | null;
+            note: string | null;
+            totals: components["schemas"]["VatFiledTotals"];
+            created_at: string;
+            revoked_at: string | null;
+            revoked_by: string | null;
+            revoke_note: string | null;
+            drift: components["schemas"]["VatFilingDrift"];
+        };
+        VatDeclaration: {
+            tenant_id: string;
+            tenant_name: string | null;
+            period: string;
+            /** Format: date */
+            period_start: string;
+            /** Format: date */
+            period_end: string;
+            /**
+             * @description PROVISIONAL = provisoire (mois ouvert), FINAL = arrêtée (mois clos #196)
+             * @enum {string}
+             */
+            status: "PROVISIONAL" | "FINAL";
+            /** @enum {string} */
+            period_status: "OPEN" | "CLOSED";
+            /** @enum {string} */
+            country_code: "CI" | "TG" | "SN";
+            pack_id: string;
+            pack_version: string;
+            pack_content_hash: string;
+            vat_liable: boolean | null;
+            /** @enum {string} */
+            vat_liable_label: "non déclarée" | "assujetti" | "non assujetti";
+            totals: components["schemas"]["VatDeclarationTotals"];
+            rate_split: components["schemas"]["VatRateSplitBucket"][];
+            /** Format: int64 */
+            register_line_count: number;
+            controls: components["schemas"]["VatDeclarationControl"][];
+            proposed_carry_entry: components["schemas"]["VatProposedCarryEntry"] | null;
+            latest_filing: components["schemas"]["VatFiling"] | null;
+            filings: components["schemas"]["VatFiling"][];
+        };
+        VatRegisterRow: {
+            id: string;
+            entry_id: string;
+            /** Format: date */
+            entry_date: string;
+            description: string;
+            document_id: string | null;
+            invoice_reference: string | null;
+            third_party_id: string | null;
+            third_party_name: string | null;
+            /** @description Montant i64 XOF en string */
+            base_xof: string | null;
+            /** Format: int64 */
+            rate_bp: number | null;
+            tax_rule_id: string | null;
+            rule_verified: boolean | null;
+            unknown_rule: boolean;
+            /** @description Montant i64 XOF en string */
+            amount_xof: string;
+            /** @enum {string} */
+            direction: "COLLECTED" | "DEDUCTIBLE";
+            /** @enum {string} */
+            role: "VAT_COLLECTED" | "VAT_RECOVERABLE_FIXED_ASSETS" | "VAT_RECOVERABLE_PURCHASES" | "VAT_RECOVERABLE_OTHER_1" | "VAT_RECOVERABLE_OTHER_2";
+            account_code: string;
+            account_label: string;
+            mapping_verified: boolean;
+            verified: boolean;
+            reverses_entry_id: string | null;
+        };
+        VatRegisterPage: {
+            tenant_id: string;
+            period: string;
+            rows: components["schemas"]["VatRegisterRow"][];
+            /** Format: int64 */
+            total_count: number;
+            next_cursor: string | null;
+        };
+        VatFilingRequest: {
+            /**
+             * Format: date
+             * @description Date du dépôt manuel (portail OTR), YYYY-MM-DD
+             */
+            filed_at: string;
+            reference?: string | null;
+            note?: string | null;
+        };
+        VatFilingRevokeRequest: {
+            /** @description Motif de révocation, obligatoire */
+            note: string;
         };
     };
     responses: {
@@ -4765,6 +5114,191 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getVatDeclaration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Déclaration TVA du mois */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VatDeclaration"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getVatRegister: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                direction?: "COLLECTED" | "DEDUCTIBLE";
+                q?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registre TVA du mois */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VatRegisterPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getVatDeclarationCsv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Déclaration TVA en CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getVatRegisterCsv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registre TVA en CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    postVatFiling: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VatFilingRequest"];
+            };
+        };
+        responses: {
+            /** @description Déclaration avec dépôt enregistré */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VatDeclaration"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deleteVatFiling: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+                filing_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VatFilingRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Déclaration après révocation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VatDeclaration"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
         };
     };
