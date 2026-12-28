@@ -187,6 +187,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0038_third_party_tax_id_unique.sql",
         include_str!("../../../migrations/0038_third_party_tax_id_unique.sql"),
     ),
+    (
+        "0035_accounting_periods.sql",
+        include_str!("../../../migrations/0035_accounting_periods.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -335,6 +339,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0038_third_party_tax_id_unique.sql",
         include_str!("../../../migrations/0038_third_party_tax_id_unique.sql"),
+    ),
+    (
+        "0035_accounting_periods.sql",
+        include_str!("../../../migrations/0035_accounting_periods.sql"),
     ),
 ];
 

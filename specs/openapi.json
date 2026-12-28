@@ -3613,6 +3613,302 @@
           }
         }
       }
+    },
+    "/tenants/{tenant_id}/periods": {
+      "get": {
+        "operationId": "listPeriods",
+        "summary": "Mois comptables et statut de clôture",
+        "description": "Exige le scope read, tenant du principal seulement. Mois de la plage from/to (YYYY-MM ou YYYY-MM-DD, défaut 12 derniers mois) : statut OPEN/CLOSED, pièces HITL en attente, brouillons, écritures non comptabilisées, qui a clôturé et quand. Un mois sans ligne est ouvert.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Mois de la plage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeriodList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/periods/{period}/controls": {
+      "get": {
+        "operationId": "getPeriodControls",
+        "summary": "Contrôles de clôture du mois",
+        "description": "Exige le scope read. Contrôles structurés (code, sévérité BLOCKING/WARNING, compte, écran cible, pièces concernées) : HITL_OPEN et UNPOSTED_ENTRIES bloquants ; UNMATCHED_STATEMENT_LINES, NO_OPENING_ENTRY, UNVERIFIED_VAT_MAPPINGS et VAT_SITUATION_UNDECLARED en avertissement à acquitter.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Contrôles du mois",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeriodControls"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/periods/{period}/close": {
+      "post": {
+        "operationId": "closePeriod",
+        "summary": "Clôturer le mois",
+        "description": "Exige le scope settings (admin inclus). 409 period_close_blocked avec les contrôles bloquants s'il en reste, 400 si un avertissement présent n'est pas acquitté dans acknowledged_warnings, 409 period_closed si déjà clos. Audit PERIOD_CLOSED (acteur, date, avertissements acquittés). Ensuite toute écriture datée dans le mois est refusée 409 period_closed nommant le mois ; l'extourne datée du jour reste possible.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClosePeriodRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Mois clôturé",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeriodCloseResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/periods/{period}/reopen": {
+      "post": {
+        "operationId": "reopenPeriod",
+        "summary": "Réouvrir le mois",
+        "description": "Exige le scope settings (admin inclus), motif note obligatoire (400 sans), 409 period_not_closed si le mois n'est pas clos. Audit PERIOD_REOPENED (acteur, date, motif). Après réouverture l'écriture redevient possible.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReopenPeriodRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Mois réouvert",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeriodReopenResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/periods/{period}/package": {
+      "get": {
+        "operationId": "getPeriodPackage",
+        "summary": "Paquet du mois (manifeste et exports)",
+        "description": "Exige le scope read. Manifeste : période, pack id/version/empreinte, seuils du dossier, totaux de balance, net TVA signé, retenues par nature, nombre d'écritures POSTED, acteur et horodatage de clôture ; liens vers les exports existants (balance, TVA, récap retenues CSV, attestation par fournisseur présent). Mêmes chiffres avant et après clôture, aucune figure figée.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paquet du mois",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeriodPackage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3728,6 +4024,24 @@
         "properties": {
           "error": {
             "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "period": {
+            "type": "string"
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PeriodControl"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -7735,6 +8049,452 @@
           "document_supplier_name": {
             "type": "string",
             "nullable": true
+          }
+        }
+      },
+      "AccountingPeriod": {
+        "type": "object",
+        "required": [
+          "period",
+          "period_start",
+          "period_end",
+          "status",
+          "pending_hitl_count",
+          "draft_count",
+          "unposted_count",
+          "closed_at",
+          "closed_by",
+          "closed_note",
+          "reopened_at",
+          "reopened_by",
+          "reopen_note"
+        ],
+        "properties": {
+          "period": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}$"
+          },
+          "period_start": {
+            "type": "string",
+            "format": "date"
+          },
+          "period_end": {
+            "type": "string",
+            "format": "date"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "CLOSED"
+            ]
+          },
+          "pending_hitl_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "draft_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unposted_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "closed_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "closed_by": {
+            "type": "string",
+            "nullable": true
+          },
+          "closed_note": {
+            "type": "string",
+            "nullable": true
+          },
+          "reopened_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "reopened_by": {
+            "type": "string",
+            "nullable": true
+          },
+          "reopen_note": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "PeriodList": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "from",
+          "to",
+          "periods"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "periods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountingPeriod"
+            }
+          }
+        }
+      },
+      "PeriodControl": {
+        "type": "object",
+        "required": [
+          "code",
+          "severity",
+          "count",
+          "screen",
+          "items"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "HITL_OPEN",
+              "UNPOSTED_ENTRIES",
+              "UNMATCHED_STATEMENT_LINES",
+              "NO_OPENING_ENTRY",
+              "UNVERIFIED_VAT_MAPPINGS",
+              "VAT_SITUATION_UNDECLARED"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "BLOCKING",
+              "WARNING"
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "screen": {
+            "type": "string",
+            "enum": [
+              "hitl",
+              "ledger",
+              "reconciliation",
+              "reports",
+              "settings"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PeriodControls": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "period",
+          "period_start",
+          "period_end",
+          "status",
+          "can_close",
+          "controls"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "period": {
+            "type": "string"
+          },
+          "period_start": {
+            "type": "string",
+            "format": "date"
+          },
+          "period_end": {
+            "type": "string",
+            "format": "date"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "CLOSED"
+            ]
+          },
+          "can_close": {
+            "type": "boolean"
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PeriodControl"
+            }
+          }
+        }
+      },
+      "ClosePeriodRequest": {
+        "type": "object",
+        "properties": {
+          "acknowledged_warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "note": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ReopenPeriodRequest": {
+        "type": "object",
+        "required": [
+          "note"
+        ],
+        "properties": {
+          "note": {
+            "type": "string",
+            "description": "Motif obligatoire"
+          }
+        }
+      },
+      "PeriodCloseResult": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "period",
+          "acknowledged_warnings"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "period": {
+            "$ref": "#/components/schemas/AccountingPeriod"
+          },
+          "acknowledged_warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PeriodReopenResult": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "period"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "period": {
+            "$ref": "#/components/schemas/AccountingPeriod"
+          }
+        }
+      },
+      "PeriodPackageExport": {
+        "type": "object",
+        "required": [
+          "kind",
+          "label",
+          "url"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "trial_balance_csv",
+              "vat_csv",
+              "withholdings_csv",
+              "withholding_attestation"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "third_party_id": {
+            "type": "string"
+          }
+        }
+      },
+      "PeriodPackage": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "country_code",
+          "period",
+          "period_start",
+          "period_end",
+          "status",
+          "pack_id",
+          "pack_version",
+          "pack_content_hash",
+          "thresholds",
+          "entry_count",
+          "trial_balance",
+          "vat_net_xof",
+          "withholdings",
+          "withholding_total_xof",
+          "closed_by",
+          "closed_at",
+          "exports"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG",
+              "SN"
+            ]
+          },
+          "period": {
+            "type": "string"
+          },
+          "period_start": {
+            "type": "string",
+            "format": "date"
+          },
+          "period_end": {
+            "type": "string",
+            "format": "date"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "CLOSED"
+            ]
+          },
+          "pack_id": {
+            "type": "string"
+          },
+          "pack_version": {
+            "type": "string"
+          },
+          "pack_content_hash": {
+            "type": "string"
+          },
+          "thresholds": {
+            "type": "object",
+            "required": [
+              "hitl_amount_threshold_xof",
+              "hitl_confidence_threshold_bp",
+              "reconciliation_date_window_days"
+            ],
+            "properties": {
+              "hitl_amount_threshold_xof": {
+                "type": "string",
+                "pattern": "^-?[0-9]+$",
+                "description": "Montant i64 XOF en string"
+              },
+              "hitl_confidence_threshold_bp": {
+                "type": "integer"
+              },
+              "reconciliation_date_window_days": {
+                "type": "integer"
+              }
+            }
+          },
+          "entry_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "trial_balance": {
+            "type": "object",
+            "required": [
+              "total_debit_xof",
+              "total_credit_xof"
+            ],
+            "properties": {
+              "total_debit_xof": {
+                "type": "string",
+                "pattern": "^-?[0-9]+$",
+                "description": "Montant i64 XOF en string"
+              },
+              "total_credit_xof": {
+                "type": "string",
+                "pattern": "^-?[0-9]+$",
+                "description": "Montant i64 XOF en string"
+              }
+            }
+          },
+          "vat_net_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "withholdings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "nature",
+                "article",
+                "total_xof"
+              ],
+              "properties": {
+                "nature": {
+                  "type": "string",
+                  "enum": [
+                    "ART99",
+                    "ART98"
+                  ]
+                },
+                "article": {
+                  "type": "string"
+                },
+                "total_xof": {
+                  "type": "string",
+                  "pattern": "^-?[0-9]+$",
+                  "description": "Montant i64 XOF en string"
+                }
+              }
+            }
+          },
+          "withholding_total_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "closed_by": {
+            "type": "string",
+            "nullable": true
+          },
+          "closed_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "exports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PeriodPackageExport"
+            }
           }
         }
       }

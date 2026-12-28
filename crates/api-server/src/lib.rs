@@ -41,6 +41,7 @@ pub(crate) mod files_settings;
 pub(crate) mod fiscal_identity;
 pub mod ingestion;
 pub mod migrations;
+pub(crate) mod periods;
 pub(crate) mod reconciliation;
 mod suggestions;
 #[cfg(any(test, feature = "test-support"))]
@@ -1279,6 +1280,11 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/statement-lines/:line_id/ignore",
     "/tenants/:tenant_id/statement-lines/:line_id/split",
     "/tenants/:tenant_id/statement-lines/:line_id/allocations",
+    "/tenants/:tenant_id/periods",
+    "/tenants/:tenant_id/periods/:period/controls",
+    "/tenants/:tenant_id/periods/:period/close",
+    "/tenants/:tenant_id/periods/:period/reopen",
+    "/tenants/:tenant_id/periods/:period/package",
 ];
 
 async fn openapi_spec() -> impl IntoResponse {
@@ -1424,6 +1430,7 @@ async fn match_statement_line(
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     require_tenant_path(&principal, &tenant_id)?;
     let mut tx = state.pool.begin().await?;
+    periods::ensure_statement_line_period_open(&mut tx, &tenant_id, &line_id).await?;
     let suggestion = sqlx::query(
         "SELECT candidate_entry_id FROM match_suggestions          WHERE tenant_id = $1 AND id = $2 AND statement_line_id = $3",
     )
@@ -1620,6 +1627,7 @@ async fn ignore_statement_line(
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     require_tenant_path(&principal, &tenant_id)?;
     let mut tx = state.pool.begin().await?;
+    periods::ensure_statement_line_period_open(&mut tx, &tenant_id, &line_id).await?;
     let status: Option<String> = sqlx::query_scalar(
         "SELECT match_status FROM statement_lines WHERE tenant_id = $1 AND id = $2",
     )
@@ -1682,6 +1690,7 @@ async fn split_statement_line(
         return Err(bad_request("fee amount must be positive"));
     }
     let mut tx = state.pool.begin().await?;
+    periods::ensure_statement_line_period_open(&mut tx, &tenant_id, &line_id).await?;
     let row = sqlx::query(
         "SELECT l.financial_account_id, l.document_id, l.value_date, l.label, l.amount_xof,          l.counterparty, l.match_status, fa.kind FROM statement_lines l          JOIN financial_accounts fa ON fa.id = l.financial_account_id AND fa.tenant_id = l.tenant_id          WHERE l.tenant_id = $1 AND l.id = $2",
     )
@@ -1854,6 +1863,7 @@ async fn allocate_statement_line(
         seen.push(allocation.entry_id.as_str());
     }
     let mut tx = state.pool.begin().await?;
+    periods::ensure_statement_line_period_open(&mut tx, &tenant_id, &line_id).await?;
     let row = sqlx::query(
         "SELECT l.financial_account_id, l.document_id, l.value_date, l.label, l.amount_xof,          l.counterparty, l.match_status, fa.kind FROM statement_lines l          JOIN financial_accounts fa ON fa.id = l.financial_account_id AND fa.tenant_id = l.tenant_id          WHERE l.tenant_id = $1 AND l.id = $2",
     )
@@ -2404,6 +2414,23 @@ pub fn router(state: AppState) -> Router {
             "/tenants/:tenant_id/statement-lines/:line_id/allocations",
             post(allocate_statement_line).get(list_statement_line_allocations),
         )
+        .route("/tenants/:tenant_id/periods", get(periods::list_periods))
+        .route(
+            "/tenants/:tenant_id/periods/:period/controls",
+            get(periods::period_controls),
+        )
+        .route(
+            "/tenants/:tenant_id/periods/:period/close",
+            post(periods::close_period),
+        )
+        .route(
+            "/tenants/:tenant_id/periods/:period/reopen",
+            post(periods::reopen_period),
+        )
+        .route(
+            "/tenants/:tenant_id/periods/:period/package",
+            get(periods::period_package),
+        )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -2519,6 +2546,9 @@ async fn serve_frontend(dist: PathBuf, request: Request) -> Response {
 struct ApiError {
     status: StatusCode,
     message: Cow<'static, str>,
+    /// Détail structuré optionnel (#196 : contrôles bloquants,
+    /// code `period_closed` + mois), fusionné au corps `{error}`.
+    detail: Option<Value>,
 }
 
 impl ApiError {
@@ -2526,7 +2556,13 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            detail: None,
         }
+    }
+
+    pub(crate) fn with_detail(mut self, detail: Value) -> Self {
+        self.detail = Some(detail);
+        self
     }
 
     fn internal() -> Self {
@@ -2542,7 +2578,11 @@ impl From<sqlx::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message.as_ref() }))).into_response()
+        let mut body = json!({ "error": self.message.as_ref() });
+        if let (Some(Value::Object(fields)), Some(object)) = (self.detail, body.as_object_mut()) {
+            object.extend(fields);
+        }
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -3776,6 +3816,13 @@ async fn approve_task(
     }
     let mut tx = state.pool.begin().await?;
     if let Some(task) = task_row_tx(&mut tx, &principal.tenant_id, &task_id).await? {
+        // #196 : date de l'écriture produite dans un mois clos = 409.
+        periods::ensure_period_open_tx(
+            &mut tx,
+            &principal.tenant_id,
+            &task.try_get::<String, _>("entry_date")?,
+        )
+        .await?;
         ensure_extraction_approvable(&task, state.country_pack_resolver().map(|r| &**r))?;
         ingestion::ensure_third_party_resolved(
             task.try_get::<Option<String>, _>("tax_context_json")?
@@ -3939,6 +3986,14 @@ async fn correct_task(
     let entry_id: String = task.try_get("entry_id")?;
     let task_status: String = task.try_get("status")?;
     let entry_status: String = task.try_get("entry_status")?;
+    // #196 : correction produisant une écriture datée du mois clos
+    // (en attente comme POSTED, remplacement à la date d'origine) = 409.
+    periods::ensure_period_open_tx(
+        &mut tx,
+        &principal.tenant_id,
+        &task.try_get::<String, _>("entry_date")?,
+    )
+    .await?;
     validate_accounts(&mut tx, &principal.tenant_id, &request.lines).await?;
     let before = load_lines(&mut tx, &principal.tenant_id, &entry_id).await?;
 
@@ -4645,6 +4700,10 @@ async fn reverse_entry(
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
     let mut tx = state.pool.begin().await?;
+    // #196 : l'extourne est datée du jour ; refusée seulement si ce
+    // mois courant est clos. L'originale d'un mois clos reste
+    // extournable, le mois clos garde ses chiffres.
+    periods::ensure_period_open_tx(&mut tx, &principal.tenant_id, &ingestion::today_iso()).await?;
     let reversal = create_reversal(
         &mut tx,
         &principal.tenant_id,
@@ -6381,6 +6440,9 @@ async fn submit_journal_entry(
     })
     .to_string();
     let mut tx = state.pool.begin().await?;
+    // #196 : garde dans la transaction d'insertion (409 nommé si
+    // mois clos), aucune clôture concurrente entre lecture et écriture.
+    periods::ensure_period_open_tx(&mut tx, &tenant_id, &request.entry_date).await?;
     sqlx::query(
         "INSERT INTO journal_entries \
          (id, tenant_id, journal_code, entry_date, description, status, document_id, \
@@ -6751,6 +6813,13 @@ mod tests {
              CREATE UNIQUE INDEX uq_third_parties_tenant_tax_id
                  ON third_parties (tenant_id, trim(tax_id))
                  WHERE tax_id IS NOT NULL AND trim(tax_id) <> '';
+             CREATE TABLE accounting_periods (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, period_key TEXT NOT NULL,
+                 period_start TEXT NOT NULL, period_end TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'OPEN', closed_at TEXT, closed_by TEXT,
+                 closed_note TEXT, closed_warnings_json TEXT, reopened_at TEXT,
+                 reopened_by TEXT, reopen_note TEXT, UNIQUE (tenant_id, period_key)
+             );
              CREATE TABLE exemption_traces (
                  id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, exemption TEXT NOT NULL,
                  basis TEXT, created_at TEXT NOT NULL
@@ -15897,6 +15966,323 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{balance}");
         assert_eq!(balance["total_debit_xof"], "11800");
         assert_eq!(balance["total_credit_xof"], "11800");
+        Ok(())
+    }
+
+    /// #196 bout en bout : contrôles bloquants puis levés, clôture
+    /// avec acquittement, refus datés mois clos (création, HITL,
+    /// rapprochement), extourne datée du jour acceptée, paquet
+    /// identique avant/après, réouverture settings motivée puis
+    /// écriture à nouveau possible, audit, scopes, isolation.
+    #[tokio::test]
+    async fn period_close_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        // Lignes de l'écriture POSTED de janvier (extourne possible).
+        sqlx::raw_sql(
+            "INSERT INTO journal_lines (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role) \
+             VALUES ('jl-p1a', 'tenant-b', 'posted-1-tenant-b', 1, '411', 54000, 0, 'THIRD_PARTY'), \
+                    ('jl-p1b', 'tenant-b', 'posted-1-tenant-b', 2, '701', 0, 54000, 'PRINCIPAL');",
+        )
+        .execute(&pool)
+        .await?;
+        for (id, actor, token, scopes) in [
+            ("tok-read-b", "reader-b", "token-read-b", "read"),
+            (
+                "tok-settings-b",
+                "settings-b",
+                "token-settings-b",
+                "settings",
+            ),
+            ("tok-hitl-b", "hitl-b", "token-hitl-b", "hitl"),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+                 VALUES ($1, 'tenant-b', $2, $3, $4, 'now')",
+            )
+            .bind(id)
+            .bind(actor)
+            .bind(hash_token(&tokens.hash_key, token)?)
+            .bind(scopes)
+            .execute(&pool)
+            .await?;
+        }
+        let controls_uri = "/tenants/tenant-b/periods/2026-01/controls";
+        // Isolation : l'admin du tenant-a ne lit pas les périodes de b.
+        let (status, _) = fetch_json_req(app.clone(), &tokens.a, "GET", controls_uri, "").await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Contrôles : bloquants présents (pièce HITL + non comptabilisée).
+        let (status, controls) =
+            fetch_json_req(app.clone(), "token-read-b", "GET", controls_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{controls}");
+        assert_eq!(controls["can_close"], false);
+        let find = |value: &Value, code: &str| {
+            value["controls"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["code"] == code).cloned())
+                .expect("contrôle présent")
+        };
+        assert_eq!(find(&controls, "HITL_OPEN")["severity"], "BLOCKING");
+        assert_eq!(find(&controls, "HITL_OPEN")["items"][0], "task-tenant-b");
+        assert_eq!(find(&controls, "UNPOSTED_ENTRIES")["count"], 1);
+        assert_eq!(find(&controls, "UNMATCHED_STATEMENT_LINES")["count"], 2);
+        assert_eq!(
+            find(&controls, "VAT_SITUATION_UNDECLARED")["severity"],
+            "WARNING"
+        );
+        // vat_liable NULL (non déclarée) : avertissement présent.
+        assert_eq!(find(&controls, "VAT_SITUATION_UNDECLARED")["count"], 1);
+        // Clôture bloquée : 409 avec la liste des contrôles bloquants.
+        let (status, blocked) = fetch_json_req(
+            app.clone(),
+            "token-settings-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-01/close",
+            r#"{"acknowledged_warnings":[]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{blocked}");
+        assert_eq!(blocked["code"], "period_close_blocked");
+        assert!(blocked["controls"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["code"] == "HITL_OPEN")));
+        // Lecture seule : clôture interdite (scope settings requis).
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-read-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-01/close",
+            r#"{"acknowledged_warnings":[]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Lever le bloquant : approuver la pièce de janvier.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/hitl/task-tenant-b/approve",
+            r#"{"note":"vérifié"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        // Paquet avant clôture (référence d'identité des chiffres).
+        let (status, package_before) = fetch_json_req(
+            app.clone(),
+            "token-read-b",
+            "GET",
+            "/tenants/tenant-b/periods/2026-01/package",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{package_before}");
+        assert_eq!(package_before["entry_count"], 3);
+        assert_eq!(package_before["trial_balance"]["total_debit_xof"], "54100");
+        assert_eq!(package_before["trial_balance"]["total_credit_xof"], "54100");
+        assert_eq!(package_before["status"], "OPEN");
+        assert!(package_before["exports"]
+            .as_array()
+            .is_some_and(|rows| rows.len() >= 3));
+        // Avertissement non acquitté : 400 nommé.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-settings-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-01/close",
+            r#"{"acknowledged_warnings":[]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "warnings_not_acknowledged");
+        // Acquittement explicite de tous les avertissements présents.
+        let (status, controls) =
+            fetch_json_req(app.clone(), "token-read-b", "GET", controls_uri, "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(controls["can_close"], true);
+        let warnings: Vec<String> = controls["controls"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .filter(|row| row["severity"] == "WARNING" && row["count"].as_i64() != Some(0))
+            .filter_map(|row| row["code"].as_str().map(str::to_owned))
+            .collect();
+        let body = json!({ "acknowledged_warnings": warnings, "note": "mois remis" }).to_string();
+        let (status, closed) = fetch_json_req(
+            app.clone(),
+            "token-settings-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-01/close",
+            &body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        assert_eq!(closed["period"]["status"], "CLOSED");
+        assert_eq!(closed["period"]["closed_by"], "settings-b");
+        // Liste des mois : statut et compteurs.
+        let (status, periods) = fetch_json_req(
+            app.clone(),
+            "token-read-b",
+            "GET",
+            "/tenants/tenant-b/periods?from=2026-01&to=2026-02",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{periods}");
+        assert_eq!(periods["periods"][0]["status"], "CLOSED");
+        assert_eq!(periods["periods"][1]["status"], "OPEN");
+        // Écriture datée du mois clos : 409 nommant le mois.
+        let sale = r#"{"journal_code":"VE","entry_date":"2026-01-15","description":"vente fictive","confidence_bp":10000,"lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1000","line_role":"THIRD_PARTY"},{"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"PRINCIPAL"}]}"#;
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            sale,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "period_closed");
+        assert_eq!(refused["period"], "2026-01");
+        // Pièce HITL datée du mois clos (semée après clôture) :
+        // approbation et correction refusées de même.
+        sqlx::raw_sql(
+            "INSERT INTO journal_entries (id, tenant_id, journal_code, entry_date, description, status, created_at) \
+             VALUES ('entry-late-b', 'tenant-b', 'OD', '2026-01-20', 'pièce tardive', 'PENDING_HITL', 'now'); \
+             INSERT INTO journal_lines (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role) \
+             VALUES ('jl-late-a', 'tenant-b', 'entry-late-b', 1, '604', 500, 0, 'PRINCIPAL'), \
+                    ('jl-late-b', 'tenant-b', 'entry-late-b', 2, '401', 0, 500, 'THIRD_PARTY'); \
+             INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at) \
+             VALUES ('task-late-b', 'tenant-b', 'entry-late-b', 'OPEN', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        for (uri, body) in [
+            ("/hitl/task-late-b/approve", r#"{"note":"tardif"}"#),
+            (
+                "/hitl/task-late-b/correct",
+                r#"{"note":"tardif","lines":[{"account_code":"604","debit":500,"credit":0,"line_role":"PRINCIPAL"},{"account_code":"401","debit":0,"credit":500,"line_role":"THIRD_PARTY"}]}"#,
+            ),
+        ] {
+            let (status, refused) =
+                fetch_json_req(app.clone(), &tokens.b, "POST", uri, body).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri} {refused}");
+            assert_eq!(refused["code"], "period_closed");
+        }
+        // Rapprochement d'une ligne de janvier : 409.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/statement-lines/sl-1-tenant-b/ignore",
+            r#"{"note":"hors mois"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "period_closed");
+        // Extourne de l'écriture de janvier : acceptée, datée du jour.
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/entries/posted-1-tenant-b/reverse",
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        assert_ne!(
+            reversed["entry_date"].as_str().map(|date| &date[0..7]),
+            Some("2026-01")
+        );
+        // Paquet après clôture + extourne : chiffres de janvier inchangés.
+        let (status, package_after) = fetch_json_req(
+            app.clone(),
+            "token-read-b",
+            "GET",
+            "/tenants/tenant-b/periods/2026-01/package",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{package_after}");
+        assert_eq!(package_after["status"], "CLOSED");
+        assert_eq!(package_after["closed_by"], "settings-b");
+        for field in [
+            "entry_count",
+            "trial_balance",
+            "vat_net_xof",
+            "withholding_total_xof",
+        ] {
+            assert_eq!(package_after[field], package_before[field], "{field}");
+        }
+        // Réouverture : hitl interdit, motif obligatoire, puis OK.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-01/reopen",
+            r#"{"note":"correction"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-settings-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-01/reopen",
+            r#"{"note":"  "}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, reopened) = fetch_json_req(
+            app.clone(),
+            "token-settings-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-01/reopen",
+            r#"{"note":"pièce tardive à comptabiliser"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reopened}");
+        assert_eq!(reopened["period"]["status"], "OPEN");
+        assert_eq!(reopened["period"]["reopened_by"], "settings-b");
+        // Audit clôture + réouverture, avertissements tracés.
+        let audits: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action, detail_json FROM audit_log \
+             WHERE tenant_id = 'tenant-b' AND action IN ('PERIOD_CLOSED', 'PERIOD_REOPENED') \
+             ORDER BY action",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(audits.len(), 2);
+        assert!(
+            audits[0].1.contains("VAT_SITUATION_UNDECLARED"),
+            "{}",
+            audits[0].1
+        );
+        assert!(audits[1].1.contains("pièce tardive"), "{}", audits[1].1);
+        // Après réouverture, l'écriture de janvier redevient possible.
+        let (status, created) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            sale,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        // Situation TVA déclarée (0 non assujetti, 1 assujetti) :
+        // contrôle absent (compte 0), aucun acquittement demandé.
+        for declared in [0, 1] {
+            sqlx::query("UPDATE tenants SET vat_liable = $1 WHERE id = 'tenant-b'")
+                .bind(declared)
+                .execute(&pool)
+                .await?;
+            let (status, controls) =
+                fetch_json_req(app.clone(), "token-read-b", "GET", controls_uri, "").await?;
+            assert_eq!(status, StatusCode::OK, "{controls}");
+            assert_eq!(
+                find(&controls, "VAT_SITUATION_UNDECLARED")["count"],
+                0,
+                "vat_liable={declared}"
+            );
+        }
         Ok(())
     }
 

@@ -28,7 +28,7 @@ vôtre, exactement comme avec un collaborateur qui préparerait les saisies.
 
 ### Les écrans, en un coup d'œil
 
-La navigation compte six entrées, qui correspondent à vos gestes :
+La navigation compte sept entrées, qui correspondent à vos gestes :
 
 - **Accueil** — point d'entrée.
 - **Upload** — envoyer une pièce justificative ou un relevé.
@@ -37,6 +37,7 @@ La navigation compte six entrées, qui correspondent à vos gestes :
 - **Ledger** — le journal : consulter les écritures, en saisir, extourner.
 - **Rapprochement** — rapprocher les lignes de relevés bancaires et Mobile
   Money des écritures comptabilisées.
+- **Clôture** — boucler un mois : contrôles, verrouillage, paquet de remise.
 - **Réglages** — les seuils qui décident de ce qui remonte jusqu'à vous.
 
 ### Qui peut faire quoi
@@ -46,6 +47,8 @@ L'accès se fait par jeton, avec trois niveaux de droits :
 - **Lecture seule** (`read`) : consulter, sans rien modifier.
 - **Validation** (`hitl`) : envoyer des pièces, approuver, corriger, rejeter,
   extourner, rapprocher. C'est le droit de travail quotidien.
+- **Réglages** (`settings`) : clôturer et réouvrir un mois (motif
+  obligatoire pour réouvrir).
 - **Administration** (`admin`) : tout ce qui précède, plus le réglage des
   seuils et la rotation des jetons.
 
@@ -379,6 +382,44 @@ probables sont signalés dans la liste, sans fusion automatique — c'est au
 cabinet de trancher.
 
 ## 7. Justifier : la piste d'audit
+## 7. Boucler un mois : la clôture
+
+L'écran **Clôture** liste les mois du dossier et leur statut (ouvert ou
+clôturé). Pour le mois choisi, il affiche les **contrôles** avant remise :
+
+- **Bloquants** — pièces HITL encore ouvertes et écritures non
+  comptabilisées (brouillons, en attente) datées dans le mois. Tant qu'il
+  en reste, le bouton de clôture est désactivé ; chaque contrôle mène à
+  l'écran concerné (Factures / HITL, Grand livre).
+- **Avertissements** — lignes de relevé non rapprochées, absence
+  d'écriture d'ouverture, mappings TVA du pack non vérifiés, situation
+  TVA du dossier non déclarée. Ils n'empêchent pas de clôturer, mais
+  chacun doit être **acquitté explicitement** : votre acquittement est
+  tracé dans le journal d'audit, avec l'acteur et la date.
+
+La clôture exige le droit **settings**. Une fois le mois clôturé, toute
+écriture **datée dans le mois** est refusée — création, approbation ou
+correction HITL, rapprochement d'une ligne de relevé du mois — avec le
+mois nommé dans le refus. En revanche, **extourner** une écriture d'un
+mois clos reste possible : l'extourne est datée du jour, dans le mois
+ouvert, et les chiffres du mois clos ne bougent pas. Aucune figure n'est
+figée ni copiée : le mois clos rend exactement les mêmes chiffres avant
+et après clôture.
+
+Le **paquet du mois** rassemble le manifeste de remise (pack pays et son
+empreinte, seuils du dossier, totaux de balance, net de TVA, retenues
+par nature, nombre d'écritures, qui a clôturé et quand) et les
+téléchargements : balance (CSV), état TVA (CSV), récap des retenues
+(CSV) et attestation de retenue par fournisseur présent dans le mois.
+Le paquet est disponible avant comme après la clôture, avec les mêmes
+chiffres.
+
+Si une pièce tardive doit malgré tout entrer dans un mois clos, un
+utilisateur **settings** peut **réouvrir** le mois, avec un motif
+obligatoire. La réouverture est auditée (acteur, date, motif) ; après
+correction, refermez le mois par le même parcours de contrôles.
+
+## 8. Justifier : la piste d'audit
 
 Chaque action significative est consignée dans un **journal d'audit** :
 approbation, correction, rejet, extourne, répartition, séparation de frais,
@@ -394,7 +435,7 @@ son empreinte à la lecture : si le fichier stocké ne correspond plus à
 l'empreinte calculée à la réception, il n'est pas servi comme si de rien
 n'était.
 
-## 8. Vos craintes, et nos réponses
+## 9. Vos craintes, et nos réponses
 
 ### « Et si l'IA se trompe de compte ? »
 
@@ -480,7 +521,7 @@ Pour éviter toute mauvaise surprise, voici les limites connues à ce jour :
 - Deux pays (CI, TG) et une devise (XOF) : pas de multi-devises, pas encore
   d'autres pays UEMOA.
 
-## 9. Questions fréquentes
+## 10. Questions fréquentes
 
 **Puis-je modifier une écriture comptabilisée ?**
 Non. Ni modifier, ni supprimer. Vous l'extournez, puis vous saisissez
@@ -535,7 +576,7 @@ Vous, comme avec tout outil de production comptable. L'application est conçue
 pour que les erreurs remontent jusqu'à vous plutôt que de passer en silence —
 seuils, alertes, piste d'audit — mais la validation finale vous appartient.
 
-## 10. Glossaire
+## 11. Glossaire
 
 - **HITL** (*human in the loop*) : validation humaine. La file des pièces qui
   attendent votre décision.

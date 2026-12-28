@@ -131,6 +131,21 @@
     "/tenants/{tenant_id}/match-suggestions": [
       "get"
     ],
+    "/tenants/{tenant_id}/periods": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/periods/{period}/close": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/periods/{period}/controls": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/periods/{period}/package": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/periods/{period}/reopen": [
+      "post"
+    ],
     "/tenants/{tenant_id}/reports/trial-balance": [
       "get"
     ],
@@ -178,11 +193,13 @@
   "schemas": [
     "AccountListResponse",
     "AccountView",
+    "AccountingPeriod",
     "AllocateRequest",
     "AllocateResponse",
     "AttachThirdPartyRequest",
     "AttachThirdPartyResponse",
     "AuditEntry",
+    "ClosePeriodRequest",
     "CorrectionLineInput",
     "CorrectionRequest",
     "CorrectionResponse",
@@ -228,8 +245,16 @@
     "MatchSuggestionListResponse",
     "MatchSuggestionView",
     "MeResponse",
+    "PeriodCloseResult",
+    "PeriodControl",
+    "PeriodControls",
+    "PeriodList",
+    "PeriodPackage",
+    "PeriodPackageExport",
+    "PeriodReopenResult",
     "ReceivedDocument",
     "ReceivedDocumentListResponse",
+    "ReopenPeriodRequest",
     "ReplayResponse",
     "ResolutionRequest",
     "ResolutionResponse",
@@ -277,5 +302,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "4a9689793e620145fcdfc3f9f55f1beb650ec1616016a6714657c34e8ebcb3c7"
+  "sha256_canonical": "7411e9720a6dd0a341ee1a6d15d950a0cbf8e2ab913e8eeb0afefcd340dbd718"
 }

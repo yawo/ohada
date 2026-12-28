@@ -5017,3 +5017,153 @@ async fn pg_smoke_third_party_file() -> Result<()> {
     assert_eq!(count, 1);
     Ok(())
 }
+
+/// #196 sur PostgreSQL 17 : clôture du mois (migration 0035),
+/// refus daté mois clos, paquet, réouverture motivée, isolation.
+/// Données fictives, suffixe unique par run.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_period_close() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke period: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-period-{s}");
+    let other = format!("other-period-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet clôture PG', 'TG', 'now'),
+                ('{other}', 'Autre cabinet PG', 'TG', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'VE', 'Journal des ventes', 'SALES');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('sale-{s}', '{tenant}', 'VE', '2026-06-05', 'vente fictive', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+         (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role)
+         VALUES ('sale-{s}-a', '{tenant}', 'sale-{s}', 1, '411', 118000, 0, 'THIRD_PARTY'),
+                ('sale-{s}-b', '{tenant}', 'sale-{s}', 2, '702', 0, 100000, 'PRINCIPAL'),
+                ('sale-{s}-c', '{tenant}', 'sale-{s}', 3, '4431', 0, 18000, 'VAT_OUTPUT');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-06-05'
+         WHERE id = 'sale-{s}';"
+    ))
+    .execute(&pool)
+    .await?;
+    let token = Uuid::new_v4().simple().to_string();
+    let other_token = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-period".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other.clone(),
+                actor_id: "pg-period-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+    // Contrôles puis clôture avec acquittement des avertissements.
+    let (status, controls) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/periods/2026-06/controls"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{controls}");
+    assert_eq!(controls["can_close"], true, "{controls}");
+    let warnings: Vec<String> = controls["controls"]
+        .as_array()
+        .expect("controls")
+        .iter()
+        .filter(|row| row["severity"] == "WARNING" && row["count"].as_i64() != Some(0))
+        .filter_map(|row| row["code"].as_str().map(str::to_owned))
+        .collect();
+    let body = serde_json::json!({ "acknowledged_warnings": warnings }).to_string();
+    let (status, closed) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/periods/2026-06/close"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["period"]["status"], "CLOSED");
+    // Écriture datée du mois clos : 409 period_closed nommé.
+    let sale = r#"{"journal_code":"VE","entry_date":"2026-06-15","description":"vente fictive","confidence_bp":10000,"lines":[{"account_code":"411","side":"DEBIT","amount_xof":"1000","line_role":"THIRD_PARTY"},{"account_code":"702","side":"CREDIT","amount_xof":"1000","line_role":"PRINCIPAL"}]}"#;
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/journal-entries"),
+        sale,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "period_closed");
+    assert_eq!(refused["period"], "2026-06");
+    // Paquet : totaux exacts du mois, exports liés.
+    let (status, package) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/periods/2026-06/package"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{package}");
+    assert_eq!(package["entry_count"], 1);
+    assert_eq!(package["trial_balance"]["total_debit_xof"], "118000");
+    assert_eq!(package["vat_net_xof"], "18000");
+    assert_eq!(package["status"], "CLOSED");
+    // Isolation : l'autre tenant ne lit pas le paquet.
+    let (status, _) = request(
+        app.clone(),
+        &other_token,
+        "GET",
+        &format!("/tenants/{tenant}/periods/2026-06/package"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Réouverture motivée puis écriture à nouveau possible.
+    let (status, reopened) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/periods/2026-06/reopen"),
+        r#"{"note":"correction fictive"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    assert_eq!(reopened["period"]["status"], "OPEN");
+    let (status, created) = request(
+        app,
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/journal-entries"),
+        sale,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    Ok(())
+}
