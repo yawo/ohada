@@ -247,7 +247,7 @@ function UploadForm({ tenantId }: { tenantId: string }) {
       upload.mutate({ selected: file, financialAccountId: accountId })
     }}>
       <label className="grid gap-1 text-sm">
-        <span className="font-medium">Pièce à envoyer</span>
+        <span className="font-medium">Pièce à importer</span>
         <input ref={input} type="file" accept={ACCEPTED_MIME_TYPES.join(",")} disabled={upload.isPending} aria-describedby="file-help" aria-invalid={Boolean(fileError)} className="w-full min-w-0 rounded-md border p-2 text-sm file:mr-3 file:rounded file:border-0 file:bg-muted file:px-3 file:py-1.5" onChange={(event) => {
           const next = event.target.files?.[0] ?? null
           const result = next ? validateUploadFile(next) : null
@@ -262,11 +262,11 @@ function UploadForm({ tenantId }: { tenantId: string }) {
           <option value="">Aucun (pour les autres pièces)</option>
           {accounts.data?.financial_accounts.filter((account) => account.is_active).map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
         </select>
-        <span className="text-muted-foreground">Choisissez un compte si vous envoyez un relevé bancaire ou Mobile Money.</span>
+        <span className="text-muted-foreground">Choisissez un compte si vous importez un relevé bancaire ou Mobile Money.</span>
       </label>
       {accounts.isError && <p className="text-sm text-destructive" role="alert">Comptes indisponibles : {accounts.error.message}</p>}
       {fileError && <p className="text-sm text-destructive" role="alert">{fileError}</p>}
-      <Button type="submit" disabled={!file || Boolean(fileError) || upload.isPending}>{upload.isPending ? "Envoi et traitement…" : "Envoyer la pièce"}</Button>
+      <Button type="submit" disabled={!file || Boolean(fileError) || upload.isPending}>{upload.isPending ? "Importation et traitement…" : "Importer la pièce"}</Button>
       {upload.isError && <p role="alert" className="text-sm text-destructive">{upload.error.message}</p>}
     </form>
     {upload.isSuccess && <UploadTracker key={upload.data.document.id} initial={upload.data.document} fileName={upload.variables.selected.name} tenantId={tenantId} />}
@@ -308,8 +308,8 @@ export default function UploadPage() {
   const tenant = useTenant()
   const canImport = tenant.scopes.some((scope) => scope === "hitl" || scope === "admin")
   return <section className="max-w-2xl space-y-4">
-    <h1 className="text-2xl font-semibold">Upload de pièces</h1>
-    {!tenant.tenantId ? <p className="text-sm">{tenant.isConfigured && tenant.isLoading ? "Vérification de la connexion…" : tenant.error?.message ?? "Connectez l’API pour envoyer une pièce."} <Link to="/settings" className="underline">Ouvrir les réglages</Link></p>
+    <h1 className="text-2xl font-semibold">Importer des pièces</h1>
+    {!tenant.tenantId ? <p className="text-sm">{tenant.isConfigured && tenant.isLoading ? "Vérification de la connexion…" : tenant.error?.message ?? "Connectez l’API pour importer une pièce."} <Link to="/settings" className="underline">Ouvrir les réglages</Link></p>
       : tenant.authMethod === "demo_session" ? <DemoReadOnlyNotice />
       : !canImport ? <p>Vous n'avez pas l'autorisation d'importer des documents</p> : <UploadForm key={tenant.tenantId} tenantId={tenant.tenantId} />}
   </section>
