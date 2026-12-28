@@ -1108,12 +1108,116 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/periods": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Mois comptables et statut de clôture
+         * @description Exige le scope read, tenant du principal seulement. Mois de la plage from/to (YYYY-MM ou YYYY-MM-DD, défaut 12 derniers mois) : statut OPEN/CLOSED, pièces HITL en attente, brouillons, écritures non comptabilisées, qui a clôturé et quand. Un mois sans ligne est ouvert.
+         */
+        get: operations["listPeriods"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/periods/{period}/controls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Contrôles de clôture du mois
+         * @description Exige le scope read. Contrôles structurés (code, sévérité BLOCKING/WARNING, compte, écran cible, pièces concernées) : HITL_OPEN et UNPOSTED_ENTRIES bloquants ; UNMATCHED_STATEMENT_LINES, NO_OPENING_ENTRY, UNVERIFIED_VAT_MAPPINGS et VAT_SITUATION_UNDECLARED en avertissement à acquitter.
+         */
+        get: operations["getPeriodControls"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/periods/{period}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Clôturer le mois
+         * @description Exige le scope settings (admin inclus). 409 period_close_blocked avec les contrôles bloquants s'il en reste, 400 si un avertissement présent n'est pas acquitté dans acknowledged_warnings, 409 period_closed si déjà clos. Audit PERIOD_CLOSED (acteur, date, avertissements acquittés). Ensuite toute écriture datée dans le mois est refusée 409 period_closed nommant le mois ; l'extourne datée du jour reste possible.
+         */
+        post: operations["closePeriod"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/periods/{period}/reopen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Réouvrir le mois
+         * @description Exige le scope settings (admin inclus), motif note obligatoire (400 sans), 409 period_not_closed si le mois n'est pas clos. Audit PERIOD_REOPENED (acteur, date, motif). Après réouverture l'écriture redevient possible.
+         */
+        post: operations["reopenPeriod"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/periods/{period}/package": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Paquet du mois (manifeste et exports)
+         * @description Exige le scope read. Manifeste : période, pack id/version/empreinte, seuils du dossier, totaux de balance, net TVA signé, retenues par nature, nombre d'écritures POSTED, acteur et horodatage de clôture ; liens vers les exports existants (balance, TVA, récap retenues CSV, attestation par fournisseur présent). Mêmes chiffres avant et après clôture, aucune figure figée.
+         */
+        get: operations["getPeriodPackage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         Error: {
             error: string;
+            code?: string;
+            period?: string;
+            controls?: components["schemas"]["PeriodControl"][];
+            warnings?: string[];
         };
         /**
          * @description Montant XOF (i64, FCFA, 0 decimales) serialise en string. En entree, un entier JSON reste accepte.
@@ -2245,6 +2349,123 @@ export interface components {
             ambiguous_third_parties: components["schemas"]["ThirdPartyView"][];
             document_tax_ids: string[];
             document_supplier_name: string | null;
+        };
+        AccountingPeriod: {
+            period: string;
+            /** Format: date */
+            period_start: string;
+            /** Format: date */
+            period_end: string;
+            /** @enum {string} */
+            status: "OPEN" | "CLOSED";
+            /** Format: int64 */
+            pending_hitl_count: number;
+            /** Format: int64 */
+            draft_count: number;
+            /** Format: int64 */
+            unposted_count: number;
+            closed_at: string | null;
+            closed_by: string | null;
+            closed_note: string | null;
+            reopened_at: string | null;
+            reopened_by: string | null;
+            reopen_note: string | null;
+        };
+        PeriodList: {
+            tenant_id: string;
+            from: string;
+            to: string;
+            periods: components["schemas"]["AccountingPeriod"][];
+        };
+        PeriodControl: {
+            /** @enum {string} */
+            code: "HITL_OPEN" | "UNPOSTED_ENTRIES" | "UNMATCHED_STATEMENT_LINES" | "NO_OPENING_ENTRY" | "UNVERIFIED_VAT_MAPPINGS" | "VAT_SITUATION_UNDECLARED";
+            /** @enum {string} */
+            severity: "BLOCKING" | "WARNING";
+            /** Format: int64 */
+            count: number;
+            /** @enum {string} */
+            screen: "hitl" | "ledger" | "reconciliation" | "reports" | "settings";
+            items: string[];
+        };
+        PeriodControls: {
+            tenant_id: string;
+            period: string;
+            /** Format: date */
+            period_start: string;
+            /** Format: date */
+            period_end: string;
+            /** @enum {string} */
+            status: "OPEN" | "CLOSED";
+            can_close: boolean;
+            controls: components["schemas"]["PeriodControl"][];
+        };
+        ClosePeriodRequest: {
+            acknowledged_warnings?: string[];
+            note?: string | null;
+        };
+        ReopenPeriodRequest: {
+            /** @description Motif obligatoire */
+            note: string;
+        };
+        PeriodCloseResult: {
+            tenant_id: string;
+            period: components["schemas"]["AccountingPeriod"];
+            acknowledged_warnings: string[];
+        };
+        PeriodReopenResult: {
+            tenant_id: string;
+            period: components["schemas"]["AccountingPeriod"];
+        };
+        PeriodPackageExport: {
+            /** @enum {string} */
+            kind: "trial_balance_csv" | "vat_csv" | "withholdings_csv" | "withholding_attestation";
+            label: string;
+            url: string;
+            third_party_id?: string;
+        };
+        PeriodPackage: {
+            tenant_id: string;
+            /** @enum {string} */
+            country_code: "CI" | "TG" | "SN";
+            period: string;
+            /** Format: date */
+            period_start: string;
+            /** Format: date */
+            period_end: string;
+            /** @enum {string} */
+            status: "OPEN" | "CLOSED";
+            pack_id: string;
+            pack_version: string;
+            pack_content_hash: string;
+            thresholds: {
+                /** @description Montant i64 XOF en string */
+                hitl_amount_threshold_xof: string;
+                hitl_confidence_threshold_bp: number;
+                reconciliation_date_window_days: number;
+            };
+            /** Format: int64 */
+            entry_count: number;
+            trial_balance: {
+                /** @description Montant i64 XOF en string */
+                total_debit_xof: string;
+                /** @description Montant i64 XOF en string */
+                total_credit_xof: string;
+            };
+            /** @description Montant i64 XOF en string */
+            vat_net_xof: string;
+            withholdings: {
+                /** @enum {string} */
+                nature: "ART99" | "ART98";
+                article: string;
+                /** @description Montant i64 XOF en string */
+                total_xof: string;
+            }[];
+            /** @description Montant i64 XOF en string */
+            withholding_total_xof: string;
+            closed_by: string | null;
+            closed_at: string | null;
+            exports: components["schemas"]["PeriodPackageExport"][];
         };
     };
     responses: {
@@ -4391,6 +4612,160 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    listPeriods: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mois de la plage */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeriodList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getPeriodControls: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Contrôles du mois */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeriodControls"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    closePeriod: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClosePeriodRequest"];
+            };
+        };
+        responses: {
+            /** @description Mois clôturé */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeriodCloseResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    reopenPeriod: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReopenPeriodRequest"];
+            };
+        };
+        responses: {
+            /** @description Mois réouvert */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeriodReopenResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getPeriodPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paquet du mois */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeriodPackage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
         };
     };
 }

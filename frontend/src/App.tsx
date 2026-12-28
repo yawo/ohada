@@ -11,6 +11,7 @@ import UploadPage from "@/features/upload/UploadPage"
 import DashboardPage from "@/features/dashboard/DashboardPage"
 import WithholdingsPage from "@/features/withholding/WithholdingsPage"
 import ThirdPartiesPage from "@/features/third-parties/ThirdPartiesPage"
+import PeriodsPage from "@/features/periods/PeriodsPage"
 import ConnexionPage from "@/features/auth/ConnexionPage"
 import DemoPage from "@/features/auth/DemoPage"
 import { logoutBrowserSession } from "@/api/client"
@@ -32,6 +33,7 @@ const navItems = [
   { to: "/reconciliation", label: "Rapprochement", end: false },
   { to: "/withholdings", label: "Retenues TG", end: false },
   { to: "/tiers", label: "Tiers", end: false },
+  { to: "/cloture", label: "Clôture", end: false },
   { to: "/upload", label: "Importer", end: false },
   { to: "/settings", label: "Réglages", end: false },
 ]
@@ -230,6 +232,7 @@ export default function App() {
           <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />
           <Route path="/withholdings" element={<Protected><WithholdingsPage /></Protected>} />
           <Route path="/tiers" element={<Protected><ThirdPartiesPage /></Protected>} />
+          <Route path="/cloture" element={<Protected><PeriodsPage /></Protected>} />
           <Route path="/invoices" element={<Protected><InvoicesPage /></Protected>} />
           <Route path="/upload" element={<Protected><UploadPage /></Protected>} />
           <Route path="/settings" element={<SettingsPage />} />

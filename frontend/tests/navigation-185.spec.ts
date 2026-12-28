@@ -20,6 +20,7 @@ const ROUTES = [
   { path: "/etats", label: "États", shot: "etats" },
   { path: "/reconciliation", label: "Rapprochement", shot: "rapprochement" },
   { path: "/withholdings", label: "Retenues TG", shot: "retenues-tg" },
+  { path: "/cloture", label: "Clôture", shot: "cloture" },
   { path: "/upload", label: "Importer", shot: "importer" },
   { path: "/settings", label: "Réglages", shot: "reglages" },
 ]
@@ -110,6 +111,12 @@ async function mockApi(page: Page) {
       return json({ from: "2026-06-01", to: "2026-06-30", months: [], suppliers: [], total_xof: "0" })
     if (pathname === `/tenants/${TENANT}/third-parties`)
       return json({ third_parties: [] })
+    if (pathname === `/tenants/${TENANT}/periods`)
+      return json({ tenant_id: TENANT, from: "2026-12", to: "2026-12", periods: [{ period: "2026-12", period_start: "2026-12-01", period_end: "2026-12-31", status: "OPEN", pending_hitl_count: 0, draft_count: 0, unposted_count: 0, closed_at: null, closed_by: null, closed_note: null, reopened_at: null, reopened_by: null, reopen_note: null }] })
+    if (pathname.endsWith("/controls"))
+      return json({ tenant_id: TENANT, period: "2026-12", period_start: "2026-12-01", period_end: "2026-12-31", status: "OPEN", can_close: true, controls: [] })
+    if (pathname.endsWith("/package"))
+      return json({ tenant_id: TENANT, country_code: "TG", period: "2026-12", period_start: "2026-12-01", period_end: "2026-12-31", status: "OPEN", pack_id: "tg-2026-v2-2", pack_version: "2.2.0", pack_content_hash: "sha256:fictif", thresholds: { hitl_amount_threshold_xof: "1000000", hitl_confidence_threshold_bp: 8500, reconciliation_date_window_days: 3 }, entry_count: 0, trial_balance: { total_debit_xof: "0", total_credit_xof: "0" }, vat_net_xof: "0", withholdings: [], withholding_total_xof: "0", closed_by: null, closed_at: null, exports: [] })
     return json({ error: "not found" }, 404)
   })
 }
