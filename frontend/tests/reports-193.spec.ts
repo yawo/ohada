@@ -1,6 +1,6 @@
 // Navigateur #193 : parcours États sur dossier TG fictif (API
 // mockée au contrat, réponses du test backend TG), onglets
-// Balance/TVA, captures desktop 1440 + mobile 390 dans
+// Balance/TVA, captures desktop 1440 + mobile 390/320 dans
 // docs/etats/, aucun débordement horizontal.
 // Rejeu : npx playwright test tests/reports-193.spec.ts
 import { spawn, type ChildProcess } from "node:child_process"
@@ -149,6 +149,29 @@ async function assertNoOverflow(page: Page, width: number) {
   expect(docWidth).toBeLessThanOrEqual(width)
 }
 
+async function assertVatTotalsFullyVisible(page: Page, width: number) {
+  // Régression revue #195 : les totaux du tfoot (50 400 / 32 400)
+  // étaient rognés à 390 px (« 50 4 »). Géométrie mesurée, pas
+  // seulement absence de défilement du document.
+  for (const total of [/50\s400/, /32\s400/]) {
+    const cell = page.locator("tfoot td").filter({ hasText: total })
+    await expect(cell).toBeVisible()
+    const box = await cell.boundingBox()
+    expect(box).not.toBeNull()
+    expect(box!.x).toBeGreaterThanOrEqual(0)
+    expect(box!.x + box!.width).toBeLessThanOrEqual(width)
+  }
+  const tableScroll = await page.evaluate(() => {
+    const table = document.querySelector("table")
+    const wrapper = table?.parentElement
+    return wrapper
+      ? { scrollWidth: wrapper.scrollWidth, clientWidth: wrapper.clientWidth }
+      : null
+  })
+  expect(tableScroll).not.toBeNull()
+  expect(tableScroll!.scrollWidth).toBeLessThanOrEqual(tableScroll!.clientWidth + 1)
+}
+
 test("États TG fictif 1440 px : balance, TVA, captures", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 })
   await mockApi(page)
@@ -186,8 +209,25 @@ test("États TG fictif mobile 390 px : balance et TVA lisibles, captures", async
   await page.getByRole("tab", { name: "TVA" }).click()
   await expect(page.getByText(/Crédit de TVA à reporter \(4449/)).toBeVisible()
   await assertNoOverflow(page, 390)
+  await assertVatTotalsFullyVisible(page, 390)
   await page.screenshot({
     path: path.resolve(import.meta.dirname, "../../docs/etats/tva-390.png"),
+    fullPage: true,
+  })
+})
+
+test("États TG fictif mobile 320 px : totaux TVA entièrement lisibles, capture", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 720 })
+  await mockApi(page)
+  await page.goto(`${FRONTEND}/etats`)
+  await page.getByRole("tab", { name: "TVA" }).click()
+  await expect(page.getByText(/Crédit de TVA à reporter \(4449/)).toBeVisible()
+  await assertNoOverflow(page, 320)
+  await assertVatTotalsFullyVisible(page, 320)
+  await page.screenshot({
+    path: path.resolve(import.meta.dirname, "../../docs/etats/tva-320.png"),
     fullPage: true,
   })
 })

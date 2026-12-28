@@ -170,13 +170,13 @@ function VatTab({ report, period }: { report: VatReport; period: ReportPeriod })
         </div>
       ) : null}
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[340px] border-collapse text-[13px] sm:text-sm">
+        <table className="w-full border-collapse text-xs sm:text-sm">
           <thead>
             <tr className="border-b-2 border-[var(--review-rule)] text-left text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]">
               <th className="py-2 pr-3">Nature</th>
-              <th className="py-2 pr-3">Compte</th>
+              <th className="hidden py-2 pr-3 sm:table-cell">Compte</th>
               <th className="hidden py-2 pr-3 md:table-cell">Libellé du pack</th>
-              <th className="py-2 pr-3 text-right">Base HT (XOF)</th>
+              <th className="py-2 pr-2 text-right sm:pr-3">Base HT (XOF)</th>
               <th className="py-2 text-right">Montant (XOF)</th>
             </tr>
           </thead>
@@ -186,8 +186,8 @@ function VatTab({ report, period }: { report: VatReport; period: ReportPeriod })
                 key={role.role}
                 className="border-b border-[var(--review-rule)] text-[var(--review-ink)]"
               >
-                <td className="py-2 pr-3 font-bold">{vatRoleLabel(role.role)}</td>
-                <td className="py-2 pr-3 tabular-nums">{role.account_code}</td>
+                <td className="break-words py-2 pr-2 font-bold sm:pr-3">{vatRoleLabel(role.role)}</td>
+                <td className="hidden py-2 pr-3 tabular-nums sm:table-cell">{role.account_code}</td>
                 <td className="hidden py-2 pr-3 md:table-cell">
                   {role.label}
                   {!role.verified ? (
@@ -196,10 +196,10 @@ function VatTab({ report, period }: { report: VatReport; period: ReportPeriod })
                     </span>
                   ) : null}
                 </td>
-                <td className="py-2 pr-3 text-right tabular-nums">
+                <td className="whitespace-nowrap py-2 pr-2 text-right tabular-nums sm:pr-3">
                   {role.base_xof === null ? "—" : xofAmount(role.base_xof)}
                 </td>
-                <td className="py-2 text-right font-bold tabular-nums">
+                <td className="whitespace-nowrap py-2 text-right font-bold tabular-nums">
                   {xofAmount(role.amount_xof)}
                 </td>
               </tr>
@@ -207,22 +207,22 @@ function VatTab({ report, period }: { report: VatReport; period: ReportPeriod })
           </tbody>
           <tfoot>
             <tr className="border-t-2 border-[var(--review-rule)] text-[var(--review-ink)]">
-              <td className="py-2 pr-3 font-bold" colSpan={4}>
+              <td className="break-words py-2 pr-2 font-bold sm:pr-3" colSpan={4}>
                 TVA récupérable totale
               </td>
-              <td className="py-2 text-right font-bold tabular-nums">
+              <td className="whitespace-nowrap py-2 text-right font-bold tabular-nums">
                 {xofAmount(report.recoverable_total_xof)}
               </td>
             </tr>
             <tr className="font-bold text-[var(--review-ink)]">
-              <td className="py-2 pr-3" colSpan={4}>
+              <td className="break-words py-2 pr-2 sm:pr-3" colSpan={4}>
                 {report.net.side === "CREDIT_CARRY_FORWARD"
                   ? `Crédit de TVA à reporter (${report.net.account_code} — ${report.net.label})`
                   : report.net.side === "DUE"
                     ? `TVA nette due (${report.net.account_code} — ${report.net.label})`
                     : "TVA nette nulle"}
               </td>
-              <td className="py-2 text-right tabular-nums">
+              <td className="whitespace-nowrap py-2 text-right tabular-nums">
                 {xofAmount(report.net.amount_xof)}
               </td>
             </tr>
@@ -377,7 +377,7 @@ export default function ReportsPage() {
           <BalanceTab report={balance.data} period={period} />
         </div>
       ) : tab === "vat" && vat.data ? (
-        <div className="rounded-xl bg-[var(--review-panel)] p-4 shadow-sm">
+        <div className="rounded-xl bg-[var(--review-panel)] p-3 shadow-sm sm:p-4">
           <VatTab report={vat.data} period={period} />
         </div>
       ) : null}
