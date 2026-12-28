@@ -5193,6 +5193,15 @@ async fn pg_smoke_vat_declaration() -> Result<()> {
     // Janvier : achat TVA 18 000, vente TVA 9 000, liquidation
     // comptabilisée le 31 (crédit 9 000 sur le compte de crédit).
     // Février : vente TVA 36 000. Net dû février = 36 000 - 9 000.
+    // Comptes de crédit/dû du pack TG absents du seed minimal.
+    sqlx::raw_sql(
+        "INSERT INTO accounts (code, label, class, normal_balance, is_postable) VALUES \
+         ('4441', 'État, TVA due', 4, 'CREDIT', 1), \
+         ('4449', 'État, crédit de TVA à reporter', 4, 'DEBIT', 1) \
+         ON CONFLICT (code) DO NOTHING;",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::raw_sql(&format!(
         "INSERT INTO tenants (id, name, country_code, created_at, vat_liable)
          VALUES ('{tenant}', 'Cabinet TVA PG', 'TG', 'now', 1),
