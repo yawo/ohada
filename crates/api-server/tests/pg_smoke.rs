@@ -4623,3 +4623,376 @@ async fn pg_smoke_withholdings_recap() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+/// #197 sur PostgreSQL réel : identité fiscale déclarée (NULL =
+/// non déclarée avant déclaration), fiche tiers créée par l'API,
+/// doublon NIF 409, réutilisation par l'ingestion pilote (OCR/IA
+/// mockés aux frontières providers, routeur/migrations réels),
+/// montants des états inchangés par la déclaration, attestation
+/// de retenue portant nom + NIF + adresse du dossier, isolation
+/// tenant et scopes. Données fictives, suffixe unique par run.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_third_party_file() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke third-party: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-fiscal-{s}");
+    let other = format!("other-fiscal-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at, country_pack_id)
+         VALUES ('{tenant}', 'Cabinet Fictif TG', 'TG', 'now', 'tg-2026-v2-2'),
+                ('{other}', 'Autre Cabinet Fictif', 'TG', 'now', 'tg-2026-v2-2');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'HA', 'Journal des achats', 'PURCHASES'),
+                ('{tenant}', 'VE', 'Journal des ventes', 'SALES');"
+    ))
+    .execute(&pool)
+    .await?;
+    // Vente + achat POSTED fictifs : chiffres des états avant
+    // déclaration, à comparer après (aucun montant ne bouge).
+    for (entry, journal, date, lines) in [
+        (
+            format!("sale197-{s}"),
+            "VE",
+            "2026-06-05",
+            vec![
+                ("411", 118000_i64, 0_i64, "THIRD_PARTY"),
+                ("701", 0, 100000, "PRINCIPAL"),
+                ("4431", 0, 18000, "VAT_OUTPUT"),
+            ],
+        ),
+        (
+            format!("buy197-{s}"),
+            "HA",
+            "2026-06-10",
+            vec![
+                ("604", 50000, 0, "PRINCIPAL"),
+                ("4452", 9000, 0, "VAT_INPUT"),
+                ("401", 0, 59000, "THIRD_PARTY"),
+            ],
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ($1, $2, $3, $4, 'fixture 197', 'DRAFT', 'now')",
+        )
+        .bind(&entry)
+        .bind(&tenant)
+        .bind(journal)
+        .bind(date)
+        .execute(&pool)
+        .await?;
+        for (index, (account, debit, credit, role)) in lines.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO journal_lines
+                 (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(format!("{entry}-l{}", index + 1))
+            .bind(&tenant)
+            .bind(&entry)
+            .bind(i64::try_from(index + 1)?)
+            .bind(account)
+            .bind(debit)
+            .bind(credit)
+            .bind(role)
+            .execute(&pool)
+            .await?;
+        }
+        sqlx::query("UPDATE journal_entries SET status = 'POSTED', posted_at = $2 WHERE id = $1")
+            .bind(&entry)
+            .bind(date)
+            .execute(&pool)
+            .await?;
+    }
+    let storage_dir = std::env::temp_dir().join(format!("ohada-fiscal-pg-{s}"));
+    struct TempStorageGuard(std::path::PathBuf);
+    impl Drop for TempStorageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _storage_guard = TempStorageGuard(storage_dir.clone());
+    let token = Uuid::new_v4().simple().to_string();
+    let token_read = Uuid::new_v4().simple().to_string();
+    let token_other = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
+        .with_storage_dir(storage_dir.clone())
+        .with_ingestion(api_server::test_support::pilot_togo_ingestion(
+            storage_dir.clone(),
+        )?);
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-fiscal".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-fiscal-read".to_owned(),
+                token: token_read.clone(),
+                scopes: vec![ApiScope::Read],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other.clone(),
+                actor_id: "pg-fiscal-other".to_owned(),
+                token: token_other.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+
+    // Avant déclaration : non déclarée (NULL), pas non assujetti.
+    let (status, settings) = request(
+        app.clone(),
+        &token_read,
+        "GET",
+        &format!("/tenants/{tenant}/settings"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["vat_liable"], Value::Null);
+    assert_eq!(settings["vat_liable_label"], "non déclarée");
+    let reports = |app: Router, token: String, tenant: String| async move {
+        let (status, balance) = request(
+            app.clone(),
+            &token,
+            "GET",
+            &format!("/tenants/{tenant}/reports/trial-balance?from=2026-06-01&to=2026-06-30"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{balance}");
+        let (status, vat) = request(
+            app,
+            &token,
+            "GET",
+            &format!("/tenants/{tenant}/reports/vat?from=2026-06-01&to=2026-06-30"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{vat}");
+        Ok::<_, anyhow::Error>((balance, vat))
+    };
+    let (balance_before, vat_before) = reports(app.clone(), token.clone(), tenant.clone()).await?;
+    assert_eq!(vat_before["vat_liable"], Value::Null);
+
+    // Déclaration cabinet : non assujetti + NIF + adresse.
+    let (status, patched) = request(
+        app.clone(),
+        &token,
+        "PATCH",
+        &format!("/tenants/{tenant}/settings"),
+        r#"{"vat_liable":false,"vat_liable_since":"2026-01-01","tax_id":"NIF-DOSSIER-PG-197","legal_address":"Adresse fictive, Lomé"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["vat_liable"], false);
+    assert_eq!(patched["tax_id"], "NIF-DOSSIER-PG-197");
+    let (status, me) = request(app.clone(), &token_read, "GET", "/me", "").await?;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["vat_liable"], false);
+    assert_eq!(me["tax_id"], "NIF-DOSSIER-PG-197");
+
+    // Montants identiques avant/après, hors champs d'identité.
+    let (balance_after, vat_after) = reports(app.clone(), token.clone(), tenant.clone()).await?;
+    let strip = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("vat_liable");
+            object.remove("vat_liable_label");
+        }
+        value
+    };
+    assert_eq!(strip(&balance_before), strip(&balance_after));
+    assert_eq!(strip(&vat_before), strip(&vat_after));
+    assert_eq!(vat_after["vat_liable"], false);
+    assert_eq!(vat_after["vat_liable_label"], "non assujetti");
+
+    // Fiche tiers par l'API, doublon NIF 409 nommé, liste filtrée.
+    let (status, created) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/third-parties"),
+        r#"{"name":"Fournisseur Fictif Pilote Togo","kind":"SUPPLIER","tax_id":"NIF-TIERS-PG-197","is_resident":true,"withholding_subject":true,"attestation_ref":"ATT-PG-197","attestation_expiry":"2026-12-31"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let party_id = created["id"].as_str().expect("id tiers").to_owned();
+    let (status, duplicate) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/third-parties"),
+        r#"{"name":"Autre Société Fictive","kind":"SUPPLIER","tax_id":"NIF-TIERS-PG-197"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    assert!(
+        duplicate["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("Fournisseur Fictif Pilote Togo")),
+        "{duplicate}"
+    );
+    let (status, list) = request(
+        app.clone(),
+        &token_read,
+        "GET",
+        &format!("/tenants/{tenant}/third-parties?kind=SUPPLIER&q=fournisseur%20fictif&limit=10"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["third_parties"][0]["id"], party_id);
+    let (status, patched_party) = request(
+        app.clone(),
+        &token,
+        "PATCH",
+        &format!("/tenants/{tenant}/third-parties/{party_id}"),
+        r#"{"attestation_ref":"ATT-PG-197-CORRIGEE"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{patched_party}");
+    assert_eq!(patched_party["attestation_ref"], "ATT-PG-197-CORRIGEE");
+    assert_eq!(patched_party["tax_id"], "NIF-TIERS-PG-197");
+
+    // Ingestion pilote : la pièce réutilise la fiche cabinet,
+    // aucune seconde fiche, champ cabinet non écrasé.
+    let (status, uploaded) = upload_document(
+        app.clone(),
+        &token,
+        "/documents",
+        PILOT_TOGO_INVOICE_BYTES.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let entry_id = uploaded["document"]["entry_id"]
+        .as_str()
+        .expect("entry id")
+        .to_owned();
+    let linked: Option<String> = sqlx::query_scalar(
+        "SELECT third_party_id FROM journal_lines
+         WHERE entry_id = $1 AND line_role = 'THIRD_PARTY'",
+    )
+    .bind(&entry_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(linked.as_deref(), Some(party_id.as_str()));
+    let (count, tax_id): (i64, Option<String>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(tax_id) FROM third_parties WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(count, 1);
+    assert_eq!(tax_id.as_deref(), Some("NIF-TIERS-PG-197"));
+
+    // Attestation de retenue : identité du dossier + total.
+    let withholding_entry = format!("wh197-{s}");
+    let context = format!(
+        r#"{{"country":"TG","withholding":{{"nature":"ART99","rule_id":"TG_WITHHOLDING_ART99_3","rate_bp":300,"base_xof":"100000","amount_xof":"3000","account_code":"447","account_label":"Retenues fictives","third_party_id":"{party_id}","supplier_name":"Fournisseur Fictif Pilote Togo","annexe_nominative_required":false,"deadline":"2026-07-15","motive":null}}}}"#
+    );
+    sqlx::query(
+        "INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, tax_context_json, created_at)
+         VALUES ($1, $2, 'HA', '2026-06-15', 'Retenue fictive 197', 'DRAFT', $3, 'now')",
+    )
+    .bind(&withholding_entry)
+    .bind(&tenant)
+    .bind(&context)
+    .execute(&pool)
+    .await?;
+    for (line, account, debit, credit, role) in [
+        (1_i64, "604", 3000_i64, 0_i64, "OTHER"),
+        (2, "447", 0, 3000, "WITHHOLDING"),
+    ] {
+        sqlx::query(
+            "INSERT INTO journal_lines
+             (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(format!("{withholding_entry}-l{line}"))
+        .bind(&tenant)
+        .bind(&withholding_entry)
+        .bind(line)
+        .bind(account)
+        .bind(debit)
+        .bind(credit)
+        .bind(role)
+        .execute(&pool)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-06-15' WHERE id = $1",
+    )
+    .bind(&withholding_entry)
+    .execute(&pool)
+    .await?;
+    let (status, attestation) = request(
+        app.clone(),
+        &token_read,
+        "GET",
+        &format!(
+            "/tenants/{tenant}/withholdings/attestation?third_party_id={party_id}&from=2026-06-01&to=2026-06-30"
+        ),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{attestation}");
+    assert_eq!(attestation["cabinet_name"], "Cabinet Fictif TG");
+    assert_eq!(attestation["cabinet_tax_id"], "NIF-DOSSIER-PG-197");
+    assert_eq!(
+        attestation["cabinet_legal_address"],
+        "Adresse fictive, Lomé"
+    );
+    assert_eq!(attestation["total_amount_xof"], "3000");
+
+    // Scopes + isolation.
+    let (status, _) = request(
+        app.clone(),
+        &token_read,
+        "POST",
+        &format!("/tenants/{tenant}/third-parties"),
+        r#"{"name":"Refusé Fictif","kind":"SUPPLIER"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = request(
+        app.clone(),
+        &token_read,
+        "PATCH",
+        &format!("/tenants/{tenant}/settings"),
+        r#"{"vat_liable":true}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = request(
+        app,
+        &token_other,
+        "GET",
+        &format!("/tenants/{tenant}/third-parties"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}

@@ -155,7 +155,8 @@
       "get"
     ],
     "/tenants/{tenant_id}/third-parties": [
-      "get"
+      "get",
+      "post"
     ],
     "/tenants/{tenant_id}/third-parties/{third_party_id}": [
       "patch"
@@ -201,6 +202,7 @@
     "ExtractionState",
     "FinancialAccountListResponse",
     "FinancialAccountView",
+    "FiscalReviewDetail",
     "HitlQueueCounts",
     "HitlQueueReason",
     "HitlReason",
@@ -250,7 +252,9 @@
     "TaxRuleView",
     "TenantSettings",
     "TenantSettingsPatch",
+    "ThirdPartyCreate",
     "ThirdPartyListResponse",
+    "ThirdPartyPatch",
     "ThirdPartyView",
     "TrialBalanceAccount",
     "TrialBalanceReport",
@@ -268,5 +272,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "871787587fe87d5f6dbe873ea2f3a1223444de8e06f6c0c9ccf5ff9dddc1dd7d"
+  "sha256_canonical": "f7088a81cab4427a0af8fef788ca6de50319b3634022bdc300e1d26329f954f4"
 }

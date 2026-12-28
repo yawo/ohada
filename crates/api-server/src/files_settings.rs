@@ -9,13 +9,12 @@
 //! `sha256` enregistre (corruption -> 500) et servi avec le `mime_type`
 //! enregistre. Aucun `unwrap()` / `expect()` dans ce module.
 //!
-//! Reglages : les quatre colonnes vivent deja dans `tenants` (migration
-//! 0001 pour `country_code`, `hitl_amount_threshold_xof` et
-//! `hitl_confidence_threshold_bp`, migration 0007 pour
-//! `reconciliation_date_window_days`) ; aucune migration n'est donc
-//! necessaire. `PATCH` (scope admin) ne modifie que les champs fournis,
-//! entiers uniquement, et chaque changement reel est ecrit dans `audit_log`
-//! (action `SETTINGS_UPDATE`).
+//! Reglages : seuils (0001/0007) et identité fiscale du dossier
+//! (#197, migration 0033 : `vat_liable` nullable déclaré par le
+//! cabinet — NULL = non déclarée, jamais déduit —, date, NIF,
+//! adresse légale, note). `PATCH` (scope settings) ne modifie que
+//! les champs fournis ; seuils audités `SETTINGS_UPDATE`, identité
+//! fiscale auditée `TENANT_FISCAL_IDENTITY_UPDATED` avant/après.
 
 use crate::{
     authenticate, bad_request, require_tenant_path, write_audit_for_tenant, ApiError, ApiScope,
@@ -58,7 +57,24 @@ pub(crate) async fn get_me(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    // #197 : situation TVA déclarée et NIF du dossier pour les
+    // bandeaux (NULL = non déclarée, jamais assimilée à false).
+    let fiscal = sqlx::query("SELECT vat_liable, tax_id FROM tenants WHERE id = $1")
+        .bind(&principal.tenant_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    let (vat_liable, tax_id) = match &fiscal {
+        Some(row) => (
+            row.try_get::<Option<i32>, _>("vat_liable")?
+                .map(|value| value != 0),
+            row.try_get::<Option<String>, _>("tax_id")?,
+        ),
+        None => (None, None),
+    };
     Ok(Json(json!({
+        "vat_liable": vat_liable,
+        "vat_liable_label": crate::fiscal_identity::vat_liable_label(vat_liable),
+        "tax_id": tax_id,
         "actor": principal.actor_id,
         "tenant_id": principal.tenant_id,
         "tenants": [principal.tenant_id],
@@ -131,6 +147,28 @@ pub(crate) async fn get_document_file(
     Ok(([(header::CONTENT_TYPE, mime_type)], bytes))
 }
 
+/// Identité fiscale déclarée du dossier (#197).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FiscalIdentity {
+    pub vat_liable: Option<bool>,
+    pub vat_liable_since: Option<String>,
+    pub tax_id: Option<String>,
+    pub legal_address: Option<String>,
+    pub vat_liable_note: Option<String>,
+}
+
+impl FiscalIdentity {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "vat_liable": self.vat_liable,
+            "vat_liable_since": self.vat_liable_since,
+            "tax_id": self.tax_id,
+            "legal_address": self.legal_address,
+            "vat_liable_note": self.vat_liable_note,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settings_json(
     wave_enabled: bool,
@@ -144,6 +182,7 @@ fn settings_json(
     accounting_regime: &str,
     country_pack_effective_from: Option<&str>,
     expert_confirmation_status: &str,
+    fiscal: &FiscalIdentity,
 ) -> Value {
     json!({
         "tenant_id": tenant_id,
@@ -159,6 +198,13 @@ fn settings_json(
         // hôte) — synchro active seulement si les deux sont vrais.
         "wave_enabled": wave_enabled,
         "wave_configured": wave_configured,
+        // #197 : identité fiscale déclarée (NULL = non déclarée).
+        "vat_liable": fiscal.vat_liable,
+        "vat_liable_label": crate::fiscal_identity::vat_liable_label(fiscal.vat_liable),
+        "vat_liable_since": fiscal.vat_liable_since,
+        "tax_id": fiscal.tax_id,
+        "legal_address": fiscal.legal_address,
+        "vat_liable_note": fiscal.vat_liable_note,
     })
 }
 
@@ -175,13 +221,15 @@ async fn load_settings(
         String,
         Option<String>,
         String,
+        FiscalIdentity,
     )>,
     ApiError,
 > {
     let row = sqlx::query(
         "SELECT country_code, hitl_amount_threshold_xof, hitl_confidence_threshold_bp, \
          reconciliation_date_window_days, country_pack_id, accounting_regime, \
-         country_pack_effective_from, expert_confirmation_status \
+         country_pack_effective_from, expert_confirmation_status, \
+         vat_liable, vat_liable_since, tax_id, legal_address, vat_liable_note \
          FROM tenants WHERE id = $1",
     )
     .bind(tenant_id)
@@ -199,6 +247,15 @@ async fn load_settings(
         row.try_get("accounting_regime")?,
         row.try_get("country_pack_effective_from")?,
         row.try_get("expert_confirmation_status")?,
+        FiscalIdentity {
+            vat_liable: row
+                .try_get::<Option<i32>, _>("vat_liable")?
+                .map(|value| value != 0),
+            vat_liable_since: row.try_get("vat_liable_since")?,
+            tax_id: row.try_get("tax_id")?,
+            legal_address: row.try_get("legal_address")?,
+            vat_liable_note: row.try_get("vat_liable_note")?,
+        },
     )))
 }
 
@@ -220,6 +277,7 @@ pub(crate) async fn get_tenant_settings(
         regime,
         effective_from,
         expert_status,
+        fiscal,
     )) = load_settings(&state, &tenant_id).await?
     else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "tenant not found"));
@@ -236,10 +294,20 @@ pub(crate) async fn get_tenant_settings(
         &regime,
         effective_from.as_deref(),
         &expert_status,
+        &fiscal,
     )))
 }
 
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PatchTenantSettingsRequest {
     #[serde(default, deserialize_with = "crate::de_xof_opt")]
     hitl_amount_threshold_xof: Option<i64>,
@@ -247,6 +315,18 @@ pub(crate) struct PatchTenantSettingsRequest {
     hitl_confidence_threshold_bp: Option<i32>,
     #[serde(default)]
     reconciliation_date_window_days: Option<i32>,
+    // #197 : `Some(None)` = effacer / revenir « non déclarée »,
+    // `None` = champ absent, inchangé (PATCH partiel).
+    #[serde(default, deserialize_with = "double_option")]
+    vat_liable: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "double_option")]
+    vat_liable_since: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    tax_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    legal_address: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    vat_liable_note: Option<Option<String>>,
 }
 
 /// `PATCH /tenants/{id}/settings` (scope settings, admin Bearer
@@ -265,9 +345,30 @@ pub(crate) async fn patch_tenant_settings(
     if request.hitl_amount_threshold_xof.is_none()
         && request.hitl_confidence_threshold_bp.is_none()
         && request.reconciliation_date_window_days.is_none()
+        && request.vat_liable.is_none()
+        && request.vat_liable_since.is_none()
+        && request.tax_id.is_none()
+        && request.legal_address.is_none()
+        && request.vat_liable_note.is_none()
     {
         return Err(bad_request("no settings field to update"));
     }
+    // Date d'assujettissement présente mais invalide : refus
+    // explicite, jamais traitée comme absente (#197).
+    let vat_liable_since = match &request.vat_liable_since {
+        Some(value) => {
+            let cleaned = crate::fiscal_identity::clean_optional_text(value.clone());
+            if let Some(date) = &cleaned {
+                if !crate::fiscal_identity::valid_calendar_date(date) {
+                    return Err(bad_request(
+                        "vat_liable_since must be a valid YYYY-MM-DD date",
+                    ));
+                }
+            }
+            Some(cleaned)
+        }
+        None => None,
+    };
     if let Some(amount) = request.hitl_amount_threshold_xof {
         if amount < 0 {
             return Err(bad_request("hitl_amount_threshold_xof must be >= 0"));
@@ -296,6 +397,7 @@ pub(crate) async fn patch_tenant_settings(
         regime,
         effective_from,
         expert_status,
+        current_fiscal,
     )) = load_settings(&state, &tenant_id).await?
     else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "tenant not found"));
@@ -326,15 +428,40 @@ pub(crate) async fn patch_tenant_settings(
             json!({ "from": current_window, "to": window }),
         );
     }
+    // Identité fiscale après PATCH partiel : seuls les champs
+    // fournis changent, les autres gardent la valeur cabinet.
+    let mut fiscal = current_fiscal.clone();
+    if let Some(vat_liable) = request.vat_liable {
+        fiscal.vat_liable = vat_liable;
+    }
+    if let Some(since) = vat_liable_since {
+        fiscal.vat_liable_since = since;
+    }
+    if let Some(tax_id) = request.tax_id {
+        fiscal.tax_id = crate::fiscal_identity::clean_optional_text(tax_id);
+    }
+    if let Some(legal_address) = request.legal_address {
+        fiscal.legal_address = crate::fiscal_identity::clean_optional_text(legal_address);
+    }
+    if let Some(note) = request.vat_liable_note {
+        fiscal.vat_liable_note = crate::fiscal_identity::clean_optional_text(note);
+    }
     let mut tx = state.pool.begin().await?;
     sqlx::query(
         "UPDATE tenants SET hitl_amount_threshold_xof = $1, \
-         hitl_confidence_threshold_bp = $2, reconciliation_date_window_days = $3 \
-         WHERE id = $4",
+         hitl_confidence_threshold_bp = $2, reconciliation_date_window_days = $3, \
+         vat_liable = $4, vat_liable_since = $5, tax_id = $6, \
+         legal_address = $7, vat_liable_note = $8 \
+         WHERE id = $9",
     )
     .bind(amount)
     .bind(confidence)
     .bind(window)
+    .bind(fiscal.vat_liable.map(i32::from))
+    .bind(&fiscal.vat_liable_since)
+    .bind(&fiscal.tax_id)
+    .bind(&fiscal.legal_address)
+    .bind(&fiscal.vat_liable_note)
     .bind(&tenant_id)
     .execute(&mut *tx)
     .await?;
@@ -347,6 +474,21 @@ pub(crate) async fn patch_tenant_settings(
             "TENANT",
             &tenant_id,
             json!({ "changes": changes }),
+        )
+        .await?;
+    }
+    if fiscal != current_fiscal {
+        write_audit_for_tenant(
+            &mut tx,
+            &tenant_id,
+            &principal.actor_id,
+            "TENANT_FISCAL_IDENTITY_UPDATED",
+            "TENANT",
+            &tenant_id,
+            json!({
+                "before": current_fiscal.to_json(),
+                "after": fiscal.to_json(),
+            }),
         )
         .await?;
     }
@@ -363,5 +505,6 @@ pub(crate) async fn patch_tenant_settings(
         &regime,
         effective_from.as_deref(),
         &expert_status,
+        &fiscal,
     )))
 }

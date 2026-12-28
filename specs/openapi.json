@@ -2915,7 +2915,7 @@
       "patch": {
         "operationId": "patchTenantSettings",
         "summary": "Mise a jour des reglages du tenant",
-        "description": "Exige le scope settings (admin Bearer inclus). Une session navigateur n'y accede que si le droit settings lui a ete explicitement attribue (#163). Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE).",
+        "description": "Exige le scope settings (admin Bearer inclus). Une session navigateur n'y accede que si le droit settings lui a ete explicitement attribue (#163). Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE). Identité fiscale (#197) : vat_liable (null = revenir non déclarée), vat_liable_since, tax_id, legal_address, vat_liable_note, PATCH partiel, audit TENANT_FISCAL_IDENTITY_UPDATED avant/après ; aucun montant modifié.",
         "security": [
           {
             "bearerAuth": []
@@ -3010,8 +3010,8 @@
     "/tenants/{tenant_id}/third-parties": {
       "get": {
         "operationId": "listThirdParties",
-        "summary": "Tiers du tenant",
-        "description": "Exige le scope read. Fournisseurs et clients du tenant (kind, tax_id).",
+        "summary": "Fiches tiers du tenant",
+        "description": "Exige le scope read. Tri par nom, filtre kind, recherche q sur nom normalisé (casse/accents/espaces) et NIF, limite explicite (défaut 200, max 500) renvoyée avec le total.",
         "security": [
           {
             "bearerAuth": []
@@ -3036,20 +3036,107 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "400": {
+            "description": "kind ou limit invalide"
           }
         },
         "parameters": [
           {
             "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "SUPPLIER",
+                "CUSTOMER",
+                "OTHER"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 200
+            }
           }
         ]
+      },
+      "post": {
+        "operationId": "createThirdParty",
+        "summary": "Créer une fiche tiers",
+        "description": "Exige le scope hitl. Audit THIRD_PARTY_CREATED. NIF déjà porté par un autre tiers du même dossier : 409 nommant le tiers en conflit (contrainte applicative, pas d'index unique dur).",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThirdPartyCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Fiche tiers créée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThirdPartyView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Champ invalide (nom vide, kind, date d'attestation)"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "NIF déjà porté par un autre tiers du dossier (message nommant le tiers)"
+          }
+        }
       }
     },
     "/tenants/{tenant_id}/third-parties/{third_party_id}": {
       "patch": {
-        "operationId": "patchThirdPartyWithholdingMarking",
-        "summary": "Marquage cabinet du tiers (résidence, assujetti retenue TG)",
-        "description": "Exige le scope hitl. Corps limité à is_resident et/ou withholding_subject (booléen ou null pour revenir inconnu), audité. Saisi par le cabinet, jamais par l'IA.",
+        "operationId": "patchThirdParty",
+        "summary": "Fiche tiers : édition cabinet",
+        "description": "Exige le scope hitl. PATCH partiel name/kind/tax_id/is_resident/withholding_subject/attestation_ref/attestation_expiry (null = effacer), audit THIRD_PARTY_UPDATED avant/après, 409 si le NIF est déjà porté par un autre tiers du dossier. Saisi par le cabinet, jamais par l'IA.",
         "security": [
           {
             "bearerAuth": []
@@ -3076,18 +3163,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "is_resident": {
-                    "type": "boolean",
-                    "nullable": true
-                  },
-                  "withholding_subject": {
-                    "type": "boolean",
-                    "nullable": true
-                  }
-                }
+                "$ref": "#/components/schemas/ThirdPartyPatch"
               }
             }
           }
@@ -3111,6 +3187,12 @@
           },
           "404": {
             "description": "Tiers inconnu pour ce tenant"
+          },
+          "400": {
+            "description": "Champ invalide"
+          },
+          "409": {
+            "description": "NIF déjà porté par un autre tiers du dossier"
           }
         }
       }
@@ -3192,7 +3274,7 @@
       "get": {
         "operationId": "withholdingAttestation",
         "summary": "Attestation de retenue par fournisseur/période + annexe nominative",
-        "description": "Exige le scope read. Cabinet, fournisseur, base, taux, montant, période, référence d'article, échéance de reversement ; annexe nominative des paiements 20 % art. 99.",
+        "description": "Exige le scope read. Nom, NIF (cabinet_tax_id) et adresse légale (cabinet_legal_address) du dossier (#197), fournisseur, base, taux, montant, période, référence d'article, échéance de reversement ; annexe nominative des paiements 20 % art. 99.",
         "security": [
           {
             "bearerAuth": []
@@ -4345,7 +4427,8 @@
           "imputation_suggestion",
           "entry_proposal",
           "reasons",
-          "lines"
+          "lines",
+          "fiscal_identity"
         ],
         "properties": {
           "task": {
@@ -4397,6 +4480,9 @@
             "items": {
               "$ref": "#/components/schemas/JournalLineView"
             }
+          },
+          "fiscal_identity": {
+            "$ref": "#/components/schemas/FiscalReviewDetail"
           }
         }
       },
@@ -5742,7 +5828,10 @@
           "scopes",
           "auth_method",
           "csrf_token",
-          "session_expires_at"
+          "session_expires_at",
+          "vat_liable",
+          "vat_liable_label",
+          "tax_id"
         ],
         "properties": {
           "actor": {
@@ -5795,6 +5884,24 @@
             ],
             "format": "int64",
             "description": "Expiration absolue de la session navigateur (secondes Unix), null en mode Bearer"
+          },
+          "vat_liable": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Situation TVA déclarée par le cabinet (#197) ; null = non déclarée, jamais déduite."
+          },
+          "vat_liable_label": {
+            "type": "string",
+            "enum": [
+              "non déclarée",
+              "assujetti",
+              "non assujetti"
+            ]
+          },
+          "tax_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "NIF du dossier déclaré par le cabinet (#197)."
           }
         }
       },
@@ -5811,7 +5918,13 @@
           "country_pack_effective_from",
           "expert_confirmation_status",
           "wave_enabled",
-          "wave_configured"
+          "wave_configured",
+          "vat_liable",
+          "vat_liable_label",
+          "vat_liable_since",
+          "tax_id",
+          "legal_address",
+          "vat_liable_note"
         ],
         "properties": {
           "tenant_id": {
@@ -5874,6 +5987,40 @@
           "wave_configured": {
             "type": "boolean",
             "description": "Flag ouvert ET cle OHADA_WAVE_API_KEY ET URL OHADA_WAVE_BASE_URL presents : la synchronisation Wave peut etre declenchee."
+          },
+          "vat_liable": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Assujettissement TVA déclaré par le cabinet (#197) ; null = non déclarée. Ne change aucun montant."
+          },
+          "vat_liable_label": {
+            "type": "string",
+            "enum": [
+              "non déclarée",
+              "assujetti",
+              "non assujetti"
+            ]
+          },
+          "vat_liable_since": {
+            "type": "string",
+            "nullable": true,
+            "format": "date",
+            "description": "Date d'effet déclarée de la situation TVA (YYYY-MM-DD)."
+          },
+          "tax_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "NIF du dossier."
+          },
+          "legal_address": {
+            "type": "string",
+            "nullable": true,
+            "description": "Adresse légale du dossier."
+          },
+          "vat_liable_note": {
+            "type": "string",
+            "nullable": true,
+            "description": "Motif ou pièce justificative de la déclaration (libre)."
           }
         }
       },
@@ -5893,8 +6040,35 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 365
+          },
+          "vat_liable": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Assujettissement TVA déclaré par le cabinet (#197) ; null = non déclarée. Ne change aucun montant."
+          },
+          "vat_liable_since": {
+            "type": "string",
+            "nullable": true,
+            "format": "date",
+            "description": "Date d'effet déclarée de la situation TVA (YYYY-MM-DD)."
+          },
+          "tax_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "NIF du dossier."
+          },
+          "legal_address": {
+            "type": "string",
+            "nullable": true,
+            "description": "Adresse légale du dossier."
+          },
+          "vat_liable_note": {
+            "type": "string",
+            "nullable": true,
+            "description": "Motif ou pièce justificative de la déclaration (libre)."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "EntryStatus": {
         "type": "string",
@@ -6306,14 +6480,16 @@
       },
       "ThirdPartyView": {
         "type": "object",
-        "description": "Tiers du tenant (table third_parties).",
+        "description": "Fiche tiers du tenant (#197) : référence cabinet, l'ingestion la réutilise sans l'écraser.",
         "required": [
           "id",
           "kind",
           "name",
           "tax_id",
           "is_resident",
-          "withholding_subject"
+          "withholding_subject",
+          "attestation_ref",
+          "attestation_expiry"
         ],
         "properties": {
           "id": {
@@ -6342,13 +6518,26 @@
             "type": "boolean",
             "nullable": true,
             "description": "Marquage cabinet assujetti à la retenue à la source TG (#192) ; null = inconnu."
+          },
+          "attestation_ref": {
+            "type": "string",
+            "nullable": true,
+            "description": "Référence de l'attestation de régularité fiscale au dossier ; contrôle de revue, ne change pas le taux."
+          },
+          "attestation_expiry": {
+            "type": "string",
+            "nullable": true,
+            "format": "date",
+            "description": "Expiration de l'attestation au dossier (YYYY-MM-DD)."
           }
         }
       },
       "ThirdPartyListResponse": {
         "type": "object",
         "required": [
-          "third_parties"
+          "third_parties",
+          "limit",
+          "total"
         ],
         "properties": {
           "third_parties": {
@@ -6356,6 +6545,14 @@
             "items": {
               "$ref": "#/components/schemas/ThirdPartyView"
             }
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Limite explicite appliquée (défaut 200, max 500)."
+          },
+          "total": {
+            "type": "integer",
+            "description": "Nombre total de tiers correspondant au filtre."
           }
         }
       },
@@ -7178,7 +7375,9 @@
           "collected_xof",
           "recoverable_total_xof",
           "net",
-          "unverified_mappings"
+          "unverified_mappings",
+          "vat_liable",
+          "vat_liable_label"
         ],
         "properties": {
           "tenant_id": {
@@ -7230,6 +7429,169 @@
             "items": {
               "$ref": "#/components/schemas/VatUnverifiedMapping"
             }
+          },
+          "vat_liable": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Situation TVA déclarée (#197) pour le bandeau ; chiffres inchangés quel que soit le drapeau."
+          },
+          "vat_liable_label": {
+            "type": "string",
+            "enum": [
+              "non déclarée",
+              "assujetti",
+              "non assujetti"
+            ]
+          }
+        }
+      },
+      "ThirdPartyCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "description": "Création d'une fiche tiers par le cabinet (scope hitl, auditée). NIF déjà porté par un autre tiers du dossier : 409 nommant le tiers en conflit.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "SUPPLIER",
+              "CUSTOMER",
+              "OTHER"
+            ],
+            "default": "SUPPLIER"
+          },
+          "tax_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "is_resident": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "withholding_subject": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "attestation_ref": {
+            "type": "string",
+            "nullable": true
+          },
+          "attestation_expiry": {
+            "type": "string",
+            "nullable": true,
+            "format": "date"
+          }
+        }
+      },
+      "ThirdPartyPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH partiel de la fiche tiers (scope hitl, audit THIRD_PARTY_UPDATED avant/après) ; null = effacer / revenir inconnu, champ absent = inchangé.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "nullable": true
+          },
+          "kind": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "SUPPLIER",
+              "CUSTOMER",
+              "OTHER"
+            ]
+          },
+          "tax_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "is_resident": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "withholding_subject": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "attestation_ref": {
+            "type": "string",
+            "nullable": true
+          },
+          "attestation_expiry": {
+            "type": "string",
+            "nullable": true,
+            "format": "date"
+          }
+        }
+      },
+      "FiscalReviewDetail": {
+        "type": "object",
+        "required": [
+          "tenant_vat_liable",
+          "tenant_vat_liable_label",
+          "tenant_tax_id",
+          "tenant_legal_address",
+          "third_party_file",
+          "proposed_tax_id",
+          "ambiguous_third_party_ids",
+          "document_tax_ids",
+          "document_supplier_name"
+        ],
+        "description": "Situation TVA déclarée du dossier et fiche tiers pour la revue HITL (#197).",
+        "properties": {
+          "tenant_vat_liable": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "tenant_vat_liable_label": {
+            "type": "string",
+            "enum": [
+              "non déclarée",
+              "assujetti",
+              "non assujetti"
+            ]
+          },
+          "tenant_tax_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "tenant_legal_address": {
+            "type": "string",
+            "nullable": true
+          },
+          "third_party_file": {
+            "nullable": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ThirdPartyView"
+              }
+            ]
+          },
+          "proposed_tax_id": {
+            "type": "string",
+            "nullable": true,
+            "description": "NIF de la pièce absent de la fiche : proposé en revue, jamais écrit en silence."
+          },
+          "ambiguous_third_party_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "document_tax_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "document_supplier_name": {
+            "type": "string",
+            "nullable": true
           }
         }
       }

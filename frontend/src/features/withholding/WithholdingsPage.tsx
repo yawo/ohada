@@ -291,6 +291,15 @@ export default function WithholdingsPage() {
               <h3 className="font-serif text-xl">Attestation de retenue à la source</h3>
               <p className="mt-2 text-sm">
                 Cabinet : {attestation.data.cabinet_name ?? tenantId}
+                {attestation.data.cabinet_tax_id
+                  ? ` (NIF ${attestation.data.cabinet_tax_id})`
+                  : ""}
+                {attestation.data.cabinet_legal_address ? (
+                  <>
+                    <br />
+                    Adresse : {attestation.data.cabinet_legal_address}
+                  </>
+                ) : null}
                 <br />
                 Prestataire : {attestation.data.supplier.name}
                 {attestation.data.supplier.tax_id

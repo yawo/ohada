@@ -270,6 +270,12 @@ pub enum HitlReasonCode {
     /// Retenue à la source TG (#192) : motif explicite à relire
     /// (inconnu, dispense, pack sans mapping), non bloquant.
     WithholdingReview,
+    /// Pièce portant de la TVA sur un dossier déclaré non
+    /// assujetti (#197) : bloquant, aucun montant modifié.
+    VatOnNonLiableTenant,
+    /// NIF ou résidence de la pièce différents de la fiche tiers
+    /// (#197) : avertissement, taux inchangé.
+    ThirdPartyFileMismatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

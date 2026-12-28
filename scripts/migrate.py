@@ -44,6 +44,8 @@ MIGRATIONS = {
         ROOT / "migrations/0030_wave_sync_claims.sql",
         ROOT / "migrations/0031_third_party_withholding_subject.sql",
         ROOT / "migrations/sqlite/0032_hitl_reason_withholding_review_sqlite.sql",
+        ROOT / "migrations/0033_tenant_fiscal_identity.sql",
+        ROOT / "migrations/sqlite/0034_hitl_reason_fiscal_identity_sqlite.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -79,6 +81,8 @@ MIGRATIONS = {
         ROOT / "migrations/0030_wave_sync_claims.sql",
         ROOT / "migrations/0031_third_party_withholding_subject.sql",
         ROOT / "migrations/pg/0032_hitl_reason_withholding_review_pg.sql",
+        ROOT / "migrations/0033_tenant_fiscal_identity.sql",
+        ROOT / "migrations/pg/0034_hitl_reason_fiscal_identity_pg.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

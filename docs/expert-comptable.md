@@ -323,6 +323,46 @@ de cause. L'inverse — découvrir après coup qu'une pièce douteuse a été
 comptabilisée sans vous — est le scénario que ces réglages existent pour
 éviter.
 
+## Identité fiscale du dossier
+
+Dans **Réglages**, la carte **Identité fiscale** enregistre la situation
+TVA du dossier telle que le cabinet la déclare : assujetti, non assujetti,
+ou non déclarée tant que rien n'a été saisi. « Non déclarée » n'est pas
+« non assujetti » : l'application ne déduit jamais la situation des pièces,
+et un dossier ancien reste non déclaré jusqu'à votre saisie. Vous pouvez
+ajouter la date d'effet, le NIF du dossier, l'adresse légale et une note ou
+un justificatif. Le brouillon en cours de saisie reste distingué de la
+valeur enregistrée, et chaque enregistrement est journalisé avec les
+valeurs avant et après.
+
+Cette déclaration ne change aucun montant : ni les écritures, ni la
+balance, ni les chiffres de l'état TVA. Elle produit des avertissements de
+revue — par exemple une pièce portant de la TVA sur un dossier déclaré non
+assujetti — et un bandeau sur l'état TVA, pour que vous tranchiez en
+connaissance de cause. Le NIF et l'adresse légale du dossier figurent sur
+l'attestation de retenue à la source, avec le nom du dossier.
+
+## Tiers
+
+L'écran **Tiers** tient les fiches fournisseurs et clients du dossier :
+nom, type, NIF, résidence, assujettissement à la retenue à la source et
+attestation de régularité (référence et date d'expiration). La fiche est la
+référence du cabinet : l'import d'une pièce réutilise la fiche existante —
+d'abord par NIF exact, puis par nom normalisé (casse, accents et espaces
+ignorés) — sans jamais écraser un champ que vous avez saisi. Un NIF lu sur
+une pièce mais absent de la fiche vous est proposé en revue ; il n'est
+enregistré que si vous le validez. Si deux fiches peuvent correspondre,
+aucune n'est choisie à votre place : la revue signale l'ambiguïté.
+
+En revue, la fiche du tiers s'affiche à côté des faits de la pièce, avec
+la situation TVA du dossier. Une divergence de NIF ou de résidence, ou une
+attestation au dossier expirée à la date de la pièce, produit un
+avertissement. L'attestation est un contrôle de revue seulement : elle ne
+change jamais le taux de retenue appliqué. Un NIF déjà porté par un autre
+tiers du même dossier est refusé en nommant ce tiers ; les doublons
+probables sont signalés dans la liste, sans fusion automatique — c'est au
+cabinet de trancher.
+
 ## 7. Justifier : la piste d'audit
 
 Chaque action significative est consignée dans un **journal d'audit** :

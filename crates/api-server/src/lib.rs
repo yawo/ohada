@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 pub(crate) mod auth;
 pub(crate) mod files_settings;
+pub(crate) mod fiscal_identity;
 pub mod ingestion;
 pub mod migrations;
 pub(crate) mod reconciliation;
@@ -2349,10 +2350,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/tenants/:tenant_id/reports/vat", get(report_vat))
         .route("/tenants/:tenant_id/journals", get(list_journals))
-        .route("/tenants/:tenant_id/third-parties", get(list_third_parties))
+        .route(
+            "/tenants/:tenant_id/third-parties",
+            get(fiscal_identity::list_third_parties).post(fiscal_identity::create_third_party),
+        )
         .route(
             "/tenants/:tenant_id/third-parties/:third_party_id",
-            patch(withholding::patch_third_party),
+            patch(fiscal_identity::patch_third_party),
         )
         .route(
             "/tenants/:tenant_id/withholdings",
@@ -2561,6 +2565,8 @@ fn queue_reason_label(code: &str) -> &str {
         "AMOUNT_OVER_THRESHOLD" => "Montant au-dessus du seuil",
         "UNVERIFIED_TAX_RULE" => "Règle fiscale non vérifiée",
         "WITHHOLDING_REVIEW" => "Retenue à la source à relire",
+        "VAT_ON_NON_LIABLE_TENANT" => "TVA sur un dossier déclaré non assujetti",
+        "THIRD_PARTY_FILE_MISMATCH" => "Fiche tiers différente de la pièce",
         "ACCOUNT_NOT_IN_CANDIDATES" => "Compte hors candidats",
         "PROPOSAL_UNBALANCED" => "Proposition déséquilibrée",
         "MOBILE_MONEY_SPLIT_UNCERTAIN" => "Ventilation Mobile Money incertaine",
@@ -3013,6 +3019,73 @@ async fn count_tasks(
     })))
 }
 
+/// Situation fiscale du dossier et fiche tiers pour la revue
+/// HITL (#197) : état TVA déclaré (non déclarée/assujetti/non
+/// assujetti), fiche du tiers lié à la proposition et NIF proposé
+/// par la pièce (instantané de la proposition, jamais écrit en
+/// silence sur la fiche).
+async fn fiscal_review_detail(
+    pool: &AnyPool,
+    tenant_id: &str,
+    tax_context: Option<&Value>,
+    line_third_party_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    let tenant_row =
+        sqlx::query("SELECT vat_liable, tax_id, legal_address FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_optional(pool)
+            .await?;
+    let vat_liable = tenant_row
+        .as_ref()
+        .map(|row| row.try_get::<Option<i32>, _>("vat_liable"))
+        .transpose()?
+        .flatten()
+        .map(|value| value != 0);
+    let snapshot = tax_context.map(|context| &context["fiscal_identity"]);
+    let third_party_id = line_third_party_id.map(str::to_owned).or_else(|| {
+        snapshot
+            .and_then(|fiscal| fiscal["third_party_id"].as_str())
+            .map(str::to_owned)
+    });
+    let third_party_file = match &third_party_id {
+        Some(id) => {
+            let files = fiscal_identity::load_third_parties(pool, tenant_id, None).await?;
+            files
+                .iter()
+                .find(|file| &file.id == id)
+                .map(fiscal_identity::ThirdPartyFile::to_json)
+        }
+        None => None,
+    };
+    Ok(json!({
+        "tenant_vat_liable": vat_liable,
+        "tenant_vat_liable_label": fiscal_identity::vat_liable_label(vat_liable),
+        "tenant_tax_id": tenant_row
+            .as_ref()
+            .map(|row| row.try_get::<Option<String>, _>("tax_id"))
+            .transpose()?
+            .flatten(),
+        "tenant_legal_address": tenant_row
+            .as_ref()
+            .map(|row| row.try_get::<Option<String>, _>("legal_address"))
+            .transpose()?
+            .flatten(),
+        "third_party_file": third_party_file,
+        "proposed_tax_id": snapshot
+            .map(|fiscal| fiscal["proposed_tax_id"].clone())
+            .unwrap_or(Value::Null),
+        "ambiguous_third_party_ids": snapshot
+            .map(|fiscal| fiscal["ambiguous_third_party_ids"].clone())
+            .unwrap_or_else(|| json!([])),
+        "document_tax_ids": snapshot
+            .map(|fiscal| fiscal["document_tax_ids"].clone())
+            .unwrap_or_else(|| json!([])),
+        "document_supplier_name": snapshot
+            .map(|fiscal| fiscal["document_supplier_name"].clone())
+            .unwrap_or(Value::Null),
+    }))
+}
+
 async fn task_detail(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3177,7 +3250,18 @@ async fn task_detail(
             }))
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    let line_third_party_id = lines
+        .iter()
+        .find_map(|line| line["third_party_id"].as_str());
+    let fiscal_identity = fiscal_review_detail(
+        &state.pool,
+        &principal.tenant_id,
+        tax_context.as_ref(),
+        line_third_party_id,
+    )
+    .await?;
     Ok(Json(json!({
+        "fiscal_identity": fiscal_identity,
         "task": {
             "id": task_id,
             "entry_id": entry_id,
@@ -3375,7 +3459,21 @@ async fn blocked_task_detail(
         }
         None => (None, Vec::new()),
     };
+    let blocked_tax_context = tax_context_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let blocked_line_third_party_id = lines
+        .iter()
+        .find_map(|line| line["third_party_id"].as_str());
+    let fiscal_identity = fiscal_review_detail(
+        &state.pool,
+        tenant_id,
+        blocked_tax_context.as_ref(),
+        blocked_line_third_party_id,
+    )
+    .await?;
     Ok(Json(json!({
+        "fiscal_identity": fiscal_identity,
         "task": {
             "id": case_id,
             "entry_id": linked_entry_id,
@@ -5237,6 +5335,15 @@ async fn report_trial_balance(
     require_tenant_path(&principal, &tenant_id)?;
     let (from, to) = report_period(&query)?;
     let country = report_tenant_country(&state, &tenant_id).await?;
+    // #197 : situation TVA déclarée pour le bandeau de l'état ;
+    // les chiffres restent ceux des pièces, quel que soit le drapeau.
+    let tenant_vat_liable: Option<bool> =
+        sqlx::query_scalar::<_, Option<i32>>("SELECT vat_liable FROM tenants WHERE id = $1")
+            .bind(&tenant_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten()
+            .map(|value| value != 0);
     let rows = sqlx::query(
         "SELECT l.account_code AS account_code, a.label AS label, \
                 CAST(COALESCE(SUM(l.debit), 0) AS BIGINT) AS total_debit_xof, \
@@ -5286,6 +5393,8 @@ async fn report_trial_balance(
     .await?;
     Ok(Json(json!({
         "tenant_id": tenant_id,
+        "vat_liable": tenant_vat_liable,
+        "vat_liable_label": fiscal_identity::vat_liable_label(tenant_vat_liable),
         "country_code": country_code_label(country),
         "from": from,
         "to": to,
@@ -5354,6 +5463,15 @@ async fn report_vat(
     require_tenant_path(&principal, &tenant_id)?;
     let (from, to) = report_period(&query)?;
     let country = report_tenant_country(&state, &tenant_id).await?;
+    // #197 : situation TVA déclarée pour le bandeau de l'état ;
+    // les chiffres restent ceux des pièces, quel que soit le drapeau.
+    let tenant_vat_liable: Option<bool> =
+        sqlx::query_scalar::<_, Option<i32>>("SELECT vat_liable FROM tenants WHERE id = $1")
+            .bind(&tenant_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .flatten()
+            .map(|value| value != 0);
     let embedded;
     let resolver = match &state.country_pack_resolver {
         Some(injected) => injected.as_ref(),
@@ -5557,6 +5675,8 @@ async fn report_vat(
     let net_mapping = book.find(net_role).ok_or_else(ApiError::internal)?;
     Ok(Json(json!({
         "tenant_id": tenant_id,
+        "vat_liable": tenant_vat_liable,
+        "vat_liable_label": fiscal_identity::vat_liable_label(tenant_vat_liable),
         "country_code": country_code_label(country),
         "pack_id": pack.manifest().pack_id,
         "pack_version": pack.manifest().pack_version,
@@ -5604,39 +5724,6 @@ async fn list_journals(
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
     Ok(Json(json!({ "journals": journals })))
-}
-
-async fn list_third_parties(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(tenant_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
-    require_tenant_path(&principal, &tenant_id)?;
-    let rows = sqlx::query(
-        "SELECT id, kind, name, tax_id, is_resident, withholding_subject FROM third_parties \
-         WHERE tenant_id = $1 ORDER BY name, id",
-    )
-    .bind(&tenant_id)
-    .fetch_all(&state.pool)
-    .await?;
-    let third_parties = rows
-        .iter()
-        .map(|row| {
-            Ok(json!({
-                "id": row.try_get::<String, _>("id")?,
-                "kind": row.try_get::<String, _>("kind")?,
-                "name": row.try_get::<String, _>("name")?,
-                "tax_id": row.try_get::<Option<String>, _>("tax_id")?,
-                "is_resident": row.try_get::<Option<i32>, _>("is_resident")?
-                    .map(|value| value != 0),
-                "withholding_subject": row
-                    .try_get::<Option<i32>, _>("withholding_subject")?
-                    .map(|value| value != 0),
-            }))
-        })
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    Ok(Json(json!({ "third_parties": third_parties })))
 }
 
 async fn list_financial_accounts(
@@ -6406,7 +6493,10 @@ mod tests {
                      CHECK (accounting_regime IN ('SMT', 'NORMAL')),
                  country_pack_effective_from TEXT,
                  expert_confirmation_status TEXT NOT NULL DEFAULT 'PENDING'
-                     CHECK (expert_confirmation_status IN ('PENDING', 'CONFIRMED'))
+                     CHECK (expert_confirmation_status IN ('PENDING', 'CONFIRMED')),
+                 vat_liable INTEGER CHECK (vat_liable IN (0, 1)),
+                 vat_liable_since TEXT, tax_id TEXT, legal_address TEXT,
+                 vat_liable_note TEXT
              );
              INSERT INTO tenants (id, name, country_code, created_at, country_pack_id,
                  country_pack_effective_from, expert_confirmation_status)
@@ -6511,7 +6601,8 @@ mod tests {
              );
              CREATE TABLE third_parties (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
-                 name TEXT NOT NULL, tax_id TEXT, is_resident INTEGER, withholding_subject INTEGER, created_at TEXT NOT NULL
+                 name TEXT NOT NULL, tax_id TEXT, is_resident INTEGER, withholding_subject INTEGER,
+                 attestation_ref TEXT, attestation_expiry TEXT, created_at TEXT NOT NULL
              );
              CREATE TABLE exemption_traces (
                  id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, exemption TEXT NOT NULL,
@@ -11563,7 +11654,7 @@ mod tests {
             &tokens.b,
             "PATCH",
             "/tenants/tenant-b/third-parties/tp-supplier-tenant-b",
-            r#"{"name":"Autre"}"#,
+            r#"{"adresse":"Autre"}"#,
         )
         .await;
         assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -11578,7 +11669,7 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let audit: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-b' \
-             AND action = 'THIRD_PARTY_WITHHOLDING_MARKING'",
+             AND action = 'THIRD_PARTY_UPDATED'",
         )
         .fetch_one(&pool)
         .await?;
@@ -21707,6 +21798,473 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(audits, 1);
+        Ok(())
+    }
+
+    /// #197 : identité fiscale du dossier et fiche tiers, bout en
+    /// bout sur état persisté. NULL = non déclarée (≠ false),
+    /// PATCH partiels audités avant/après, 403 scope/tenant, 409
+    /// NIF dupliqué nommant le tiers, liste kind + recherche
+    /// normalisée, aucun montant touché.
+    #[tokio::test]
+    async fn fiscal_identity_and_third_party_file_end_to_end() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        // État initial : non déclarée, pas non assujetti.
+        let (status, settings) =
+            fetch_json(app.clone(), &tokens.read_a, "/tenants/tenant-a/settings").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(settings["vat_liable"], Value::Null);
+        assert_eq!(settings["vat_liable_label"], "non déclarée");
+        assert_eq!(settings["tax_id"], Value::Null);
+        let (status, me) = fetch_json(app.clone(), &tokens.read_a, "/me").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(me["vat_liable"], Value::Null);
+        assert_eq!(me["tax_id"], Value::Null);
+
+        // 403 sans scope settings, 403 inter-tenant, date invalide
+        // présente refusée, champ inconnu refusé.
+        let denied = request(
+            app.clone(),
+            &tokens.read_a,
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            r#"{"vat_liable": false}"#,
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let cross = request(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            r#"{"vat_liable": false}"#,
+        )
+        .await;
+        assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+        let bad_date = request(
+            app.clone(),
+            &tokens.a,
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            r#"{"vat_liable_since": "2026-02-30"}"#,
+        )
+        .await;
+        assert_eq!(bad_date.status(), StatusCode::BAD_REQUEST);
+        let unknown = request(
+            app.clone(),
+            &tokens.a,
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            r#"{"regime": "SMT"}"#,
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Déclaration complète, seuils inchangés (PATCH partiel).
+        let (status, patched) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "PATCH",
+            "/tenants/tenant-a/settings",
+            r#"{"vat_liable": false, "vat_liable_since": "2026-01-01", "tax_id": "NIF-DOSSIER-FICTIF", "legal_address": "Adresse fictive, Lomé", "vat_liable_note": "Déclaration cabinet fictive"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["vat_liable"], false);
+        assert_eq!(patched["vat_liable_label"], "non assujetti");
+        assert_eq!(patched["tax_id"], "NIF-DOSSIER-FICTIF");
+        assert_eq!(patched["hitl_amount_threshold_xof"], "1000000");
+        let audit: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_log WHERE tenant_id = 'tenant-a' \
+             AND action = 'TENANT_FISCAL_IDENTITY_UPDATED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let audit: Value = serde_json::from_str(&audit)?;
+        assert_eq!(audit["before"]["vat_liable"], Value::Null);
+        assert_eq!(audit["after"]["vat_liable"], false);
+        assert_eq!(audit["after"]["tax_id"], "NIF-DOSSIER-FICTIF");
+        let (status, me) = fetch_json(app.clone(), &tokens.read_a, "/me").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(me["vat_liable"], false);
+        assert_eq!(me["tax_id"], "NIF-DOSSIER-FICTIF");
+
+        // Tiers : création (hitl), doublon NIF 409 nommé, double
+        // soumission sans doublon, 403 read et inter-tenant.
+        let denied = request(
+            app.clone(),
+            &tokens.read_a,
+            "POST",
+            "/tenants/tenant-a/third-parties",
+            r#"{"name": "Société Fictive", "kind": "SUPPLIER"}"#,
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let (status, created) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/third-parties",
+            r#"{"name": "Société Fictive", "kind": "SUPPLIER", "tax_id": "NIF-TIERS-197", "is_resident": true, "withholding_subject": true, "attestation_ref": "ATT-197", "attestation_expiry": "2026-12-31"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let created_id = created["id"].as_str().expect("id tiers").to_owned();
+        let duplicate = request(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/third-parties",
+            r#"{"name": "Autre Société", "kind": "SUPPLIER", "tax_id": "NIF-TIERS-197"}"#,
+        )
+        .await;
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+        let duplicate_body: Value =
+            serde_json::from_slice(&to_bytes(duplicate.into_body(), usize::MAX).await?)?;
+        assert!(
+            duplicate_body["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("Société Fictive")),
+            "{duplicate_body}"
+        );
+        // Même NIF dans un autre dossier : autorisé (isolation).
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/third-parties",
+            r#"{"name": "Société Fictive B", "kind": "SUPPLIER", "tax_id": "NIF-TIERS-197"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let cross = request(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-a/third-parties",
+            "",
+        )
+        .await;
+        assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+
+        // Liste : filtre kind, recherche normalisée, limite.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/third-parties",
+            r#"{"name": "Client Fictif", "kind": "CUSTOMER"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, list) = fetch_json(
+            app.clone(),
+            &tokens.read_a,
+            "/tenants/tenant-a/third-parties?kind=SUPPLIER&q=societe%20fictive&limit=10",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["limit"], 10);
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["third_parties"][0]["id"], created_id);
+        assert_eq!(list["third_parties"][0]["attestation_ref"], "ATT-197");
+        let bad_kind = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/third-parties?kind=FOURNISSEUR",
+            "",
+        )
+        .await;
+        assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
+
+        // PATCH fiche complet, audité avant/après ; effacement par
+        // null distinct de l'absence.
+        let (status, patched) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "PATCH",
+            &format!("/tenants/tenant-a/third-parties/{created_id}"),
+            r#"{"name": "Société Fictive Corrigée", "attestation_expiry": null}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["name"], "Société Fictive Corrigée");
+        assert_eq!(patched["attestation_expiry"], Value::Null);
+        assert_eq!(patched["tax_id"], "NIF-TIERS-197");
+        let audit: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_log WHERE tenant_id = 'tenant-a' \
+             AND action = 'THIRD_PARTY_UPDATED' ORDER BY at DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let audit: Value = serde_json::from_str(&audit)?;
+        assert_eq!(audit["before"]["name"], "Société Fictive");
+        assert_eq!(audit["after"]["name"], "Société Fictive Corrigée");
+        assert_eq!(audit["before"]["attestation_expiry"], "2026-12-31");
+        assert_eq!(audit["after"]["attestation_expiry"], Value::Null);
+        Ok(())
+    }
+
+    /// #197 : déclarer l'identité fiscale ne change aucun
+    /// montant — balance et état TVA identiques avant/après,
+    /// hors champs d'identité (vat_liable + libellé).
+    #[tokio::test]
+    async fn fiscal_declaration_changes_no_report_amounts() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r197-sale",
+            "VE",
+            "2026-06-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 118000, 0, "THIRD_PARTY"),
+                ("701", 0, 100000, "PRINCIPAL"),
+                ("4431", 0, 18000, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r197-purchase",
+            "HA",
+            "2026-06-10",
+            "POSTED",
+            None,
+            &[
+                ("604", 50000, 0, "PRINCIPAL"),
+                ("4452", 9000, 0, "VAT_INPUT"),
+                ("401", 0, 59000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        let fetch_reports = |app: Router, token: String| async move {
+            let (status, balance) = fetch_json_req(
+                app.clone(),
+                &token,
+                "GET",
+                "/tenants/tenant-b/reports/trial-balance?from=2026-06-01&to=2026-06-30",
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{balance}");
+            let (status, vat) = fetch_json_req(
+                app,
+                &token,
+                "GET",
+                "/tenants/tenant-b/reports/vat?from=2026-06-01&to=2026-06-30",
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{vat}");
+            Ok::<_, anyhow::Error>((balance, vat))
+        };
+        let (balance_before, vat_before) = fetch_reports(app.clone(), tokens.b.clone()).await?;
+        assert_eq!(vat_before["vat_liable"], Value::Null);
+        assert_eq!(vat_before["vat_liable_label"], "non déclarée");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            "/tenants/tenant-b/settings",
+            r#"{"vat_liable": false, "tax_id": "NIF-DOSSIER-197", "legal_address": "Adresse fictive, Lomé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (balance_after, vat_after) = fetch_reports(app.clone(), tokens.b.clone()).await?;
+        let strip = |value: &Value| {
+            let mut value = value.clone();
+            if let Some(object) = value.as_object_mut() {
+                object.remove("vat_liable");
+                object.remove("vat_liable_label");
+            }
+            value
+        };
+        assert_eq!(strip(&balance_before), strip(&balance_after));
+        assert_eq!(strip(&vat_before), strip(&vat_after));
+        assert_eq!(vat_after["vat_liable"], false);
+        assert_eq!(vat_after["vat_liable_label"], "non assujetti");
+        Ok(())
+    }
+
+    /// #197 ingestion : deux pièces du même fournisseur = une
+    /// seule fiche réutilisée (nom normalisé), champ cabinet jamais
+    /// écrasé, NIF nouveau proposé en revue sans être écrit,
+    /// motifs VAT_ON_NON_LIABLE_TENANT (bloquant),
+    /// THIRD_PARTY_FILE_MISMATCH et attestation expirée
+    /// (avertissements), taux de retenue inchangé malgré
+    /// l'attestation au dossier expirée, montants inchangés.
+    #[tokio::test]
+    async fn ingestion_reuses_third_party_file_and_emits_fiscal_reasons() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('622', 'Honoraires', 6, 'DEBIT', 1),
+                    ('4454', 'TVA services', 4, 'DEBIT', 1),
+                    ('401', 'Fournisseurs', 4, 'CREDIT', 1),
+                    ('447', 'Etat retenues', 4, 'CREDIT', 1);",
+        )
+        .execute(&pool)
+        .await?;
+        // Dossier déclaré non assujetti par le cabinet.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            "/tenants/tenant-b/settings",
+            r#"{"vat_liable": false, "tax_id": "NIF-DOSSIER-TG-FICTIF", "legal_address": "Adresse fictive, Lomé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        // Fiche cabinet : sans NIF, résident, assujetti retenue,
+        // attestation au dossier expirée avant la pièce.
+        let (status, created) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/third-parties",
+            r#"{"name": "Société Nouvelle Fictive", "kind": "SUPPLIER", "is_resident": true, "withholding_subject": true, "attestation_ref": "ATT-DOSSIER-197", "attestation_expiry": "2026-01-31"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let file_id = created["id"].as_str().expect("fiche").to_owned();
+
+        let payload = |name: &str, number: &str| {
+            json!({
+                "schema_version": "1", "document_type": "PURCHASE_INVOICE",
+                "currency": "XOF", "country_code_detected": "TG",
+                "supplier": {"name": name, "tax_id": "NIF-NOUVEAU-197",
+                             "tax_id_kind": "NIF", "is_resident": false,
+                             "confidence_bp": 9800},
+                "document": {"number": number, "issue_date": "2026-06-15",
+                             "confidence_bp": 9800},
+                "lines": [{"line_ref": "L1", "description": "Honoraires fictifs",
+                           "amount_ht": 100000, "vat_rate_printed_pct": 18,
+                           "vat_amount": 18000, "amount_ttc": 118000,
+                           "confidence_bp": 9800}],
+                "totals": {"total_ht": 100000, "total_vat": 18000,
+                           "total_ttc": 118000, "arithmetic_consistent": true},
+                "e_invoice": {"kind": "NONE", "qr_code_present": false, "evidence": ""},
+                "tg_tax_attestation": {"status": "PRESENT_VALID_DATE",
+                                       "expiry_date": "2026-12-31"},
+                "mobile_money": {"is_mobile_money": false},
+                "quality": {"overall_confidence_bp": 9800, "flags": []}
+            })
+        };
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "622",
+                           "confidence_bp": 9999, "candidate_rank": 1}]
+        }});
+        let mut task_ids = Vec::new();
+        for (index, name) in ["SOCIETE NOUVELLE FICTIVE", "Société Nouvelle Fictive"]
+            .iter()
+            .enumerate()
+        {
+            let extraction_id = format!("ext-197-{index}");
+            let document_id = format!("doc-197-{index}");
+            sqlx::query("INSERT INTO source_documents (id, tenant_id) VALUES ($1, 'tenant-b')")
+                .bind(&document_id)
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO extractions \
+                 (id, tenant_id, document_id, model, schema_version, payload_json, created_at, \
+                  pack_id, pack_version, content_hash) \
+                 VALUES ($1, 'tenant-b', $2, 'test', '1', '{}', 'now', \
+                         'tg-2026-v2-2', '2.2.0', \
+                         'sha256:7622a5d070d379a8e8e4bedf5a9c226347fc04812f703a0da10f113e58733811')",
+            )
+            .bind(&extraction_id)
+            .bind(&document_id)
+            .execute(&pool)
+            .await?;
+            let outcome = ingestion::send_proposal_to_hitl(
+                &pool,
+                "tenant-b",
+                &document_id,
+                &extraction_id,
+                &payload(name, &format!("FACT-FICTIVE-197-{index}")),
+                &suggestion,
+                core_accounting::CountryCode::Tg,
+                9800,
+                "2026-06-15T00:00:00Z",
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("send_proposal_to_hitl failed: {e:?}"))?
+            .expect("proposal outcome");
+            assert_eq!(outcome.entry_status, "PENDING_HITL");
+            let entry_id = outcome.entry_id.clone().expect("entry");
+            task_ids.push(outcome.hitl_task_id.clone().expect("task"));
+            // Montants inchangés : retenue 3 % (attestation de la
+            // pièce valable ; celle au dossier, expirée, ne change
+            // pas le taux), équilibre 118 000.
+            let (line_447, debit, credit): (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT credit FROM journal_lines WHERE entry_id = $1 AND account_code = '447'), \
+                        (SELECT CAST(SUM(debit) AS BIGINT) FROM journal_lines WHERE entry_id = $1), \
+                        (SELECT CAST(SUM(credit) AS BIGINT) FROM journal_lines WHERE entry_id = $1)",
+            )
+            .bind(&entry_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!((line_447, debit, credit), (3000, 118000, 118000));
+            let line_third_party: Option<String> = sqlx::query_scalar(
+                "SELECT third_party_id FROM journal_lines \
+                 WHERE entry_id = $1 AND line_role = 'THIRD_PARTY'",
+            )
+            .bind(&entry_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(line_third_party.as_deref(), Some(file_id.as_str()));
+        }
+        // Une seule fiche, champ cabinet (NIF absent) non écrasé.
+        let (count, tax_id): (i64, Option<String>) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(tax_id) FROM third_parties \
+             WHERE tenant_id = 'tenant-b' AND name = 'Société Nouvelle Fictive'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(count, 1);
+        assert_eq!(tax_id, None, "NIF proposé, jamais écrit en silence");
+        // Motifs de la première tâche + détail revue.
+        let reasons: Vec<(String, String)> =
+            sqlx::query_as("SELECT reason_code, severity FROM hitl_reasons WHERE task_id = $1")
+                .bind(&task_ids[0])
+                .fetch_all(&pool)
+                .await?;
+        assert!(
+            reasons.contains(&("VAT_ON_NON_LIABLE_TENANT".to_owned(), "BLOCKING".to_owned())),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.contains(&("THIRD_PARTY_FILE_MISMATCH".to_owned(), "WARNING".to_owned())),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.contains(&("TAX_ATTESTATION_EXPIRED".to_owned(), "WARNING".to_owned())),
+            "{reasons:?}"
+        );
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{}", task_ids[0])).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["fiscal_identity"]["tenant_vat_liable"], false);
+        assert_eq!(
+            detail["fiscal_identity"]["tenant_vat_liable_label"],
+            "non assujetti"
+        );
+        assert_eq!(detail["fiscal_identity"]["third_party_file"]["id"], file_id);
+        assert_eq!(
+            detail["fiscal_identity"]["third_party_file"]["attestation_ref"],
+            "ATT-DOSSIER-197"
+        );
+        assert_eq!(
+            detail["fiscal_identity"]["proposed_tax_id"],
+            "NIF-NOUVEAU-197"
+        );
         Ok(())
     }
 

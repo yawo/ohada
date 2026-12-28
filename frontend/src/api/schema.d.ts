@@ -879,7 +879,7 @@ export interface paths {
         head?: never;
         /**
          * Mise a jour des reglages du tenant
-         * @description Exige le scope settings (admin Bearer inclus). Une session navigateur n'y accede que si le droit settings lui a ete explicitement attribue (#163). Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE).
+         * @description Exige le scope settings (admin Bearer inclus). Une session navigateur n'y accede que si le droit settings lui a ete explicitement attribue (#163). Met a jour les seuils fournis uniquement (entiers uniquement, 0 desactive le seuil de montant : hitl_amount_threshold_xof >= 0, hitl_confidence_threshold_bp 0-10000, reconciliation_date_window_days 0-365). Chaque changement reel est ecrit dans audit_log (SETTINGS_UPDATE). Identité fiscale (#197) : vat_liable (null = revenir non déclarée), vat_liable_since, tax_id, legal_address, vat_liable_note, PATCH partiel, audit TENANT_FISCAL_IDENTITY_UPDATED avant/après ; aucun montant modifié.
          */
         patch: operations["patchTenantSettings"];
         trace?: never;
@@ -912,12 +912,16 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Tiers du tenant
-         * @description Exige le scope read. Fournisseurs et clients du tenant (kind, tax_id).
+         * Fiches tiers du tenant
+         * @description Exige le scope read. Tri par nom, filtre kind, recherche q sur nom normalisé (casse/accents/espaces) et NIF, limite explicite (défaut 200, max 500) renvoyée avec le total.
          */
         get: operations["listThirdParties"];
         put?: never;
-        post?: never;
+        /**
+         * Créer une fiche tiers
+         * @description Exige le scope hitl. Audit THIRD_PARTY_CREATED. NIF déjà porté par un autre tiers du même dossier : 409 nommant le tiers en conflit (contrainte applicative, pas d'index unique dur).
+         */
+        post: operations["createThirdParty"];
         delete?: never;
         options?: never;
         head?: never;
@@ -938,10 +942,10 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Marquage cabinet du tiers (résidence, assujetti retenue TG)
-         * @description Exige le scope hitl. Corps limité à is_resident et/ou withholding_subject (booléen ou null pour revenir inconnu), audité. Saisi par le cabinet, jamais par l'IA.
+         * Fiche tiers : édition cabinet
+         * @description Exige le scope hitl. PATCH partiel name/kind/tax_id/is_resident/withholding_subject/attestation_ref/attestation_expiry (null = effacer), audit THIRD_PARTY_UPDATED avant/après, 409 si le NIF est déjà porté par un autre tiers du dossier. Saisi par le cabinet, jamais par l'IA.
          */
-        patch: operations["patchThirdPartyWithholdingMarking"];
+        patch: operations["patchThirdParty"];
         trace?: never;
     };
     "/tenants/{tenant_id}/withholdings": {
@@ -973,7 +977,7 @@ export interface paths {
         };
         /**
          * Attestation de retenue par fournisseur/période + annexe nominative
-         * @description Exige le scope read. Cabinet, fournisseur, base, taux, montant, période, référence d'article, échéance de reversement ; annexe nominative des paiements 20 % art. 99.
+         * @description Exige le scope read. Nom, NIF (cabinet_tax_id) et adresse légale (cabinet_legal_address) du dossier (#197), fournisseur, base, taux, montant, période, référence d'article, échéance de reversement ; annexe nominative des paiements 20 % art. 99.
          */
         get: operations["withholdingAttestation"];
         put?: never;
@@ -1331,6 +1335,7 @@ export interface components {
             entry_proposal: components["schemas"]["EntryProposal"] | null;
             reasons: components["schemas"]["HitlReasonView"][];
             lines: components["schemas"]["JournalLineView"][];
+            fiscal_identity: components["schemas"]["FiscalReviewDetail"];
         };
         ResolutionRequest: {
             note?: string | null;
@@ -1707,6 +1712,12 @@ export interface components {
              * @description Expiration absolue de la session navigateur (secondes Unix), null en mode Bearer
              */
             session_expires_at: number | null;
+            /** @description Situation TVA déclarée par le cabinet (#197) ; null = non déclarée, jamais déduite. */
+            vat_liable: boolean | null;
+            /** @enum {string} */
+            vat_liable_label: "non déclarée" | "assujetti" | "non assujetti";
+            /** @description NIF du dossier déclaré par le cabinet (#197). */
+            tax_id: string | null;
         };
         TenantSettings: {
             tenant_id: string;
@@ -1728,12 +1739,40 @@ export interface components {
             wave_enabled: boolean;
             /** @description Flag ouvert ET cle OHADA_WAVE_API_KEY ET URL OHADA_WAVE_BASE_URL presents : la synchronisation Wave peut etre declenchee. */
             wave_configured: boolean;
+            /** @description Assujettissement TVA déclaré par le cabinet (#197) ; null = non déclarée. Ne change aucun montant. */
+            vat_liable: boolean | null;
+            /** @enum {string} */
+            vat_liable_label: "non déclarée" | "assujetti" | "non assujetti";
+            /**
+             * Format: date
+             * @description Date d'effet déclarée de la situation TVA (YYYY-MM-DD).
+             */
+            vat_liable_since: string | null;
+            /** @description NIF du dossier. */
+            tax_id: string | null;
+            /** @description Adresse légale du dossier. */
+            legal_address: string | null;
+            /** @description Motif ou pièce justificative de la déclaration (libre). */
+            vat_liable_note: string | null;
         };
         TenantSettingsPatch: {
             /** @description Seuil de montant TTC en XOF ; 0 = desactive. Entier >= 0. */
             hitl_amount_threshold_xof?: components["schemas"]["XofAmount"];
             hitl_confidence_threshold_bp?: number;
             reconciliation_date_window_days?: number;
+            /** @description Assujettissement TVA déclaré par le cabinet (#197) ; null = non déclarée. Ne change aucun montant. */
+            vat_liable?: boolean | null;
+            /**
+             * Format: date
+             * @description Date d'effet déclarée de la situation TVA (YYYY-MM-DD).
+             */
+            vat_liable_since?: string | null;
+            /** @description NIF du dossier. */
+            tax_id?: string | null;
+            /** @description Adresse légale du dossier. */
+            legal_address?: string | null;
+            /** @description Motif ou pièce justificative de la déclaration (libre). */
+            vat_liable_note?: string | null;
         };
         /**
          * @description Statut d'une ecriture (crates/core-accounting/src/model.rs).
@@ -1846,7 +1885,7 @@ export interface components {
         JournalListResponse: {
             journals: components["schemas"]["JournalView"][];
         };
-        /** @description Tiers du tenant (table third_parties). */
+        /** @description Fiche tiers du tenant (#197) : référence cabinet, l'ingestion la réutilise sans l'écraser. */
         ThirdPartyView: {
             id: string;
             /** @enum {string} */
@@ -1856,9 +1895,20 @@ export interface components {
             is_resident: boolean | null;
             /** @description Marquage cabinet assujetti à la retenue à la source TG (#192) ; null = inconnu. */
             withholding_subject: boolean | null;
+            /** @description Référence de l'attestation de régularité fiscale au dossier ; contrôle de revue, ne change pas le taux. */
+            attestation_ref: string | null;
+            /**
+             * Format: date
+             * @description Expiration de l'attestation au dossier (YYYY-MM-DD).
+             */
+            attestation_expiry: string | null;
         };
         ThirdPartyListResponse: {
             third_parties: components["schemas"]["ThirdPartyView"][];
+            /** @description Limite explicite appliquée (défaut 200, max 500). */
+            limit: number;
+            /** @description Nombre total de tiers correspondant au filtre. */
+            total: number;
         };
         /** @description Compte financier du tenant (table financial_accounts). */
         FinancialAccountView: {
@@ -2104,6 +2154,51 @@ export interface components {
             recoverable_total_xof: string;
             net: components["schemas"]["VatReportNet"];
             unverified_mappings: components["schemas"]["VatUnverifiedMapping"][];
+            /** @description Situation TVA déclarée (#197) pour le bandeau ; chiffres inchangés quel que soit le drapeau. */
+            vat_liable: boolean | null;
+            /** @enum {string} */
+            vat_liable_label: "non déclarée" | "assujetti" | "non assujetti";
+        };
+        /** @description Création d'une fiche tiers par le cabinet (scope hitl, auditée). NIF déjà porté par un autre tiers du dossier : 409 nommant le tiers en conflit. */
+        ThirdPartyCreate: {
+            name: string;
+            /**
+             * @default SUPPLIER
+             * @enum {string}
+             */
+            kind: "SUPPLIER" | "CUSTOMER" | "OTHER";
+            tax_id?: string | null;
+            is_resident?: boolean | null;
+            withholding_subject?: boolean | null;
+            attestation_ref?: string | null;
+            /** Format: date */
+            attestation_expiry?: string | null;
+        };
+        /** @description PATCH partiel de la fiche tiers (scope hitl, audit THIRD_PARTY_UPDATED avant/après) ; null = effacer / revenir inconnu, champ absent = inchangé. */
+        ThirdPartyPatch: {
+            name?: string | null;
+            /** @enum {string|null} */
+            kind?: "SUPPLIER" | "CUSTOMER" | "OTHER" | null;
+            tax_id?: string | null;
+            is_resident?: boolean | null;
+            withholding_subject?: boolean | null;
+            attestation_ref?: string | null;
+            /** Format: date */
+            attestation_expiry?: string | null;
+        };
+        /** @description Situation TVA déclarée du dossier et fiche tiers pour la revue HITL (#197). */
+        FiscalReviewDetail: {
+            tenant_vat_liable: boolean | null;
+            /** @enum {string} */
+            tenant_vat_liable_label: "non déclarée" | "assujetti" | "non assujetti";
+            tenant_tax_id: string | null;
+            tenant_legal_address: string | null;
+            third_party_file: components["schemas"]["ThirdPartyView"] | null;
+            /** @description NIF de la pièce absent de la fiche : proposé en revue, jamais écrit en silence. */
+            proposed_tax_id: string | null;
+            ambiguous_third_party_ids: string[];
+            document_tax_ids: string[];
+            document_supplier_name: string | null;
         };
     };
     responses: {
@@ -3898,7 +3993,11 @@ export interface operations {
     };
     listThirdParties: {
         parameters: {
-            query?: never;
+            query?: {
+                kind?: "SUPPLIER" | "CUSTOMER" | "OTHER";
+                q?: string;
+                limit?: number;
+            };
             header?: never;
             path: {
                 /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
@@ -3917,11 +4016,61 @@ export interface operations {
                     "application/json": components["schemas"]["ThirdPartyListResponse"];
                 };
             };
+            /** @description kind ou limit invalide */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
         };
     };
-    patchThirdPartyWithholdingMarking: {
+    createThirdParty: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ThirdPartyCreate"];
+            };
+        };
+        responses: {
+            /** @description Fiche tiers créée */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThirdPartyView"];
+                };
+            };
+            /** @description Champ invalide (nom vide, kind, date d'attestation) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description NIF déjà porté par un autre tiers du dossier (message nommant le tiers) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchThirdParty: {
         parameters: {
             query?: never;
             header?: never;
@@ -3934,10 +4083,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    is_resident?: boolean | null;
-                    withholding_subject?: boolean | null;
-                };
+                "application/json": components["schemas"]["ThirdPartyPatch"];
             };
         };
         responses: {
@@ -3950,10 +4096,24 @@ export interface operations {
                     "application/json": components["schemas"]["ThirdPartyView"];
                 };
             };
+            /** @description Champ invalide */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             /** @description Tiers inconnu pour ce tenant */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description NIF déjà porté par un autre tiers du dossier */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

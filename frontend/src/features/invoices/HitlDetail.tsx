@@ -26,6 +26,7 @@ import {
   withholdingMotiveFromTaxContext,
 } from "@/features/withholding/withholding"
 import { cn } from "@/lib/utils"
+import { patchThirdParty } from "@/features/third-parties/thirdParties"
 import {
   parseExtraction,
   parseImputationDecision,
@@ -365,6 +366,140 @@ function CorrectionForm({
         {correct.isPending ? "Correction…" : "Corriger et comptabiliser"}
       </Button>
     </form>
+  )
+}
+
+
+// Panneau identité fiscale (#197) : situation TVA déclarée du
+// dossier, fiche tiers à côté des faits de la pièce, NIF proposé
+// (jamais écrit en silence : le cabinet l'enregistre ici ou dans
+// l'écran Tiers).
+function FiscalReviewPanel({
+  taskId,
+  tenantId,
+  canWrite,
+  fiscal,
+}: {
+  taskId: string
+  tenantId: string
+  canWrite: boolean
+  fiscal: components["schemas"]["FiscalReviewDetail"] | undefined
+}) {
+  const queryClient = useQueryClient()
+  const [pending, setPending] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+  const sending = useRef(false)
+  if (!fiscal) return null
+  const file = fiscal.third_party_file
+  const tri = (value: boolean | null, yes: string, no: string) =>
+    value === null ? "Inconnu" : value ? yes : no
+  async function applyProposedTaxId() {
+    if (!file || !fiscal?.proposed_tax_id || sending.current) return
+    sending.current = true
+    setPending(true)
+    setMessage(null)
+    try {
+      await patchThirdParty(tenantId, file.id, { tax_id: fiscal.proposed_tax_id })
+      await queryClient.invalidateQueries({ queryKey: hitlTaskKey(taskId) })
+      setMessage("NIF enregistré sur la fiche tiers.")
+    } catch (error) {
+      setMessage(
+        error instanceof Error ? error.message : "Enregistrement impossible",
+      )
+    } finally {
+      sending.current = false
+      setPending(false)
+    }
+  }
+  return (
+    <section
+      aria-labelledby="fiscal-review-heading"
+      className="rounded-lg border border-[var(--review-rule)] bg-[#faf6f2] p-3 text-sm"
+    >
+      <h4 id="fiscal-review-heading" className="font-semibold">
+        Identité fiscale
+      </h4>
+      <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 min-[420px]:grid-cols-2">
+        <div className="min-w-0">
+          <dt className="text-xs text-[var(--review-dim)]">Situation TVA du dossier</dt>
+          <dd className="font-bold [overflow-wrap:anywhere]">
+            {fiscal.tenant_vat_liable_label === "non déclarée"
+              ? "Non déclarée"
+              : fiscal.tenant_vat_liable_label === "assujetti"
+                ? "Assujetti"
+                : "Non assujetti"}
+            {fiscal.tenant_tax_id ? ` · NIF ${fiscal.tenant_tax_id}` : ""}
+          </dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-xs text-[var(--review-dim)]">Pièce</dt>
+          <dd className="font-bold [overflow-wrap:anywhere]">
+            {fiscal.document_supplier_name ?? "Fournisseur non lu"}
+            {fiscal.document_tax_ids.length > 0
+              ? ` · NIF ${fiscal.document_tax_ids.join(", ")}`
+              : " · sans NIF"}
+          </dd>
+        </div>
+        {file ? (
+          <>
+            <div className="min-w-0">
+              <dt className="text-xs text-[var(--review-dim)]">Fiche tiers</dt>
+              <dd className="font-bold [overflow-wrap:anywhere]">
+                {file.name}
+                {file.tax_id ? ` · NIF ${file.tax_id}` : " · sans NIF"}
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-xs text-[var(--review-dim)]">
+                Résidence · retenue · attestation
+              </dt>
+              <dd className="font-bold [overflow-wrap:anywhere]">
+                {tri(file.is_resident, "Résident", "Non-résident")}
+                {" · "}
+                {tri(file.withholding_subject, "Assujetti retenue", "Non assujetti retenue")}
+                {" · "}
+                {file.attestation_ref
+                  ? `${file.attestation_ref}${file.attestation_expiry ? ` jusqu'au ${file.attestation_expiry}` : ""}`
+                  : "Attestation non renseignée"}
+              </dd>
+            </div>
+          </>
+        ) : (
+          <div className="min-w-0">
+            <dt className="text-xs text-[var(--review-dim)]">Fiche tiers</dt>
+            <dd className="font-bold">
+              {fiscal.ambiguous_third_party_ids.length > 1
+                ? "Plusieurs fiches correspondent : aucune proposée, tranchez dans l'écran Tiers"
+                : "Aucune fiche liée"}
+            </dd>
+          </div>
+        )}
+      </dl>
+      {fiscal.proposed_tax_id && file && !file.tax_id ? (
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <p className="min-w-0">
+            NIF proposé par la pièce :{" "}
+            <strong className="[overflow-wrap:anywhere]">{fiscal.proposed_tax_id}</strong>
+            {" "}(non enregistré sur la fiche)
+          </p>
+          {canWrite ? (
+            <button
+              type="button"
+              disabled={pending}
+              onClick={() => void applyProposedTaxId()}
+              className="rounded-lg border border-[#cbbfae] bg-white px-3 py-2 text-sm font-bold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823] disabled:opacity-50"
+            >
+              {pending ? "Enregistrement…" : "Enregistrer ce NIF sur la fiche"}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {message ? (
+        <p role="status" className="mt-2 font-semibold">
+          {message}
+        </p>
+      ) : null}
+    </section>
   )
 }
 
@@ -724,7 +859,9 @@ export function HitlDetail({
                   </span>
                   <div className="min-w-0">
                     <h4 className="font-semibold">
-                      {reason.reason_code === "QUALITY_FLAGS_PRESENT"
+                      {reason.reason_code === "VAT_ON_NON_LIABLE_TENANT"
+                        ? "TVA sur un dossier déclaré non assujetti"
+                        : reason.reason_code === "QUALITY_FLAGS_PRESENT"
                         ? "Qualité d’extraction insuffisante"
                         : reason.reason_code.startsWith("ACCOUNT_")
                           ? "Compte à corriger"
@@ -746,13 +883,26 @@ export function HitlDetail({
               ))}
             {warningReasons.map((reason, index) => (
               <div key={`${reason.reason_code}-${index}`} className="rounded-lg border border-[var(--review-tone-18)] bg-[var(--review-amber-bg)] p-3 text-sm text-[var(--review-gold-ink)]">
-                <p className="font-semibold [overflow-wrap:anywhere]">{reason.reason_code} · Avertissement</p>
+                <p className="font-semibold [overflow-wrap:anywhere]">
+                  {reason.reason_code === "THIRD_PARTY_FILE_MISMATCH"
+                    ? "Fiche tiers différente de la pièce"
+                    : reason.reason_code === "TAX_ATTESTATION_EXPIRED"
+                      ? "Attestation au dossier expirée"
+                      : reason.reason_code}{" "}
+                  · Avertissement
+                </p>
                 {reasonMessage(reason) && <p className="mt-1 [overflow-wrap:anywhere]">{reasonMessage(reason)}</p>}
               </div>
             ))}
             {data.reasons.length === 0 && expertNotes.length === 0 && !isBlocked && (
               <p className="text-sm text-[var(--review-dim)]">Aucun motif enregistré.</p>
             )}
+            <FiscalReviewPanel
+              taskId={taskId}
+              tenantId={tenantId}
+              canWrite={canWrite}
+              fiscal={data.fiscal_identity}
+            />
             {!extractionState.approvable && extractionState.kind !== "NONE" && (
               <p role="alert" className="rounded-lg border border-[var(--review-tone-22)] bg-[var(--review-red-bg)] p-3 text-sm text-[var(--review-tone-8)]">
                 Extraction invalide : {extractionState.error}

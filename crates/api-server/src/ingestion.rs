@@ -1844,6 +1844,9 @@ struct SupplierEvidence {
     attestation_confidence_bp: Option<u16>,
     exemption_valid: bool,
     exemption_reference: Option<String>,
+    /// Résidence portée par la pièce quand elle l'expose (#197) ;
+    /// l'extraction v2 ne la porte pas : `None`.
+    is_resident: Option<bool>,
 }
 
 fn attestation_fact(status: Option<&str>) -> AttestationFact {
@@ -1902,6 +1905,7 @@ fn supplier_evidence(payload: &Value) -> SupplierEvidence {
             exemption_reference: exemption
                 .and_then(|exemption| exemption["reference"].as_str())
                 .map(str::to_owned),
+            is_resident: supplier["is_resident"].as_bool(),
         }
     } else {
         let attestation = &payload["tg_tax_attestation"];
@@ -1921,6 +1925,7 @@ fn supplier_evidence(payload: &Value) -> SupplierEvidence {
                 .and_then(|value| u16::try_from(value).ok()),
             exemption_valid: false,
             exemption_reference: None,
+            is_resident: payload["supplier"]["is_resident"].as_bool(),
         }
     }
 }
@@ -1944,75 +1949,30 @@ where
         return Ok(None);
     }
     let evidence = supplier_evidence(payload);
-    let rows = sqlx::query(
-        "SELECT id, name, tax_id, is_resident, withholding_subject \
-         FROM third_parties WHERE tenant_id = $1 AND kind = 'SUPPLIER' \
-         ORDER BY id",
-    )
-    .bind(tenant_id)
-    .fetch_all(executor)
-    .await?;
-    let normalize = |value: &str| {
-        value
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
+    // #197 : même résolution que la fiche tiers (NIF exact, puis
+    // nom normalisé casse/accents/espaces), ambiguïté explicite.
+    let candidates =
+        crate::fiscal_identity::load_third_parties(executor, tenant_id, Some("SUPPLIER")).await?;
+    let resolution = crate::fiscal_identity::resolve_third_party(
+        &candidates,
+        evidence.name.as_deref(),
+        &evidence.tax_ids,
+    );
+    let (third_party, ambiguous) = match &resolution {
+        crate::fiscal_identity::ThirdPartyResolution::Unique(index) => {
+            (Some(&candidates[*index]), false)
+        }
+        crate::fiscal_identity::ThirdPartyResolution::Ambiguous(_) => (None, true),
+        crate::fiscal_identity::ThirdPartyResolution::None => (None, false),
     };
-    let by_tax_id: Vec<_> = rows
-        .iter()
-        .filter(|row| {
-            row.try_get::<Option<String>, _>("tax_id")
-                .ok()
-                .flatten()
-                .is_some_and(|tax_id| {
-                    evidence
-                        .tax_ids
-                        .iter()
-                        .any(|candidate| candidate.trim() == tax_id.trim())
-                })
-        })
-        .collect();
-    let matched: Vec<_> = if !by_tax_id.is_empty() {
-        by_tax_id
-    } else if let Some(name) = evidence.name.as_deref() {
-        let wanted = normalize(name);
-        rows.iter()
-            .filter(|row| {
-                row.try_get::<String, _>("name")
-                    .is_ok_and(|candidate| normalize(&candidate) == wanted)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let ambiguous = matched.len() > 1;
-    let third_party = if matched.len() == 1 {
-        Some(matched[0])
-    } else {
-        None
-    };
-    let cabinet_tax_id = third_party.and_then(|row| {
-        row.try_get::<Option<String>, _>("tax_id")
-            .ok()
-            .flatten()
-            .filter(|value| !value.trim().is_empty())
-    });
+    let cabinet_tax_id = third_party
+        .and_then(|file| file.tax_id.clone())
+        .filter(|value| !value.trim().is_empty());
     Ok(Some(WithholdingFacts {
-        third_party_id: third_party.and_then(|row| row.try_get::<String, _>("id").ok()),
+        third_party_id: third_party.map(|file| file.id.clone()),
         supplier_name: evidence.name.clone(),
-        subject: third_party.and_then(|row| {
-            row.try_get::<Option<i32>, _>("withholding_subject")
-                .ok()
-                .flatten()
-                .map(|value| value != 0)
-        }),
-        is_resident: third_party.and_then(|row| {
-            row.try_get::<Option<i32>, _>("is_resident")
-                .ok()
-                .flatten()
-                .map(|value| value != 0)
-        }),
+        subject: third_party.and_then(|file| file.withholding_subject),
+        is_resident: third_party.and_then(|file| file.is_resident),
         attestation: evidence.attestation,
         attestation_reference: evidence.attestation_reference,
         attestation_expiry: evidence.attestation_expiry,
@@ -3221,6 +3181,7 @@ async fn replay_blocked_case_tx(
                         country,
                         &proposal,
                         provenance.as_ref(),
+                        None,
                     );
                     Some(&computed_context)
                 }
@@ -3746,6 +3707,7 @@ fn proposal_tax_context_json(
     country: CoreCountryCode,
     proposal: &PurchaseEntryProposal,
     provenance: Option<&PackProvenance>,
+    fiscal_identity: Option<&Value>,
 ) -> String {
     json!({
         "country": match country { CoreCountryCode::Ci => "CI", CoreCountryCode::Tg => "TG", CoreCountryCode::Sn => "SN" },
@@ -3768,7 +3730,13 @@ fn proposal_tax_context_json(
             "account_code": decision.account_code,
             "account_label": decision.account_label,
             "mapping_id": decision.mapping_id,
-            "third_party_id": decision.third_party_id,
+            // Fiche tiers résolue/créée dans la transaction (#197)
+            // prioritaire sur l'id de la décision (absent quand la
+            // fiche vient d'être créée) ; montants inchangés.
+            "third_party_id": fiscal_identity
+                .and_then(|fiscal| fiscal["third_party_id"].as_str())
+                .map(str::to_owned)
+                .or_else(|| decision.third_party_id.clone()),
             "supplier_name": decision.supplier_name,
             "annexe_nominative_required": decision.annexe_nominative_required,
             "deadline": decision.deadline,
@@ -3783,6 +3751,9 @@ fn proposal_tax_context_json(
         "fragment_pack_id": payload["normalized"]["extraction_v2_pack_provenance"]["pack_id"],
         "fragment_pack_version": payload["normalized"]["extraction_v2_pack_provenance"]["pack_version"],
         "fragment_content_hash": payload["normalized"]["extraction_v2_pack_provenance"]["content_hash"],
+        // #197 : instantané identité fiscale à la proposition
+        // (situation TVA déclarée, fiche tiers, NIF proposé).
+        "fiscal_identity": fiscal_identity.cloned().unwrap_or(Value::Null),
     })
     .to_string()
 }
@@ -3817,7 +3788,119 @@ async fn insert_proposal_hitl_tx(
         .and_then(|value| u16::try_from(value).ok())
         .filter(|value| *value <= 10_000)
         .unwrap_or(confidence_bp);
-    let tax_context = proposal_tax_context_json(payload, country, proposal, provenance);
+    // #197 : fiche tiers de référence, résolue ou créée dans la
+    // même transaction que la proposition (rollback = ni fiche ni
+    // proposition orpheline ; rejeu = réutilisation, pas de
+    // doublon). NIF exact puis nom normalisé ; ambiguïté = aucun
+    // tiers proposé, le cabinet tranche en revue. Un champ cabinet
+    // n'est jamais écrasé ; un NIF de la pièce absent de la fiche
+    // est proposé en revue (motif), jamais écrit en silence — la
+    // fiche créée par ingestion ne porte donc que le nom.
+    let evidence = supplier_evidence(payload);
+    let facts = crate::fiscal_identity::DocumentIdentityFacts {
+        name: evidence.name.clone(),
+        tax_ids: evidence.tax_ids.clone(),
+        is_resident: evidence.is_resident,
+        issue_date: entry_date.clone(),
+    };
+    let candidates =
+        crate::fiscal_identity::load_third_parties(&mut **tx, tenant_id, Some("SUPPLIER"))
+            .await
+            .map_err(|error| (false, error))?;
+    let resolution = crate::fiscal_identity::resolve_third_party(
+        &candidates,
+        facts.name.as_deref(),
+        &facts.tax_ids,
+    );
+    let mut ambiguous_ids: Vec<String> = Vec::new();
+    let mut created_third_party = false;
+    let third_party_file: Option<crate::fiscal_identity::ThirdPartyFile> = match &resolution {
+        crate::fiscal_identity::ThirdPartyResolution::Unique(index) => {
+            Some(candidates[*index].clone())
+        }
+        crate::fiscal_identity::ThirdPartyResolution::Ambiguous(ids) => {
+            ambiguous_ids = ids.clone();
+            None
+        }
+        crate::fiscal_identity::ThirdPartyResolution::None => {
+            match facts
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(name) => {
+                    let file = crate::fiscal_identity::ThirdPartyFile {
+                        id: Uuid::new_v4().to_string(),
+                        kind: "SUPPLIER".to_owned(),
+                        name: name.to_owned(),
+                        tax_id: None,
+                        is_resident: None,
+                        withholding_subject: None,
+                        attestation_ref: None,
+                        attestation_expiry: None,
+                    };
+                    sqlx::query(
+                        "INSERT INTO third_parties \
+                         (id, tenant_id, kind, name, tax_id, is_resident, \
+                          withholding_subject, attestation_ref, attestation_expiry, created_at) \
+                         VALUES ($1, $2, 'SUPPLIER', $3, NULL, NULL, NULL, NULL, NULL, $4)",
+                    )
+                    .bind(&file.id)
+                    .bind(tenant_id)
+                    .bind(&file.name)
+                    .bind(now)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+                    write_audit_for_tenant(
+                        tx,
+                        tenant_id,
+                        "system:ai-proposal",
+                        "THIRD_PARTY_CREATED",
+                        "THIRD_PARTY",
+                        &file.id,
+                        json!({ "before": Value::Null, "after": file.to_json(), "source": "INGESTION" }),
+                    )
+                    .await
+                    .map_err(|error| (false, error))?;
+                    created_third_party = true;
+                    Some(file)
+                }
+                None => None,
+            }
+        }
+    };
+    let divergence = third_party_file
+        .as_ref()
+        .map(|file| crate::fiscal_identity::file_divergence(file, &facts));
+    let tenant_vat_liable: Option<bool> =
+        sqlx::query_scalar::<_, Option<i32>>("SELECT vat_liable FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|error| (false, ApiError::from(error)))?
+            .flatten()
+            .map(|value| value != 0);
+    let fiscal_identity = json!({
+        "tenant_vat_liable": tenant_vat_liable,
+        "tenant_vat_liable_label": crate::fiscal_identity::vat_liable_label(tenant_vat_liable),
+        "third_party_id": third_party_file.as_ref().map(|file| file.id.clone()),
+        "third_party_created": created_third_party,
+        "ambiguous_third_party_ids": ambiguous_ids.clone(),
+        "proposed_tax_id": divergence
+            .as_ref()
+            .and_then(|divergence| divergence.proposed_tax_id.clone()),
+        "document_tax_ids": facts.tax_ids,
+        "document_supplier_name": facts.name,
+    });
+    let tax_context = proposal_tax_context_json(
+        payload,
+        country,
+        proposal,
+        provenance,
+        Some(&fiscal_identity),
+    );
     sqlx::query(
         "INSERT INTO journal_entries \
          (id, tenant_id, journal_code, entry_date, description, status, document_id, \
@@ -3861,10 +3944,15 @@ async fn insert_proposal_hitl_tx(
             // fournisseur sans deviner depuis le libellé.
             match line.role {
                 core_accounting::LineRole::Withholding | core_accounting::LineRole::ThirdParty => {
-                    proposal
-                        .withholding
+                    third_party_file
                         .as_ref()
-                        .and_then(|decision| decision.third_party_id.clone())
+                        .map(|file| file.id.clone())
+                        .or_else(|| {
+                            proposal
+                                .withholding
+                                .as_ref()
+                                .and_then(|decision| decision.third_party_id.clone())
+                        })
                 }
                 _ => None,
             },
@@ -3914,6 +4002,76 @@ async fn insert_proposal_hitl_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    // Motifs identité fiscale (#197) : aucun montant modifié.
+    // TVA sur dossier déclaré non assujetti = bloquant ;
+    // divergence fiche/pièce (NIF, résidence, NIF proposé) et
+    // ambiguïté de fiche = avertissement THIRD_PARTY_FILE_MISMATCH ;
+    // attestation au dossier expirée à la date de la pièce =
+    // avertissement TAX_ATTESTATION_EXPIRED, taux inchangé.
+    let mut fiscal_reasons: Vec<(HitlReasonCode, &str, &str, Value)> = Vec::new();
+    if crate::fiscal_identity::vat_on_non_liable_tenant(tenant_vat_liable, proposal.total_vat_xof) {
+        fiscal_reasons.push((
+            HitlReasonCode::VatOnNonLiableTenant,
+            "BLOCKING",
+            "TENANT_FISCAL_IDENTITY",
+            json!({
+                "tenant_vat_liable": tenant_vat_liable,
+                "tenant_vat_liable_label": "non assujetti",
+                "total_vat_xof": proposal.total_vat_xof.to_string(),
+                "message": "Pièce portant de la TVA sur un dossier déclaré non assujetti : montants inchangés, à relire.",
+            }),
+        ));
+    }
+    if !ambiguous_ids.is_empty() {
+        fiscal_reasons.push((
+            HitlReasonCode::ThirdPartyFileMismatch,
+            "WARNING",
+            "THIRD_PARTY_FILE",
+            json!({
+                "ambiguous_third_party_ids": ambiguous_ids,
+                "document_supplier_name": facts.name,
+                "document_tax_ids": facts.tax_ids,
+                "message": "Plusieurs fiches tiers correspondent à la pièce : aucune proposée, le cabinet tranche.",
+            }),
+        ));
+    } else if let (Some(file), Some(divergence)) = (&third_party_file, &divergence) {
+        if divergence.tax_id_mismatch
+            || divergence.residence_mismatch
+            || divergence.proposed_tax_id.is_some()
+        {
+            fiscal_reasons.push((
+                HitlReasonCode::ThirdPartyFileMismatch,
+                "WARNING",
+                "THIRD_PARTY_FILE",
+                divergence.to_json(file, &facts),
+            ));
+        }
+        if divergence.attestation_expired {
+            fiscal_reasons.push((
+                HitlReasonCode::TaxAttestationExpired,
+                "WARNING",
+                "THIRD_PARTY_FILE",
+                divergence.to_json(file, &facts),
+            ));
+        }
+    }
+    for (code, severity, policy_id, detail) in &fiscal_reasons {
+        sqlx::query(
+            "INSERT INTO hitl_reasons \
+             (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(tenant_id)
+        .bind(&task_id)
+        .bind(serde_name(code))
+        .bind(severity)
+        .bind(policy_id)
+        .bind(detail.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
+    }
     // Notes non bloquantes du moteur (taux réduit AIRSI visible,
     // pack CI 2.1.0 : pas de retenue côté acheteur) : motif
     // UNVERIFIED_TAX_RULE en sévérité WARNING, lisible dans le
