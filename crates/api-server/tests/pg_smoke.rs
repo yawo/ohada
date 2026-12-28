@@ -5222,13 +5222,13 @@ async fn pg_smoke_vat_declaration() -> Result<()> {
                 ('jan-buy-{s}-b', '{tenant}', 'jan-buy-{s}', 2, '4452', 18000, 0, 'VAT_INPUT', 'TG_VAT_STANDARD'),
                 ('jan-buy-{s}-c', '{tenant}', 'jan-buy-{s}', 3, '401', 0, 118000, 'THIRD_PARTY', NULL),
                 ('jan-sale-{s}-a', '{tenant}', 'jan-sale-{s}', 1, '411', 59000, 0, 'THIRD_PARTY', NULL),
-                ('jan-sale-{s}-b', '{tenant}', 'jan-sale-{s}', 2, '701', 0, 50000, 'PRINCIPAL', NULL),
+                ('jan-sale-{s}-b', '{tenant}', 'jan-sale-{s}', 2, '702', 0, 50000, 'PRINCIPAL', NULL),
                 ('jan-sale-{s}-c', '{tenant}', 'jan-sale-{s}', 3, '4431', 0, 9000, 'VAT_OUTPUT', 'TG_VAT_STANDARD'),
                 ('jan-liq-{s}-a', '{tenant}', 'jan-liq-{s}', 1, '4431', 9000, 0, 'OTHER', NULL),
                 ('jan-liq-{s}-b', '{tenant}', 'jan-liq-{s}', 2, '4449', 9000, 0, 'OTHER', NULL),
                 ('jan-liq-{s}-c', '{tenant}', 'jan-liq-{s}', 3, '4452', 0, 18000, 'OTHER', NULL),
                 ('feb-sale-{s}-a', '{tenant}', 'feb-sale-{s}', 1, '411', 236000, 0, 'THIRD_PARTY', NULL),
-                ('feb-sale-{s}-b', '{tenant}', 'feb-sale-{s}', 2, '701', 0, 200000, 'PRINCIPAL', NULL),
+                ('feb-sale-{s}-b', '{tenant}', 'feb-sale-{s}', 2, '702', 0, 200000, 'PRINCIPAL', NULL),
                 ('feb-sale-{s}-c', '{tenant}', 'feb-sale-{s}', 3, '4431', 0, 36000, 'VAT_OUTPUT', 'TG_VAT_STANDARD');
          UPDATE journal_entries SET status = 'POSTED', posted_at = entry_date
          WHERE tenant_id = '{tenant}';"
@@ -5352,7 +5352,7 @@ async fn pg_smoke_vat_declaration() -> Result<()> {
          INSERT INTO journal_lines
          (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, tax_rule_id)
          VALUES ('feb-fix-{s}-a', '{tenant}', 'feb-fix-{s}', 1, '411', 59000, 0, 'THIRD_PARTY', NULL),
-                ('feb-fix-{s}-b', '{tenant}', 'feb-fix-{s}', 2, '701', 0, 50000, 'PRINCIPAL', NULL),
+                ('feb-fix-{s}-b', '{tenant}', 'feb-fix-{s}', 2, '702', 0, 50000, 'PRINCIPAL', NULL),
                 ('feb-fix-{s}-c', '{tenant}', 'feb-fix-{s}', 3, '4431', 0, 9000, 'VAT_OUTPUT', 'TG_VAT_STANDARD');
          UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-02-20'
          WHERE id = 'feb-fix-{s}';"
