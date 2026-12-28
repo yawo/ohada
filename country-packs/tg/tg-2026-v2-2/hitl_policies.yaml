@@ -1,0 +1,66 @@
+# Politiques HITL. Seules les regles deja ecrites dans CLAUDE.md sont reprises ici.
+# Une valeur `null` ou un champ `verified: false` = a definir/valider avant de coder en dur (CLAUDE.md section 6).
+#
+# Perimetre (ADR 001, docs/adr/ADR-001-politique-comptabilisation-pilote-100-hitl.md) :
+# - Pilote : 100 % HITL pour les propositions d'achat IA, quelle que soit la confiance.
+#   Ces politiques et seuils ne s'appliquent PAS a ce flux : il part toujours en
+#   validation humaine (raison HUMAN_VALIDATION_REQUIRED, hors de ce fichier).
+# - Ces regles decident de l'eligibilite dans generate_entry/route, utilise par la
+#   soumission directe via l'API (saisie humaine outillee) : confiance >= seuil et
+#   aucune raison bloquante => POSTED direct ; sinon PENDING_HITL.
+# - Aucun seuil ne passe outre une raison bloquante. L'auto-post de propositions IA
+#   est post-pilote, opt-in, gated (shadow mode, accord cabinet/expert-comptable,
+#   allowlist, metrique, kill switch), dont l'accord explicite du responsable
+#   produit, du cabinet et de l'expert-comptable local : voir ADR 001 section 2.
+# - BLOCKED (ADR 001 section 3) : visible en file pour tri, jamais approuvable avant
+#   correction a la source et rejeu de l'evaluation. Non implemente a ce jour.
+version: 1
+default_confidence_threshold: 0.85   # seuil par defaut du tenant, reglable par tenant (CLAUDE.md 5.4 ; en base: hitl_confidence_threshold_bp = 8500 par defaut)
+policies:
+  - id: CI_MISSING_E_INVOICE
+    country: CI
+    applies_to: PURCHASE_INVOICE_WITH_VAT
+    condition: "ni FNE ni RNE ET fournisseur hors categories dispensees"
+    action: PENDING_HITL
+    reason_code: MISSING_E_INVOICE
+    severity: BLOCKING
+    alert: tax
+    note: "Meme avec une confiance OCR de 99 %. Consequence exacte sur la deduction de TVA: [À VÉRIFIER]."
+    verified: true            # regle d'application decrite dans CLAUDE.md ; effet fiscal exact non verifie
+  - id: CI_EXEMPT_SUPPLIER_TRACE
+    country: CI
+    condition: "fournisseur dans une categorie dispensee de FNE"
+    action: TRACE_ONLY        # ne pas bloquer, ecrire une ligne exemption_traces
+    exempt_categories_source: "liste a charger depuis la source DGI [À VÉRIFIER]"
+    verified: false
+  - id: TG_UNKNOWN_SUPPLIER_NO_TAX_ID
+    country: TG
+    condition: "fournisseur inconnu sans NIF"
+    action: PENDING_HITL
+    reason_code: SUPPLIER_UNKNOWN_NO_TAX_ID
+    severity: BLOCKING
+    verified: true
+  - id: TG_TAX_ATTESTATION_EXPIRED
+    country: TG
+    condition: "attestation de regularite fiscale perimee"
+    action: PENDING_HITL      # ne pas appliquer le taux de 3 %
+    reason_code: TAX_ATTESTATION_EXPIRED
+    severity: BLOCKING
+    verified: true
+  - id: AMOUNT_OVER_THRESHOLD
+    country: ANY
+    condition: "montant TTC > tenants.hitl_amount_threshold_xof"
+    threshold_source: tenant_setting   # configurable par cabinet comptable (decision utilisateur, 2026-12-08)
+    default_threshold_xof: 1000000     # defaut PROVISOIRE a valider avec un cabinet pilote; 0 = desactive
+    action: PENDING_HITL
+    reason_code: AMOUNT_OVER_THRESHOLD
+    severity: BLOCKING
+    verified: true            # le mecanisme est decide; seule la valeur par defaut reste a valider
+  - id: UNVERIFIED_TAX_RULE
+    country: ANY
+    condition: "la regle fiscale applicable est marquee [À VÉRIFIER] dans specs/tax_rules_*.yaml"
+    action: PENDING_HITL
+    reason_code: UNVERIFIED_TAX_RULE
+    severity: BLOCKING
+    verified: true
+

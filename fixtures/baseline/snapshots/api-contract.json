@@ -574,7 +574,7 @@
       "accounting_regime": "NORMAL",
       "country_code": "TG",
       "country_pack_effective_from": "2026-01-01",
-      "country_pack_id": "tg-2026-v2-1",
+      "country_pack_id": "tg-2026-v2-2",
       "expert_confirmation_status": "CONFIRMED",
       "hitl_amount_threshold_xof": "1000000",
       "hitl_confidence_threshold_bp": 8500,
@@ -674,7 +674,7 @@
       "accounting_regime": "NORMAL",
       "country_code": "TG",
       "country_pack_effective_from": "2026-01-01",
-      "country_pack_id": "tg-2026-v2-1",
+      "country_pack_id": "tg-2026-v2-2",
       "expert_confirmation_status": "CONFIRMED",
       "financial_accounts": [
         {

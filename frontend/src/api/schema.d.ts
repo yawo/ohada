@@ -924,6 +924,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/third-parties/{third_party_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Marquage cabinet du tiers (résidence, assujetti retenue TG)
+         * @description Exige le scope hitl. Corps limité à is_resident et/ou withholding_subject (booléen ou null pour revenir inconnu), audité. Saisi par le cabinet, jamais par l'IA.
+         */
+        patch: operations["patchThirdPartyWithholdingMarking"];
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/withholdings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Récapitulatif mensuel des retenues TG art. 98/99
+         * @description Exige le scope read. Retenues POSTED signées (extournes annulées) par mois/nature et détail fournisseur (base, taux, montant, échéance). format=csv : mêmes lignes agrégées que l'écran.
+         */
+        get: operations["listWithholdings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/withholdings/attestation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Attestation de retenue par fournisseur/période + annexe nominative
+         * @description Exige le scope read. Cabinet, fournisseur, base, taux, montant, période, référence d'article, échéance de reversement ; annexe nominative des paiements 20 % art. 99.
+         */
+        get: operations["withholdingAttestation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/financial-accounts": {
         parameters: {
             query?: never;
@@ -1342,6 +1402,11 @@ export interface components {
             note?: string | null;
             /** @description Au moins deux lignes, equilibrees (total debit = total credit), un seul cote non nul par ligne */
             lines: components["schemas"]["CorrectionLineInput"][];
+            /** @description Correction explicite de la retenue TG (#192) : taux et/ou assiette ; montant lu sur la ligne WITHHOLDING, assiette changée exige une note. */
+            withholding?: {
+                rate_bp?: number | null;
+                base_xof?: components["schemas"]["XofAmount"];
+            } | null;
         };
         CorrectionResponse: {
             task_id: string;
@@ -1789,6 +1854,8 @@ export interface components {
             name: string;
             tax_id: string | null;
             is_resident: boolean | null;
+            /** @description Marquage cabinet assujetti à la retenue à la source TG (#192) ; null = inconnu. */
+            withholding_subject: boolean | null;
         };
         ThirdPartyListResponse: {
             third_parties: components["schemas"]["ThirdPartyView"][];
@@ -3833,7 +3900,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
             cookie?: never;
         };
         requestBody?: never;
@@ -3849,6 +3919,113 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    patchThirdPartyWithholdingMarking: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                third_party_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    is_resident?: boolean | null;
+                    withholding_subject?: boolean | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Tiers mis à jour */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThirdPartyView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Tiers inconnu pour ce tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listWithholdings: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                format?: "json" | "csv";
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Récap retenues (JSON ou CSV) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                    "text/csv": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    withholdingAttestation: {
+        parameters: {
+            query: {
+                third_party_id: string;
+                from: string;
+                to: string;
+                nature?: "ART99" | "ART98";
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Attestation de retenue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Fournisseur inconnu pour ce tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     listFinancialAccounts: {

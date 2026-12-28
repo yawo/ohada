@@ -19,6 +19,7 @@ const ROUTES = [
   { path: "/ledger", label: "Grand livre", shot: "grand-livre" },
   { path: "/etats", label: "États", shot: "etats" },
   { path: "/reconciliation", label: "Rapprochement", shot: "rapprochement" },
+  { path: "/withholdings", label: "Retenues TG", shot: "retenues-tg" },
   { path: "/upload", label: "Importer", shot: "importer" },
   { path: "/settings", label: "Réglages", shot: "reglages" },
 ]
@@ -105,6 +106,10 @@ async function mockApi(page: Page) {
       })
     if (pathname === `/tenants/${TENANT}/journals`)
       return json({ journals: [] })
+    if (pathname === `/tenants/${TENANT}/withholdings`)
+      return json({ from: "2026-06-01", to: "2026-06-30", months: [], suppliers: [], total_xof: "0" })
+    if (pathname === `/tenants/${TENANT}/third-parties`)
+      return json({ third_parties: [] })
     return json({ error: "not found" }, 404)
   })
 }

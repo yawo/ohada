@@ -3037,6 +3037,233 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ]
+      }
+    },
+    "/tenants/{tenant_id}/third-parties/{third_party_id}": {
+      "patch": {
+        "operationId": "patchThirdPartyWithholdingMarking",
+        "summary": "Marquage cabinet du tiers (résidence, assujetti retenue TG)",
+        "description": "Exige le scope hitl. Corps limité à is_resident et/ou withholding_subject (booléen ou null pour revenir inconnu), audité. Saisi par le cabinet, jamais par l'IA.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "third_party_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "is_resident": {
+                    "type": "boolean",
+                    "nullable": true
+                  },
+                  "withholding_subject": {
+                    "type": "boolean",
+                    "nullable": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tiers mis à jour",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThirdPartyView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Tiers inconnu pour ce tenant"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/withholdings": {
+      "get": {
+        "operationId": "listWithholdings",
+        "summary": "Récapitulatif mensuel des retenues TG art. 98/99",
+        "description": "Exige le scope read. Retenues POSTED signées (extournes annulées) par mois/nature et détail fournisseur (base, taux, montant, échéance). format=csv : mêmes lignes agrégées que l'écran.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "csv"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Récap retenues (JSON ou CSV)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/withholdings/attestation": {
+      "get": {
+        "operationId": "withholdingAttestation",
+        "summary": "Attestation de retenue par fournisseur/période + annexe nominative",
+        "description": "Exige le scope read. Cabinet, fournisseur, base, taux, montant, période, référence d'article, échéance de reversement ; annexe nominative des paiements 20 % art. 99.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "third_party_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "nature",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "ART99",
+                "ART98"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Attestation de retenue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "Fournisseur inconnu pour ce tenant"
+          }
         }
       }
     },
@@ -4415,6 +4642,21 @@
               "$ref": "#/components/schemas/CorrectionLineInput"
             },
             "description": "Au moins deux lignes, equilibrees (total debit = total credit), un seul cote non nul par ligne"
+          },
+          "withholding": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": false,
+            "description": "Correction explicite de la retenue TG (#192) : taux et/ou assiette ; montant lu sur la ligne WITHHOLDING, assiette changée exige une note.",
+            "properties": {
+              "rate_bp": {
+                "type": "integer",
+                "nullable": true
+              },
+              "base_xof": {
+                "$ref": "#/components/schemas/XofAmount"
+              }
+            }
           }
         }
       },
@@ -6070,7 +6312,8 @@
           "kind",
           "name",
           "tax_id",
-          "is_resident"
+          "is_resident",
+          "withholding_subject"
         ],
         "properties": {
           "id": {
@@ -6094,6 +6337,11 @@
           "is_resident": {
             "type": "boolean",
             "nullable": true
+          },
+          "withholding_subject": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Marquage cabinet assujetti à la retenue à la source TG (#192) ; null = inconnu."
           }
         }
       },

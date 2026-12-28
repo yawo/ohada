@@ -9,6 +9,7 @@ import InvoicesPage from "@/features/invoices/InvoicesPage"
 import SettingsPage from "@/features/settings/SettingsPage"
 import UploadPage from "@/features/upload/UploadPage"
 import DashboardPage from "@/features/dashboard/DashboardPage"
+import WithholdingsPage from "@/features/withholding/WithholdingsPage"
 import ConnexionPage from "@/features/auth/ConnexionPage"
 import DemoPage from "@/features/auth/DemoPage"
 import { logoutBrowserSession } from "@/api/client"
@@ -28,6 +29,7 @@ const navItems = [
   { to: "/ledger", label: "Grand livre", end: false },
   { to: "/etats", label: "États", end: false },
   { to: "/reconciliation", label: "Rapprochement", end: false },
+  { to: "/withholdings", label: "Retenues TG", end: false },
   { to: "/upload", label: "Importer", end: false },
   { to: "/settings", label: "Réglages", end: false },
 ]
@@ -224,6 +226,7 @@ export default function App() {
           <Route path="/ledger" element={<Protected><LedgerPage /></Protected>} />
           <Route path="/etats" element={<Protected><ReportsPage /></Protected>} />
           <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />
+          <Route path="/withholdings" element={<Protected><WithholdingsPage /></Protected>} />
           <Route path="/invoices" element={<Protected><InvoicesPage /></Protected>} />
           <Route path="/upload" element={<Protected><UploadPage /></Protected>} />
           <Route path="/settings" element={<SettingsPage />} />
