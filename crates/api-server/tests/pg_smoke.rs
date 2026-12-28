@@ -4667,7 +4667,7 @@ async fn pg_smoke_third_party_file() -> Result<()> {
             "2026-06-05",
             vec![
                 ("411", 118000_i64, 0_i64, "THIRD_PARTY"),
-                ("701", 0, 100000, "PRINCIPAL"),
+                ("702", 0, 100000, "PRINCIPAL"),
                 ("4431", 0, 18000, "VAT_OUTPUT"),
             ],
         ),
@@ -4676,7 +4676,7 @@ async fn pg_smoke_third_party_file() -> Result<()> {
             "HA",
             "2026-06-10",
             vec![
-                ("604", 50000, 0, "PRINCIPAL"),
+                ("602", 50000, 0, "PRINCIPAL"),
                 ("4452", 9000, 0, "VAT_INPUT"),
                 ("401", 0, 59000, "THIRD_PARTY"),
             ],
@@ -4922,7 +4922,7 @@ async fn pg_smoke_third_party_file() -> Result<()> {
     .execute(&pool)
     .await?;
     for (line, account, debit, credit, role) in [
-        (1_i64, "604", 3000_i64, 0_i64, "OTHER"),
+        (1_i64, "602", 3000_i64, 0_i64, "OTHER"),
         (2, "447", 0, 3000, "WITHHOLDING"),
     ] {
         sqlx::query(
