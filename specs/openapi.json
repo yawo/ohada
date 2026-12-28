@@ -3614,6 +3614,470 @@
         }
       }
     },
+      "/tenants/{tenant_id}/third-parties/{third_party_id}/open-items": {
+        "get": {
+          "operationId": "getThirdPartyOpenItems",
+          "summary": "Lignes tiers ouvertes (lettrage)",
+          "description": "Exige le scope read, tenant du principal seulement. Lignes POSTED de rôle THIRD_PARTY au reste positif (montant moins affectations actives), factures et règlements : le sens facture vient du normal_balance du compte au catalogue (401 crédit, 411 débit, aucun compte codé en dur). Tri par échéance effective (due_date, sinon date de pièce avec missing_due_date). kind = type du tiers, un type différent rend une liste vide. account filtre le compte. 404 tiers hors dossier.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "third_party_id",
+              "in": "path",
+              "required": true,
+              "description": "Identifiant de la fiche tiers",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "kind",
+              "in": "query",
+              "required": false,
+              "description": "Type de tiers",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "SUPPLIER",
+                  "CUSTOMER",
+                  "OTHER"
+                ]
+              }
+            },
+            {
+              "name": "account",
+              "in": "query",
+              "required": false,
+              "description": "Code compte exact",
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Lignes ouvertes",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ThirdPartyOpenItemsResponse"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/third-parties/{third_party_id}/statement": {
+        "get": {
+          "operationId": "getThirdPartyStatement",
+          "summary": "Relevé de compte tiers",
+          "description": "Exige le scope read. Par compte : solde d'ouverture signé (débit moins crédit) avant from, lignes POSTED THIRD_PARTY de la période (from/to inclusifs, optionnels) avec solde courant, solde de clôture cohérent. Montants XOF en string. 404 tiers hors dossier, 400 période invalide.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "third_party_id",
+              "in": "path",
+              "required": true,
+              "description": "Identifiant de la fiche tiers",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "from",
+              "in": "query",
+              "required": false,
+              "description": "Début inclus YYYY-MM-DD",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "to",
+              "in": "query",
+              "required": false,
+              "description": "Fin incluse YYYY-MM-DD",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Relevé tiers",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/ThirdPartyStatementResponse"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/lettrage/suggestions": {
+        "get": {
+          "operationId": "getLettrageSuggestions",
+          "summary": "Suggestions de lettrage tiers",
+          "description": "Exige le scope read, lecture seule : aucune écriture sans confirmation humaine. Appariements déterministes même tiers et même compte, restes positifs : référence commune dans libellé/description (REFERENCE_MATCH), sinon montant restant égal (EXACT_AMOUNT), sinon plus ancienne facture d'abord (OLDEST_FIRST). Score et règle rendus, montants partiels possibles, simulation sans double emploi d'un reste. third_party_id optionnel (404 hors dossier), limit défaut 50 max 500.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "third_party_id",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 500,
+                "default": 50
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Suggestions",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/LettrageSuggestionsResponse"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/lettrage/allocations": {
+        "post": {
+          "operationId": "createLettrageAllocation",
+          "summary": "Confirmer une affectation de lettrage",
+          "description": "Exige le scope hitl. Confirmation humaine (source AUTO = suggestion confirmée, MANUAL = saisie, défaut MANUAL), affectation partielle possible. 409 nommés : même ligne, ligne non POSTED ou rôle non THIRD_PARTY, sens débit/crédit inversé, comptes différents, tiers différents ou ligne sans tiers, mois clos touché par l'une des deux dates (period_closed, mois et deux dates nommés), dépassement du reste de l'une des lignes. 404 ligne hors dossier. Audit THIRD_PARTY_ALLOCATED.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LettrageAllocationRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "201": {
+              "description": "Affectation créée, restes après affectation",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/LettrageAllocation"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "409": {
+              "$ref": "#/components/responses/Conflict"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/lettrage/allocations/{allocation_id}": {
+        "delete": {
+          "operationId": "releaseLettrageAllocation",
+          "summary": "Délettrer une affectation",
+          "description": "Exige le scope hitl, motif note obligatoire. Jamais de suppression : released_at/by et release_note posés, audit THIRD_PARTY_DEALLOCATED, le reste des deux lignes est libéré. 404 hors dossier, 409 déjà délettrée ou mois clos touché par l'une des deux dates (period_closed nommé).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "allocation_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LettrageReleaseRequest"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Affectation délettrée",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/LettrageAllocation"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "409": {
+              "$ref": "#/components/responses/Conflict"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/reports/aged-balance": {
+        "get": {
+          "operationId": "getAgedBalanceReport",
+          "summary": "Balance âgée tiers",
+          "description": "Exige le scope read. Restes de factures POSTED THIRD_PARTY à as_of (requis) par tiers et compte, tranches d'échéance exactes : non échu, 1-30, 31-60, 61-90, plus de 90 jours de retard. Échéance absente : date de pièce et missing_due_date signalé (nombre et montant). Règlements non lettrés à part, jamais compensés dans les tranches ; solde net = factures ouvertes moins règlements non lettrés. Affectations lues à as_of. Lignes sans tiers en section séparée par compte. kind filtre le type de tiers (la section sans tiers reste séparée).",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "as_of",
+              "in": "query",
+              "required": true,
+              "description": "Date d'arrêté incluse YYYY-MM-DD",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "kind",
+              "in": "query",
+              "required": false,
+              "description": "Type de tiers",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "SUPPLIER",
+                  "CUSTOMER",
+                  "OTHER"
+                ]
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Balance âgée",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/AgedBalanceReport"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/reports/aged-balance.csv": {
+        "get": {
+          "operationId": "getAgedBalanceCsv",
+          "summary": "Balance âgée tiers en CSV",
+          "description": "Exige le scope read. Restes de factures POSTED THIRD_PARTY à as_of (requis) par tiers et compte, tranches d'échéance exactes : non échu, 1-30, 31-60, 61-90, plus de 90 jours de retard. Échéance absente : date de pièce et missing_due_date signalé (nombre et montant). Règlements non lettrés à part, jamais compensés dans les tranches ; solde net = factures ouvertes moins règlements non lettrés. Affectations lues à as_of. Lignes sans tiers en section séparée par compte. kind filtre le type de tiers (la section sans tiers reste séparée). CSV généré depuis le même calcul, mêmes chiffres, sections tiers, total_tiers, sans_tiers, total_sans_tiers.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "as_of",
+              "in": "query",
+              "required": true,
+              "description": "Date d'arrêté incluse YYYY-MM-DD",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "kind",
+              "in": "query",
+              "required": false,
+              "description": "Type de tiers",
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "SUPPLIER",
+                  "CUSTOMER",
+                  "OTHER"
+                ]
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Balance âgée CSV",
+              "content": {
+                "text/csv": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            }
+          }
+        }
+      },
     "/tenants/{tenant_id}/periods": {
       "get": {
         "operationId": "listPeriods",
@@ -9727,7 +10191,867 @@
             "description": "Motif de révocation, obligatoire"
           }
         }
-      }
+      },
+        "ThirdPartyOpenItem": {
+          "type": "object",
+          "properties": {
+            "line_id": {
+              "type": "string"
+            },
+            "entry_id": {
+              "type": "string"
+            },
+            "entry_date": {
+              "type": "string"
+            },
+            "due_date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "effective_due_date": {
+              "type": "string"
+            },
+            "missing_due_date": {
+              "type": "boolean"
+            },
+            "description": {
+              "type": "string"
+            },
+            "journal_code": {
+              "type": "string"
+            },
+            "account_code": {
+              "type": "string"
+            },
+            "account_label": {
+              "type": "string"
+            },
+            "normal_balance": {
+              "type": "string",
+              "enum": [
+                "DEBIT",
+                "CREDIT"
+              ]
+            },
+            "side": {
+              "type": "string",
+              "enum": [
+                "DEBIT",
+                "CREDIT"
+              ]
+            },
+            "direction": {
+              "type": "string",
+              "enum": [
+                "INVOICE",
+                "PAYMENT"
+              ]
+            },
+            "debit_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "credit_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "amount_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "allocated_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "remaining_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_kind": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "SUPPLIER",
+                "CUSTOMER",
+                "OTHER",
+                null
+              ]
+            }
+          },
+          "required": [
+            "line_id",
+            "entry_id",
+            "entry_date",
+            "due_date",
+            "effective_due_date",
+            "missing_due_date",
+            "description",
+            "journal_code",
+            "account_code",
+            "account_label",
+            "normal_balance",
+            "side",
+            "direction",
+            "debit_xof",
+            "credit_xof",
+            "amount_xof",
+            "allocated_xof",
+            "remaining_xof",
+            "label",
+            "third_party_id",
+            "third_party_name",
+            "third_party_kind"
+          ]
+        },
+        "ThirdPartyOpenItemsResponse": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "third_party_id": {
+              "type": "string"
+            },
+            "third_party_name": {
+              "type": "string"
+            },
+            "third_party_kind": {
+              "type": "string",
+              "enum": [
+                "SUPPLIER",
+                "CUSTOMER",
+                "OTHER"
+              ]
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/ThirdPartyOpenItem"
+              }
+            },
+            "total_count": {
+              "type": "integer"
+            },
+            "totals": {
+              "type": "object",
+              "properties": {
+                "invoice_remaining_xof": {
+                  "$ref": "#/components/schemas/XofAmount"
+                },
+                "payment_remaining_xof": {
+                  "$ref": "#/components/schemas/XofAmount"
+                },
+                "net_remaining_xof": {
+                  "$ref": "#/components/schemas/XofAmount"
+                }
+              },
+              "required": [
+                "invoice_remaining_xof",
+                "payment_remaining_xof",
+                "net_remaining_xof"
+              ]
+            }
+          },
+          "required": [
+            "tenant_id",
+            "third_party_id",
+            "third_party_name",
+            "third_party_kind",
+            "items",
+            "total_count",
+            "totals"
+          ]
+        },
+        "ThirdPartyStatementLine": {
+          "type": "object",
+          "properties": {
+            "line_id": {
+              "type": "string"
+            },
+            "entry_id": {
+              "type": "string"
+            },
+            "entry_date": {
+              "type": "string"
+            },
+            "due_date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "effective_due_date": {
+              "type": "string"
+            },
+            "missing_due_date": {
+              "type": "boolean"
+            },
+            "description": {
+              "type": "string"
+            },
+            "journal_code": {
+              "type": "string"
+            },
+            "account_code": {
+              "type": "string"
+            },
+            "account_label": {
+              "type": "string"
+            },
+            "normal_balance": {
+              "type": "string",
+              "enum": [
+                "DEBIT",
+                "CREDIT"
+              ]
+            },
+            "side": {
+              "type": "string",
+              "enum": [
+                "DEBIT",
+                "CREDIT"
+              ]
+            },
+            "direction": {
+              "type": "string",
+              "enum": [
+                "INVOICE",
+                "PAYMENT"
+              ]
+            },
+            "debit_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "credit_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "amount_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "allocated_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "remaining_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_kind": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "SUPPLIER",
+                "CUSTOMER",
+                "OTHER",
+                null
+              ]
+            },
+            "running_balance_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            }
+          },
+          "required": [
+            "line_id",
+            "entry_id",
+            "entry_date",
+            "due_date",
+            "effective_due_date",
+            "missing_due_date",
+            "description",
+            "journal_code",
+            "account_code",
+            "account_label",
+            "normal_balance",
+            "side",
+            "direction",
+            "debit_xof",
+            "credit_xof",
+            "amount_xof",
+            "allocated_xof",
+            "remaining_xof",
+            "label",
+            "third_party_id",
+            "third_party_name",
+            "third_party_kind",
+            "running_balance_xof"
+          ]
+        },
+        "ThirdPartyStatementAccount": {
+          "type": "object",
+          "properties": {
+            "account_code": {
+              "type": "string"
+            },
+            "account_label": {
+              "type": "string"
+            },
+            "normal_balance": {
+              "type": "string",
+              "enum": [
+                "DEBIT",
+                "CREDIT"
+              ]
+            },
+            "opening_balance_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/ThirdPartyStatementLine"
+              }
+            },
+            "closing_balance_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            }
+          },
+          "required": [
+            "account_code",
+            "account_label",
+            "normal_balance",
+            "opening_balance_xof",
+            "lines",
+            "closing_balance_xof"
+          ]
+        },
+        "ThirdPartyStatementResponse": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "third_party_id": {
+              "type": "string"
+            },
+            "third_party_name": {
+              "type": "string"
+            },
+            "third_party_kind": {
+              "type": "string",
+              "enum": [
+                "SUPPLIER",
+                "CUSTOMER",
+                "OTHER"
+              ]
+            },
+            "from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "to": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "accounts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/ThirdPartyStatementAccount"
+              }
+            },
+            "allocations": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/LettrageAllocation"
+              }
+            },
+            "opening_balance_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "closing_balance_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            }
+          },
+          "required": [
+            "tenant_id",
+            "third_party_id",
+            "third_party_name",
+            "third_party_kind",
+            "from",
+            "to",
+            "accounts",
+            "allocations",
+            "opening_balance_xof",
+            "closing_balance_xof"
+          ]
+        },
+        "LettrageSuggestion": {
+          "type": "object",
+          "properties": {
+            "third_party_id": {
+              "type": "string"
+            },
+            "third_party_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_kind": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "SUPPLIER",
+                "CUSTOMER",
+                "OTHER",
+                null
+              ]
+            },
+            "account_code": {
+              "type": "string"
+            },
+            "debit_line_id": {
+              "type": "string"
+            },
+            "credit_line_id": {
+              "type": "string"
+            },
+            "invoice_line_id": {
+              "type": "string"
+            },
+            "payment_line_id": {
+              "type": "string"
+            },
+            "amount_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "score": {
+              "type": "integer"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "REFERENCE_MATCH",
+                "EXACT_AMOUNT",
+                "OLDEST_FIRST"
+              ]
+            },
+            "reference": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "invoice_remaining_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "payment_remaining_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "invoice_entry_date": {
+              "type": "string"
+            },
+            "invoice_due_date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "invoice_effective_due_date": {
+              "type": "string"
+            },
+            "invoice_missing_due_date": {
+              "type": "boolean"
+            },
+            "payment_entry_date": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "third_party_id",
+            "third_party_name",
+            "third_party_kind",
+            "account_code",
+            "debit_line_id",
+            "credit_line_id",
+            "invoice_line_id",
+            "payment_line_id",
+            "amount_xof",
+            "score",
+            "rule",
+            "reference",
+            "invoice_remaining_xof",
+            "payment_remaining_xof",
+            "invoice_entry_date",
+            "invoice_due_date",
+            "invoice_effective_due_date",
+            "invoice_missing_due_date",
+            "payment_entry_date"
+          ]
+        },
+        "LettrageSuggestionsResponse": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "third_party_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "suggestions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/LettrageSuggestion"
+              }
+            },
+            "total_count": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "tenant_id",
+            "third_party_id",
+            "suggestions",
+            "total_count"
+          ]
+        },
+        "LettrageAllocationRequest": {
+          "type": "object",
+          "properties": {
+            "debit_line_id": {
+              "type": "string"
+            },
+            "credit_line_id": {
+              "type": "string"
+            },
+            "amount_xof": {
+              "type": "string",
+              "description": "Montant XOF entier strictement positif, en string"
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "AUTO",
+                "MANUAL"
+              ],
+              "default": "MANUAL"
+            }
+          },
+          "required": [
+            "debit_line_id",
+            "credit_line_id",
+            "amount_xof"
+          ]
+        },
+        "LettrageAllocation": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "tenant_id": {
+              "type": "string"
+            },
+            "debit_line_id": {
+              "type": "string"
+            },
+            "credit_line_id": {
+              "type": "string"
+            },
+            "amount_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "AUTO",
+                "MANUAL"
+              ]
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "created_by": {
+              "type": "string"
+            },
+            "released_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "released_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "release_note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "active": {
+              "type": "boolean"
+            },
+            "debit_remaining_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "credit_remaining_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            }
+          },
+          "required": [
+            "id",
+            "tenant_id",
+            "debit_line_id",
+            "credit_line_id",
+            "amount_xof",
+            "source",
+            "created_at",
+            "created_by",
+            "released_at",
+            "released_by",
+            "release_note",
+            "active"
+          ]
+        },
+        "LettrageReleaseRequest": {
+          "type": "object",
+          "properties": {
+            "note": {
+              "type": "string",
+              "description": "Motif du délettrage, obligatoire"
+            }
+          },
+          "required": [
+            "note"
+          ]
+        },
+        "AgedBalanceBuckets": {
+          "type": "object",
+          "properties": {
+            "not_due_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "days_1_30_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "days_31_60_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "days_61_90_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "over_90_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            }
+          },
+          "required": [
+            "not_due_xof",
+            "days_1_30_xof",
+            "days_31_60_xof",
+            "days_61_90_xof",
+            "over_90_xof"
+          ]
+        },
+        "AgedBalanceRow": {
+          "type": "object",
+          "properties": {
+            "third_party_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "third_party_kind": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "SUPPLIER",
+                "CUSTOMER",
+                "OTHER",
+                null
+              ]
+            },
+            "account_code": {
+              "type": "string"
+            },
+            "account_label": {
+              "type": "string"
+            },
+            "normal_balance": {
+              "type": "string"
+            },
+            "buckets": {
+              "$ref": "#/components/schemas/AgedBalanceBuckets"
+            },
+            "open_invoice_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "unallocated_payment_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "net_balance_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "signed_balance_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "missing_due_date_count": {
+              "type": "integer"
+            },
+            "missing_due_date_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            }
+          },
+          "required": [
+            "third_party_id",
+            "third_party_name",
+            "third_party_kind",
+            "account_code",
+            "account_label",
+            "normal_balance",
+            "buckets",
+            "open_invoice_xof",
+            "unallocated_payment_xof",
+            "net_balance_xof",
+            "signed_balance_xof",
+            "missing_due_date_count",
+            "missing_due_date_xof"
+          ]
+        },
+        "AgedBalanceTotals": {
+          "type": "object",
+          "properties": {
+            "buckets": {
+              "$ref": "#/components/schemas/AgedBalanceBuckets"
+            },
+            "open_invoice_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "unallocated_payment_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "net_balance_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "missing_due_date_count": {
+              "type": "integer"
+            },
+            "missing_due_date_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            }
+          },
+          "required": [
+            "buckets",
+            "open_invoice_xof",
+            "unallocated_payment_xof",
+            "net_balance_xof",
+            "missing_due_date_count",
+            "missing_due_date_xof"
+          ]
+        },
+        "AgedBalanceReport": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "as_of": {
+              "type": "string"
+            },
+            "kind": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "SUPPLIER",
+                "CUSTOMER",
+                "OTHER",
+                null
+              ]
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/AgedBalanceRow"
+              }
+            },
+            "totals": {
+              "$ref": "#/components/schemas/AgedBalanceTotals"
+            },
+            "without_third_party": {
+              "type": "object",
+              "properties": {
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AgedBalanceRow"
+                  }
+                },
+                "totals": {
+                  "$ref": "#/components/schemas/AgedBalanceTotals"
+                }
+              },
+              "required": [
+                "rows",
+                "totals"
+              ]
+            }
+          },
+          "required": [
+            "tenant_id",
+            "as_of",
+            "kind",
+            "rows",
+            "totals",
+            "without_third_party"
+          ]
+        }
     }
   }
 }

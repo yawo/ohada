@@ -40,6 +40,7 @@ pub(crate) mod auth;
 pub(crate) mod files_settings;
 pub(crate) mod fiscal_identity;
 pub mod ingestion;
+pub(crate) mod lettrage;
 pub mod migrations;
 pub(crate) mod periods;
 pub(crate) mod reconciliation;
@@ -1271,6 +1272,13 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/journals",
     "/tenants/:tenant_id/third-parties",
     "/tenants/:tenant_id/third-parties/:third_party_id",
+    "/tenants/:tenant_id/third-parties/:third_party_id/open-items",
+    "/tenants/:tenant_id/third-parties/:third_party_id/statement",
+    "/tenants/:tenant_id/lettrage/suggestions",
+    "/tenants/:tenant_id/lettrage/allocations",
+    "/tenants/:tenant_id/lettrage/allocations/:allocation_id",
+    "/tenants/:tenant_id/reports/aged-balance",
+    "/tenants/:tenant_id/reports/aged-balance.csv",
     "/tenants/:tenant_id/withholdings",
     "/tenants/:tenant_id/withholdings/attestation",
     "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
@@ -2376,6 +2384,34 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/third-parties/:third_party_id",
             patch(fiscal_identity::patch_third_party),
+        )
+        .route(
+            "/tenants/:tenant_id/third-parties/:third_party_id/open-items",
+            get(lettrage::open_items),
+        )
+        .route(
+            "/tenants/:tenant_id/third-parties/:third_party_id/statement",
+            get(lettrage::statement),
+        )
+        .route(
+            "/tenants/:tenant_id/lettrage/suggestions",
+            get(lettrage::suggestions),
+        )
+        .route(
+            "/tenants/:tenant_id/lettrage/allocations",
+            post(lettrage::create_allocation),
+        )
+        .route(
+            "/tenants/:tenant_id/lettrage/allocations/:allocation_id",
+            delete(lettrage::release_allocation),
+        )
+        .route(
+            "/tenants/:tenant_id/reports/aged-balance",
+            get(lettrage::aged_balance),
+        )
+        .route(
+            "/tenants/:tenant_id/reports/aged-balance.csv",
+            get(lettrage::aged_balance_csv_route),
         )
         .route(
             "/tenants/:tenant_id/withholdings",
@@ -4777,7 +4813,7 @@ async fn create_posted_correction(
 ) -> Result<(), ApiError> {
     let original = sqlx::query(
         "SELECT journal_code, entry_date, description, document_id, extraction_id, \
-         confidence_bp, tax_context_json FROM journal_entries \
+         confidence_bp, tax_context_json, due_date FROM journal_entries \
          WHERE tenant_id = $1 AND id = $2 AND status = 'POSTED'",
     )
     .bind(tenant_id)
@@ -4792,6 +4828,10 @@ async fn create_posted_correction(
     let extraction_id: Option<String> = original.try_get("extraction_id")?;
     let confidence_bp: Option<i32> = original.try_get("confidence_bp")?;
     let tax_context_json: Option<String> = original.try_get("tax_context_json")?;
+    // #202 : l'échéance de la pièce suit le remplacement (la
+    // correction en attente garde la même écriture, donc la même
+    // due_date ; l'extourne n'en porte pas).
+    let due_date: Option<String> = original.try_get("due_date")?;
     // L'extourne seule est partagee avec POST /entries/:id/reverse (issue #37) :
     // memes regles, meme generation dans core-accounting. La correction reprend
     // la date de l'originale, comme avant ; le libelle devient "EXT- <description>".
@@ -4801,8 +4841,9 @@ async fn create_posted_correction(
     sqlx::query(
         "INSERT INTO journal_entries \
          (id, tenant_id, journal_code, entry_date, description, status, document_id, \
-          extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at) \
-         VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, NULL, $8, $9, CAST(CURRENT_TIMESTAMP AS TEXT), NULL)",
+          extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at, \
+          due_date) \
+         VALUES ($1, $2, $3, $4, $5, 'DRAFT', $6, $7, NULL, $8, $9, CAST(CURRENT_TIMESTAMP AS TEXT), NULL, $10)",
     )
     .bind(replacement_id)
     .bind(tenant_id)
@@ -4816,6 +4857,7 @@ async fn create_posted_correction(
     // corrigée, sinon contexte d'origine ; l'extourne garde
     // toujours le contexte d'origine (annulation exacte).
     .bind(replacement_tax_context_json.map(str::to_owned).or(tax_context_json))
+    .bind(&due_date)
     .execute(&mut **tx)
     .await?;
     insert_lines(tx, tenant_id, replacement_id, corrected_lines).await?;
@@ -6754,7 +6796,15 @@ mod tests {
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, journal_code TEXT NOT NULL,
                  entry_date TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL,
                  document_id TEXT, extraction_id TEXT, reverses_entry_id TEXT, confidence_bp INTEGER,
-                 tax_context_json TEXT, created_at TEXT NOT NULL, posted_at TEXT
+                 tax_context_json TEXT, created_at TEXT NOT NULL, posted_at TEXT, due_date TEXT
+             );
+             CREATE TABLE third_party_allocations (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, debit_line_id TEXT NOT NULL,
+                 credit_line_id TEXT NOT NULL, amount_xof INTEGER NOT NULL CHECK (amount_xof > 0),
+                 source TEXT NOT NULL DEFAULT 'MANUAL' CHECK (source IN ('AUTO', 'MANUAL')),
+                 created_at TEXT NOT NULL, created_by TEXT NOT NULL,
+                 released_at TEXT, released_by TEXT, release_note TEXT,
+                 CHECK (debit_line_id <> credit_line_id)
              );
              CREATE UNIQUE INDEX uq_journal_entries_tenant_id
                  ON journal_entries (tenant_id, id);
@@ -17032,6 +17082,649 @@ mod tests {
         assert!(!valid_report_date("2026-13-01"));
         assert!(!valid_report_date("2026-1-01"));
         assert!(!valid_report_date(""));
+    }
+
+    /// #202 bout en bout (données fictives, schéma inline) :
+    /// open-items, relevé à solde courant, suggestions sans
+    /// écriture, affectations partielles AUTO/MANUAL, 409 nommés
+    /// (dépassement, même ligne, compte/tiers différents, sans
+    /// tiers, sens, non-POSTED, mois clos deux dates), scopes et
+    /// isolation, balance âgée + CSV mêmes chiffres, délettrage
+    /// motivé/audité, non-régression balance/TVA avant/après.
+    #[tokio::test]
+    async fn lettrage_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        // Jetons read/hitl du tenant-b (admin = tokens.b).
+        for (id, actor, token, scopes) in [
+            ("tok-read-b-202", "reader-b", "token-read-b-202", "read"),
+            ("tok-hitl-b-202", "hitl-b", "token-hitl-b-202", "hitl"),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+                 VALUES ($1, 'tenant-b', $2, $3, $4, 'now')",
+            )
+            .bind(id)
+            .bind(actor)
+            .bind(hash_token(&tokens.hash_key, token)?)
+            .bind(scopes)
+            .execute(&pool)
+            .await?;
+        }
+        // Tiers supplémentaires + écritures POSTED équilibrées.
+        sqlx::raw_sql(
+            "INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, is_resident, created_at) \
+             VALUES ('tp-client-202', 'tenant-b', 'CUSTOMER', 'Client Fictif 202', NULL, 1, 'now'), \
+                    ('tp-autre-202', 'tenant-b', 'SUPPLIER', 'Autre Fournisseur 202', NULL, 1, 'now'); \
+             INSERT INTO journal_entries \
+               (id, tenant_id, journal_code, entry_date, description, status, created_at, posted_at, due_date) \
+             VALUES \
+               ('e-inv1-202', 'tenant-b', 'HA', '2026-01-05', 'Facture fournisseur F-2026-001', 'POSTED', 'now', 'now', '2026-02-04'), \
+               ('e-inv2-202', 'tenant-b', 'HA', '2026-02-01', 'Facture fournisseur sans échéance', 'POSTED', 'now', 'now', NULL), \
+               ('e-pay1-202', 'tenant-b', 'BQ', '2026-02-10', 'Paiement fournisseur', 'POSTED', 'now', 'now', NULL), \
+               ('e-pay2-202', 'tenant-b', 'BQ', '2026-03-01', 'Paiement fournisseur', 'POSTED', 'now', 'now', NULL), \
+               ('e-client-202', 'tenant-b', 'VE', '2026-03-05', 'Facture client', 'POSTED', 'now', 'now', '2026-04-01'), \
+               ('e-sans-tiers-202', 'tenant-b', 'HA', '2026-01-10', 'Facture sans tiers', 'POSTED', 'now', 'now', '2026-02-09'), \
+               ('e-autre-202', 'tenant-b', 'BQ', '2026-02-12', 'Paiement autre fournisseur', 'POSTED', 'now', 'now', NULL), \
+               ('e-pending-202', 'tenant-b', 'HA', '2026-02-15', 'Proposition en attente', 'PENDING_HITL', 'now', NULL, NULL); \
+             INSERT INTO journal_lines \
+               (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, third_party_id, label) \
+             VALUES \
+               ('l-inv1-charge', 'tenant-b', 'e-inv1-202', 1, '604', 100000, 0, 'PRINCIPAL', NULL, NULL), \
+               ('l-inv1-vat', 'tenant-b', 'e-inv1-202', 2, '4452', 18000, 0, 'VAT_INPUT', NULL, NULL), \
+               ('l-inv1-tp', 'tenant-b', 'e-inv1-202', 3, '401', 0, 118000, 'THIRD_PARTY', 'tp-supplier-tenant-b', 'Fournisseur test — Réf. F-2026-001'), \
+               ('l-inv2-charge', 'tenant-b', 'e-inv2-202', 1, '604', 50000, 0, 'PRINCIPAL', NULL, NULL), \
+               ('l-inv2-vat', 'tenant-b', 'e-inv2-202', 2, '4452', 9000, 0, 'VAT_INPUT', NULL, NULL), \
+               ('l-inv2-tp', 'tenant-b', 'e-inv2-202', 3, '401', 0, 59000, 'THIRD_PARTY', 'tp-supplier-tenant-b', 'Fournisseur test'), \
+               ('l-pay1-tp', 'tenant-b', 'e-pay1-202', 1, '401', 60000, 0, 'THIRD_PARTY', 'tp-supplier-tenant-b', 'Paiement F-2026-001'), \
+               ('l-pay1-bank', 'tenant-b', 'e-pay1-202', 2, '521', 0, 60000, 'PRINCIPAL', NULL, NULL), \
+               ('l-pay2-tp', 'tenant-b', 'e-pay2-202', 1, '401', 59000, 0, 'THIRD_PARTY', 'tp-supplier-tenant-b', 'Paiement fournisseur'), \
+               ('l-pay2-bank', 'tenant-b', 'e-pay2-202', 2, '521', 0, 59000, 'PRINCIPAL', NULL, NULL), \
+               ('l-client-tp', 'tenant-b', 'e-client-202', 1, '411', 23600, 0, 'THIRD_PARTY', 'tp-client-202', 'Client Fictif 202'), \
+               ('l-client-vat', 'tenant-b', 'e-client-202', 2, '4431', 0, 3600, 'VAT_OUTPUT', NULL, NULL), \
+               ('l-client-sale', 'tenant-b', 'e-client-202', 3, '701', 0, 20000, 'PRINCIPAL', NULL, NULL), \
+               ('l-sans-tiers-charge', 'tenant-b', 'e-sans-tiers-202', 1, '604', 10000, 0, 'PRINCIPAL', NULL, NULL), \
+               ('l-sans-tiers-tp', 'tenant-b', 'e-sans-tiers-202', 2, '401', 0, 10000, 'THIRD_PARTY', NULL, 'Sans tiers'), \
+               ('l-autre-tp', 'tenant-b', 'e-autre-202', 1, '401', 1000, 0, 'THIRD_PARTY', 'tp-autre-202', 'Autre'), \
+               ('l-autre-bank', 'tenant-b', 'e-autre-202', 2, '521', 0, 1000, 'PRINCIPAL', NULL, NULL), \
+               ('l-pending-tp', 'tenant-b', 'e-pending-202', 1, '401', 0, 5000, 'THIRD_PARTY', 'tp-supplier-tenant-b', 'En attente'), \
+               ('l-pending-charge', 'tenant-b', 'e-pending-202', 2, '604', 5000, 0, 'PRINCIPAL', NULL, NULL);",
+        )
+        .execute(&pool)
+        .await?;
+
+        let open_uri = "/tenants/tenant-b/third-parties/tp-supplier-tenant-b/open-items";
+        // Isolation + scopes lecture.
+        let (status, _) = fetch_json_req(app.clone(), &tokens.a, "GET", open_uri, "").await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) =
+            fetch_json_req(app.clone(), "token-hitl-b-202", "GET", open_uri, "").await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "hitl seul ne lit pas");
+        let (status, open) =
+            fetch_json_req(app.clone(), "token-read-b-202", "GET", open_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{open}");
+        assert_eq!(open["total_count"], 4, "pending exclu, POSTED seulement");
+        assert_eq!(open["totals"]["invoice_remaining_xof"], "177000");
+        assert_eq!(open["totals"]["payment_remaining_xof"], "119000");
+        assert_eq!(open["totals"]["net_remaining_xof"], "58000");
+        let inv2 = open["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["line_id"] == "l-inv2-tp")
+            .unwrap()
+            .clone();
+        assert_eq!(inv2["due_date"], Value::Null);
+        assert_eq!(inv2["effective_due_date"], "2026-02-01");
+        assert_eq!(inv2["missing_due_date"], true);
+        assert_eq!(inv2["direction"], "INVOICE");
+        // Filtres kind/account.
+        let (status, filtered) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            &format!("{open_uri}?kind=CUSTOMER"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(filtered["total_count"], 0);
+        let (status, filtered) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            &format!("{open_uri}?kind=SUPPLIER&account=411"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(filtered["total_count"], 0);
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            &format!("{open_uri}?kind=FOURNISSEUR"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Tiers d'un autre dossier : 404, pas de fuite.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            "/tenants/tenant-b/third-parties/tp-supplier-tenant-a/statement",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Relevé : ouverture -118000, courant cohérent, clôture -58000.
+        let (status, statement) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            "/tenants/tenant-b/third-parties/tp-supplier-tenant-b/statement?from=2026-02-01&to=2026-03-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{statement}");
+        assert_eq!(statement["opening_balance_xof"], "-118000");
+        assert_eq!(statement["closing_balance_xof"], "-58000");
+        let account = &statement["accounts"][0];
+        assert_eq!(account["account_code"], "401");
+        let running: Vec<&str> = account["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["running_balance_xof"].as_str().unwrap())
+            .collect();
+        assert_eq!(running, ["-177000", "-117000", "-58000"]);
+
+        // Balance âgée au 2026-03-16 + CSV mêmes chiffres.
+        let aged_uri = "/tenants/tenant-b/reports/aged-balance?as_of=2026-03-16";
+        let (status, aged) =
+            fetch_json_req(app.clone(), "token-read-b-202", "GET", aged_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{aged}");
+        let supplier = aged["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["third_party_id"] == "tp-supplier-tenant-b")
+            .unwrap()
+            .clone();
+        // inv1 retard 40 j + inv2 sans échéance (pièce 01/02, 43 j).
+        assert_eq!(supplier["buckets"]["days_31_60_xof"], "177000");
+        assert_eq!(supplier["buckets"]["not_due_xof"], "0");
+        assert_eq!(supplier["open_invoice_xof"], "177000");
+        assert_eq!(supplier["unallocated_payment_xof"], "119000");
+        assert_eq!(supplier["net_balance_xof"], "58000");
+        assert_eq!(supplier["signed_balance_xof"], "-58000");
+        assert_eq!(supplier["missing_due_date_count"], 1);
+        assert_eq!(supplier["missing_due_date_xof"], "59000");
+        let client = aged["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["third_party_id"] == "tp-client-202")
+            .unwrap()
+            .clone();
+        assert_eq!(client["buckets"]["not_due_xof"], "23600");
+        // Sans tiers séparé : 10000 en 31-60 (échéance 09/02, 35 j).
+        let without = &aged["without_third_party"]["rows"][0];
+        assert_eq!(without["third_party_id"], Value::Null);
+        assert_eq!(without["buckets"]["days_31_60_xof"], "10000");
+        let (status, aged_suppliers) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            &format!("{aged_uri}&kind=SUPPLIER"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(aged_suppliers["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["third_party_kind"] == "SUPPLIER"));
+        let response = request(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            "/tenants/tenant-b/reports/aged-balance.csv?as_of=2026-03-16",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let csv = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await?.to_vec())?;
+        assert!(csv.contains("tp-supplier-tenant-b"), "{csv}");
+        assert!(
+            csv.contains(";0;0;177000;0;0;177000;119000;58000;-58000;1;59000"),
+            "{csv}"
+        );
+        assert!(csv.contains("sans_tiers;2026-03-16"), "{csv}");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            "/tenants/tenant-b/reports/aged-balance",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "as_of requis");
+
+        // Non-régression : balance + TVA avant lettrage.
+        let balance_uri = "/tenants/tenant-b/reports/trial-balance?from=2026-01-01&to=2026-03-31";
+        let vat_uri = "/tenants/tenant-b/reports/vat?from=2026-01-01&to=2026-03-31";
+        let (status, balance_before) =
+            fetch_json_req(app.clone(), "token-read-b-202", "GET", balance_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{balance_before}");
+        let (status, vat_before) =
+            fetch_json_req(app.clone(), "token-read-b-202", "GET", vat_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{vat_before}");
+
+        // Suggestions : référence d'abord, aucune écriture.
+        let (status, suggestions) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "GET",
+            "/tenants/tenant-b/lettrage/suggestions?third_party_id=tp-supplier-tenant-b",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{suggestions}");
+        let first = &suggestions["suggestions"][0];
+        assert_eq!(first["rule"], "REFERENCE_MATCH");
+        assert_eq!(first["invoice_line_id"], "l-inv1-tp");
+        assert_eq!(first["payment_line_id"], "l-pay1-tp");
+        assert_eq!(first["amount_xof"], "60000");
+        let allocations_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM third_party_allocations")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(allocations_count, 0, "suggestion = aucune écriture");
+
+        // Scopes écriture : read refusé.
+        let alloc_uri = "/tenants/tenant-b/lettrage/allocations";
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-read-b-202",
+            "POST",
+            alloc_uri,
+            r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-inv1-tp","amount_xof":"60000","source":"AUTO"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 409 nommés, avant toute affectation valide.
+        for (body, code) in [
+            (
+                r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-pay1-tp","amount_xof":"1"}"#,
+                "lettrage_same_line",
+            ),
+            (
+                r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-inv1-tp","amount_xof":"999999"}"#,
+                "lettrage_over_allocation",
+            ),
+            (
+                r#"{"debit_line_id":"l-inv1-tp","credit_line_id":"l-pay1-tp","amount_xof":"1"}"#,
+                "lettrage_wrong_side",
+            ),
+            (
+                r#"{"debit_line_id":"l-client-tp","credit_line_id":"l-inv1-tp","amount_xof":"1"}"#,
+                "lettrage_account_mismatch",
+            ),
+            (
+                r#"{"debit_line_id":"l-autre-tp","credit_line_id":"l-inv1-tp","amount_xof":"1"}"#,
+                "lettrage_third_party_mismatch",
+            ),
+            (
+                r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-sans-tiers-tp","amount_xof":"1"}"#,
+                "lettrage_third_party_required",
+            ),
+            (
+                r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-pending-tp","amount_xof":"1"}"#,
+                "lettrage_line_not_open",
+            ),
+        ] {
+            let (status, refused) =
+                fetch_json_req(app.clone(), "token-hitl-b-202", "POST", alloc_uri, body).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{code} : {refused}");
+            assert_eq!(refused["code"], code, "{refused}");
+        }
+        // Ligne d'un autre dossier : 404.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/lettrage/allocations",
+            r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-inv1-tp","amount_xof":"1"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Montant invalide : 400.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "POST",
+            alloc_uri,
+            r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-inv1-tp","amount_xof":"0"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Mois clos : janvier clôturé, affectation inv1/pay1 refusée
+        // avec mois et deux dates nommés.
+        sqlx::query(
+            "INSERT INTO accounting_periods \
+             (id, tenant_id, period_key, period_start, period_end, status, closed_at, closed_by) \
+             VALUES ('per-2026-01-202', 'tenant-b', '2026-01', '2026-01-01', '2026-01-31', 'CLOSED', 'now', 'settings-b')",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "POST",
+            alloc_uri,
+            r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-inv1-tp","amount_xof":"60000","source":"AUTO"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "period_closed");
+        assert_eq!(refused["closed_periods"][0], "2026-01");
+        assert_eq!(refused["debit_entry_date"], "2026-02-10");
+        assert_eq!(refused["credit_entry_date"], "2026-01-05");
+        sqlx::query("DELETE FROM accounting_periods WHERE id = 'per-2026-01-202'")
+            .execute(&pool)
+            .await?;
+
+        // Affectation partielle AUTO confirmée + affectation totale MANUAL.
+        let (status, allocation) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "POST",
+            alloc_uri,
+            r#"{"debit_line_id":"l-pay1-tp","credit_line_id":"l-inv1-tp","amount_xof":"60000","source":"AUTO"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{allocation}");
+        assert_eq!(allocation["source"], "AUTO");
+        assert_eq!(allocation["created_by"], "hitl-b");
+        assert_eq!(allocation["credit_remaining_xof"], "58000");
+        assert_eq!(allocation["debit_remaining_xof"], "0");
+        let (status, allocation2) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "POST",
+            alloc_uri,
+            r#"{"debit_line_id":"l-pay2-tp","credit_line_id":"l-inv2-tp","amount_xof":"59000"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{allocation2}");
+        assert_eq!(allocation2["source"], "MANUAL");
+        let allocation2_id = allocation2["id"].as_str().unwrap().to_owned();
+        // Reste : seule inv1 partiellement ouverte.
+        let (status, open) =
+            fetch_json_req(app.clone(), "token-read-b-202", "GET", open_uri, "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(open["total_count"], 1);
+        assert_eq!(open["items"][0]["line_id"], "l-inv1-tp");
+        assert_eq!(open["items"][0]["allocated_xof"], "60000");
+        assert_eq!(open["items"][0]["remaining_xof"], "58000");
+        // Dépassement du reste partiel : 409.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "POST",
+            alloc_uri,
+            r#"{"debit_line_id":"l-pay2-tp","credit_line_id":"l-inv1-tp","amount_xof":"1"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["code"], "lettrage_over_allocation");
+
+        // Non-régression balance/TVA après lettrage : identiques.
+        let (status, balance_after) =
+            fetch_json_req(app.clone(), "token-read-b-202", "GET", balance_uri, "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(balance_after, balance_before);
+        let (status, vat_after) =
+            fetch_json_req(app.clone(), "token-read-b-202", "GET", vat_uri, "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(vat_after, vat_before);
+
+        // Délettrage : motif obligatoire, mois clos, puis motivé/audité.
+        let release_uri = format!("{alloc_uri}/{allocation2_id}");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "DELETE",
+            &release_uri,
+            r#"{}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        sqlx::query(
+            "INSERT INTO accounting_periods \
+             (id, tenant_id, period_key, period_start, period_end, status, closed_at, closed_by) \
+             VALUES ('per-2026-02-202', 'tenant-b', '2026-02', '2026-02-01', '2026-02-28', 'CLOSED', 'now', 'settings-b')",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "DELETE",
+            &release_uri,
+            r#"{"note":"erreur de lettrage"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "period_closed");
+        assert_eq!(refused["closed_periods"][0], "2026-02");
+        sqlx::query("DELETE FROM accounting_periods WHERE id = 'per-2026-02-202'")
+            .execute(&pool)
+            .await?;
+        let (status, released) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "DELETE",
+            &release_uri,
+            r#"{"note":"erreur de lettrage"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{released}");
+        assert_eq!(released["active"], false);
+        assert_eq!(released["released_by"], "hitl-b");
+        assert_eq!(released["release_note"], "erreur de lettrage");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-hitl-b-202",
+            "DELETE",
+            &release_uri,
+            r#"{"note":"encore"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["code"], "lettrage_already_released");
+        // Reste libéré : inv2 et pay2 rouverts, audit des deux gestes.
+        let (status, open) =
+            fetch_json_req(app.clone(), "token-read-b-202", "GET", open_uri, "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(open["total_count"], 3);
+        let audit_actions: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_log WHERE tenant_id = 'tenant-b' \
+             AND entity = 'THIRD_PARTY_ALLOCATION' ORDER BY rowid",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            audit_actions,
+            [
+                "THIRD_PARTY_ALLOCATED",
+                "THIRD_PARTY_ALLOCATED",
+                "THIRD_PARTY_DEALLOCATED"
+            ]
+        );
+        Ok(())
+    }
+
+    /// #202 ingestion : due_date du payload conservée proposition
+    /// -> approbation -> correction d'écriture POSTED (remplacement),
+    /// et sans échéance la référence de facture va dans le libellé
+    /// de la ligne tiers. Aucun autre changement de montants.
+    #[tokio::test]
+    async fn ingestion_due_date_and_reference_label() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        sqlx::raw_sql(
+            "INSERT INTO source_documents (id, tenant_id) VALUES ('doc-nodue-202', 'tenant-a'); \
+             INSERT INTO extractions \
+             (id, tenant_id, document_id, model, schema_version, payload_json, confidence_bp, created_at) \
+             VALUES ('ext-due-202', 'tenant-a', 'doc-tenant-a', 'test', '1', '{}', 9500, 'now'), \
+                    ('ext-nodue-202', 'tenant-a', 'doc-nodue-202', 'test', '1', '{}', 9500, 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "604",
+                           "confidence_bp": 9999, "candidate_rank": 1}]
+        }});
+        // Avec échéance : due_date posée, libellé tiers sans référence ajoutée.
+        let mut payload: Value = serde_json::from_str(INVOICE_EXTRACTION)?;
+        payload["document"]["number"] = json!("F-DUE-202");
+        payload["document"]["due_date"] = json!("2026-02-01");
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-a",
+            "doc-tenant-a",
+            "ext-due-202",
+            &payload,
+            &suggestion,
+            core_accounting::CountryCode::Ci,
+            9500,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl due failed"))?
+        .unwrap();
+        let entry_id = outcome.entry_id.clone().unwrap();
+        let task_id = outcome.hitl_task_id.clone().unwrap();
+        let (due_date, label): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT e.due_date, l.label FROM journal_entries e \
+             JOIN journal_lines l ON l.tenant_id = e.tenant_id AND l.entry_id = e.id \
+             WHERE e.tenant_id = 'tenant-a' AND e.id = $1 AND l.line_role = 'THIRD_PARTY'",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(due_date.as_deref(), Some("2026-02-01"));
+        assert!(
+            !label.as_deref().unwrap_or_default().contains("F-DUE-202"),
+            "échéance présente : libellé inchangé ({label:?})"
+        );
+        // Approbation : même écriture, échéance conservée.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note":"vérifié"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        // Correction de l'écriture POSTED : le remplacement garde l'échéance.
+        let tp_id: String = sqlx::query_scalar(
+            "SELECT third_party_id FROM journal_lines \
+             WHERE tenant_id = 'tenant-a' AND entry_id = $1 AND line_role = 'THIRD_PARTY'",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        let correction = json!({
+            "note": "correction 202",
+            "lines": [
+                {"account_code": "604", "debit": 1000, "credit": 0, "line_role": "PRINCIPAL"},
+                {"account_code": "4452", "debit": 180, "credit": 0, "line_role": "VAT_INPUT"},
+                {"account_code": "401", "debit": 0, "credit": 1180, "line_role": "THIRD_PARTY",
+                 "third_party_id": tp_id, "label": "Fournisseur"}
+            ]
+        })
+        .to_string();
+        let (status, corrected) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/correct"),
+            &correction,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        let replacement_id = corrected["replacement_entry_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let replacement_due: Option<String> = sqlx::query_scalar(
+            "SELECT due_date FROM journal_entries WHERE tenant_id = 'tenant-a' AND id = $1",
+        )
+        .bind(&replacement_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(replacement_due.as_deref(), Some("2026-02-01"));
+
+        // Sans échéance : référence dans le libellé de la ligne tiers,
+        // due_date NULL ; correction en attente = même écriture POSTED.
+        let mut payload: Value = serde_json::from_str(INVOICE_EXTRACTION)?;
+        payload["document"]["number"] = json!("F-NODUE-202");
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-a",
+            "doc-nodue-202",
+            "ext-nodue-202",
+            &payload,
+            &suggestion,
+            core_accounting::CountryCode::Ci,
+            9500,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("send_proposal_to_hitl nodue failed"))?
+        .unwrap();
+        let entry_id = outcome.entry_id.clone().unwrap();
+        let task_id = outcome.hitl_task_id.clone().unwrap();
+        let (due_date, label): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT e.due_date, l.label FROM journal_entries e \
+             JOIN journal_lines l ON l.tenant_id = e.tenant_id AND l.entry_id = e.id \
+             WHERE e.tenant_id = 'tenant-a' AND e.id = $1 AND l.line_role = 'THIRD_PARTY'",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(due_date, None);
+        assert!(
+            label.as_deref().unwrap_or_default().contains("F-NODUE-202"),
+            "référence dans le libellé tiers ({label:?})"
+        );
+        let (status, corrected) = fetch_json_req(
+            app,
+            &tokens.a,
+            "POST",
+            &format!("/hitl/{task_id}/correct"),
+            &correction,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        let (status_entry, due_date): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, due_date FROM journal_entries \
+             WHERE tenant_id = 'tenant-a' AND id = $1",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(status_entry, "POSTED");
+        assert_eq!(due_date, None);
+        Ok(())
     }
 
     #[test]

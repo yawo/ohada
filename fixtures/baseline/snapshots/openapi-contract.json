@@ -128,6 +128,15 @@
     "/tenants/{tenant_id}/journals": [
       "get"
     ],
+    "/tenants/{tenant_id}/lettrage/allocations": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/lettrage/allocations/{allocation_id}": [
+      "delete"
+    ],
+    "/tenants/{tenant_id}/lettrage/suggestions": [
+      "get"
+    ],
     "/tenants/{tenant_id}/match-suggestions": [
       "get"
     ],
@@ -145,6 +154,12 @@
     ],
     "/tenants/{tenant_id}/periods/{period}/reopen": [
       "post"
+    ],
+    "/tenants/{tenant_id}/reports/aged-balance": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/aged-balance.csv": [
+      "get"
     ],
     "/tenants/{tenant_id}/reports/trial-balance": [
       "get"
@@ -179,6 +194,12 @@
     "/tenants/{tenant_id}/third-parties/{third_party_id}": [
       "patch"
     ],
+    "/tenants/{tenant_id}/third-parties/{third_party_id}/open-items": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/third-parties/{third_party_id}/statement": [
+      "get"
+    ],
     "/tenants/{tenant_id}/vat/declarations/{period}": [
       "get"
     ],
@@ -212,6 +233,10 @@
     "AccountListResponse",
     "AccountView",
     "AccountingPeriod",
+    "AgedBalanceBuckets",
+    "AgedBalanceReport",
+    "AgedBalanceRow",
+    "AgedBalanceTotals",
     "AllocateRequest",
     "AllocateResponse",
     "AttachThirdPartyRequest",
@@ -258,6 +283,11 @@
     "JournalLineView",
     "JournalListResponse",
     "JournalView",
+    "LettrageAllocation",
+    "LettrageAllocationRequest",
+    "LettrageReleaseRequest",
+    "LettrageSuggestion",
+    "LettrageSuggestionsResponse",
     "LineRole",
     "MatchRequest",
     "MatchSuggestionListResponse",
@@ -302,7 +332,12 @@
     "TenantSettingsPatch",
     "ThirdPartyCreate",
     "ThirdPartyListResponse",
+    "ThirdPartyOpenItem",
+    "ThirdPartyOpenItemsResponse",
     "ThirdPartyPatch",
+    "ThirdPartyStatementAccount",
+    "ThirdPartyStatementLine",
+    "ThirdPartyStatementResponse",
     "ThirdPartyView",
     "TrialBalanceAccount",
     "TrialBalanceReport",
@@ -336,5 +371,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "90aa925a4b8aead78140a5d44ae8df8997019cf1de8ee64db1704b801a9f9990"
+  "sha256_canonical": "ed06d3c26476721682fd4d7996e5d7e4245d7fe9ff66ced1fbc3b859dd09cd37"
 }

@@ -5,7 +5,7 @@
 // dossier) ; l'écran affiche, signale les mappings non vérifiés et
 // l'absence d'écriture d'ouverture, sans inventer de valeur.
 
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Download } from "lucide-react"
 import { Button } from "@/components/ui/button.tsx"
@@ -25,6 +25,14 @@ import {
   type TrialBalanceReport,
   type VatReport,
 } from "./reports.ts"
+import AgedBalanceTab from "../lettrage/AgedBalanceTab.tsx"
+import {
+  downloadAgedBalanceCsv,
+  loadAgedBalance,
+  todayIso,
+  type AgedKind,
+} from "../lettrage/lettrage.ts"
+import { getSessionVersion } from "@/api/config.ts"
 
 const NBSP = "\u00a0"
 
@@ -264,7 +272,13 @@ function VatTab({ report, period }: { report: VatReport; period: ReportPeriod })
 export default function ReportsPage() {
   const tenant = useTenant()
   const tenantId = tenant.tenantId ?? ""
-  const [tab, setTab] = useState<"balance" | "vat">("balance")
+  const [tab, setTab] = useState<"balance" | "vat" | "aged">("balance")
+  const [agedKind, setAgedKind] = useState<AgedKind>("CUSTOMER")
+  const [asOf, setAsOf] = useState(() => todayIso())
+  const [csvPending, setCsvPending] = useState(false)
+  const [csvError, setCsvError] = useState<string | null>(null)
+  const csvPendingRef = useRef(false)
+  const sessionVersion = getSessionVersion()
   const [period, setPeriod] = useState<ReportPeriod>(() => currentMonthPeriod())
   const periodValid =
     /^\d{4}-\d{2}-\d{2}$/.test(period.from) &&
@@ -283,15 +297,39 @@ export default function ReportsPage() {
     retry: false,
     queryFn: ({ signal }) => loadVatReport(tenantId, period, signal),
   })
-  const active = tab === "balance" ? balance : vat
+  const aged = useQuery({
+    queryKey: ["reports", "aged-balance", tenantId, sessionVersion, asOf, agedKind],
+    enabled: tenantId !== "" && tab === "aged" && /^\d{4}-\d{2}-\d{2}$/.test(asOf),
+    retry: false,
+    queryFn: ({ signal }) => loadAgedBalance(tenantId, asOf, agedKind, signal),
+  })
+  const active = tab === "balance" ? balance : tab === "vat" ? vat : aged
+
+  async function exportAgedCsv() {
+    if (csvPendingRef.current) return
+    csvPendingRef.current = true
+    setCsvPending(true)
+    setCsvError(null)
+    const snapshot = { asOf, agedKind }
+    try {
+      await downloadAgedBalanceCsv(tenantId, snapshot.asOf, snapshot.agedKind)
+    } catch (error) {
+      setCsvError(
+        error instanceof Error ? error.message : "Export CSV impossible",
+      )
+    } finally {
+      csvPendingRef.current = false
+      setCsvPending(false)
+    }
+  }
 
   return (
     <section className="grid gap-4">
       <div>
         <h1 className="font-serif text-3xl text-[var(--review-ink)]">États</h1>
         <p className="mt-1 text-sm text-[var(--review-dim)]">
-          Balance générale et état TVA, sur les écritures comptabilisées de la
-          période {periodLabel(period)}.
+          Balance générale, état TVA et balance âgée des postes ouverts
+          clients et fournisseurs, sur les écritures comptabilisées.
         </p>
       </div>
 
@@ -305,6 +343,7 @@ export default function ReportsPage() {
             [
               { value: "balance", label: "Balance" },
               { value: "vat", label: "TVA" },
+              { value: "aged", label: "Balance âgée" },
             ] as const
           ).map((item) => (
             <button
@@ -322,48 +361,104 @@ export default function ReportsPage() {
             </button>
           ))}
         </div>
-        <DateField
-          label="Début de période"
-          required
-          labelClassName="text-[11px] font-bold text-[var(--review-dim)]"
-          inputClassName="min-h-[35px] w-[145px] rounded-md border border-[var(--review-rule)] bg-white px-2.5 py-1 text-xs font-medium text-[var(--review-ink)]"
-          value={period.from}
-          onChange={(from) => setPeriod((current) => ({ ...current, from }))}
-        />
-        <DateField
-          label="Fin de période"
-          required
-          labelClassName="text-[11px] font-bold text-[var(--review-dim)]"
-          inputClassName="min-h-[35px] w-[145px] rounded-md border border-[var(--review-rule)] bg-white px-2.5 py-1 text-xs font-medium text-[var(--review-ink)]"
-          value={period.to}
-          onChange={(to) => setPeriod((current) => ({ ...current, to }))}
-        />
-        <Button
-          type="button"
-          variant="outline"
-          disabled={
-            tab === "balance" ? balance.data === undefined : vat.data === undefined
-          }
-          onClick={() => {
-            if (tab === "balance" && balance.data) {
-              downloadCsv(
-                `balance-${period.from}-${period.to}.csv`,
-                trialBalanceCsv(balance.data),
-              )
-            } else if (tab === "vat" && vat.data) {
-              downloadCsv(
-                `tva-${period.from}-${period.to}.csv`,
-                vatReportCsv(vat.data),
-              )
-            }
-          }}
-        >
-          <Download aria-hidden className="size-4" />
-          Exporter en CSV
-        </Button>
+        {tab === "aged" ? (
+          <>
+            <div
+              role="group"
+              aria-label="Type de tiers"
+              className="flex rounded-lg border border-[var(--review-rule)] bg-[var(--review-panel)] p-1"
+            >
+              {(
+                [
+                  { value: "CUSTOMER", label: "Clients" },
+                  { value: "SUPPLIER", label: "Fournisseurs" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.value}
+                  type="button"
+                  aria-pressed={agedKind === item.value}
+                  onClick={() => setAgedKind(item.value)}
+                  className={cn(
+                    "rounded-md px-3.5 py-2 text-sm font-bold text-[#585254]",
+                    agedKind === item.value && "bg-[#123a33] text-white",
+                  )}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+            <DateField
+              label="Date d'arrêté"
+              required
+              labelClassName="text-[11px] font-bold text-[var(--review-dim)]"
+              inputClassName="min-h-[35px] w-[145px] rounded-md border border-[var(--review-rule)] bg-white px-2.5 py-1 text-xs font-medium text-[var(--review-ink)]"
+              value={asOf}
+              onChange={setAsOf}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              disabled={csvPending || aged.data === undefined}
+              onClick={() => void exportAgedCsv()}
+            >
+              <Download aria-hidden className="size-4" />
+              {csvPending ? "Export…" : "Exporter en CSV"}
+            </Button>
+          </>
+        ) : (
+          <>
+            <DateField
+              label="Début de période"
+              required
+              labelClassName="text-[11px] font-bold text-[var(--review-dim)]"
+              inputClassName="min-h-[35px] w-[145px] rounded-md border border-[var(--review-rule)] bg-white px-2.5 py-1 text-xs font-medium text-[var(--review-ink)]"
+              value={period.from}
+              onChange={(from) => setPeriod((current) => ({ ...current, from }))}
+            />
+            <DateField
+              label="Fin de période"
+              required
+              labelClassName="text-[11px] font-bold text-[var(--review-dim)]"
+              inputClassName="min-h-[35px] w-[145px] rounded-md border border-[var(--review-rule)] bg-white px-2.5 py-1 text-xs font-medium text-[var(--review-ink)]"
+              value={period.to}
+              onChange={(to) => setPeriod((current) => ({ ...current, to }))}
+            />
+            <Button
+              type="button"
+              variant="outline"
+              disabled={
+                tab === "balance"
+                  ? balance.data === undefined
+                  : vat.data === undefined
+              }
+              onClick={() => {
+                if (tab === "balance" && balance.data) {
+                  downloadCsv(
+                    `balance-${period.from}-${period.to}.csv`,
+                    trialBalanceCsv(balance.data),
+                  )
+                } else if (tab === "vat" && vat.data) {
+                  downloadCsv(
+                    `tva-${period.from}-${period.to}.csv`,
+                    vatReportCsv(vat.data),
+                  )
+                }
+              }}
+            >
+              <Download aria-hidden className="size-4" />
+              Exporter en CSV
+            </Button>
+          </>
+        )}
       </div>
 
-      {!periodValid ? (
+      {csvError && tab === "aged" ? (
+        <p role="alert" className="rounded-lg bg-[var(--review-red-bg)] px-4 py-3 text-sm font-bold text-[var(--review-red)]">
+          {csvError}
+        </p>
+      ) : null}
+      {tab !== "aged" && !periodValid ? (
         <p role="alert" className="rounded-lg bg-[var(--review-red-bg)] px-4 py-3 text-sm font-bold text-[var(--review-red)]">
           Période invalide : la date de début doit précéder la date de fin.
         </p>
@@ -402,6 +497,10 @@ export default function ReportsPage() {
       ) : tab === "vat" && vat.data ? (
         <div className="rounded-xl bg-[var(--review-panel)] p-3 shadow-sm sm:p-4">
           <VatTab report={vat.data} period={period} />
+        </div>
+      ) : tab === "aged" && aged.data ? (
+        <div className="rounded-xl bg-[var(--review-panel)] p-3 shadow-sm sm:p-4">
+          <AgedBalanceTab report={aged.data} kind={agedKind} />
         </div>
       ) : null}
     </section>

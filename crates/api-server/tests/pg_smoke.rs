@@ -5374,3 +5374,162 @@ async fn pg_smoke_vat_declaration() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+/// #202 sur PostgreSQL 17 : migration 0037 (due_date +
+/// third_party_allocations, FK composites tenant), open-items,
+/// suggestion référence sans écriture, affectation partielle,
+/// dépassement 409, balance âgée, délettrage motivé, isolation.
+/// Données fictives, suffixe unique par run.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_third_party_lettrage() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke lettrage: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-lettrage-{s}");
+    let other = format!("other-lettrage-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet lettrage PG', 'TG', 'now'),
+                ('{other}', 'Autre cabinet PG', 'TG', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'HA', 'Journal des achats', 'PURCHASES'),
+                ('{tenant}', 'BQ', 'Journal de banque', 'BANK');
+         INSERT INTO third_parties (id, tenant_id, kind, name, created_at)
+         VALUES ('tp-lettrage-{s}', '{tenant}', 'SUPPLIER', 'Fournisseur Fictif PG', 'now');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at, due_date)
+         VALUES ('inv-lettrage-{s}', '{tenant}', 'HA', '2026-01-05',
+                 'Facture fournisseur F-PG-202', 'PENDING_HITL', 'now', '2026-02-04'),
+                ('pay-lettrage-{s}', '{tenant}', 'BQ', '2026-02-10',
+                 'Paiement fournisseur', 'PENDING_HITL', 'now', NULL);
+         INSERT INTO journal_lines
+         (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, third_party_id, label)
+         VALUES ('inv-lettrage-{s}-a', '{tenant}', 'inv-lettrage-{s}', 1, '604', 100000, 0, 'PRINCIPAL', NULL, NULL),
+                ('inv-lettrage-{s}-b', '{tenant}', 'inv-lettrage-{s}', 2, '4452', 18000, 0, 'VAT_INPUT', NULL, NULL),
+                ('inv-lettrage-{s}-tp', '{tenant}', 'inv-lettrage-{s}', 3, '401', 0, 118000, 'THIRD_PARTY', 'tp-lettrage-{s}', 'Fournisseur Fictif PG — Réf. F-PG-202'),
+                ('pay-lettrage-{s}-tp', '{tenant}', 'pay-lettrage-{s}', 1, '401', 60000, 0, 'THIRD_PARTY', 'tp-lettrage-{s}', 'Paiement F-PG-202'),
+                ('pay-lettrage-{s}-bank', '{tenant}', 'pay-lettrage-{s}', 2, '521', 0, 60000, 'PRINCIPAL', NULL, NULL);
+         UPDATE journal_entries SET status = 'POSTED', posted_at = entry_date
+         WHERE tenant_id = '{tenant}';"
+    ))
+    .execute(&pool)
+    .await?;
+    let token = Uuid::new_v4().simple().to_string();
+    let other_token = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-lettrage".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other.clone(),
+                actor_id: "pg-lettrage-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+
+    let open_uri = format!("/tenants/{tenant}/third-parties/tp-lettrage-{s}/open-items");
+    let (status, open) = request(app.clone(), &token, "GET", &open_uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{open}");
+    assert_eq!(open["total_count"], 2);
+    assert_eq!(open["totals"]["net_remaining_xof"], "58000");
+
+    // Suggestion référence, aucune écriture.
+    let (status, suggestions) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/lettrage/suggestions?third_party_id=tp-lettrage-{s}"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{suggestions}");
+    assert_eq!(suggestions["suggestions"][0]["rule"], "REFERENCE_MATCH");
+    assert_eq!(suggestions["suggestions"][0]["amount_xof"], "60000");
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM third_party_allocations WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(count, 0);
+
+    // Dépassement refusé, puis affectation partielle confirmée.
+    let alloc_uri = format!("/tenants/{tenant}/lettrage/allocations");
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &alloc_uri,
+        &format!(
+            r#"{{"debit_line_id":"pay-lettrage-{s}-tp","credit_line_id":"inv-lettrage-{s}-tp","amount_xof":"999999"}}"#
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "lettrage_over_allocation");
+    let (status, allocation) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &alloc_uri,
+        &format!(
+            r#"{{"debit_line_id":"pay-lettrage-{s}-tp","credit_line_id":"inv-lettrage-{s}-tp","amount_xof":"60000","source":"AUTO"}}"#
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{allocation}");
+    assert_eq!(allocation["credit_remaining_xof"], "58000");
+    let allocation_id = allocation["id"].as_str().expect("allocation id").to_owned();
+
+    // Balance âgée future : reste 58000 en >90, aucun règlement libre.
+    let (status, aged) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/reports/aged-balance?as_of=2027-01-01"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{aged}");
+    assert_eq!(aged["rows"][0]["buckets"]["over_90_xof"], "58000");
+    assert_eq!(aged["rows"][0]["unallocated_payment_xof"], "0");
+
+    // Délettrage motivé : reste libéré, ligne conservée.
+    let (status, released) = request(
+        app.clone(),
+        &token,
+        "DELETE",
+        &format!("{alloc_uri}/{allocation_id}"),
+        r#"{"note":"erreur PG fictive"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["active"], false);
+    let (status, open) = request(app.clone(), &token, "GET", &open_uri, "").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(open["total_count"], 2);
+
+    // Isolation : l'autre tenant ne lit pas les lignes ouvertes.
+    let (status, _) = request(app, &other_token, "GET", &open_uri, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}
