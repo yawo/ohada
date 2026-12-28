@@ -102,6 +102,62 @@ function WithoutCard({ row }: { row: AgedWithoutThirdParty }) {
   )
 }
 
+
+type AgedTotals = { tranches: AgedTranches; total_xof: string }
+
+function TotalCard({ label, totals }: { label: string; totals: AgedTotals }) {
+  return (
+    <li className="rounded-lg bg-[#faf6f2] px-3.5 py-3">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="font-extrabold">{label}</span>
+        <span className="font-extrabold tabular-nums">{xof(totals.total_xof)}</span>
+      </div>
+      <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[13px] min-[420px]:grid-cols-3">
+        {TRANCHES.map((tranche) => (
+          <div
+            key={tranche.key}
+            className="flex items-baseline justify-between gap-2"
+          >
+            <dt className="text-[var(--review-dim)]">{tranche.label}</dt>
+            <dd className="font-semibold tabular-nums">
+              {amount(totals.tranches[tranche.key])}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </li>
+  )
+}
+
+function TotalRow({ label, totals }: { label: string; totals: AgedTotals }) {
+  return (
+    <tr className="border-t-2 border-[var(--review-rule)] font-bold">
+      <td className="py-2 pr-3" colSpan={2}>
+        {label}
+      </td>
+      {TRANCHES.map((tranche) => (
+        <td
+          key={tranche.key}
+          className="whitespace-nowrap py-2 pr-3 text-right tabular-nums"
+        >
+          {amount(totals.tranches[tranche.key])}
+        </td>
+      ))}
+      <td className="whitespace-nowrap py-2 text-right tabular-nums">
+        {amount(totals.total_xof)}
+      </td>
+    </tr>
+  )
+}
+
+function SectionTitle({ children }: { children: string }) {
+  return (
+    <li className="pt-1 text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]">
+      {children}
+    </li>
+  )
+}
+
 export default function AgedBalanceTab({
   report,
   kind,
@@ -142,33 +198,32 @@ export default function AgedBalanceTab({
         <>
           {/* Mobile : cartes, aucun total rogné. */}
           <ul className="grid gap-3 md:hidden">
+            <SectionTitle>
+              {kind === "CUSTOMER" ? "Clients" : "Fournisseurs"}
+            </SectionTitle>
             {report.rows.map((row) => (
               <RowCard key={`${row.third_party_id}-${row.account_code}`} row={row} />
             ))}
-            {report.without_third_party.map((row, index) => (
-              <WithoutCard key={`${row.account_code}-${index}`} row={row} />
-            ))}
-            <li className="rounded-lg bg-[#faf6f2] px-3.5 py-3">
-              <div className="flex items-baseline justify-between gap-3">
-                <span className="font-extrabold">Total général</span>
-                <span className="font-extrabold tabular-nums">
-                  {xof(report.totals.total_xof)}
-                </span>
-              </div>
-              <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[13px] min-[420px]:grid-cols-3">
-                {TRANCHES.map((tranche) => (
-                  <div
-                    key={tranche.key}
-                    className="flex items-baseline justify-between gap-2"
-                  >
-                    <dt className="text-[var(--review-dim)]">{tranche.label}</dt>
-                    <dd className="font-semibold tabular-nums">
-                      {amount(report.totals.tranches[tranche.key])}
-                    </dd>
-                  </div>
+            <TotalCard label="Total tiers" totals={report.totals} />
+            {report.without_third_party.length > 0 ? (
+              <>
+                <SectionTitle>Lignes sans tiers</SectionTitle>
+                {report.without_third_party.length > 0 ? (
+                  <tr className="border-b border-[var(--review-rule)]">
+                    <td
+                      colSpan={8}
+                      className="pb-1 pt-4 text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]"
+                    >
+                      Lignes sans tiers
+                    </td>
+                  </tr>
+                ) : null}
+                {report.without_third_party.map((row, index) => (
+                  <WithoutCard key={`${row.account_code}-${index}`} row={row} />
                 ))}
-              </dl>
-            </li>
+                <TotalCard label="Total sans tiers" totals={report.without_totals} />
+              </>
+            ) : null}
           </ul>
 
           {/* Desktop : table complète. */}
@@ -222,6 +277,16 @@ export default function AgedBalanceTab({
                     </td>
                   </tr>
                 ))}
+                {report.without_third_party.length > 0 ? (
+                  <tr className="border-b border-[var(--review-rule)]">
+                    <td
+                      colSpan={8}
+                      className="pb-1 pt-4 text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]"
+                    >
+                      Lignes sans tiers
+                    </td>
+                  </tr>
+                ) : null}
                 {report.without_third_party.map((row, index) => (
                   <tr
                     key={`sans-tiers-${row.account_code}-${index}`}
@@ -252,22 +317,10 @@ export default function AgedBalanceTab({
                 ))}
               </tbody>
               <tfoot>
-                <tr className="border-t-2 border-[var(--review-rule)] font-bold">
-                  <td className="py-2 pr-3" colSpan={2}>
-                    Total général
-                  </td>
-                  {TRANCHES.map((tranche) => (
-                    <td
-                      key={tranche.key}
-                      className="whitespace-nowrap py-2 pr-3 text-right tabular-nums"
-                    >
-                      {amount(report.totals.tranches[tranche.key])}
-                    </td>
-                  ))}
-                  <td className="whitespace-nowrap py-2 text-right tabular-nums">
-                    {amount(report.totals.total_xof)}
-                  </td>
-                </tr>
+                <TotalRow label="Total tiers" totals={report.totals} />
+                {report.without_third_party.length > 0 ? (
+                  <TotalRow label="Total sans tiers" totals={report.without_totals} />
+                ) : null}
               </tfoot>
             </table>
           </div>

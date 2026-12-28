@@ -144,7 +144,10 @@ export interface AgedBalance {
   kind: AgedKind | string
   rows: AgedRow[]
   without_third_party: AgedWithoutThirdParty[]
+  // Deux totaux serveur, comme le CSV (total_tiers /
+  // total_sans_tiers) : jamais un total général partiel.
   totals: { tranches: AgedTranches; total_xof: string }
+  without_totals: { tranches: AgedTranches; total_xof: string }
   unallocated_settlements_xof: string
 }
 
@@ -205,8 +208,8 @@ function tranches(r:RawRecord): AgedTranches { const b=rec(r.buckets); const pic
 function normalizeAged(raw: unknown): AgedBalance {
   const r=rec(raw); const row=(v:unknown):AgedRow=>{const x=rec(v); return {...tranches(x),third_party_id:str(x.third_party_id),third_party_name:str(x.third_party_name),kind:str(x.third_party_kind)||str(x.kind),account_code:str(x.account_code),total_xof:str(x.open_invoice_xof)||str(x.total_xof)||"0",missing_due_date_count:num(x.missing_due_date_count),missing_due_date_xof:str(x.missing_due_date_xof)||"0"}}
   const withoutRaw=rec(r.without_third_party); const withoutList=Array.isArray(r.without_third_party)?r.without_third_party:(Array.isArray(withoutRaw.rows)?withoutRaw.rows:[])
-  const totals=rec(r.totals)
-  return { as_of:str(r.as_of), kind:str(r.kind), rows:Array.isArray(r.rows)?r.rows.map(row):[], without_third_party:withoutList.map(row), totals:{tranches:tranches(totals),total_xof:str(totals.open_invoice_xof)||str(totals.total_xof)||"0"}, unallocated_settlements_xof:str(totals.unallocated_payment_xof)||str(r.unallocated_settlements_xof)||"0" }
+  const totals=rec(r.totals); const withoutTotals=rec(withoutRaw.totals)
+  return { as_of:str(r.as_of), kind:str(r.kind), rows:Array.isArray(r.rows)?r.rows.map(row):[], without_third_party:withoutList.map(row), totals:{tranches:tranches(totals),total_xof:str(totals.open_invoice_xof)||str(totals.total_xof)||"0"}, without_totals:{tranches:tranches(withoutTotals),total_xof:str(withoutTotals.open_invoice_xof)||str(withoutTotals.total_xof)||"0"}, unallocated_settlements_xof:str(totals.unallocated_payment_xof)||str(r.unallocated_settlements_xof)||"0" }
 }
 
 export function loadOpenItems(

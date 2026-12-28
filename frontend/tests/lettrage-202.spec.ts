@@ -239,62 +239,66 @@ async function mockApi(page: Page) {
     if (pathname === `/tenants/${TENANT}/reports/aged-balance`) {
       const kind = url.searchParams.get("kind") ?? "CUSTOMER"
       const asOf = url.searchParams.get("as_of") ?? "2026-12-28"
+      const buckets = (notDue: string, d30: string, d60: string, d90: string, over: string) => ({
+        not_due_xof: notDue, days_1_30_xof: d30, days_31_60_xof: d60,
+        days_61_90_xof: d90, over_90_xof: over,
+      })
       if (kind === "SUPPLIER")
         return json({
           as_of: asOf, kind,
           rows: [{
             third_party_id: "tp-fournisseur",
-            third_party_name: "Fournisseur Fictif", kind,
-            account_code: "401", not_due_xof: "0",
-            days_1_30_xof: "236000", days_31_60_xof: "0",
-            days_61_90_xof: "0", over_90_xof: "0", total_xof: "236000",
+            third_party_name: "Fournisseur Fictif", third_party_kind: kind,
+            account_code: "401", buckets: buckets("0", "236000", "0", "0", "0"),
+            open_invoice_xof: "236000",
             missing_due_date_count: 0, missing_due_date_xof: "0",
           }],
-          without_third_party: [],
           totals: {
-            tranches: {
-              not_due_xof: "0", days_1_30_xof: "236000",
-              days_31_60_xof: "0", days_61_90_xof: "0", over_90_xof: "0",
-            },
-            total_xof: "236000",
+            buckets: buckets("0", "236000", "0", "0", "0"),
+            open_invoice_xof: "236000", unallocated_payment_xof: "100000",
           },
-          unallocated_settlements_xof: "100000",
+          without_third_party: {
+            rows: [],
+            totals: {
+              buckets: buckets("0", "0", "0", "0", "0"),
+              open_invoice_xof: "0", unallocated_payment_xof: "0",
+            },
+          },
         })
       return json({
         as_of: asOf, kind,
         rows: [
           {
             third_party_id: "tp-client",
-            third_party_name: "Client Fictif Lomé", kind,
-            account_code: "411", not_due_xof: "0", days_1_30_xof: "0",
-            days_31_60_xof: "100000", days_61_90_xof: "59000",
-            over_90_xof: "0", total_xof: "159000",
+            third_party_name: "Client Fictif Lomé", third_party_kind: kind,
+            account_code: "411", buckets: buckets("0", "0", "100000", "59000", "0"),
+            open_invoice_xof: "159000",
             missing_due_date_count: 1, missing_due_date_xof: "59000",
           },
           {
             third_party_id: "tp-client-2",
-            third_party_name: "Ancien Client Fictif", kind,
-            account_code: "411", not_due_xof: "0", days_1_30_xof: "0",
-            days_31_60_xof: "0", days_61_90_xof: "0",
-            over_90_xof: "45000", total_xof: "45000",
+            third_party_name: "Ancien Client Fictif", third_party_kind: kind,
+            account_code: "411", buckets: buckets("0", "0", "0", "0", "45000"),
+            open_invoice_xof: "45000",
             missing_due_date_count: 0, missing_due_date_xof: "0",
           },
         ],
-        without_third_party: [{
-          kind, account_code: "411", not_due_xof: "0",
-          days_1_30_xof: "0", days_31_60_xof: "0", days_61_90_xof: "0",
-          over_90_xof: "12000", total_xof: "12000",
-          missing_due_date_count: 1, missing_due_date_xof: "12000",
-        }],
         totals: {
-          tranches: {
-            not_due_xof: "0", days_1_30_xof: "0",
-            days_31_60_xof: "100000", days_61_90_xof: "59000",
-            over_90_xof: "57000",
-          },
-          total_xof: "216000",
+          buckets: buckets("0", "0", "100000", "59000", "45000"),
+          open_invoice_xof: "204000", unallocated_payment_xof: "130000",
         },
-        unallocated_settlements_xof: "130000",
+        without_third_party: {
+          rows: [{
+            third_party_id: null, third_party_name: null, third_party_kind: null,
+            account_code: "411", buckets: buckets("0", "0", "0", "0", "12000"),
+            open_invoice_xof: "12000",
+            missing_due_date_count: 1, missing_due_date_xof: "12000",
+          }],
+          totals: {
+            buckets: buckets("0", "0", "0", "0", "12000"),
+            open_invoice_xof: "12000", unallocated_payment_xof: "0",
+          },
+        },
       })
     }
     if (pathname === `/tenants/${TENANT}/reports/aged-balance.csv`)
@@ -359,7 +363,13 @@ for (const width of [1440, 390, 320]) {
     await page.getByRole("link", { name: "États", exact: true }).click()
     await page.getByRole("tab", { name: "Balance âgée" }).click()
     await expect(page.getByText(/Postes ouverts clients arrêtés au/)).toBeVisible()
-    await expect(page.locator("text=/216.000/ >> visible=true").first()).toBeVisible()
+    // Deux totaux comme le CSV : tiers (204 000, tranches incluses)
+    // et sans tiers (12 000), jamais un « Total général » partiel.
+    await expect(page.locator("text=Total tiers >> visible=true").first()).toBeVisible()
+    await expect(page.locator("text=/204.000/ >> visible=true").first()).toBeVisible()
+    await expect(page.locator("text=Total sans tiers >> visible=true").first()).toBeVisible()
+    await expect(page.locator("text=/12.000/ >> visible=true").first()).toBeVisible()
+    await expect(page.locator("text=/216.000/ >> visible=true")).toHaveCount(0)
     await expect(page.locator("text=Sans tiers rattaché >> visible=true").first()).toBeVisible()
     await assertNoOverflow(page, width)
     if (width !== 320) {
