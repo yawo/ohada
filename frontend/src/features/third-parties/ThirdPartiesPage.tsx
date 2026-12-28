@@ -6,6 +6,8 @@
 
 import { useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useSearchParams } from "react-router-dom"
+import ThirdPartyAccount from "../lettrage/ThirdPartyAccount"
 import { Check, TriangleAlert, Users } from "lucide-react"
 import { getSessionVersion } from "@/api/config"
 import { useTenant } from "@/api/tenant"
@@ -195,7 +197,7 @@ export default function ThirdPartiesPage() {
   const [kind, setKind] = useState("")
   const [q, setQ] = useState("")
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [editDraft, setEditDraft] = useState<Draft>(EMPTY_DRAFT)
+  const [editDraftState, setEditDraft] = useState<Draft | null>(null)
   const [createDraft, setCreateDraft] = useState<Draft>(EMPTY_DRAFT)
   const [showCreate, setShowCreate] = useState(false)
   const [pending, setPending] = useState(false)
@@ -216,7 +218,17 @@ export default function ThirdPartiesPage() {
   })
   const parties = list.data?.third_parties ?? []
   const duplicates = probableDuplicateIds(parties)
-  const selected = parties.find((party) => party.id === selectedId) ?? null
+  // Drill-down balance âgée (#202) : /tiers?tiers=<id> ouvre la
+  // fiche demandée dès que la liste la contient (sélection
+  // dérivée) ; un choix manuel ensuite prend le dessus.
+  const [searchParams] = useSearchParams()
+  const drillDownId = searchParams.get("tiers")
+  const selected =
+    parties.find((party) => party.id === selectedId) ??
+    parties.find((party) => party.id === drillDownId) ??
+    null
+  const editDraft =
+    editDraftState ?? (selected ? draftFrom(selected) : EMPTY_DRAFT)
 
   function select(party: ThirdParty) {
     generationRef.current += 1
@@ -279,6 +291,8 @@ export default function ThirdPartiesPage() {
           Fiches fournisseurs et clients du dossier : NIF, résidence,
           assujettissement à la retenue et attestation de régularité. La fiche
           est la référence : l'import d'une pièce la réutilise sans l'écraser.
+          Sélectionnez un tiers pour son solde, son relevé et le lettrage de
+          ses factures ouvertes.
         </p>
       </section>
 
@@ -395,10 +409,10 @@ export default function ThirdPartiesPage() {
                   <button
                     type="button"
                     onClick={() => select(party)}
-                    aria-current={party.id === selectedId || undefined}
+                    aria-current={party.id === selected?.id || undefined}
                     className={cn(
                       "flex w-full min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 px-2 py-3 text-left focus-visible:outline-2 focus-visible:outline-[#a77823]",
-                      party.id === selectedId && "bg-[#faf6f2]",
+                      party.id === selected?.id && "bg-[#faf6f2]",
                     )}
                   >
                     <span className="min-w-0 font-bold [overflow-wrap:anywhere]">
@@ -489,6 +503,15 @@ export default function ThirdPartiesPage() {
                 </p>
               )}
             </form>
+          ) : null}
+
+          {selected ? (
+            <ThirdPartyAccount
+              key={selected.id}
+              tenantId={tenantId}
+              party={selected}
+              canWrite={canWrite}
+            />
           ) : null}
         </div>
       </section>

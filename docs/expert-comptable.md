@@ -382,6 +382,55 @@ tiers du même dossier est refusé en nommant ce tiers ; les doublons
 probables sont signalés dans la liste, sans fusion automatique — c'est au
 cabinet de trancher.
 
+## Lettrage tiers et balance âgée
+
+Le **lettrage** rapproche, pour un même tiers et un même compte,
+une facture et son règlement : ligne fournisseur au crédit du 401
+contre règlement au débit, ligne client au débit du 411 contre
+encaissement au crédit. Le sens « facture » vient du solde normal
+du compte au catalogue, pas d'un numéro codé en dur. Seules les
+écritures comptabilisées (`POSTED`) portant une ligne tiers sont
+concernées ; le reste d'une ligne est son montant moins les
+affectations actives, et une affectation **partielle** est
+possible (acompte, règlement en plusieurs fois) sans jamais
+dépasser le reste de l'une des deux lignes.
+
+L'application **propose**, elle ne lettre jamais seule : référence
+commune entre libellé de la facture et du règlement d'abord, puis
+montant restant égal, sinon plus ancienne facture d'abord. Chaque
+suggestion affiche sa règle et son score ; rien n'est écrit sans
+votre confirmation explicite (droit **Validation**). Une
+affectation touchant un mois clôturé est refusée, mois et dates
+nommés : rouvrez le mois si le lettrage doit malgré tout y entrer.
+Le **délettrage** exige un motif, est journalisé avec l'acteur et
+la date, et ne supprime rien : l'affectation délettrée reste
+lisible et le reste des deux lignes est libéré.
+
+L'échéance lue sur la pièce à l'import est conservée de la
+proposition à l'approbation ou à la correction. Sans échéance
+lisible, aucune date n'est inventée : la référence de facture est
+portée dans le libellé de la ligne tiers (pour la suggestion par
+référence) et la balance âgée retombe sur la date de pièce en le
+signalant.
+
+La **balance âgée** à une date d'arrêté ventile les restes de
+factures par tiers et par compte : non échu, 1 à 30 jours, 31 à
+60, 61 à 90, plus de 90 jours de retard. Les règlements non
+lettrés (avances, trop-perçus) ne sont pas compensés dans les
+tranches : ils paraissent à part, et le solde net reste factures
+ouvertes moins règlements non lettrés. Les lignes sans tiers —
+à rattacher à une fiche pour pouvoir les lettrer — forment une
+section séparée, par compte, avec les mêmes tranches. L'export
+CSV reprend exactement les mêmes chiffres. Le **relevé de compte
+tiers** donne, par compte, le solde d'ouverture, chaque mouvement
+comptabilisé avec son solde courant, et le solde de clôture.
+
+Limites à connaître : une ligne sans tiers ne se lettre pas, un
+lettrage entre comptes ou tiers différents est refusé, et la
+balance âgée à une date passée lit les affectations telles
+qu'elles existaient à cette date (un lettrage confirmé plus tard
+ne réécrit pas l'arrêté passé).
+
 ## 7. Justifier : la piste d'audit
 ## 7. Boucler un mois : la clôture
 

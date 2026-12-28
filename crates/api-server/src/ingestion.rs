@@ -733,6 +733,71 @@ fn payload_issue_date(payload: &Value) -> &str {
     }
 }
 
+/// Échéance lue sur la pièce (#202) : payload normalisé v2
+/// `document.due_date` (v1 : champ racine historique). Date
+/// calendaire invalide ou absente = `None`, jamais fabriquée ni
+/// corrigée ; elle est conservée de la proposition à
+/// l'approbation/correction via `journal_entries.due_date`.
+fn payload_due_date(payload: &Value) -> Option<String> {
+    let raw = if is_v2_payload(payload) {
+        payload["normalized"]["extraction"]["document"]["due_date"].as_str()
+    } else {
+        payload["document"]["due_date"].as_str()
+    }?;
+    let raw = raw.trim();
+    crate::valid_report_date(raw).then(|| raw.to_owned())
+}
+
+/// Référence de facture du payload (#202) : `document.number`,
+/// à défaut `document.invoice_reference` (payload normalisé v2 ;
+/// v1 : mêmes champs racine s'ils existent). `None` si absente,
+/// jamais fabriquée.
+fn payload_invoice_reference(payload: &Value) -> Option<String> {
+    let document = if is_v2_payload(payload) {
+        &payload["normalized"]["extraction"]["document"]
+    } else {
+        &payload["document"]
+    };
+    ["number", "invoice_reference"]
+        .iter()
+        .filter_map(|field| document[*field].as_str())
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Libellé de ligne de proposition (#202) : sans échéance, la
+/// référence de facture est ajoutée au libellé de la ligne tiers
+/// (suggestion de lettrage par référence) ; sinon inchangé.
+fn proposal_line_label(
+    label: &Option<String>,
+    role: core_accounting::LineRole,
+    invoice_reference: &Option<String>,
+) -> Option<String> {
+    match (invoice_reference, role) {
+        (Some(reference), core_accounting::LineRole::ThirdParty)
+            if !label
+                .as_deref()
+                .is_some_and(|label| label.contains(reference.as_str())) =>
+        {
+            Some(match label.as_deref().map(str::trim) {
+                Some(label) if !label.is_empty() => format!("{label} — Réf. {reference}"),
+                _ => format!("Réf. {reference}"),
+            })
+        }
+        _ => label.clone(),
+    }
+}
+
+/// Référence à porter dans le libellé tiers : seulement sans échéance.
+fn label_invoice_reference(payload: &Value) -> Option<String> {
+    if payload_due_date(payload).is_none() {
+        payload_invoice_reference(payload)
+    } else {
+        None
+    }
+}
+
 /// Everything the ingestion endpoints need besides the database pool:
 /// storage location, provider clients, and the entry stage.
 pub struct Ingestion {
@@ -3785,6 +3850,13 @@ async fn insert_proposal_hitl_tx(
     let task_id = Uuid::new_v4().to_string();
     let entry_date = payload_issue_date(payload).to_owned();
     let description = proposal_description(payload);
+    // #202 : échéance conservée sur l'écriture de proposition
+    // (approbation = même écriture, correction = même écriture ou
+    // remplacement copiant due_date). Sans échéance, la référence
+    // de facture va dans le libellé de la ligne tiers pour le
+    // lettrage par référence ; aucun autre changement.
+    let due_date = payload_due_date(payload);
+    let invoice_reference = label_invoice_reference(payload);
     let overall_confidence = suggestion["output"]["overall_confidence_bp"]
         .as_u64()
         .and_then(|value| u16::try_from(value).ok())
@@ -4021,8 +4093,9 @@ async fn insert_proposal_hitl_tx(
     sqlx::query(
         "INSERT INTO journal_entries \
          (id, tenant_id, journal_code, entry_date, description, status, document_id, \
-          extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at) \
-         VALUES ($1, $2, 'HA', $3, $4, 'PENDING_HITL', $5, $6, NULL, $7, $8, $9, NULL)",
+          extraction_id, reverses_entry_id, confidence_bp, tax_context_json, created_at, posted_at, \
+          due_date) \
+         VALUES ($1, $2, 'HA', $3, $4, 'PENDING_HITL', $5, $6, NULL, $7, $8, $9, NULL, $10)",
     )
     .bind(&entry_id)
     .bind(tenant_id)
@@ -4033,6 +4106,7 @@ async fn insert_proposal_hitl_tx(
     .bind(i32::from(overall_confidence))
     .bind(&tax_context)
     .bind(now)
+    .bind(&due_date)
     .execute(&mut **tx)
     .await
     .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
@@ -4074,7 +4148,11 @@ async fn insert_proposal_hitl_tx(
                 _ => None,
             },
         )
-        .bind(&line.label)
+        .bind(proposal_line_label(
+            &line.label,
+            line.role,
+            &invoice_reference,
+        ))
         .bind(&line.tax_rule_id)
         .execute(&mut **tx)
         .await
@@ -4536,6 +4614,10 @@ pub(crate) async fn attach_third_party_to_task(
             }
             None => return Err(ApiError::internal()),
         };
+        // #202 : le recalcul remplace les lignes ; l'échéance vit
+        // sur l'écriture (inchangée) et la référence sans échéance
+        // est réappliquée au libellé de la ligne tiers.
+        let invoice_reference = label_invoice_reference(payload);
         sqlx::query("DELETE FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2")
             .bind(tenant_id)
             .bind(&entry_id)
@@ -4566,7 +4648,11 @@ pub(crate) async fn attach_third_party_to_task(
                 }
                 _ => None,
             })
-            .bind(&line.label)
+            .bind(proposal_line_label(
+                &line.label,
+                line.role,
+                &invoice_reference,
+            ))
             .bind(&line.tax_rule_id)
             .execute(&mut *tx)
             .await?;

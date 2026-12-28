@@ -49,6 +49,7 @@ MIGRATIONS = {
         ROOT / "migrations/0038_third_party_tax_id_unique.sql",
         ROOT / "migrations/0035_accounting_periods.sql",
         ROOT / "migrations/0036_vat_filings.sql",
+        ROOT / "migrations/0037_third_party_lettrage.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -89,6 +90,7 @@ MIGRATIONS = {
         ROOT / "migrations/0038_third_party_tax_id_unique.sql",
         ROOT / "migrations/0035_accounting_periods.sql",
         ROOT / "migrations/0036_vat_filings.sql",
+        ROOT / "migrations/0037_third_party_lettrage.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

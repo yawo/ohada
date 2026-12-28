@@ -1108,6 +1108,146 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/third-parties/{third_party_id}/open-items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lignes tiers ouvertes (lettrage)
+         * @description Exige le scope read, tenant du principal seulement. Lignes POSTED de rôle THIRD_PARTY au reste positif (montant moins affectations actives), factures et règlements : le sens facture vient du normal_balance du compte au catalogue (401 crédit, 411 débit, aucun compte codé en dur). Tri par échéance effective (due_date, sinon date de pièce avec missing_due_date). kind = type du tiers, un type différent rend une liste vide. account filtre le compte. 404 tiers hors dossier.
+         */
+        get: operations["getThirdPartyOpenItems"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/third-parties/{third_party_id}/statement": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Relevé de compte tiers
+         * @description Exige le scope read. Par compte : solde d'ouverture signé (débit moins crédit) avant from, lignes POSTED THIRD_PARTY de la période (from/to inclusifs, optionnels) avec solde courant, solde de clôture cohérent. Montants XOF en string. 404 tiers hors dossier, 400 période invalide.
+         */
+        get: operations["getThirdPartyStatement"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/lettrage/suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Suggestions de lettrage tiers
+         * @description Exige le scope read, lecture seule : aucune écriture sans confirmation humaine. Appariements déterministes même tiers et même compte, restes positifs : référence commune dans libellé/description (REFERENCE_MATCH), sinon montant restant égal (EXACT_AMOUNT), sinon plus ancienne facture d'abord (OLDEST_FIRST). Score et règle rendus, montants partiels possibles, simulation sans double emploi d'un reste. third_party_id optionnel (404 hors dossier), limit défaut 50 max 500.
+         */
+        get: operations["getLettrageSuggestions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/lettrage/allocations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirmer une affectation de lettrage
+         * @description Exige le scope hitl. Confirmation humaine (source AUTO = suggestion confirmée, MANUAL = saisie, défaut MANUAL), affectation partielle possible. 409 nommés : même ligne, ligne non POSTED ou rôle non THIRD_PARTY, sens débit/crédit inversé, comptes différents, tiers différents ou ligne sans tiers, mois clos touché par l'une des deux dates (period_closed, mois et deux dates nommés), dépassement du reste de l'une des lignes. 404 ligne hors dossier. Audit THIRD_PARTY_ALLOCATED.
+         */
+        post: operations["createLettrageAllocation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/lettrage/allocations/{allocation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Délettrer une affectation
+         * @description Exige le scope hitl, motif note obligatoire. Jamais de suppression : released_at/by et release_note posés, audit THIRD_PARTY_DEALLOCATED, le reste des deux lignes est libéré. 404 hors dossier, 409 déjà délettrée ou mois clos touché par l'une des deux dates (period_closed nommé).
+         */
+        delete: operations["releaseLettrageAllocation"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/aged-balance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Balance âgée tiers
+         * @description Exige le scope read. Restes de factures POSTED THIRD_PARTY à as_of (requis) par tiers et compte, tranches d'échéance exactes : non échu, 1-30, 31-60, 61-90, plus de 90 jours de retard. Échéance absente : date de pièce et missing_due_date signalé (nombre et montant). Règlements non lettrés à part, jamais compensés dans les tranches ; solde net = factures ouvertes moins règlements non lettrés. Affectations lues à as_of. Lignes sans tiers en section séparée par compte. kind filtre le type de tiers (la section sans tiers reste séparée).
+         */
+        get: operations["getAgedBalanceReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/aged-balance.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Balance âgée tiers en CSV
+         * @description Exige le scope read. Restes de factures POSTED THIRD_PARTY à as_of (requis) par tiers et compte, tranches d'échéance exactes : non échu, 1-30, 31-60, 61-90, plus de 90 jours de retard. Échéance absente : date de pièce et missing_due_date signalé (nombre et montant). Règlements non lettrés à part, jamais compensés dans les tranches ; solde net = factures ouvertes moins règlements non lettrés. Affectations lues à as_of. Lignes sans tiers en section séparée par compte. kind filtre le type de tiers (la section sans tiers reste séparée). CSV généré depuis le même calcul, mêmes chiffres, sections tiers, total_tiers, sans_tiers, total_sans_tiers.
+         */
+        get: operations["getAgedBalanceCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/periods": {
         parameters: {
             query?: never;
@@ -2815,6 +2955,203 @@ export interface components {
         VatFilingRevokeRequest: {
             /** @description Motif de révocation, obligatoire */
             note: string;
+        };
+        ThirdPartyOpenItem: {
+            line_id: string;
+            entry_id: string;
+            entry_date: string;
+            due_date: string | null;
+            effective_due_date: string;
+            missing_due_date: boolean;
+            description: string;
+            journal_code: string;
+            account_code: string;
+            account_label: string;
+            /** @enum {string} */
+            normal_balance: "DEBIT" | "CREDIT";
+            /** @enum {string} */
+            side: "DEBIT" | "CREDIT";
+            /** @enum {string} */
+            direction: "INVOICE" | "PAYMENT";
+            debit_xof: components["schemas"]["XofAmount"];
+            credit_xof: components["schemas"]["XofAmount"];
+            amount_xof: components["schemas"]["XofAmount"];
+            allocated_xof: components["schemas"]["XofAmount"];
+            remaining_xof: components["schemas"]["XofAmount"];
+            label: string | null;
+            third_party_id: string | null;
+            third_party_name: string | null;
+            /** @enum {string|null} */
+            third_party_kind: "SUPPLIER" | "CUSTOMER" | "OTHER" | null;
+        };
+        ThirdPartyOpenItemsResponse: {
+            tenant_id: string;
+            third_party_id: string;
+            third_party_name: string;
+            /** @enum {string} */
+            third_party_kind: "SUPPLIER" | "CUSTOMER" | "OTHER";
+            items: components["schemas"]["ThirdPartyOpenItem"][];
+            total_count: number;
+            totals: {
+                invoice_remaining_xof: components["schemas"]["XofAmount"];
+                payment_remaining_xof: components["schemas"]["XofAmount"];
+                net_remaining_xof: components["schemas"]["XofAmount"];
+            };
+        };
+        ThirdPartyStatementLine: {
+            line_id: string;
+            entry_id: string;
+            entry_date: string;
+            due_date: string | null;
+            effective_due_date: string;
+            missing_due_date: boolean;
+            description: string;
+            journal_code: string;
+            account_code: string;
+            account_label: string;
+            /** @enum {string} */
+            normal_balance: "DEBIT" | "CREDIT";
+            /** @enum {string} */
+            side: "DEBIT" | "CREDIT";
+            /** @enum {string} */
+            direction: "INVOICE" | "PAYMENT";
+            debit_xof: components["schemas"]["XofAmount"];
+            credit_xof: components["schemas"]["XofAmount"];
+            amount_xof: components["schemas"]["XofAmount"];
+            allocated_xof: components["schemas"]["XofAmount"];
+            remaining_xof: components["schemas"]["XofAmount"];
+            label: string | null;
+            third_party_id: string | null;
+            third_party_name: string | null;
+            /** @enum {string|null} */
+            third_party_kind: "SUPPLIER" | "CUSTOMER" | "OTHER" | null;
+            running_balance_xof: components["schemas"]["XofAmount"];
+        };
+        ThirdPartyStatementAccount: {
+            account_code: string;
+            account_label: string;
+            /** @enum {string} */
+            normal_balance: "DEBIT" | "CREDIT";
+            opening_balance_xof: components["schemas"]["XofAmount"];
+            lines: components["schemas"]["ThirdPartyStatementLine"][];
+            closing_balance_xof: components["schemas"]["XofAmount"];
+        };
+        ThirdPartyStatementResponse: {
+            tenant_id: string;
+            third_party_id: string;
+            third_party_name: string;
+            /** @enum {string} */
+            third_party_kind: "SUPPLIER" | "CUSTOMER" | "OTHER";
+            from: string | null;
+            to: string | null;
+            accounts: components["schemas"]["ThirdPartyStatementAccount"][];
+            allocations: components["schemas"]["LettrageAllocation"][];
+            opening_balance_xof: components["schemas"]["XofAmount"];
+            closing_balance_xof: components["schemas"]["XofAmount"];
+        };
+        LettrageSuggestion: {
+            third_party_id: string;
+            third_party_name: string | null;
+            /** @enum {string|null} */
+            third_party_kind: "SUPPLIER" | "CUSTOMER" | "OTHER" | null;
+            account_code: string;
+            debit_line_id: string;
+            credit_line_id: string;
+            invoice_line_id: string;
+            payment_line_id: string;
+            amount_xof: components["schemas"]["XofAmount"];
+            score: number;
+            /** @enum {string} */
+            rule: "REFERENCE_MATCH" | "EXACT_AMOUNT" | "OLDEST_FIRST";
+            reference: string | null;
+            invoice_remaining_xof: components["schemas"]["XofAmount"];
+            payment_remaining_xof: components["schemas"]["XofAmount"];
+            invoice_entry_date: string;
+            invoice_due_date: string | null;
+            invoice_effective_due_date: string;
+            invoice_missing_due_date: boolean;
+            payment_entry_date: string;
+        };
+        LettrageSuggestionsResponse: {
+            tenant_id: string;
+            third_party_id: string | null;
+            suggestions: components["schemas"]["LettrageSuggestion"][];
+            total_count: number;
+        };
+        LettrageAllocationRequest: {
+            debit_line_id: string;
+            credit_line_id: string;
+            /** @description Montant XOF entier strictement positif, en string */
+            amount_xof: string;
+            /**
+             * @default MANUAL
+             * @enum {string}
+             */
+            source: "AUTO" | "MANUAL";
+        };
+        LettrageAllocation: {
+            id: string;
+            tenant_id: string;
+            debit_line_id: string;
+            credit_line_id: string;
+            amount_xof: components["schemas"]["XofAmount"];
+            /** @enum {string} */
+            source: "AUTO" | "MANUAL";
+            created_at: string;
+            created_by: string;
+            released_at: string | null;
+            released_by: string | null;
+            release_note: string | null;
+            active: boolean;
+            debit_remaining_xof?: components["schemas"]["XofAmount"];
+            credit_remaining_xof?: components["schemas"]["XofAmount"];
+        };
+        LettrageReleaseRequest: {
+            /** @description Motif du délettrage, obligatoire */
+            note: string;
+        };
+        AgedBalanceBuckets: {
+            not_due_xof: components["schemas"]["XofAmount"];
+            days_1_30_xof: components["schemas"]["XofAmount"];
+            days_31_60_xof: components["schemas"]["XofAmount"];
+            days_61_90_xof: components["schemas"]["XofAmount"];
+            over_90_xof: components["schemas"]["XofAmount"];
+        };
+        AgedBalanceRow: {
+            third_party_id: string | null;
+            third_party_name: string | null;
+            /** @enum {string|null} */
+            third_party_kind: "SUPPLIER" | "CUSTOMER" | "OTHER" | null;
+            account_code: string;
+            account_label: string;
+            normal_balance: string;
+            buckets: components["schemas"]["AgedBalanceBuckets"];
+            open_invoice_xof: components["schemas"]["XofAmount"];
+            unallocated_payment_xof: components["schemas"]["XofAmount"];
+            net_balance_xof: components["schemas"]["XofAmount"];
+            signed_balance_xof: components["schemas"]["XofAmount"];
+            missing_due_date_count: number;
+            missing_due_date_xof: components["schemas"]["XofAmount"];
+        };
+        AgedBalanceTotals: {
+            buckets: components["schemas"]["AgedBalanceBuckets"];
+            open_invoice_xof: components["schemas"]["XofAmount"];
+            unallocated_payment_xof: components["schemas"]["XofAmount"];
+            net_balance_xof: components["schemas"]["XofAmount"];
+            missing_due_date_count: number;
+            missing_due_date_xof: components["schemas"]["XofAmount"];
+        };
+        AgedBalanceReport: {
+            tenant_id: string;
+            as_of: string;
+            /** @enum {string|null} */
+            kind: "SUPPLIER" | "CUSTOMER" | "OTHER" | null;
+            rows: components["schemas"]["AgedBalanceRow"][];
+            totals: components["schemas"]["AgedBalanceTotals"];
+            without_third_party: {
+                rows: components["schemas"]["AgedBalanceRow"][];
+                totals: components["schemas"]["AgedBalanceTotals"];
+            };
         };
     };
     responses: {
@@ -4956,6 +5293,231 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VatReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getThirdPartyOpenItems: {
+        parameters: {
+            query?: {
+                /** @description Type de tiers */
+                kind?: "SUPPLIER" | "CUSTOMER" | "OTHER";
+                /** @description Code compte exact */
+                account?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Identifiant de la fiche tiers */
+                third_party_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Lignes ouvertes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThirdPartyOpenItemsResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getThirdPartyStatement: {
+        parameters: {
+            query?: {
+                /** @description Début inclus YYYY-MM-DD */
+                from?: string;
+                /** @description Fin incluse YYYY-MM-DD */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Identifiant de la fiche tiers */
+                third_party_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Relevé tiers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThirdPartyStatementResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getLettrageSuggestions: {
+        parameters: {
+            query?: {
+                third_party_id?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Suggestions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LettrageSuggestionsResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createLettrageAllocation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LettrageAllocationRequest"];
+            };
+        };
+        responses: {
+            /** @description Affectation créée, restes après affectation */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LettrageAllocation"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    releaseLettrageAllocation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                allocation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LettrageReleaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Affectation délettrée */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LettrageAllocation"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getAgedBalanceReport: {
+        parameters: {
+            query: {
+                /** @description Date d'arrêté incluse YYYY-MM-DD */
+                as_of: string;
+                /** @description Type de tiers */
+                kind?: "SUPPLIER" | "CUSTOMER" | "OTHER";
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Balance âgée */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgedBalanceReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getAgedBalanceCsv: {
+        parameters: {
+            query: {
+                /** @description Date d'arrêté incluse YYYY-MM-DD */
+                as_of: string;
+                /** @description Type de tiers */
+                kind?: "SUPPLIER" | "CUSTOMER" | "OTHER";
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Balance âgée CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
                 };
             };
             400: components["responses"]["BadRequest"];
