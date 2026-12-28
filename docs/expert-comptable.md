@@ -339,8 +339,14 @@ Cette déclaration ne change aucun montant : ni les écritures, ni la
 balance, ni les chiffres de l'état TVA. Elle produit des avertissements de
 revue — par exemple une pièce portant de la TVA sur un dossier déclaré non
 assujetti — et un bandeau sur l'état TVA, pour que vous tranchiez en
-connaissance de cause. Le NIF et l'adresse légale du dossier figurent sur
-l'attestation de retenue à la source, avec le nom du dossier.
+connaissance de cause. La date d'effet borne la déclaration : une pièce
+antérieure n'est jamais jugée rétroactivement sur une situation à effet
+ultérieur. L'identité du dossier et la fiche du tiers sont figées en
+instantané à la proposition : la revue, le récapitulatif des retenues et
+l'attestation relisent cet instantané, une modification ultérieure des
+réglages ou de la fiche ne réécrit pas le passé. Le NIF et l'adresse
+légale du dossier figurent sur l'attestation de retenue à la source, avec
+le nom du dossier.
 
 ## Tiers
 
@@ -348,11 +354,20 @@ L'écran **Tiers** tient les fiches fournisseurs et clients du dossier :
 nom, type, NIF, résidence, assujettissement à la retenue à la source et
 attestation de régularité (référence et date d'expiration). La fiche est la
 référence du cabinet : l'import d'une pièce réutilise la fiche existante —
-d'abord par NIF exact, puis par nom normalisé (casse, accents et espaces
-ignorés) — sans jamais écraser un champ que vous avez saisi. Un NIF lu sur
-une pièce mais absent de la fiche vous est proposé en revue ; il n'est
-enregistré que si vous le validez. Si deux fiches peuvent correspondre,
-aucune n'est choisie à votre place : la revue signale l'ambiguïté.
+d'abord par NIF exact (y compris une fiche client portant ce NIF : même
+personne morale, réutilisée sans changer son type), puis, pour les fiches
+fournisseur, par nom normalisé (casse, accents et espaces ignorés) — sans
+jamais écraser un champ que vous avez saisi. Un NIF lu sur une pièce mais
+absent de la fiche vous est proposé en revue ; il n'est enregistré que si
+vous le validez. Si deux fiches peuvent correspondre, aucune n'est choisie
+à votre place : la revue présente les candidates, l'approbation est
+bloquée, et votre rattachement explicite de la fiche choisie recalcule la
+retenue avant comptabilisation. Un même NIF ne peut pas être porté par
+deux fiches du même dossier, y compris en création simultanée. Si un
+dossier porte déjà deux fiches avec le même NIF au moment d'une mise à
+jour, celle-ci ne démarre pas : la version précédente continue de
+servir et vos données restent intactes. Corrigez alors la fiche en
+double (retirez ou corrigez son NIF), puis relancez la mise à jour.
 
 En revue, la fiche du tiers s'affiche à côté des faits de la pièce, avec
 la situation TVA du dossier. Une divergence de NIF ou de résidence, ou une

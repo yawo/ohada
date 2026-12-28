@@ -1844,6 +1844,72 @@
         }
       }
     },
+    "/hitl/{task_id}/third-party": {
+      "post": {
+        "operationId": "attachThirdPartyToTask",
+        "summary": "Rattacher la fiche tiers choisie a une tache HITL ouverte",
+        "description": "Exige le scope hitl. Tranche une ambiguite de fiche tiers (ou lie une fiche quand aucune n'a ete proposee) avant approbation : la proposition est recalculee avec les faits cabinet de la fiche choisie, retenue TG art. 98/99 comprise, sur le pack d'origine enregistre, lignes et contexte fiscal remplaces en transaction, audit THIRD_PARTY_ATTACHED. Approbation et correction sont refusees (409) tant qu'une ambiguite n'est pas tranchee. Jamais sur une ecriture POSTED ni un dossier BLOCKED, jamais une fiche hors candidates ambigues ni d'un autre tenant.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TaskId"
+          },
+          {
+            "name": "X-OHADA-CSRF",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachThirdPartyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Fiche rattachee, retenue recalculee, tache toujours ouverte",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachThirdPartyResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/statement-lines": {
       "get": {
         "operationId": "listStatementLines",
@@ -3082,7 +3148,7 @@
       "post": {
         "operationId": "createThirdParty",
         "summary": "Créer une fiche tiers",
-        "description": "Exige le scope hitl. Audit THIRD_PARTY_CREATED. NIF déjà porté par un autre tiers du même dossier : 409 nommant le tiers en conflit (contrainte applicative, pas d'index unique dur).",
+        "description": "Exige le scope hitl. Audit THIRD_PARTY_CREATED. NIF déjà porté par un autre tiers du même dossier : 409 nommant le tiers en conflit (comparaison après trim, index unique 0038 en garde).",
         "security": [
           {
             "bearerAuth": []
@@ -7529,21 +7595,85 @@
           }
         }
       },
+      "AttachThirdPartyRequest": {
+        "type": "object",
+        "required": [
+          "third_party_id"
+        ],
+        "properties": {
+          "third_party_id": {
+            "type": "string",
+            "description": "Fiche tiers choisie par le cabinet, dans le même dossier ; parmi les candidates si la tâche est ambiguë."
+          }
+        }
+      },
+      "AttachThirdPartyResponse": {
+        "type": "object",
+        "required": [
+          "task_id",
+          "entry_id",
+          "status",
+          "third_party_id",
+          "third_party_file",
+          "withholding_recomputed",
+          "total_withholding_xof",
+          "withholding"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING_HITL"
+            ]
+          },
+          "third_party_id": {
+            "type": "string"
+          },
+          "third_party_file": {
+            "$ref": "#/components/schemas/ThirdPartyView"
+          },
+          "withholding_recomputed": {
+            "type": "boolean"
+          },
+          "total_withholding_xof": {
+            "type": "string"
+          },
+          "withholding": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": true,
+            "description": "Snapshot de retenue recalculé, ou null sans retenue."
+          }
+        }
+      },
       "FiscalReviewDetail": {
         "type": "object",
         "required": [
+          "tenant_name",
           "tenant_vat_liable",
           "tenant_vat_liable_label",
+          "tenant_vat_liable_since",
           "tenant_tax_id",
           "tenant_legal_address",
           "third_party_file",
           "proposed_tax_id",
           "ambiguous_third_party_ids",
+          "ambiguous_third_parties",
           "document_tax_ids",
           "document_supplier_name"
         ],
-        "description": "Situation TVA déclarée du dossier et fiche tiers pour la revue HITL (#197).",
+        "description": "Situation TVA déclarée du dossier et fiche tiers pour la revue HITL (#197) : instantané de la proposition (situation TVA à la date de la pièce, date d'effet respectée, identité et fiche telles qu'à la proposition) ; tâche pré-#197 sans instantané : fournisseur lu sur l'extraction persistée.",
         "properties": {
+          "tenant_name": {
+            "type": "string",
+            "nullable": true
+          },
           "tenant_vat_liable": {
             "type": "boolean",
             "nullable": true
@@ -7555,6 +7685,12 @@
               "assujetti",
               "non assujetti"
             ]
+          },
+          "tenant_vat_liable_since": {
+            "type": "string",
+            "nullable": true,
+            "format": "date",
+            "description": "Date d'effet de la situation TVA déclarée ; une pièce antérieure n'est pas jugée rétroactivement."
           },
           "tenant_tax_id": {
             "type": "string",
@@ -7581,6 +7717,13 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "ambiguous_third_parties": {
+            "type": "array",
+            "description": "Fiches candidates quand plusieurs correspondent à la pièce : le cabinet choisit via POST /hitl/{task_id}/third-party, approbation bloquée avant.",
+            "items": {
+              "$ref": "#/components/schemas/ThirdPartyView"
             }
           },
           "document_tax_ids": {

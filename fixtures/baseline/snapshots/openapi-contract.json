@@ -75,6 +75,9 @@
     "/hitl/{task_id}/replay": [
       "post"
     ],
+    "/hitl/{task_id}/third-party": [
+      "post"
+    ],
     "/intake/whatsapp/{tenant_id}": [
       "post"
     ],
@@ -177,6 +180,8 @@
     "AccountView",
     "AllocateRequest",
     "AllocateResponse",
+    "AttachThirdPartyRequest",
+    "AttachThirdPartyResponse",
     "AuditEntry",
     "CorrectionLineInput",
     "CorrectionRequest",
@@ -272,5 +277,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "f7088a81cab4427a0af8fef788ca6de50319b3634022bdc300e1d26329f954f4"
+  "sha256_canonical": "4a9689793e620145fcdfc3f9f55f1beb650ec1616016a6714657c34e8ebcb3c7"
 }

@@ -4986,7 +4986,7 @@ async fn pg_smoke_third_party_file() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = request(
-        app,
+        app.clone(),
         &token_other,
         "GET",
         &format!("/tenants/{tenant}/third-parties"),
@@ -4994,5 +4994,26 @@ async fn pg_smoke_third_party_file() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Audit #197 : créations concurrentes même NIF sur PostgreSQL
+    // réel = une seule fiche (verrou dossier + index unique 0038),
+    // un 201 et un 409, jamais deux fiches ni un 500.
+    let concurrent_body =
+        r#"{"name":"Concurrent Fictif","kind":"SUPPLIER","tax_id":"NIF-CONCURRENT-PG-197"}"#;
+    let uri = format!("/tenants/{tenant}/third-parties");
+    let (first, second) = tokio::join!(
+        request(app.clone(), &token, "POST", &uri, concurrent_body),
+        request(app.clone(), &token, "POST", &uri, concurrent_body),
+    );
+    let mut statuses = vec![first?.0, second?.0];
+    statuses.sort();
+    assert_eq!(statuses, vec![StatusCode::CREATED, StatusCode::CONFLICT]);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM third_parties WHERE tenant_id = $1 AND tax_id = 'NIF-CONCURRENT-PG-197'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(count, 1);
     Ok(())
 }

@@ -1951,8 +1951,10 @@ where
     let evidence = supplier_evidence(payload);
     // #197 : même résolution que la fiche tiers (NIF exact, puis
     // nom normalisé casse/accents/espaces), ambiguïté explicite.
-    let candidates =
-        crate::fiscal_identity::load_third_parties(executor, tenant_id, Some("SUPPLIER")).await?;
+    // Tous rôles : un NIF exact porté par une fiche client désigne
+    // la même personne morale (réutilisée sans changer son rôle) ;
+    // le nom seul ne rapproche que les fiches fournisseur.
+    let candidates = crate::fiscal_identity::load_third_parties(executor, tenant_id, None).await?;
     let resolution = crate::fiscal_identity::resolve_third_party(
         &candidates,
         evidence.name.as_deref(),
@@ -3803,10 +3805,16 @@ async fn insert_proposal_hitl_tx(
         is_resident: evidence.is_resident,
         issue_date: entry_date.clone(),
     };
-    let candidates =
-        crate::fiscal_identity::load_third_parties(&mut **tx, tenant_id, Some("SUPPLIER"))
-            .await
-            .map_err(|error| (false, error))?;
+    // Sérialisation par dossier avant résolution/création de la
+    // fiche : deux ingestions concurrentes du même fournisseur
+    // produisent une seule fiche (la seconde relit celle de la
+    // première), l'index unique 0038 gardant le NIF en base.
+    crate::fiscal_identity::lock_tenant_third_parties(tx, tenant_id)
+        .await
+        .map_err(|error| (false, error))?;
+    let candidates = crate::fiscal_identity::load_third_parties(&mut **tx, tenant_id, None)
+        .await
+        .map_err(|error| (false, error))?;
     let resolution = crate::fiscal_identity::resolve_third_party(
         &candidates,
         facts.name.as_deref(),
@@ -3871,23 +3879,132 @@ async fn insert_proposal_hitl_tx(
             }
         }
     };
+    // Course création cabinet / ingestion : la proposition a été
+    // évaluée avant la transaction, la fiche résolue ici peut être
+    // plus récente (assujettie) que les faits d'évaluation. Si la
+    // retenue a été écartée pour ambiguïté/assujettissement ou
+    // résidence inconnus alors que la fiche résolue tranche, la
+    // proposition est recalculée dans la transaction sur le pack
+    // d'origine — jamais comptabilisable sans la retenue due.
+    let mut proposal_owned: Option<PurchaseEntryProposal> = None;
+    if country == CoreCountryCode::Tg {
+        if let Some(file) = &third_party_file {
+            let motive_code = proposal
+                .withholding_motive
+                .as_ref()
+                .map(|motive| motive.code.as_str());
+            if file.withholding_subject == Some(true)
+                && proposal.total_withholding_xof == 0
+                && matches!(
+                    motive_code,
+                    Some("THIRD_PARTY_AMBIGUOUS" | "SUBJECT_UNKNOWN" | "RESIDENCE_UNKNOWN")
+                )
+            {
+                let resolver =
+                    CountryPackResolver::embedded().map_err(|_| (false, ApiError::internal()))?;
+                {
+                    let withholding_facts = WithholdingFacts {
+                        third_party_id: Some(file.id.clone()),
+                        supplier_name: evidence.name.clone(),
+                        subject: file.withholding_subject,
+                        is_resident: file.is_resident,
+                        attestation: evidence.attestation,
+                        attestation_reference: evidence.attestation_reference.clone(),
+                        attestation_expiry: evidence.attestation_expiry.clone(),
+                        attestation_confidence_bp: evidence.attestation_confidence_bp,
+                        has_nif: file
+                            .tax_id
+                            .as_deref()
+                            .is_some_and(|tax_id| !tax_id.trim().is_empty())
+                            || !evidence.tax_ids.is_empty(),
+                        exemption_valid: evidence.exemption_valid,
+                        exemption_reference: evidence.exemption_reference.clone(),
+                        match_ambiguous: false,
+                    };
+                    match build_entry_proposal_for_origin(
+                        payload,
+                        suggestion,
+                        country,
+                        resolver,
+                        provenance,
+                        Some(&withholding_facts),
+                    ) {
+                        Some((ProposalOutcome::Proposed(rebuilt), _)) => {
+                            proposal_owned = Some(rebuilt);
+                        }
+                        // Recalcul impossible : aucune tâche
+                        // comptabilisable sans la retenue due,
+                        // erreur explicite plutôt que perte silencieuse.
+                        _ => {
+                            return Err((
+                                false,
+                                ApiError::new(
+                                    StatusCode::CONFLICT,
+                                    "proposal cannot be recomputed with the resolved \
+                                     third-party file: withholding would be lost",
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let proposal: &PurchaseEntryProposal = proposal_owned.as_ref().unwrap_or(proposal);
     let divergence = third_party_file
         .as_ref()
         .map(|file| crate::fiscal_identity::file_divergence(file, &facts));
-    let tenant_vat_liable: Option<bool> =
-        sqlx::query_scalar::<_, Option<i32>>("SELECT vat_liable FROM tenants WHERE id = $1")
-            .bind(tenant_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|error| (false, ApiError::from(error)))?
+    // Instantané complet de l'identité du dossier à la
+    // proposition (nom, NIF, adresse, situation TVA et sa date
+    // d'effet) : revue, récap et attestation relisent cet
+    // instantané, une modification ultérieure des réglages ne
+    // réécrit pas le passé. La situation TVA est jugée à la date
+    // de la pièce (date d'effet), jamais rétroactivement.
+    let tenant_row = sqlx::query(
+        "SELECT name, vat_liable, vat_liable_since, tax_id, legal_address \
+         FROM tenants WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| (false, ApiError::from(error)))?;
+    let tenant_text = |column: &str| -> Option<String> {
+        tenant_row
+            .as_ref()
+            .and_then(|row| row.try_get::<Option<String>, _>(column).ok())
             .flatten()
-            .map(|value| value != 0);
+    };
+    let declared_vat_liable: Option<bool> = tenant_row
+        .as_ref()
+        .and_then(|row| row.try_get::<Option<i32>, _>("vat_liable").ok())
+        .flatten()
+        .map(|value| value != 0);
+    let vat_liable_since = tenant_text("vat_liable_since");
+    let tenant_vat_liable = crate::fiscal_identity::vat_liable_at(
+        declared_vat_liable,
+        vat_liable_since.as_deref(),
+        &entry_date,
+    );
+    let ambiguous_files: Vec<Value> = candidates
+        .iter()
+        .filter(|file| ambiguous_ids.contains(&file.id))
+        .map(crate::fiscal_identity::ThirdPartyFile::to_json)
+        .collect();
     let fiscal_identity = json!({
+        "tenant_name": tenant_text("name"),
         "tenant_vat_liable": tenant_vat_liable,
+        "tenant_vat_liable_declared": declared_vat_liable,
+        "tenant_vat_liable_since": vat_liable_since,
         "tenant_vat_liable_label": crate::fiscal_identity::vat_liable_label(tenant_vat_liable),
+        "tenant_tax_id": tenant_text("tax_id"),
+        "tenant_legal_address": tenant_text("legal_address"),
         "third_party_id": third_party_file.as_ref().map(|file| file.id.clone()),
+        "third_party_file": third_party_file
+            .as_ref()
+            .map(crate::fiscal_identity::ThirdPartyFile::to_json),
         "third_party_created": created_third_party,
         "ambiguous_third_party_ids": ambiguous_ids.clone(),
+        "ambiguous_third_parties": ambiguous_files,
         "proposed_tax_id": divergence
             .as_ref()
             .and_then(|divergence| divergence.proposed_tax_id.clone()),
@@ -4016,6 +4133,8 @@ async fn insert_proposal_hitl_tx(
             "TENANT_FISCAL_IDENTITY",
             json!({
                 "tenant_vat_liable": tenant_vat_liable,
+                "tenant_vat_liable_since": fiscal_identity["tenant_vat_liable_since"].clone(),
+                "document_date": entry_date,
                 "tenant_vat_liable_label": "non assujetti",
                 "total_vat_xof": proposal.total_vat_xof.to_string(),
                 "message": "Pièce portant de la TVA sur un dossier déclaré non assujetti : montants inchangés, à relire.",
@@ -4025,7 +4144,7 @@ async fn insert_proposal_hitl_tx(
     if !ambiguous_ids.is_empty() {
         fiscal_reasons.push((
             HitlReasonCode::ThirdPartyFileMismatch,
-            "WARNING",
+            "BLOCKING",
             "THIRD_PARTY_FILE",
             json!({
                 "ambiguous_third_party_ids": ambiguous_ids,
@@ -4152,6 +4271,417 @@ async fn insert_proposal_hitl_tx(
     .map_err(|error| (false, error))?;
     Ok((entry_id, task_id))
 }
+
+/// Garde d'approbation/correction (audit #197) : une ambiguïté de
+/// fiche tiers non tranchée bloque la comptabilisation — approuver
+/// sans tiers perdrait la retenue et rendrait l'attestation
+/// impossible après POSTED. Le cabinet rattache d'abord la fiche
+/// choisie (`POST /hitl/{task_id}/third-party`), qui recalcule la
+/// retenue. Vaut aussi pour les tâches créées avant ce correctif
+/// (motif alors en avertissement) : l'instantané fait foi.
+pub(crate) fn ensure_third_party_resolved(tax_context_json: Option<&str>) -> Result<(), ApiError> {
+    let Some(context) = tax_context_json.and_then(|text| serde_json::from_str::<Value>(text).ok())
+    else {
+        return Ok(());
+    };
+    let fiscal = &context["fiscal_identity"];
+    let ambiguous = fiscal["ambiguous_third_party_ids"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty());
+    if ambiguous && fiscal["third_party_id"].as_str().is_none() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Plusieurs fiches tiers correspondent à la pièce : rattachez la fiche \
+             choisie avant d'approuver ou de corriger, sinon la retenue et \
+             l'attestation seraient perdues",
+        ));
+    }
+    Ok(())
+}
+
+/// Rattachement explicite d'une fiche tiers à une tâche HITL
+/// ouverte (audit #197) : le cabinet tranche l'ambiguïté (ou lie
+/// une fiche quand aucune n'a été proposée), la proposition est
+/// recalculée avec les faits cabinet de la fiche choisie — retenue
+/// art. 98/99 comprise — sur le pack d'origine enregistré, lignes
+/// et contexte fiscal remplacés dans la même transaction, audit
+/// `THIRD_PARTY_ATTACHED`. Jamais sur une écriture POSTED (correction
+/// par extourne), jamais hors du dossier, jamais une fiche hors de
+/// la liste ambiguë quand l'ambiguïté est le motif du rattachement.
+pub(crate) async fn attach_third_party_to_task(
+    pool: &AnyPool,
+    tenant_id: &str,
+    task_id: &str,
+    third_party_id: &str,
+    actor: &str,
+    injected_resolver: Option<&CountryPackResolver>,
+) -> Result<Value, ApiError> {
+    let mut tx = pool.begin().await?;
+    crate::fiscal_identity::lock_tenant_third_parties(&mut tx, tenant_id).await?;
+    let row = sqlx::query(
+        "SELECT t.entry_id, t.status AS task_status, e.status AS entry_status, \
+                e.extraction_id, e.tax_context_json, x.payload_json, \
+                x.schema_version AS extraction_schema_version, \
+                tn.country_code AS tenant_country_code, tn.name AS tenant_name, \
+                tn.vat_liable, tn.vat_liable_since, tn.tax_id AS tenant_tax_id, \
+                tn.legal_address AS tenant_legal_address \
+         FROM hitl_tasks t \
+         JOIN journal_entries e ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
+         JOIN tenants tn ON tn.id = t.tenant_id \
+         LEFT JOIN extractions x ON x.id = e.extraction_id AND x.tenant_id = e.tenant_id \
+         LEFT JOIN extraction_normalized_v2 n \
+           ON n.extraction_id = x.id AND n.tenant_id = x.tenant_id \
+         WHERE t.tenant_id = $1 AND t.id = $2",
+    )
+    .bind(tenant_id)
+    .bind(task_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "task not found"))?;
+    // normalized_json lu séparément : la jointure ci-dessus ne le
+    // sélectionne pas pour garder la requête lisible sur les deux
+    // moteurs ; extraction v2 uniquement.
+    let extraction_id: Option<String> = row.try_get("extraction_id")?;
+    let normalized_json: Option<String> = match &extraction_id {
+        Some(id) => sqlx::query_scalar(
+            "SELECT normalized_json FROM extraction_normalized_v2 \
+             WHERE tenant_id = $1 AND extraction_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten(),
+        None => None,
+    };
+    let task_status: String = row.try_get("task_status")?;
+    let entry_status: String = row.try_get("entry_status")?;
+    if task_status != "OPEN" || entry_status != "PENDING_HITL" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "third party can only be attached to an open task pending validation",
+        ));
+    }
+    let entry_id: String = row.try_get("entry_id")?;
+    let tax_context_json: Option<String> = row.try_get("tax_context_json")?;
+    let mut context: Value = tax_context_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| json!({}));
+    let mut fiscal: Value = context["fiscal_identity"]
+        .as_object()
+        .map(|_| context["fiscal_identity"].clone())
+        .unwrap_or_else(|| json!({}));
+    let ambiguous_ids: Vec<String> = fiscal["ambiguous_third_party_ids"]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ambiguous_ids.is_empty() && fiscal["third_party_id"].as_str().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "a third-party file is already attached to this task",
+        ));
+    }
+    if !ambiguous_ids.is_empty() && !ambiguous_ids.iter().any(|id| id == third_party_id) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "chosen third-party file is not one of the ambiguous candidates",
+        ));
+    }
+    let files = crate::fiscal_identity::load_third_parties(&mut *tx, tenant_id, None).await?;
+    let Some(file) = files.iter().find(|file| file.id == third_party_id).cloned() else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "third-party file not found in this tenant",
+        ));
+    };
+    let payload: Option<Value> = row
+        .try_get::<Option<String>, _>("payload_json")?
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|raw| {
+            let normalized = normalized_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok());
+            consumer_payload(
+                row.try_get::<Option<String>, _>("extraction_schema_version")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .unwrap_or("1"),
+                &raw,
+                normalized.as_ref(),
+            )
+        });
+    let suggestion: Option<Value> = match &extraction_id {
+        Some(id) => {
+            let suggestion_row = sqlx::query(
+                "SELECT output_json FROM document_imputation_suggestions \
+                 WHERE tenant_id = $1 AND extraction_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            suggestion_row.and_then(|suggestion_row| {
+                suggestion_row
+                    .try_get::<String, _>("output_json")
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .map(|output| json!({ "output": output }))
+            })
+        }
+        None => None,
+    };
+    let country = match context["country"].as_str() {
+        Some("CI") => CoreCountryCode::Ci,
+        Some("SN") => CoreCountryCode::Sn,
+        Some("TG") => CoreCountryCode::Tg,
+        _ => match row.try_get::<String, _>("tenant_country_code") {
+            Ok(code) if code == "CI" => CoreCountryCode::Ci,
+            Ok(code) if code == "SN" => CoreCountryCode::Sn,
+            _ => CoreCountryCode::Tg,
+        },
+    };
+    // Instantané identité : celui de la proposition est conservé ;
+    // une tâche antérieure sans instantané complet fige l'identité
+    // au moment du rattachement, jamais relue ensuite.
+    if fiscal.get("tenant_tax_id").is_none() {
+        fiscal["tenant_name"] = json!(row.try_get::<Option<String>, _>("tenant_name")?);
+        fiscal["tenant_tax_id"] = json!(row.try_get::<Option<String>, _>("tenant_tax_id")?);
+        fiscal["tenant_legal_address"] =
+            json!(row.try_get::<Option<String>, _>("tenant_legal_address")?);
+        fiscal["tenant_vat_liable_since"] =
+            json!(row.try_get::<Option<String>, _>("vat_liable_since")?);
+    }
+    let before_third_party_id = fiscal["third_party_id"].clone();
+    fiscal["third_party_id"] = json!(file.id);
+    fiscal["third_party_file"] = file.to_json();
+    fiscal["third_party_created"] = json!(false);
+    fiscal["ambiguous_third_party_ids"] = json!([]);
+    fiscal["ambiguous_third_parties"] = json!([]);
+
+    let mut withholding_json = Value::Null;
+    let mut total_withholding_xof = "0".to_owned();
+    let mut recomputed = false;
+    if let (Some(payload), Some(suggestion)) = (&payload, &suggestion) {
+        let evidence = supplier_evidence(payload);
+        let facts = crate::fiscal_identity::DocumentIdentityFacts {
+            name: evidence.name.clone(),
+            tax_ids: evidence.tax_ids.clone(),
+            is_resident: evidence.is_resident,
+            issue_date: payload_issue_date(payload).to_owned(),
+        };
+        let divergence = crate::fiscal_identity::file_divergence(&file, &facts);
+        fiscal["proposed_tax_id"] = json!(divergence.proposed_tax_id);
+        fiscal["document_tax_ids"] = json!(facts.tax_ids);
+        fiscal["document_supplier_name"] = json!(facts.name);
+        let withholding_facts = if country == CoreCountryCode::Tg {
+            Some(WithholdingFacts {
+                third_party_id: Some(file.id.clone()),
+                supplier_name: evidence.name.clone(),
+                subject: file.withholding_subject,
+                is_resident: file.is_resident,
+                attestation: evidence.attestation,
+                attestation_reference: evidence.attestation_reference.clone(),
+                attestation_expiry: evidence.attestation_expiry.clone(),
+                attestation_confidence_bp: evidence.attestation_confidence_bp,
+                has_nif: file
+                    .tax_id
+                    .as_deref()
+                    .is_some_and(|tax_id| !tax_id.trim().is_empty())
+                    || !evidence.tax_ids.is_empty(),
+                exemption_valid: evidence.exemption_valid,
+                exemption_reference: evidence.exemption_reference.clone(),
+                match_ambiguous: false,
+            })
+        } else {
+            None
+        };
+        let resolver = match injected_resolver {
+            Some(resolver) => resolver,
+            None => CountryPackResolver::embedded().map_err(|_| ApiError::internal())?,
+        };
+        let provenance = recorded_provenance(
+            context["pack_id"].as_str(),
+            context["pack_version"].as_str(),
+            context["content_hash"].as_str(),
+        );
+        let evaluated = build_entry_proposal_for_origin(
+            payload,
+            suggestion,
+            country,
+            resolver,
+            provenance.as_ref(),
+            withholding_facts.as_ref(),
+        );
+        let proposal = match evaluated {
+            Some((ProposalOutcome::Proposed(proposal), _)) => proposal,
+            Some((ProposalOutcome::Refused(refusals), _)) => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "proposal cannot be recomputed with the chosen file: {}",
+                        refusals
+                            .iter()
+                            .map(|refusal| refusal.message.clone())
+                            .collect::<Vec<_>>()
+                            .join(" ; ")
+                    ),
+                ));
+            }
+            None => return Err(ApiError::internal()),
+        };
+        sqlx::query("DELETE FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2")
+            .bind(tenant_id)
+            .bind(&entry_id)
+            .execute(&mut *tx)
+            .await?;
+        for line in &proposal.lines {
+            let (debit, credit) = match line.side {
+                Side::Debit => (line.amount_xof, 0i64),
+                Side::Credit => (0i64, line.amount_xof),
+            };
+            sqlx::query(
+                "INSERT INTO journal_lines \
+                 (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, \
+                  third_party_id, label, tax_rule_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(tenant_id)
+            .bind(&entry_id)
+            .bind(i32::try_from(line.line_no).map_err(|_| ApiError::internal())?)
+            .bind(&line.account_code)
+            .bind(debit)
+            .bind(credit)
+            .bind(serde_name(&line.role))
+            .bind(match line.role {
+                core_accounting::LineRole::Withholding | core_accounting::LineRole::ThirdParty => {
+                    Some(file.id.clone())
+                }
+                _ => None,
+            })
+            .bind(&line.label)
+            .bind(&line.tax_rule_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let regenerated: Value = serde_json::from_str(&proposal_tax_context_json(
+            payload,
+            country,
+            &proposal,
+            provenance.as_ref(),
+            Some(&fiscal),
+        ))
+        .map_err(|_| ApiError::internal())?;
+        if let (Some(context_object), Some(regenerated_object)) =
+            (context.as_object_mut(), regenerated.as_object())
+        {
+            for (key, value) in regenerated_object {
+                context_object.insert(key.clone(), value.clone());
+            }
+        }
+        withholding_json = context["withholding"].clone();
+        total_withholding_xof = proposal.total_withholding_xof.to_string();
+        recomputed = true;
+        // Divergences de la fiche choisie, ajoutées en motifs
+        // (append-only : l'ancien motif d'ambiguïté reste l'historique).
+        let mut reasons: Vec<(&str, Value)> = Vec::new();
+        if divergence.tax_id_mismatch
+            || divergence.residence_mismatch
+            || divergence.proposed_tax_id.is_some()
+        {
+            reasons.push((
+                "THIRD_PARTY_FILE_MISMATCH",
+                divergence.to_json(&file, &facts),
+            ));
+        }
+        if divergence.attestation_expired {
+            reasons.push(("TAX_ATTESTATION_EXPIRED", divergence.to_json(&file, &facts)));
+        }
+        for (code, detail) in reasons {
+            sqlx::query(
+                "INSERT INTO hitl_reasons \
+                 (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json) \
+                 VALUES ($1, $2, $3, $4, 'WARNING', 'THIRD_PARTY_FILE', $5)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(tenant_id)
+            .bind(task_id)
+            .bind(code)
+            .bind(detail.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+    } else if payload.is_some() && !ambiguous_ids.is_empty() {
+        // Proposition d'origine non recalculable (suggestion
+        // absente) : rattacher sans recalculer la retenue
+        // rouvrirait le trou — refus explicite, tâche toujours
+        // bloquée plutôt que comptabilisable sans retenue.
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "proposal cannot be recomputed (imputation suggestion missing): \
+             third party not attached, approval stays blocked",
+        ));
+    } else {
+        // Tâche sans proposition recalculable (manuelle/ancienne) :
+        // rattachement des lignes existantes, aucun montant touché.
+        context["fiscal_identity"] = fiscal.clone();
+        sqlx::query(
+            "UPDATE journal_lines SET third_party_id = $1 \
+             WHERE tenant_id = $2 AND entry_id = $3 \
+               AND line_role IN ('THIRD_PARTY', 'WITHHOLDING')",
+        )
+        .bind(&file.id)
+        .bind(tenant_id)
+        .bind(&entry_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE journal_entries SET tax_context_json = $1 \
+         WHERE tenant_id = $2 AND id = $3 AND status = 'PENDING_HITL'",
+    )
+    .bind(context.to_string())
+    .bind(tenant_id)
+    .bind(&entry_id)
+    .execute(&mut *tx)
+    .await?;
+    write_audit_for_tenant(
+        &mut tx,
+        tenant_id,
+        actor,
+        "THIRD_PARTY_ATTACHED",
+        "HITL_TASK",
+        task_id,
+        json!({
+            "entry_id": entry_id,
+            "before_third_party_id": before_third_party_id,
+            "ambiguous_third_party_ids": ambiguous_ids,
+            "third_party_id": file.id,
+            "withholding_recomputed": recomputed,
+            "total_withholding_xof": total_withholding_xof,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(json!({
+        "task_id": task_id,
+        "entry_id": entry_id,
+        "status": "PENDING_HITL",
+        "third_party_id": file.id,
+        "third_party_file": file.to_json(),
+        "withholding_recomputed": recomputed,
+        "total_withholding_xof": total_withholding_xof,
+        "withholding": withholding_json,
+    }))
+}
+
 async fn existing_proposal_outcome(
     pool: &AnyPool,
     tenant_id: &str,

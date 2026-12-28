@@ -74,6 +74,15 @@ struct WithholdingRow {
     supplier_name: String,
     annexe_nominative_required: bool,
     deadline: String,
+    /// Instantané identité de l'écriture (#197 audit) : déclarant
+    /// et fiche tiers tels qu'à la proposition, jamais relus sur
+    /// les réglages/fiche courants. `None` = écriture antérieure
+    /// sans instantané (repli courant à l'attestation seulement).
+    cabinet_name: Option<String>,
+    cabinet_tax_id: Option<String>,
+    cabinet_legal_address: Option<String>,
+    supplier_tax_id: Option<String>,
+    has_fiscal_snapshot: bool,
 }
 
 async fn load_rows(
@@ -134,6 +143,25 @@ async fn load_rows(
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);
         let sign = if signed_amount < 0 { -1 } else { 1 };
+        let fiscal = context
+            .as_ref()
+            .map(|context| &context["fiscal_identity"])
+            .filter(|fiscal| fiscal.is_object());
+        let fiscal_text =
+            |key: &str| fiscal.and_then(|fiscal| fiscal[key].as_str().map(str::to_owned));
+        // Nom du récap : fiche tiers de l'instantané (référence
+        // cabinet à la proposition), sinon nom lu sur la pièce
+        // porté par le contexte de retenue — jamais la fiche
+        // courante renommée après comptabilisation.
+        let supplier_name = fiscal
+            .and_then(|fiscal| fiscal["third_party_file"]["name"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                withholding["supplier_name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
         out.push(WithholdingRow {
             entry_id: row.try_get("entry_id")?,
             entry_date,
@@ -147,15 +175,21 @@ async fn load_rows(
             base_xof: base * sign,
             amount_xof: signed_amount,
             third_party_id: withholding["third_party_id"].as_str().map(str::to_owned),
-            supplier_name: withholding["supplier_name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
+            supplier_name,
             annexe_nominative_required: withholding["annexe_nominative_required"]
                 .as_bool()
                 .unwrap_or(false),
             deadline: core_accounting::withholding::withholding_deadline(&nature, &month)
                 .unwrap_or_default(),
+            cabinet_name: fiscal_text("tenant_name"),
+            cabinet_tax_id: fiscal_text("tenant_tax_id"),
+            cabinet_legal_address: fiscal_text("tenant_legal_address"),
+            supplier_tax_id: fiscal.and_then(|fiscal| {
+                fiscal["third_party_file"]["tax_id"]
+                    .as_str()
+                    .map(str::to_owned)
+            }),
+            has_fiscal_snapshot: fiscal.is_some(),
         });
     }
     Ok(out)
@@ -355,6 +389,25 @@ pub(crate) async fn withholding_attestation(
                     .map_or(true, |nature| row.nature == nature)
         })
         .collect();
+    // Identité de l'attestation : instantané de l'écriture la plus
+    // récente de la période pour ce fournisseur (déclarant + fiche
+    // tels qu'à la proposition) ; l'identité courante ne sert que
+    // pour des écritures antérieures sans instantané.
+    let snapshot_row = rows.iter().rev().find(|row| row.has_fiscal_snapshot);
+    let (tenant_name, tenant_tax_id, tenant_legal_address) = match snapshot_row {
+        Some(row) => (
+            row.cabinet_name.clone().or(tenant_name),
+            row.cabinet_tax_id.clone(),
+            row.cabinet_legal_address.clone(),
+        ),
+        None => (tenant_name, tenant_tax_id, tenant_legal_address),
+    };
+    let supplier_name = snapshot_row
+        .map(|row| row.supplier_name.clone())
+        .filter(|name| !name.is_empty());
+    let supplier_tax_id = snapshot_row.and_then(|row| row.supplier_tax_id.clone());
+    let current_supplier_name: String = supplier.try_get("name")?;
+    let current_supplier_tax_id: Option<String> = supplier.try_get("tax_id")?;
     let aggregates = aggregate(&rows);
     // Annexe nominative : paiements 20 % art. 99 (sans NIF ni
     // attestation) de la période, un par écriture nette positive.
@@ -379,8 +432,12 @@ pub(crate) async fn withholding_attestation(
         "cabinet_legal_address": tenant_legal_address,
         "supplier": {
             "id": supplier.try_get::<String, _>("id")?,
-            "name": supplier.try_get::<String, _>("name")?,
-            "tax_id": supplier.try_get::<Option<String>, _>("tax_id")?,
+            "name": supplier_name.unwrap_or(current_supplier_name),
+            "tax_id": if snapshot_row.is_some() {
+                supplier_tax_id
+            } else {
+                current_supplier_tax_id
+            },
         },
         "from": query.from,
         "to": query.to,
@@ -424,6 +481,11 @@ mod tests {
             supplier_name: "Prestataire Fictif".to_owned(),
             annexe_nominative_required: false,
             deadline: "2026-07-15".to_owned(),
+            cabinet_name: None,
+            cabinet_tax_id: None,
+            cabinet_legal_address: None,
+            supplier_tax_id: None,
+            has_fiscal_snapshot: false,
         }
     }
 

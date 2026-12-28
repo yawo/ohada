@@ -183,6 +183,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0034_hitl_reason_fiscal_identity_sqlite.sql",
         include_str!("../../../migrations/sqlite/0034_hitl_reason_fiscal_identity_sqlite.sql"),
     ),
+    (
+        "0038_third_party_tax_id_unique.sql",
+        include_str!("../../../migrations/0038_third_party_tax_id_unique.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -327,6 +331,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0034_hitl_reason_fiscal_identity_pg.sql",
         include_str!("../../../migrations/pg/0034_hitl_reason_fiscal_identity_pg.sql"),
+    ),
+    (
+        "0038_third_party_tax_id_unique.sql",
+        include_str!("../../../migrations/0038_third_party_tax_id_unique.sql"),
     ),
 ];
 
@@ -1234,6 +1242,73 @@ mod tests {
     }
 
     /// Lit `_schema_migrations` d'une base SQLite deja migree.
+    /// Audit #197 (0038) : un historique portant déjà deux fiches
+    /// même dossier + même NIF fait échouer la migration entière
+    /// (version non enregistrée, données intactes, aucune fusion
+    /// silencieuse) ; après arbitrage cabinet, elle s'applique et
+    /// l'index refuse tout nouveau doublon.
+    #[tokio::test]
+    async fn sqlite_third_party_tax_id_unique_over_duplicate_history() -> Result<()> {
+        let dir = std::env::temp_dir().join("ohada-migration-0038-test.db");
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS {MIGRATION_TABLE} (version TEXT PRIMARY KEY)"
+        ))
+        .execute(&pool)
+        .await?;
+        for (version, sql) in SQLITE_MIGRATIONS {
+            if *version > "0034_hitl_reason_fiscal_identity_sqlite.sql"
+                || *version == SQLITE_VEC_MIGRATION
+            {
+                continue;
+            }
+            sqlx::raw_sql(&migration_sql(version, sql))
+                .execute(&pool)
+                .await?;
+        }
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-dup-197', 'Cabinet fictif', 'TG', 'now');
+             INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, created_at)
+             VALUES ('tp-dup-1', 'tenant-dup-197', 'SUPPLIER', 'Un Fictif', 'NIF-DUP', 'now'),
+                    ('tp-dup-2', 'tenant-dup-197', 'CUSTOMER', 'Deux Fictif', ' NIF-DUP ', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        drop(pool);
+        let failed = run_migrations_with_vec_extension(&file_url, None).await;
+        assert!(failed.is_err(), "doublon historique : migration refusée");
+        let applied = applied_versions(&file_url).await?;
+        assert!(!applied.contains("0038_third_party_tax_id_unique.sql"));
+        // Arbitrage cabinet : le doublon est corrigé, reprise OK.
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM third_parties")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(count, 2, "aucune fiche fusionnée/supprimée en silence");
+        sqlx::query("UPDATE third_parties SET tax_id = NULL WHERE id = 'tp-dup-2'")
+            .execute(&pool)
+            .await?;
+        drop(pool);
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let applied = applied_versions(&file_url).await?;
+        assert!(applied.contains("0038_third_party_tax_id_unique.sql"));
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
     async fn applied_versions(database_url: &str) -> Result<HashSet<String>> {
         let options =
             sqlx::sqlite::SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);

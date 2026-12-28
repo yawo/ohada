@@ -148,14 +148,17 @@
         "kind": "NONE"
       },
       "fiscal_identity": {
+        "ambiguous_third_parties": [],
         "ambiguous_third_party_ids": [],
         "document_supplier_name": null,
         "document_tax_ids": [],
         "proposed_tax_id": null,
         "tenant_legal_address": null,
+        "tenant_name": "Cabinet Baseline CI (fictif)",
         "tenant_tax_id": null,
         "tenant_vat_liable": null,
         "tenant_vat_liable_label": "non déclarée",
+        "tenant_vat_liable_since": null,
         "third_party_file": null
       },
       "imputation": [],
@@ -230,14 +233,17 @@
         "kind": "NONE"
       },
       "fiscal_identity": {
+        "ambiguous_third_parties": [],
         "ambiguous_third_party_ids": [],
         "document_supplier_name": null,
         "document_tax_ids": [],
         "proposed_tax_id": null,
         "tenant_legal_address": null,
+        "tenant_name": "Cabinet Baseline TG (fictif)",
         "tenant_tax_id": null,
         "tenant_vat_liable": null,
         "tenant_vat_liable_label": "non déclarée",
+        "tenant_vat_liable_since": null,
         "third_party_file": null
       },
       "imputation": [],
