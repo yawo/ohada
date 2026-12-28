@@ -22,6 +22,7 @@ const EXPECTED = [
   { label: "Retenues TG", href: "/withholdings" },
   { label: "Tiers", href: "/tiers" },
   { label: "Clôture", href: "/cloture" },
+  { label: "Exercice", href: "/exercice" },
   { label: "Importer", href: "/upload" },
   { label: "Réglages", href: "/settings" },
 ]

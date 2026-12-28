@@ -5533,3 +5533,199 @@ async fn pg_smoke_third_party_lettrage() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+/// #203 sur PostgreSQL 17 : ouverture d'exercice, import
+/// d'à-nouveaux (aperçu, brouillon, comptabilisation), verrou de
+/// date, clôture (mois clos seedés), réouverture motivée, balance
+/// avec colonnes d'ouverture. Mêmes handlers que SQLite, vraies
+/// migrations PG (0039 comprise).
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_fiscal_year() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-fy-pg-{s}");
+    let token = format!("token-fy-pg-{s}");
+    let state = AppState::new(pool.clone(), vec![7u8; 32])?;
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "admin-fy-pg".to_owned(),
+            token: token.clone(),
+            scopes: vec![ApiScope::Admin],
+            country_code: Some(core_accounting::CountryCode::Tg),
+        }])
+        .await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1)",
+        )
+        .bind(&tenant)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&pool)
+        .await?;
+    }
+    let app = router(state);
+    // Ouverture déclarée.
+    let (status, opened) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years"),
+        r#"{"label":"Exercice 2026","start_date":"2026-01-01","end_date":"2026-12-31"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let fy = opened["fiscal_year"]["id"]
+        .as_str()
+        .expect("fiscal year id")
+        .to_owned();
+    // Aperçu déséquilibré : écart exact, rien écrit.
+    let csv_unbalanced = serde_json::json!({
+        "csv": "compte;libelle;debit;credit\n521;Banque;100001;\n401;Fournisseurs;;100000\n"
+    })
+    .to_string();
+    let (status, preview) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years/{fy}/opening/preview"),
+        &csv_unbalanced,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["gap_xof"], "1");
+    // Import équilibré, brouillon puis comptabilisation.
+    let csv = serde_json::json!({
+        "csv": "compte;libelle;debit;credit\n521;Banque;100000;\n401;Fournisseurs;;100000\n"
+    })
+    .to_string();
+    let (status, draft) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years/{fy}/opening"),
+        &csv,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert_eq!(draft["journal_code"], "AN");
+    let (status, posted) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years/{fy}/opening/post"),
+        "{}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(posted["status"], "POSTED");
+    // Balance : colonnes d'ouverture, totaux de période inchangés.
+    let (status, balance) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/reports/trial-balance?from=2026-02-01&to=2026-02-28"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{balance}");
+    assert_eq!(balance["has_opening_entry"], true);
+    assert_eq!(balance["opening_total_debit_xof"], "100000");
+    assert_eq!(balance["total_debit_xof"], "0");
+    // Verrou : écriture hors exercice refusée, nommée.
+    let sale = |date: &str| {
+        format!(
+            r#"{{"journal_code":"VE","entry_date":"{date}","description":"vente fictive PG","confidence_bp":10000,"lines":[{{"account_code":"411","side":"DEBIT","amount_xof":"1000","line_role":"THIRD_PARTY"}},{{"account_code":"702","side":"CREDIT","amount_xof":"1000","line_role":"PRINCIPAL"}}]}}"#
+        )
+    };
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/journal-entries"),
+        &sale("2025-12-31"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "entry_outside_fiscal_year");
+    // Clôture : mois clos seedés (le parcours mois est prouvé en
+    // SQLite), à-nouveaux présents donc aucun acquittement.
+    for month in 1..=12 {
+        sqlx::query(
+            "INSERT INTO accounting_periods \
+             (id, tenant_id, period_key, period_start, period_end, status, closed_at, closed_by) \
+             VALUES ($1, $2, $3, $4, $5, 'CLOSED', 'now', 'admin-fy-pg')",
+        )
+        .bind(format!("period-fy-pg-{s}-{month:02}"))
+        .bind(&tenant)
+        .bind(format!("2026-{month:02}"))
+        .bind(format!("2026-{month:02}-01"))
+        .bind(format!("2026-{month:02}-28"))
+        .execute(&pool)
+        .await?;
+    }
+    let (status, closed) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years/{fy}/close"),
+        r#"{"acknowledged_warnings":[]}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["fiscal_year"]["status"], "CLOSED");
+    // Mois rouvert : l'exercice clos refuse toujours.
+    let (status, _) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/periods/2026-06/reopen"),
+        r#"{"note":"test verrou exercice PG"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/journal-entries"),
+        &sale("2026-06-15"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "fiscal_year_closed");
+    // Réouverture motivée : l'écriture redevient possible.
+    let (status, reopened) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years/{fy}/reopen"),
+        r#"{"note":"correction PG fictive"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    let (status, created) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/journal-entries"),
+        &sale("2026-06-15"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    Ok(())
+}

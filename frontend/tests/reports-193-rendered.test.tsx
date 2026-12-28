@@ -28,13 +28,18 @@ const BALANCE: TrialBalanceReport = {
   from: "2026-12-01",
   to: "2026-12-31",
   accounts: [
-    { account_code: "401", label: "Fournisseurs", total_debit_xof: "0", total_credit_xof: "330400", balance_xof: "-330400", balance_side: "CREDIT" },
-    { account_code: "411", label: "Clients", total_debit_xof: "129800", total_credit_xof: "11800", balance_xof: "118000", balance_side: "DEBIT" },
-    { account_code: "4431", label: "TVA facturée", total_debit_xof: "1800", total_credit_xof: "19800", balance_xof: "-18000", balance_side: "CREDIT" },
+    { account_code: "401", label: "Fournisseurs", total_debit_xof: "0", total_credit_xof: "330400", balance_xof: "-330400", balance_side: "CREDIT", opening_balance_xof: null, final_balance_xof: null },
+    { account_code: "411", label: "Clients", total_debit_xof: "129800", total_credit_xof: "11800", balance_xof: "118000", balance_side: "DEBIT", opening_balance_xof: null, final_balance_xof: null },
+    { account_code: "4431", label: "TVA facturée", total_debit_xof: "1800", total_credit_xof: "19800", balance_xof: "-18000", balance_side: "CREDIT", opening_balance_xof: null, final_balance_xof: null },
   ],
   total_debit_xof: "472000",
   total_credit_xof: "472000",
   has_opening_entry: true,
+  opening_entry_id: null,
+  opening_fiscal_year_id: null,
+  opening_fiscal_year_label: null,
+  opening_total_debit_xof: null,
+  opening_total_credit_xof: null,
 }
 
 const VAT: VatReport = {
@@ -65,7 +70,7 @@ const VAT: VatReport = {
   unverified_mappings: [],
 }
 
-function mockApi(options: { empty?: boolean; unverified?: boolean } = {}) {
+function mockApi(options: { empty?: boolean; unverified?: boolean; opening?: boolean } = {}) {
   setApiConfig("ohada_test", "https://reports.invalid")
   resetApiClient()
   const requests: string[] = []
@@ -97,6 +102,21 @@ function mockApi(options: { empty?: boolean; unverified?: boolean } = {}) {
             total_debit_xof: "0",
             total_credit_xof: "0",
             has_opening_entry: false,
+          })
+        if (options.opening)
+          return Response.json({
+            ...BALANCE,
+            accounts: BALANCE.accounts.map((account) => ({
+              ...account,
+              opening_balance_xof: account.account_code === "411" ? "50000" : "0",
+              final_balance_xof:
+                account.account_code === "411" ? "168000" : account.balance_xof,
+            })),
+            opening_entry_id: "entry-an-fictive",
+            opening_fiscal_year_id: "fy-2026-fictif",
+            opening_fiscal_year_label: "Exercice 2026",
+            opening_total_debit_xof: "100000",
+            opening_total_credit_xof: "100000",
           })
         return Response.json(BALANCE)
       }
@@ -221,4 +241,28 @@ test("CSV identique à l'écran, montants XOF entiers", () => {
   expect(vatCsv).toContain("TVA récupérable totale;;;;50400")
   expect(vatCsv).toContain("Crédit de TVA à reporter;4449;")
   expect(vatCsv).toContain(";32400")
+})
+
+test("balance #203 : colonnes Ouverture et Solde final, totaux de période inchangés", async () => {
+  mockApi({ opening: true })
+  const table = await screen.findByRole("table")
+  expect(within(table).getByText("Ouverture (XOF)")).toBeTruthy()
+  expect(within(table).getByText("Solde final (XOF)")).toBeTruthy()
+  expect(await screen.findByText(/À-nouveaux de l'exercice Exercice 2026/)).toBeTruthy()
+  expect(within(table).getByText(/168\s?000/)).toBeTruthy()
+  const csv = trialBalanceCsv({
+    ...BALANCE,
+    accounts: BALANCE.accounts.map((account) => ({
+      ...account,
+      opening_balance_xof: "0",
+      final_balance_xof: account.balance_xof,
+    })),
+    opening_entry_id: "entry-an-fictive",
+    opening_fiscal_year_id: "fy-2026-fictif",
+    opening_fiscal_year_label: "Exercice 2026",
+    opening_total_debit_xof: "100000",
+    opening_total_credit_xof: "100000",
+  })
+  expect(csv).toContain("Solde d'ouverture (XOF)")
+  expect(csv).toContain("Solde final (XOF)")
 })

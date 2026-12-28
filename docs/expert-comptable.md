@@ -38,6 +38,8 @@ La navigation correspond à vos gestes :
 - **Rapprochement** — rapprocher les lignes de relevés bancaires et Mobile
   Money des écritures comptabilisées.
 - **Clôture** — boucler un mois : contrôles, verrouillage, paquet de remise.
+- **Exercice** — déclarer l'exercice, importer les à-nouveaux, clôturer
+  ou réouvrir l'exercice.
 - **TVA** — déclarer la TVA du mois : registre, report du crédit, dépôt.
 - **Réglages** — les seuils qui décident de ce qui remonte jusqu'à vous.
 
@@ -48,8 +50,8 @@ L'accès se fait par jeton, avec trois niveaux de droits :
 - **Lecture seule** (`read`) : consulter, sans rien modifier.
 - **Validation** (`hitl`) : envoyer des pièces, approuver, corriger, rejeter,
   extourner, rapprocher. C'est le droit de travail quotidien.
-- **Réglages** (`settings`) : clôturer et réouvrir un mois (motif
-  obligatoire pour réouvrir).
+- **Réglages** (`settings`) : clôturer et réouvrir un mois ou un exercice
+  (motif obligatoire pour réouvrir), ouvrir un exercice.
 - **Administration** (`admin`) : tout ce qui précède, plus le réglage des
   seuils et la rotation des jetons.
 
@@ -468,6 +470,67 @@ Si une pièce tardive doit malgré tout entrer dans un mois clos, un
 utilisateur **settings** peut **réouvrir** le mois, avec un motif
 obligatoire. La réouverture est auditée (acteur, date, motif) ; après
 correction, refermez le mois par le même parcours de contrôles.
+
+## Exercice : ouverture, à-nouveaux et verrou
+
+L'écran **Exercice** déclare l'exercice comptable du dossier : libellé et
+bornes que **vous** choisissez. L'écran propose le 1er janvier–31 décembre
+de l'année courante, simple proposition modifiable — un exercice long ou
+décalé est accepté, l'année ne vient pas du pack pays. Un seul exercice
+peut être ouvert par dossier, et les bornes ne peuvent chevaucher aucun
+exercice existant, ouvert ou clos : le refus nomme l'exercice en conflit.
+L'ouverture exige le droit **settings** et est auditée (acteur, bornes).
+Tant qu'aucun exercice n'est déclaré, rien ne change : seul le verrou
+mensuel de la Clôture s'applique, et aucune écriture historique n'est
+invalidée par la déclaration.
+
+Quand un exercice est ouvert, toute écriture datée **hors de ses bornes**
+est refusée, avec l'exercice et la date nommés : création, approbation ou
+correction HITL, extourne (datée du jour), rapprochement d'une ligne de
+relevé (à sa date de valeur). Ce verrou s'ajoute au verrou mensuel, il ne
+le remplace pas. Après clôture de l'exercice, les écritures datées dedans
+restent refusées même si le mois est rouvert ; la réouverture de
+l'exercice (settings, motif obligatoire, auditée) les rend à nouveau
+possibles. Si seuls des exercices clos existent, une écriture datée après
+leurs bornes reste possible : l'exercice suivant n'est pas encore
+déclaré, mais les bornes closes restent verrouillées.
+
+Les **à-nouveaux sont importés, jamais calculés** : l'application ne
+fabrique ni solde d'ouverture ni écriture de clôture. Vous importez un
+CSV (UTF-8, séparateur « ; » ou « , » détecté, en-tête
+`compte;libelle;debit;credit`, montants entiers XOF sans séparateur de
+milliers, une ligne par compte, débit **ou** crédit). L'**aperçu**
+n'écrit rien : lignes mappées au plan de comptes, totaux, **écart exact**
+si le fichier est déséquilibré — aucune ligne d'équilibrage ni compte
+d'attente n'est ajouté — et chaque ligne refusée avec son numéro et son
+motif (compte inconnu ou non imputable, montant négatif, à zéro, espaces,
+débit et crédit renseignés, compte en double). Un import refusé l'est en
+entier, jamais partiellement. Aucun recalcul de TVA ni de retenues : les
+soldes déclarés, compte de TVA compris, sont repris tels quels. L'import
+crée un **brouillon** daté du premier jour de l'exercice, sur le journal
+des à-nouveaux ; vous le comptabilisez explicitement après relecture
+(droit **Validation**) — rien n'est comptabilisé sans votre validation.
+
+Un seul à-nouveau par exercice : un second import direct est refusé en
+nommant l'écriture existante. Pour corriger, extournez l'écriture
+d'à-nouveaux dans le Grand livre, puis importez le nouvel à-nouveau ;
+l'ancienne écriture et son extourne restent visibles. Si l'exercice est
+clôturé, rouvrez-le d'abord (l'extourne datée du jour y est refusée
+sinon). Quand un à-nouveau courant comptabilisé existe, la balance
+générale des **États** ajoute les colonnes **Ouverture** et **Solde
+final** par compte, avec les totaux d'ouverture en en-tête ; les totaux
+de période restent exactement ceux des mouvements, et un compte présent
+seulement dans l'à-nouveau y figure avec des mouvements à zéro.
+
+**Clôturer l'exercice** exige que tous les mois intersectant ses bornes
+soient déjà clos dans **Clôture** : sinon le refus liste les mois encore
+ouverts, sans clôture en masse. L'absence d'à-nouveaux comptabilisés
+n'empêche pas de clôturer, mais doit être **acquittée explicitement** ;
+l'acquittement, l'acteur et les contrôles du moment sont tracés dans
+l'audit. Les contrôles de l'écran mènent à Clôture, au Grand livre et au
+Rapprochement. Hors périmètre : compte de résultat, bilan, écriture de
+clôture calculée, reprise automatique des soldes d'un exercice sur
+l'autre, import FEC ou PDF.
 
 ## Déclarer la TVA du mois
 

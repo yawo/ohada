@@ -97,17 +97,55 @@ const SIDE_LABELS: Record<TrialBalanceAccount["balance_side"], string> = {
 
 /** CSV balance identique à l'écran : mêmes lignes, montants XOF entiers. */
 export function trialBalanceCsv(report: TrialBalanceReport): string {
+  // #203 : colonnes d'à-nouveaux seulement quand un à-nouveau
+  // courant comptabilisé existe ; totaux de période inchangés.
+  const hasOpening = report.opening_entry_id != null
   return csv([
-    ["Compte", "Libellé", "Total débit (XOF)", "Total crédit (XOF)", "Solde (XOF)", "Sens"],
-    ...report.accounts.map((account) => [
-      account.account_code,
-      account.label ?? "",
-      account.total_debit_xof,
-      account.total_credit_xof,
-      account.balance_xof,
-      SIDE_LABELS[account.balance_side],
-    ]),
-    ["", "Totaux généraux", report.total_debit_xof, report.total_credit_xof, "", ""],
+    hasOpening
+      ? [
+          "Compte",
+          "Libellé",
+          "Solde d'ouverture (XOF)",
+          "Total débit (XOF)",
+          "Total crédit (XOF)",
+          "Solde (XOF)",
+          "Solde final (XOF)",
+          "Sens",
+        ]
+      : ["Compte", "Libellé", "Total débit (XOF)", "Total crédit (XOF)", "Solde (XOF)", "Sens"],
+    ...report.accounts.map((account) =>
+      hasOpening
+        ? [
+            account.account_code,
+            account.label ?? "",
+            account.opening_balance_xof ?? "",
+            account.total_debit_xof,
+            account.total_credit_xof,
+            account.balance_xof,
+            account.final_balance_xof ?? "",
+            SIDE_LABELS[account.balance_side],
+          ]
+        : [
+            account.account_code,
+            account.label ?? "",
+            account.total_debit_xof,
+            account.total_credit_xof,
+            account.balance_xof,
+            SIDE_LABELS[account.balance_side],
+          ],
+    ),
+    hasOpening
+      ? [
+          "",
+          "Totaux généraux",
+          "",
+          report.total_debit_xof,
+          report.total_credit_xof,
+          "",
+          "",
+          "",
+        ]
+      : ["", "Totaux généraux", report.total_debit_xof, report.total_credit_xof, "", ""],
   ])
 }
 

@@ -12,6 +12,7 @@ import DashboardPage from "@/features/dashboard/DashboardPage"
 import WithholdingsPage from "@/features/withholding/WithholdingsPage"
 import ThirdPartiesPage from "@/features/third-parties/ThirdPartiesPage"
 import PeriodsPage from "@/features/periods/PeriodsPage"
+import FiscalYearPage from "@/features/fiscal-year/FiscalYearPage"
 import VatDeclarationPage from "@/features/vat-declaration/VatDeclarationPage"
 import ConnexionPage from "@/features/auth/ConnexionPage"
 import DemoPage from "@/features/auth/DemoPage"
@@ -36,6 +37,7 @@ const navItems = [
   { to: "/withholdings", label: "Retenues TG", end: false },
   { to: "/tiers", label: "Tiers", end: false },
   { to: "/cloture", label: "Clôture", end: false },
+  { to: "/exercice", label: "Exercice", end: false },
   { to: "/upload", label: "Importer", end: false },
   { to: "/settings", label: "Réglages", end: false },
 ]
@@ -236,6 +238,7 @@ export default function App() {
           <Route path="/withholdings" element={<Protected><WithholdingsPage /></Protected>} />
           <Route path="/tiers" element={<Protected><ThirdPartiesPage /></Protected>} />
           <Route path="/cloture" element={<Protected><PeriodsPage /></Protected>} />
+          <Route path="/exercice" element={<Protected><FiscalYearPage /></Protected>} />
           <Route path="/invoices" element={<Protected><InvoicesPage /></Protected>} />
           <Route path="/upload" element={<Protected><UploadPage /></Protected>} />
           <Route path="/settings" element={<SettingsPage />} />

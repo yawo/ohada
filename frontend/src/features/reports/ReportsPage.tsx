@@ -92,16 +92,29 @@ function BalanceTab({
       </div>
     )
   }
+  const hasOpening = report.opening_entry_id != null
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[340px] border-collapse text-[13px] sm:text-sm">
+      <table
+        className={
+          hasOpening
+            ? "w-full min-w-[560px] border-collapse text-[13px] sm:text-sm"
+            : "w-full min-w-[340px] border-collapse text-[13px] sm:text-sm"
+        }
+      >
         <thead>
           <tr className="border-b-2 border-[var(--review-rule)] text-left text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]">
             <th className="py-2 pr-3">Compte</th>
             <th className="hidden py-2 pr-3 md:table-cell">Libellé</th>
+            {hasOpening ? (
+              <th className="py-2 pr-3 text-right">Ouverture (XOF)</th>
+            ) : null}
             <th className="py-2 pr-3 text-right">Total débit (XOF)</th>
             <th className="py-2 pr-3 text-right">Total crédit (XOF)</th>
             <th className="py-2 pr-3 text-right">Solde (XOF)</th>
+            {hasOpening ? (
+              <th className="py-2 pr-3 text-right">Solde final (XOF)</th>
+            ) : null}
             <th className="hidden py-2 sm:table-cell">Sens</th>
           </tr>
         </thead>
@@ -113,6 +126,13 @@ function BalanceTab({
             >
               <td className="py-2 pr-3 font-bold tabular-nums">{account.account_code}</td>
               <td className="hidden py-2 pr-3 md:table-cell">{account.label ?? "—"}</td>
+              {hasOpening ? (
+                <td className="py-2 pr-3 text-right tabular-nums">
+                  {account.opening_balance_xof === null
+                    ? "—"
+                    : xofAmount(account.opening_balance_xof)}
+                </td>
+              ) : null}
               <td className="py-2 pr-3 text-right tabular-nums">
                 {xofAmount(account.total_debit_xof)}
               </td>
@@ -122,13 +142,20 @@ function BalanceTab({
               <td className="py-2 pr-3 text-right font-bold tabular-nums">
                 {xofAmount(account.balance_xof)}
               </td>
+              {hasOpening ? (
+                <td className="py-2 pr-3 text-right font-bold tabular-nums">
+                  {account.final_balance_xof === null
+                    ? "—"
+                    : xofAmount(account.final_balance_xof)}
+                </td>
+              ) : null}
               <td className="hidden py-2 sm:table-cell">{SIDE_LABELS[account.balance_side]}</td>
             </tr>
           ))}
         </tbody>
         <tfoot>
           <tr className="border-t-2 border-[var(--review-rule)] font-bold text-[var(--review-ink)]">
-            <td className="py-2 pr-3" colSpan={2}>
+            <td className="py-2 pr-3" colSpan={hasOpening ? 3 : 2}>
               Totaux généraux
             </td>
             <td className="py-2 pr-3 text-right tabular-nums">
@@ -138,6 +165,7 @@ function BalanceTab({
               {xofAmount(report.total_credit_xof)}
             </td>
             <td className="py-2 pr-3" />
+            {hasOpening ? <td className="py-2 pr-3" /> : null}
             <td className="hidden py-2 sm:table-cell" />
           </tr>
         </tfoot>
@@ -491,7 +519,22 @@ export default function ReportsPage() {
               balance ne porte que sur les écritures de la période, sans
               reprise inventée.
             </p>
-          ) : null}
+          ) : balance.data.opening_entry_id != null ? (
+            <p className="rounded-lg bg-[var(--review-sand)] px-3 py-2 text-sm text-[var(--review-dim)]">
+              À-nouveaux de l'exercice {balance.data.opening_fiscal_year_label}{" "}
+              repris en colonne Ouverture (total débit{" "}
+              {balance.data.opening_total_debit_xof === null
+                ? "—"
+                : xofAmount(balance.data.opening_total_debit_xof)}{" "}
+              XOF) ; les totaux de période restent ceux des mouvements.
+            </p>
+          ) : (
+            <p className="rounded-lg bg-[var(--review-sand)] px-3 py-2 text-sm text-[var(--review-dim)]">
+              Un à-nouveau historique existe mais aucun à-nouveau courant
+              comptabilisé (extourné sans remplacement) : pas de colonne
+              d'ouverture.
+            </p>
+          )}
           <BalanceTab report={balance.data} period={period} />
         </div>
       ) : tab === "vat" && vat.data ? (
