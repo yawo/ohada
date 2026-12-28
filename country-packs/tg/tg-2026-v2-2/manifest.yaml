@@ -1,0 +1,52 @@
+# Country Pack Togo v2.2 (#192) : copie de tg-2026-v2-1 (2.1.0)
+# augmentée des deux mappings de retenue à la source art. 99
+# (résidents) et art. 98 (non-résidents) vers le compte collectif
+# 447 confirmé par écrit par l'expert-comptable togolais (crédit,
+# subdivision selon le plan de comptes ; jamais 4478 ni nouveau
+# 447x). Règles fiscales, politiques HITL, journaux et mappings
+# TVA inchangés à l'octet par rapport à 2.1.0 (seuls les chemins
+# du manifeste changent). tg-2026-v2-1 reste intact et résoluble
+# par triplet exact en relecture seule : aucun dossier existant
+# n'est réinterprété, l'ancien triplet ne résout jamais vers ce
+# pack. Pack explicitement affecté aux nouveaux traitements TG
+# par le résolveur. Statut published comme 2.1.0 : la FEC n'est
+# validée que documentairement (voir manifeste 2.1.0).
+manifest_schema_version: 1
+country_code: TG
+pack_id: tg-2026-v2-2
+pack_version: 2.2.0
+finance_law_year: 2026
+effective_from: "2026-01-01"
+effective_to: null
+status: published
+content_hash: "sha256:7622a5d070d379a8e8e4bedf5a9c226347fc04812f703a0da10f113e58733811"
+currency: XOF
+supported_regimes:
+  - NORMAL
+  - SMT
+rule_files:
+  tax_rules:
+    path: country-packs/tg/tg-2026-v2-2/tax_rules.yaml
+    schema_version: 1
+    sha256: "sha256:6cc4b4b7d7025eba3f7065a1247254ceec3b73810ba584a1dce2a671c35ff4ed"
+  hitl_policies:
+    path: country-packs/tg/tg-2026-v2-2/hitl_policies.yaml
+    schema_version: 1
+    sha256: "sha256:b42f62de13e5b3e6ad238caa56d9fbd0eda6b55a217fc67838909febdc38adfe"
+  journal_mappings:
+    path: country-packs/tg/tg-2026-v2-2/journal_codes.yaml
+    schema_version: 1
+    sha256: "sha256:44de2fe1db154edd96d30bf3c7cd962a041479a0f3a413d2fa1c8ba0d76f1439"
+  chart_overrides: null
+  filing_calendars: null
+  prompt_rules: null
+  vat_account_mappings:
+    path: country-packs/tg/tg-2026-v2-2/vat_account_mappings.yaml
+    schema_version: 1
+    sha256: "sha256:250f77f33dea164b8e0b54183bf8de4a1eb5664b077e0592a4ce387b2451489d"
+expert_validation:
+  reviewer: "Expert-comptable togolais (confirmations écrites)"
+  reviewed_on: "2026-12-28"
+  sources:
+    - "Revue du 2026-12-24 reprise de tg-2026-v2-1 (2.1.0) : lettre de l'expert-comptable togolais du 2026-12-23 et circulaire OTR n°001 du 14/01/2025 pour TG_VAT_TURNOVER_THRESHOLD ; lettre du 2026-12-24, LPF art. 62 (LF 2026 n°2025-002), arrêté n°029/MFB/CAB/UPF du 19/02/2026 et LPF art. 64 pour TG_FEC_REQUIREMENTS (documentaire seulement) ; lettre du 2026-12-24 pour les retenues art. 99 (3/5/20 %) et art. 98 non-résident (20 %) ; confirmation écrite du 2026-12-23 pour les sept mappings TVA. Lettres citées, non reproduites."
+    - "Confirmation écrite de l'expert-comptable togolais (#192) : retenues art. 98 et 99 LPF au crédit du compte collectif 447 (État, impôts retenus à la source), subdivision selon le plan de comptes du cabinet ; ni 4478 ni nouveau sous-compte 447x. Détails dans docs/fiscal-validation.md §3.3."

@@ -83,6 +83,7 @@ use axum::{
 use core_accounting::country_pack::{
     CountryPackError, CountryPackResolver, PackProvenance, VatAccountMappingBook,
 };
+use core_accounting::withholding::{AttestationFact, WithholdingFacts};
 use core_accounting::{
     propose_purchase_entry_with_vat_mappings, refusals_are_hard_block, tax::TaxRuleBook,
     CountryCode as CoreCountryCode, ExtractedPurchaseLine, HitlReasonCode, JsonAccountCatalog,
@@ -740,7 +741,7 @@ pub struct Ingestion {
     pub gemini: Arc<dyn GeminiClient + Send + Sync>,
     pub(crate) entry_stage: Arc<dyn EntryStage + Send + Sync>,
     /// Registre de packs injecté (tests) ; `None` = packs embarqués
-    /// courants (ci-2026-v2-1 / tg-2026-v2-1 / sn-2026-v1-2) + relecture ci-2026-v1/ci-2026-v2/tg-2026-v2/tg-2026-v1/sn-2026-v1/sn-2026-v1-1.
+    /// courants (ci-2026-v2-1 / tg-2026-v2-2 / sn-2026-v1-2) + relecture ci-2026-v1/ci-2026-v2/tg-2026-v2-1/tg-2026-v2/tg-2026-v1/sn-2026-v1/sn-2026-v1-1.
     /// La production ne l'injecte jamais.
     pub(crate) pack_resolver: Option<Arc<CountryPackResolver>>,
     pub(crate) extraction_version: ExtractionVersion,
@@ -1831,6 +1832,198 @@ fn printed_rate_bp(value: &Value) -> Option<u32> {
     u32::try_from(bp.round() as i64).ok()
 }
 
+/// Identité fournisseur lue sur la pièce (v2 normalisé ou v1) :
+/// nom, identifiants fiscaux, attestation et dispense. Aucune
+/// valeur fabriquée : absent/illisible reste absent/illisible.
+struct SupplierEvidence {
+    name: Option<String>,
+    tax_ids: Vec<String>,
+    attestation: AttestationFact,
+    attestation_reference: Option<String>,
+    attestation_expiry: Option<String>,
+    attestation_confidence_bp: Option<u16>,
+    exemption_valid: bool,
+    exemption_reference: Option<String>,
+}
+
+fn attestation_fact(status: Option<&str>) -> AttestationFact {
+    match status {
+        Some("PRESENT_VALID_DATE") => AttestationFact::PresentValidDate,
+        Some("PRESENT_EXPIRED") => AttestationFact::PresentExpired,
+        Some("PRESENT_DATE_UNREADABLE") => AttestationFact::PresentDateUnreadable,
+        Some("ABSENT") => AttestationFact::Absent,
+        _ => AttestationFact::NotApplicable,
+    }
+}
+
+fn supplier_evidence(payload: &Value) -> SupplierEvidence {
+    let issue_date = payload_issue_date(payload);
+    if is_v2_payload(payload) {
+        let extraction = &payload["normalized"]["extraction"];
+        let supplier = &extraction["parties"]["supplier"];
+        let tax_ids = supplier["tax_identifiers"]
+            .as_array()
+            .map(|identifiers| {
+                identifiers
+                    .iter()
+                    .filter_map(|identifier| {
+                        identifier["value"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let attestation = &extraction["tax_evidence"]["attestation"];
+        // Dispense valable : présente et non expirée à la date du
+        // document. Présente illisible/expirée : pas de dispense.
+        let exemption = extraction["tax_evidence"]["exemptions"]
+            .as_array()
+            .and_then(|exemptions| {
+                exemptions.iter().find(|exemption| {
+                    exemption["status"] == "PRESENT"
+                        && exemption["expiry_date"]
+                            .as_str()
+                            .map_or(true, |expiry| expiry >= issue_date)
+                })
+            });
+        SupplierEvidence {
+            name: supplier["legal_name"].as_str().map(str::to_owned),
+            tax_ids,
+            attestation: attestation_fact(attestation["status"].as_str()),
+            attestation_reference: attestation["reference"].as_str().map(str::to_owned),
+            attestation_expiry: attestation["expiry_date"].as_str().map(str::to_owned),
+            attestation_confidence_bp: attestation["confidence_bp"]
+                .as_u64()
+                .and_then(|value| u16::try_from(value).ok()),
+            exemption_valid: exemption.is_some(),
+            exemption_reference: exemption
+                .and_then(|exemption| exemption["reference"].as_str())
+                .map(str::to_owned),
+        }
+    } else {
+        let attestation = &payload["tg_tax_attestation"];
+        SupplierEvidence {
+            name: payload["supplier"]["name"].as_str().map(str::to_owned),
+            tax_ids: payload["supplier"]["tax_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| vec![value.to_owned()])
+                .unwrap_or_default(),
+            attestation: attestation_fact(attestation["status"].as_str()),
+            attestation_reference: attestation["reference"].as_str().map(str::to_owned),
+            attestation_expiry: attestation["expiry_date"].as_str().map(str::to_owned),
+            attestation_confidence_bp: attestation["confidence_bp"]
+                .as_u64()
+                .and_then(|value| u16::try_from(value).ok()),
+            exemption_valid: false,
+            exemption_reference: None,
+        }
+    }
+}
+
+/// Faits de retenue TG (#192) pour une proposition : tiers cabinet
+/// résolu de façon unique (NIF exact d'abord, sinon nom exact
+/// normalisé), jamais par ordre de lignes ; ambiguïté explicite.
+/// Hors TG : `None`, aucun changement CI/SN. Le marquage
+/// assujetti/résidence vient du cabinet, jamais de l'IA ; le NIF
+/// peut venir du tiers ou de la pièce.
+async fn resolve_withholding_facts<'e, E>(
+    executor: E,
+    tenant_id: &str,
+    payload: &Value,
+    country: CoreCountryCode,
+) -> Result<Option<WithholdingFacts>, ApiError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    if country != CoreCountryCode::Tg {
+        return Ok(None);
+    }
+    let evidence = supplier_evidence(payload);
+    let rows = sqlx::query(
+        "SELECT id, name, tax_id, is_resident, withholding_subject \
+         FROM third_parties WHERE tenant_id = $1 AND kind = 'SUPPLIER' \
+         ORDER BY id",
+    )
+    .bind(tenant_id)
+    .fetch_all(executor)
+    .await?;
+    let normalize = |value: &str| {
+        value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let by_tax_id: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.try_get::<Option<String>, _>("tax_id")
+                .ok()
+                .flatten()
+                .is_some_and(|tax_id| {
+                    evidence
+                        .tax_ids
+                        .iter()
+                        .any(|candidate| candidate.trim() == tax_id.trim())
+                })
+        })
+        .collect();
+    let matched: Vec<_> = if !by_tax_id.is_empty() {
+        by_tax_id
+    } else if let Some(name) = evidence.name.as_deref() {
+        let wanted = normalize(name);
+        rows.iter()
+            .filter(|row| {
+                row.try_get::<String, _>("name")
+                    .is_ok_and(|candidate| normalize(&candidate) == wanted)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ambiguous = matched.len() > 1;
+    let third_party = if matched.len() == 1 {
+        Some(matched[0])
+    } else {
+        None
+    };
+    let cabinet_tax_id = third_party.and_then(|row| {
+        row.try_get::<Option<String>, _>("tax_id")
+            .ok()
+            .flatten()
+            .filter(|value| !value.trim().is_empty())
+    });
+    Ok(Some(WithholdingFacts {
+        third_party_id: third_party.and_then(|row| row.try_get::<String, _>("id").ok()),
+        supplier_name: evidence.name.clone(),
+        subject: third_party.and_then(|row| {
+            row.try_get::<Option<i32>, _>("withholding_subject")
+                .ok()
+                .flatten()
+                .map(|value| value != 0)
+        }),
+        is_resident: third_party.and_then(|row| {
+            row.try_get::<Option<i32>, _>("is_resident")
+                .ok()
+                .flatten()
+                .map(|value| value != 0)
+        }),
+        attestation: evidence.attestation,
+        attestation_reference: evidence.attestation_reference,
+        attestation_expiry: evidence.attestation_expiry,
+        attestation_confidence_bp: evidence.attestation_confidence_bp,
+        has_nif: cabinet_tax_id.is_some() || !evidence.tax_ids.is_empty(),
+        exemption_valid: evidence.exemption_valid,
+        exemption_reference: evidence.exemption_reference,
+        match_ambiguous: ambiguous,
+    }))
+}
+
 /// Proposition d'écriture équilibrée (#91) ou motifs de refus, calculée
 /// depuis l'extraction persistée et la suggestion de comptes du modèle.
 /// Les montants viennent de l'extraction, jamais du modèle.
@@ -1853,6 +2046,7 @@ pub(crate) fn build_entry_proposal(
         suggestion,
         country,
         CountryPackResolver::embedded().ok()?,
+        None,
     )
 }
 
@@ -1861,6 +2055,7 @@ pub(crate) fn build_entry_proposal_with_resolver(
     suggestion: &Value,
     country: CoreCountryCode,
     resolver: &CountryPackResolver,
+    withholding_facts: Option<&WithholdingFacts>,
 ) -> Option<(ProposalOutcome, Option<PackProvenance>)> {
     let issue_date = payload_issue_date(payload);
     let resolved = match resolver.resolve_explicit(country, issue_date) {
@@ -1889,6 +2084,7 @@ pub(crate) fn build_entry_proposal_with_resolver(
         country,
         resolved.tax_rule_book(),
         resolved.vat_mapping_book(),
+        withholding_facts,
     )?;
     Some((outcome, Some(provenance)))
 }
@@ -1907,9 +2103,15 @@ fn build_entry_proposal_for_origin(
     country: CoreCountryCode,
     resolver: &CountryPackResolver,
     origin: Option<&PackProvenance>,
+    withholding_facts: Option<&WithholdingFacts>,
 ) -> Option<(ProposalOutcome, Option<PackProvenance>)> {
     let outcome = build_entry_proposal_for_display_with_resolver(
-        payload, suggestion, country, origin, resolver,
+        payload,
+        suggestion,
+        country,
+        origin,
+        resolver,
+        withholding_facts,
     )?;
     Some((outcome, origin.cloned()))
 }
@@ -1960,8 +2162,11 @@ fn build_entry_proposal_for_display_opt(
         Some(resolver) => resolver,
         None => CountryPackResolver::embedded().ok()?,
     };
+    // Affichage recalculé sans accès base : les faits cabinet du
+    // tiers ne sont pas relus ici, la retenue persistée fait foi
+    // via tax_context + lignes de l'écriture (détail HITL).
     build_entry_proposal_for_display_with_resolver(
-        payload, suggestion, country, provenance, resolver,
+        payload, suggestion, country, provenance, resolver, None,
     )
 }
 
@@ -1974,6 +2179,7 @@ fn build_entry_proposal_for_display_with_resolver(
     country: CoreCountryCode,
     provenance: Option<&PackProvenance>,
     resolver: &CountryPackResolver,
+    withholding_facts: Option<&WithholdingFacts>,
 ) -> Option<ProposalOutcome> {
     match provenance {
         Some(provenance) => {
@@ -2016,6 +2222,7 @@ fn build_entry_proposal_for_display_with_resolver(
                 country,
                 resolved.tax_rule_book(),
                 resolved.vat_mapping_book(),
+                withholding_facts,
             )
         }
         None => {
@@ -2024,7 +2231,7 @@ fn build_entry_proposal_for_display_with_resolver(
             let tax_book = TaxRuleBook::historical_for_country(country).ok()?;
             // Aucun livre de mappings pour l'historique figé : le
             // résultat d'avant la ventilation par nature est gardé.
-            build_proposal_with_tax_book(payload, suggestion, country, &tax_book, None)
+            build_proposal_with_tax_book(payload, suggestion, country, &tax_book, None, None)
         }
     }
 }
@@ -2114,6 +2321,7 @@ fn build_proposal_with_tax_book(
     country: CoreCountryCode,
     tax_book: &TaxRuleBook,
     vat_mappings: Option<&VatAccountMappingBook>,
+    withholding_facts: Option<&WithholdingFacts>,
 ) -> Option<ProposalOutcome> {
     let catalog = proposal_catalog()?;
     let suggestions = suggestion["output"]["decisions"]
@@ -2267,6 +2475,7 @@ fn build_proposal_with_tax_book(
             total_vat: extraction["totals"]["total_vat"].as_i64(),
             total_ttc: extraction["totals"]["total_ttc"].as_i64(),
             suggestions,
+            withholding_facts: withholding_facts.cloned(),
         }
     } else {
         PurchaseProposalInput {
@@ -2315,6 +2524,7 @@ fn build_proposal_with_tax_book(
             total_vat: payload["totals"]["total_vat"].as_i64(),
             total_ttc: payload["totals"]["total_ttc"].as_i64(),
             suggestions,
+            withholding_facts: withholding_facts.cloned(),
         }
     };
     Some(propose_purchase_entry_with_vat_mappings(
@@ -2376,7 +2586,7 @@ fn entry_proposal_json_for_pack_with_resolver(
     resolver: &CountryPackResolver,
 ) -> Option<Value> {
     entry_proposal_json(build_entry_proposal_for_display_with_resolver(
-        payload, suggestion, country, provenance, resolver,
+        payload, suggestion, country, provenance, resolver, None,
     )?)
 }
 
@@ -2400,6 +2610,23 @@ fn entry_proposal_json(outcome: ProposalOutcome) -> Option<Value> {
             "total_vat_xof": proposal.total_vat_xof.to_string(),
             "total_ttc_xof": proposal.total_ttc_xof.to_string(),
             "total_airsi_xof": proposal.total_airsi_xof.to_string(),
+            "total_withholding_xof": proposal.total_withholding_xof.to_string(),
+            "withholding": proposal.withholding.as_ref().map(|decision| json!({
+                "nature": decision.nature,
+                "rule_id": decision.rule_id,
+                "rate_bp": decision.rate_bp,
+                "base_xof": decision.base_xof.to_string(),
+                "amount_xof": decision.amount_xof.to_string(),
+                "account_code": decision.account_code,
+                "account_label": decision.account_label,
+                "third_party_id": decision.third_party_id,
+                "supplier_name": decision.supplier_name,
+                "annexe_nominative_required": decision.annexe_nominative_required,
+                "deadline": decision.deadline,
+                "motive": serde_json::to_value(&decision.motive).unwrap_or(Value::Null),
+            })),
+            "withholding_motive": proposal.withholding_motive.as_ref()
+                .map(|motive| serde_json::to_value(motive).unwrap_or(Value::Null)),
             "hitl_warnings": proposal.hitl_warnings.iter().map(|warning| &warning.detail).collect::<Vec<_>>(),
             "total_debit_xof": proposal.total_debit_xof.to_string(),
             "total_credit_xof": proposal.total_credit_xof.to_string(),
@@ -2889,8 +3116,16 @@ async fn replay_blocked_case_tx(
         extraction.pack_version.as_deref(),
         extraction.content_hash.as_deref(),
     );
-    match build_entry_proposal_for_origin(&payload, &suggestion, country, resolver, origin.as_ref())
-    {
+    let withholding_facts =
+        resolve_withholding_facts(&mut **tx, tenant_id, &payload, country).await?;
+    match build_entry_proposal_for_origin(
+        &payload,
+        &suggestion,
+        country,
+        resolver,
+        origin.as_ref(),
+        withholding_facts.as_ref(),
+    ) {
         Some((ProposalOutcome::Refused(refusals), provenance)) => {
             // Cause toujours présente. Refus dur : raisons à jour sur
             // le dossier initial. Abstention seule après correction :
@@ -3405,6 +3640,7 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
     .bind(extraction_id)
     .fetch_optional(pool)
     .await?;
+    let withholding_facts = resolve_withholding_facts(pool, tenant_id, payload, country).await?;
     let evaluated = match &origin_row {
         Some(row) => {
             let origin = recorded_provenance(
@@ -3412,9 +3648,22 @@ pub(crate) async fn send_proposal_to_hitl_with_resolver(
                 row.try_get::<Option<String>, _>("pack_version")?.as_deref(),
                 row.try_get::<Option<String>, _>("content_hash")?.as_deref(),
             );
-            build_entry_proposal_for_origin(payload, suggestion, country, resolver, origin.as_ref())
+            build_entry_proposal_for_origin(
+                payload,
+                suggestion,
+                country,
+                resolver,
+                origin.as_ref(),
+                withholding_facts.as_ref(),
+            )
         }
-        None => build_entry_proposal_with_resolver(payload, suggestion, country, resolver),
+        None => build_entry_proposal_with_resolver(
+            payload,
+            suggestion,
+            country,
+            resolver,
+            withholding_facts.as_ref(),
+        ),
     };
     let (proposal, provenance) = match evaluated {
         Some((ProposalOutcome::Proposed(proposal), provenance)) => (proposal, provenance),
@@ -3506,6 +3755,27 @@ fn proposal_tax_context_json(
         "total_vat_xof": proposal.total_vat_xof.to_string(),
         "total_ttc_xof": proposal.total_ttc_xof.to_string(),
         "total_airsi_xof": proposal.total_airsi_xof.to_string(),
+        "total_withholding_xof": proposal.total_withholding_xof.to_string(),
+        // Snapshot structuré de la retenue (#192) : source du
+        // récap/CSV/attestation après POSTED, corrigé en revue
+        // avec trace de l'original. Motif porté même sans retenue.
+        "withholding": proposal.withholding.as_ref().map(|decision| json!({
+            "nature": decision.nature,
+            "rule_id": decision.rule_id,
+            "rate_bp": decision.rate_bp,
+            "base_xof": decision.base_xof.to_string(),
+            "amount_xof": decision.amount_xof.to_string(),
+            "account_code": decision.account_code,
+            "account_label": decision.account_label,
+            "mapping_id": decision.mapping_id,
+            "third_party_id": decision.third_party_id,
+            "supplier_name": decision.supplier_name,
+            "annexe_nominative_required": decision.annexe_nominative_required,
+            "deadline": decision.deadline,
+            "motive": serde_json::to_value(&decision.motive).unwrap_or(Value::Null),
+        })),
+        "withholding_motive": proposal.withholding_motive.as_ref()
+            .map(|motive| serde_json::to_value(motive).unwrap_or(Value::Null)),
         "pack_id": provenance.map(|p| p.pack_id.clone()),
         "pack_version": provenance.map(|p| p.pack_version.clone()),
         "content_hash": provenance.map(|p| p.content_hash.clone()),
@@ -3575,7 +3845,7 @@ async fn insert_proposal_hitl_tx(
             "INSERT INTO journal_lines \
              (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, \
               third_party_id, label, tax_rule_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, $9, $10)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(tenant_id)
@@ -3585,6 +3855,20 @@ async fn insert_proposal_hitl_tx(
         .bind(debit)
         .bind(credit)
         .bind(serde_name(&line.role))
+        .bind(
+            // Tiers cabinet sur la contrepartie et la retenue
+            // (#192) : le récap et l'attestation retrouvent le
+            // fournisseur sans deviner depuis le libellé.
+            match line.role {
+                core_accounting::LineRole::Withholding | core_accounting::LineRole::ThirdParty => {
+                    proposal
+                        .withholding
+                        .as_ref()
+                        .and_then(|decision| decision.third_party_id.clone())
+                }
+                _ => None,
+            },
+        )
         .bind(&line.label)
         .bind(&line.tax_rule_id)
         .execute(&mut **tx)
@@ -3644,9 +3928,27 @@ async fn insert_proposal_hitl_tx(
         .bind(Uuid::new_v4().to_string())
         .bind(tenant_id)
         .bind(&task_id)
-        .bind(serde_name(&HitlReasonCode::UnverifiedTaxRule))
+        .bind(serde_name(
+            &if warning.policy_id.starts_with("TG_WITHHOLDING_") {
+                HitlReasonCode::WithholdingReview
+            } else {
+                HitlReasonCode::UnverifiedTaxRule
+            },
+        ))
         .bind(&warning.policy_id)
-        .bind(serde_json::to_string(&warning.detail).unwrap_or_default())
+        .bind(
+            // Motif de retenue structuré (#192) plutôt que la seule
+            // phrase : règle/taux/assiette/faits auditables en revue.
+            if warning.policy_id.starts_with("TG_WITHHOLDING_") {
+                proposal
+                    .withholding_motive
+                    .as_ref()
+                    .and_then(|motive| serde_json::to_string(motive).ok())
+                    .unwrap_or_else(|| serde_json::to_string(&warning.detail).unwrap_or_default())
+            } else {
+                serde_json::to_string(&warning.detail).unwrap_or_default()
+            },
+        )
         .execute(&mut **tx)
         .await
         .map_err(|error| (is_unique_violation(&error), ApiError::from(error)))?;
@@ -6610,11 +6912,11 @@ mod tests {
                 .expect("new proposal computed");
         assert!(matches!(outcome, ProposalOutcome::Proposed(_)));
         let provenance = provenance.expect("dated provenance");
-        assert_eq!(provenance.pack_id, "tg-2026-v2-1");
-        assert_eq!(provenance.pack_version, "2.1.0");
+        assert_eq!(provenance.pack_id, "tg-2026-v2-2");
+        assert_eq!(provenance.pack_version, "2.2.0");
         assert_eq!(
             provenance.content_hash,
-            "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
+            "sha256:7622a5d070d379a8e8e4bedf5a9c226347fc04812f703a0da10f113e58733811"
         );
     }
 

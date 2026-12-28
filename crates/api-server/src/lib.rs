@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use core_accounting::tax::{TaxError, TaxRuleBook};
@@ -47,6 +47,7 @@ pub mod test_support;
 pub mod wave_sync;
 pub mod whatsapp_intake;
 pub mod whatsapp_meta;
+pub(crate) mod withholding;
 pub use suggestions::build_vertex_catalog_snapshot;
 
 pub use auth::{
@@ -80,8 +81,8 @@ pub struct AppState {
     frontend_dist: Option<PathBuf>,
     /// Registre de packs pays injecté (tests) ; `None` = packs
     /// embarqués courants (`ci-2026-v2-1` reviewed /
-    /// `tg-2026-v2-1` / `sn-2026-v1-2` published, mappings TVA
-    /// réels) plus `ci-2026-v1`, `ci-2026-v2`, `tg-2026-v2`,
+    /// `tg-2026-v2-2` / `sn-2026-v1-2` published, mappings TVA
+    /// réels) plus `ci-2026-v1`, `ci-2026-v2`, `tg-2026-v2-1`, `tg-2026-v2`,
     /// `tg-2026-v1`, `sn-2026-v1` et `sn-2026-v1-1` en relecture
     /// seule.
     /// Le binaire de production ne l'injecte jamais.
@@ -1265,6 +1266,9 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/journal-entries/:entry_id",
     "/tenants/:tenant_id/journals",
     "/tenants/:tenant_id/third-parties",
+    "/tenants/:tenant_id/third-parties/:third_party_id",
+    "/tenants/:tenant_id/withholdings",
+    "/tenants/:tenant_id/withholdings/attestation",
     "/tenants/:tenant_id/financial-accounts/:financial_account_id/statement-lines",
     "/tenants/:tenant_id/financial-accounts/:financial_account_id/wave-sync",
     "/tenants/:tenant_id/financial-accounts/:financial_account_id/wave-sync/batches",
@@ -2347,6 +2351,18 @@ pub fn router(state: AppState) -> Router {
         .route("/tenants/:tenant_id/journals", get(list_journals))
         .route("/tenants/:tenant_id/third-parties", get(list_third_parties))
         .route(
+            "/tenants/:tenant_id/third-parties/:third_party_id",
+            patch(withholding::patch_third_party),
+        )
+        .route(
+            "/tenants/:tenant_id/withholdings",
+            get(withholding::list_withholdings),
+        )
+        .route(
+            "/tenants/:tenant_id/withholdings/attestation",
+            get(withholding::withholding_attestation),
+        )
+        .route(
             "/tenants/:tenant_id/financial-accounts",
             get(list_financial_accounts),
         )
@@ -2544,6 +2560,7 @@ fn queue_reason_label(code: &str) -> &str {
         "TAX_ATTESTATION_EXPIRED" => "Attestation fiscale expirée",
         "AMOUNT_OVER_THRESHOLD" => "Montant au-dessus du seuil",
         "UNVERIFIED_TAX_RULE" => "Règle fiscale non vérifiée",
+        "WITHHOLDING_REVIEW" => "Retenue à la source à relire",
         "ACCOUNT_NOT_IN_CANDIDATES" => "Compte hors candidats",
         "PROPOSAL_UNBALANCED" => "Proposition déséquilibrée",
         "MOBILE_MONEY_SPLIT_UNCERTAIN" => "Ventilation Mobile Money incertaine",
@@ -3731,12 +3748,33 @@ async fn correct_task(
 
     if task_status == "OPEN" && entry_status == "PENDING_HITL" {
         ensure_extraction_approvable(&task, state.country_pack_resolver().map(|r| &**r))?;
+        // Retenue corrigée (#192) : contexte mis à jour avec trace
+        // de l'original, dans la même transaction que les lignes.
+        let corrected_context = withholding::corrected_tax_context(
+            task.try_get::<Option<String>, _>("tax_context_json")?
+                .as_deref(),
+            &request.lines,
+            request.withholding.as_ref(),
+            request.note.as_deref(),
+            &principal.actor_id,
+        )?;
         sqlx::query("DELETE FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2")
             .bind(&principal.tenant_id)
             .bind(&entry_id)
             .execute(&mut *tx)
             .await?;
         insert_lines(&mut tx, &principal.tenant_id, &entry_id, &request.lines).await?;
+        if let Some(context) = &corrected_context {
+            sqlx::query(
+                "UPDATE journal_entries SET tax_context_json = $1 \
+                 WHERE tenant_id = $2 AND id = $3 AND status = 'PENDING_HITL'",
+            )
+            .bind(context)
+            .bind(&principal.tenant_id)
+            .bind(&entry_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query(
             "UPDATE hitl_tasks SET status = 'CORRECTED', resolved_by = $1, \
              resolved_at = CAST(CURRENT_TIMESTAMP AS TEXT), resolution_note = $2 \
@@ -3771,7 +3809,7 @@ async fn correct_task(
             "CORRECT",
             "HITL_TASK",
             &task_id,
-            json!({ "entry_id": entry_id, "note": request.note, "before": before, "after": request.lines }),
+            json!({ "entry_id": entry_id, "note": request.note, "before": before, "after": request.lines, "withholding_correction": request.withholding.as_ref().map(|c| json!({ "rate_bp": c.rate_bp, "base_xof": c.base_xof.map(|v| v.to_string()) })) }),
         )
         .await?;
         tx.commit().await?;
@@ -3789,6 +3827,14 @@ async fn correct_task(
     }
     let reversal_id = Uuid::new_v4().to_string();
     let replacement_id = Uuid::new_v4().to_string();
+    let corrected_context = withholding::corrected_tax_context(
+        task.try_get::<Option<String>, _>("tax_context_json")?
+            .as_deref(),
+        &request.lines,
+        request.withholding.as_ref(),
+        request.note.as_deref(),
+        &principal.actor_id,
+    )?;
     create_posted_correction(
         &mut tx,
         &principal.tenant_id,
@@ -3796,6 +3842,7 @@ async fn correct_task(
         &reversal_id,
         &replacement_id,
         &request.lines,
+        corrected_context.as_deref(),
     )
     .await?;
     write_audit(
@@ -3811,6 +3858,7 @@ async fn correct_task(
             "note": request.note,
             "before": before,
             "after": request.lines,
+            "withholding_correction": request.withholding.as_ref().map(|c| json!({ "rate_bp": c.rate_bp, "base_xof": c.base_xof.map(|v| v.to_string()) })),
         }),
     )
     .await?;
@@ -3943,6 +3991,10 @@ fn default_line_role() -> String {
 struct CorrectionRequest {
     note: Option<String>,
     lines: Vec<CorrectionLine>,
+    /// Correction explicite de la retenue TG (#192) : taux et/ou
+    /// assiette ; le montant est lu sur la ligne WITHHOLDING.
+    #[serde(default)]
+    withholding: Option<withholding::WithholdingCorrection>,
 }
 
 fn validate_lines(lines: &[CorrectionLine]) -> Result<(), ApiError> {
@@ -4389,6 +4441,7 @@ async fn create_posted_correction(
     reversal_id: &str,
     replacement_id: &str,
     corrected_lines: &[CorrectionLine],
+    replacement_tax_context_json: Option<&str>,
 ) -> Result<(), ApiError> {
     let original = sqlx::query(
         "SELECT journal_code, entry_date, description, document_id, extraction_id, \
@@ -4427,7 +4480,10 @@ async fn create_posted_correction(
     .bind(document_id)
     .bind(extraction_id)
     .bind(confidence_bp)
-    .bind(tax_context_json)
+    // Remplacement : contexte corrigé (#192) si la retenue a été
+    // corrigée, sinon contexte d'origine ; l'extourne garde
+    // toujours le contexte d'origine (annulation exacte).
+    .bind(replacement_tax_context_json.map(str::to_owned).or(tax_context_json))
     .execute(&mut **tx)
     .await?;
     insert_lines(tx, tenant_id, replacement_id, corrected_lines).await?;
@@ -5267,6 +5323,8 @@ fn vat_role_name(role: core_accounting::country_pack::VatMappingRole) -> &'stati
         VatMappingRole::VatCollected => "VAT_COLLECTED",
         VatMappingRole::AirsiWithholding => "AIRSI_WITHHOLDING",
         VatMappingRole::SnWithholdingArt200201 => "SN_WITHHOLDING_ART200_201",
+        VatMappingRole::TgWithholdingArt99Resident => "TG_WITHHOLDING_ART99_RESIDENT",
+        VatMappingRole::TgWithholdingArt98NonResident => "TG_WITHHOLDING_ART98_NON_RESIDENT",
     }
 }
 
@@ -5556,7 +5614,7 @@ async fn list_third_parties(
     let principal = authenticate(&headers, &state, ApiScope::Read).await?;
     require_tenant_path(&principal, &tenant_id)?;
     let rows = sqlx::query(
-        "SELECT id, kind, name, tax_id, is_resident FROM third_parties \
+        "SELECT id, kind, name, tax_id, is_resident, withholding_subject FROM third_parties \
          WHERE tenant_id = $1 ORDER BY name, id",
     )
     .bind(&tenant_id)
@@ -5571,6 +5629,9 @@ async fn list_third_parties(
                 "name": row.try_get::<String, _>("name")?,
                 "tax_id": row.try_get::<Option<String>, _>("tax_id")?,
                 "is_resident": row.try_get::<Option<i32>, _>("is_resident")?
+                    .map(|value| value != 0),
+                "withholding_subject": row
+                    .try_get::<Option<i32>, _>("withholding_subject")?
                     .map(|value| value != 0),
             }))
         })
@@ -6350,7 +6411,7 @@ mod tests {
              INSERT INTO tenants (id, name, country_code, created_at, country_pack_id,
                  country_pack_effective_from, expert_confirmation_status)
              VALUES ('tenant-a', 'Cabinet A', 'CI', 'now', 'ci-2026-v1', '2026-01-01', 'PENDING'),
-                    ('tenant-b', 'Cabinet B', 'TG', 'now', 'tg-2026-v2-1', '2026-01-01', 'CONFIRMED');
+                    ('tenant-b', 'Cabinet B', 'TG', 'now', 'tg-2026-v2-2', '2026-01-01', 'CONFIRMED');
              CREATE TABLE api_tokens (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, actor TEXT NOT NULL,
                  token_hash TEXT NOT NULL UNIQUE, scopes TEXT NOT NULL,
@@ -6450,7 +6511,7 @@ mod tests {
              );
              CREATE TABLE third_parties (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
-                 name TEXT NOT NULL, tax_id TEXT, is_resident INTEGER, created_at TEXT NOT NULL
+                 name TEXT NOT NULL, tax_id TEXT, is_resident INTEGER, withholding_subject INTEGER, created_at TEXT NOT NULL
              );
              CREATE TABLE exemption_traces (
                  id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, exemption TEXT NOT NULL,
@@ -7198,7 +7259,7 @@ mod tests {
         assert_eq!(created.status(), StatusCode::CREATED);
         let value: Value =
             serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await?)?;
-        assert_eq!(value["country_pack_id"], "tg-2026-v2-1");
+        assert_eq!(value["country_pack_id"], "tg-2026-v2-2");
         assert_eq!(value["accounting_regime"], "SMT");
         assert_eq!(value["expert_confirmation_status"], "CONFIRMED");
         // Tenant CI préexistant seedé ci-2026-v1 : aucun backfill,
@@ -11466,6 +11527,247 @@ mod tests {
         Ok(())
     }
 
+    /// #192 bout en bout (données fictives) : marquage cabinet
+    /// PATCH audité -> proposition TG PENDING_HITL avec retenue
+    /// 3 % au 447 et 401 net -> correction déséquilibrée refusée
+    /// -> correction taux 5 % rééquilibrée + audit -> POSTED ->
+    /// récap/CSV identiques + attestation -> extourne -> récap
+    /// sans double comptage. Isolation tenant vérifiée.
+    #[tokio::test]
+    async fn tg_withholding_proposal_correction_recap_attestation_reversal() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO accounts (code, label, class, normal_balance, is_postable)
+             VALUES ('622', 'Honoraires', 6, 'DEBIT', 1),
+                    ('4454', 'TVA services', 4, 'DEBIT', 1),
+                    ('401', 'Fournisseurs', 4, 'CREDIT', 1),
+                    ('447', 'Etat retenues', 4, 'CREDIT', 1);",
+        )
+        .execute(&pool)
+        .await?;
+        // Marquage cabinet (scope hitl via admin de test), audité.
+        let (status, patched) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            "/tenants/tenant-b/third-parties/tp-supplier-tenant-b",
+            r#"{"is_resident":true,"withholding_subject":true}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["withholding_subject"], true);
+        // Champ hors périmètre refusé, autre tenant refusé.
+        // Rejet de désérialisation (champ inconnu) : corps non JSON.
+        let rejected = request(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            "/tenants/tenant-b/third-parties/tp-supplier-tenant-b",
+            r#"{"name":"Autre"}"#,
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "PATCH",
+            "/tenants/tenant-b/third-parties/tp-supplier-tenant-b",
+            r#"{"withholding_subject":false}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let audit: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-b' \
+             AND action = 'THIRD_PARTY_WITHHOLDING_MARKING'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit, 1);
+
+        sqlx::raw_sql(
+            "INSERT INTO extractions
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at,
+              pack_id, pack_version, content_hash)
+             VALUES ('ext-192-fictive', 'tenant-b', 'doc-tenant-b', 'test', '1', '{}', 'now',
+                     'tg-2026-v2-2', '2.2.0',
+                     'sha256:7622a5d070d379a8e8e4bedf5a9c226347fc04812f703a0da10f113e58733811');",
+        )
+        .execute(&pool)
+        .await?;
+        let payload = json!({
+            "schema_version": "1", "document_type": "PURCHASE_INVOICE",
+            "currency": "XOF", "country_code_detected": "TG",
+            "supplier": {"name": "Fournisseur test", "tax_id": "CI1234567A",
+                         "tax_id_kind": "NIF", "confidence_bp": 9800},
+            "document": {"number": "FACT-FICTIVE-192", "issue_date": "2026-06-15",
+                         "confidence_bp": 9800},
+            "lines": [{"line_ref": "L1", "description": "Honoraires fictifs",
+                       "amount_ht": 100000, "vat_rate_printed_pct": 18,
+                       "vat_amount": 18000, "amount_ttc": 118000,
+                       "confidence_bp": 9800}],
+            "totals": {"total_ht": 100000, "total_vat": 18000,
+                       "total_ttc": 118000, "arithmetic_consistent": true},
+            "e_invoice": {"kind": "NONE", "qr_code_present": false, "evidence": ""},
+            "tg_tax_attestation": {"status": "PRESENT_VALID_DATE",
+                                   "expiry_date": "2026-12-31"},
+            "mobile_money": {"is_mobile_money": false},
+            "quality": {"overall_confidence_bp": 9800, "flags": []}
+        });
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "622",
+                           "confidence_bp": 9999, "candidate_rank": 1}]
+        }});
+        let outcome = ingestion::send_proposal_to_hitl(
+            &pool,
+            "tenant-b",
+            "doc-tenant-b",
+            "ext-192-fictive",
+            &payload,
+            &suggestion,
+            core_accounting::CountryCode::Tg,
+            9800,
+            "2026-06-15T00:00:00Z",
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("send_proposal_to_hitl failed: {e:?}"))?
+        .expect("proposal outcome");
+        assert_eq!(outcome.entry_status, "PENDING_HITL", "ADR-001");
+        let entry_id = outcome.entry_id.clone().expect("entry");
+        let task_id = outcome.hitl_task_id.clone().expect("task");
+        let (line_447, line_401, debit, credit): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT credit FROM journal_lines WHERE entry_id = $1 AND account_code = '447'), \
+                    (SELECT credit FROM journal_lines WHERE entry_id = $1 AND account_code = '401'), \
+                    (SELECT CAST(SUM(debit) AS BIGINT) FROM journal_lines WHERE entry_id = $1), \
+                    (SELECT CAST(SUM(credit) AS BIGINT) FROM journal_lines WHERE entry_id = $1)",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            (line_447, line_401, debit, credit),
+            (3000, 115000, 118000, 118000)
+        );
+
+        // Correction déséquilibrée d'1 XOF refusée.
+        let lines = |withholding: i64, supplier: i64| {
+            json!({
+                "note": "Correction retenue fictive",
+                "withholding": {"rate_bp": 500},
+                "lines": [
+                    {"account_code": "622", "debit": "100000", "credit": "0", "line_role": "PRINCIPAL"},
+                    {"account_code": "4454", "debit": "18000", "credit": "0", "line_role": "VAT_INPUT"},
+                    {"account_code": "447", "debit": "0", "credit": withholding.to_string(),
+                     "line_role": "WITHHOLDING", "third_party_id": "tp-supplier-tenant-b",
+                     "tax_rule_id": "TG_WITHHOLDING_ART99_5"},
+                    {"account_code": "401", "debit": "0", "credit": supplier.to_string(),
+                     "line_role": "THIRD_PARTY", "third_party_id": "tp-supplier-tenant-b"}
+                ]
+            })
+            .to_string()
+        };
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/correct"),
+            &lines(5000, 112999),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "écart 1 XOF refusé");
+        // Correction taux 5 % rééquilibrée -> POSTED.
+        let (status, corrected) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/correct"),
+            &lines(5000, 113000),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{corrected}");
+        assert_eq!(corrected["status"], "POSTED");
+
+        // Récap + CSV identiques, attestation.
+        let (status, recap) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/withholdings?from=2026-06-01&to=2026-06-30",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{recap}");
+        assert_eq!(recap["total_xof"], "5000");
+        assert_eq!(recap["months"][0]["nature"], "ART99");
+        assert_eq!(recap["months"][0]["deadline"], "2026-07-15");
+        assert_eq!(recap["suppliers"][0]["base_xof"], "100000");
+        assert_eq!(recap["suppliers"][0]["rate_bp"], 500);
+        let csv_response = request(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/withholdings?from=2026-06-01&to=2026-06-30&format=csv",
+            "",
+        )
+        .await;
+        assert_eq!(csv_response.status(), StatusCode::OK);
+        let csv = String::from_utf8(
+            to_bytes(csv_response.into_body(), usize::MAX)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(
+            csv.contains("2026-06;ART99;99;Fournisseur test;500;100000;5000;2026-07-15;non"),
+            "{csv}"
+        );
+        // Isolation : le tenant A ne voit rien du B.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-b/withholdings",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, attestation) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/withholdings/attestation?third_party_id=tp-supplier-tenant-b&from=2026-06-01&to=2026-06-30",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{attestation}");
+        assert_eq!(attestation["total_amount_xof"], "5000");
+        assert_eq!(attestation["lines"][0]["article"], "99");
+        assert_eq!(attestation["lines"][0]["remittance_deadline"], "2026-07-15");
+
+        // Extourne -> récap à zéro, aucun double comptage.
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/entries/{entry_id}/reverse"),
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        // L'extourne est datée du jour : sur la période complète,
+        // le total signé retombe à zéro (pas de double comptage).
+        let (status, recap) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/withholdings?from=2026-01-01&to=2027-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{recap}");
+        assert_eq!(recap["total_xof"], "0");
+        Ok(())
+    }
+
     /// Revue #100 : l'anti-doublon 0014 ne vise que la proposition
     /// initiale. Cycle complet sur SQLite migrée : envoi (x2) ->
     /// approve -> correction de l'écriture POSTED (extourne +
@@ -12240,7 +12542,7 @@ mod tests {
     // HITL, données de l'écran de validation) -> comptabilisation
     // après validation humaine -> import relevé -> rapprochement.
     // Aucune donnée réelle : nouveau traitement sous le pack
-    // courant tg-2026-v2-1 2.1.0 (published, sept mappings TVA et
+    // courant tg-2026-v2-2 2.2.0 (published, mappings TVA et retenue 447,
     // six règles revues le 2026-12-24), sans
     // certification fiscale complète. Fixtures fichiers inchangées.
     //
@@ -12261,7 +12563,7 @@ mod tests {
     const PILOT_TOGO_PAYMENT_ENTRY: &str =
         include_str!("../../../fixtures/pilot-togo/payment-entry.json");
     const PILOT_TOGO_PACK_HASH: &str =
-        "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1";
+        "sha256:7622a5d070d379a8e8e4bedf5a9c226347fc04812f703a0da10f113e58733811";
 
     fn pilot_pages_contain(pages: &[Vec<u8>], marker: &str) -> bool {
         pages
@@ -12387,8 +12689,8 @@ mod tests {
         assert_eq!(
             extraction_pack,
             (
-                Some("tg-2026-v2-1".to_owned()),
-                Some("2.1.0".to_owned()),
+                Some("tg-2026-v2-2".to_owned()),
+                Some("2.2.0".to_owned()),
                 Some(PILOT_TOGO_PACK_HASH.to_owned()),
             )
         );
@@ -12411,10 +12713,22 @@ mod tests {
         assert_eq!(detail["task"]["entry_id"], entry_id);
         assert_eq!(detail["task"]["document_id"], document_id);
         assert_eq!(detail["entry"]["status"], "PENDING_HITL");
-        assert_eq!(
-            detail["reasons"][0]["reason_code"],
-            "HUMAN_VALIDATION_REQUIRED"
+        // Validation humaine obligatoire + motif retenue explicite
+        // (#192, tiers pilote non marqué : aucune retenue).
+        let reason_codes: Vec<&str> = detail["reasons"]
+            .as_array()
+            .map(|reasons| {
+                reasons
+                    .iter()
+                    .filter_map(|reason| reason["reason_code"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            reason_codes.contains(&"HUMAN_VALIDATION_REQUIRED"),
+            "{detail}"
         );
+        assert!(reason_codes.contains(&"WITHHOLDING_REVIEW"), "{detail}");
         assert_eq!(detail["entry_proposal"]["status"], "PROPOSED");
         assert_eq!(detail["entry_proposal"]["total_ttc_xof"], "118000");
         assert_eq!(pilot_posted_count(&pool, &document_id).await?, 0);
@@ -15077,7 +15391,7 @@ mod tests {
         )
         .await?;
         assert_eq!(status, StatusCode::OK, "{vat}");
-        assert_eq!(vat["pack_id"], "tg-2026-v2-1");
+        assert_eq!(vat["pack_id"], "tg-2026-v2-2");
         assert_eq!(vat["collected_xof"], "18000");
         assert_eq!(vat["recoverable_total_xof"], "50400");
         assert_eq!(vat["net"]["role"], "VAT_CREDIT_CARRY_FORWARD");
@@ -17387,7 +17701,7 @@ rules:
         assert!(ci.vat_mapping_book().is_some());
         assert!(ci.unverified_vat_mapping_reasons().is_empty());
         let tg = embedded.explicit_pack(CountryCode::Tg)?;
-        assert_eq!(tg.manifest().pack_id, "tg-2026-v2-1");
+        assert_eq!(tg.manifest().pack_id, "tg-2026-v2-2");
         assert!(tg.vat_mapping_book().is_some());
         assert!(tg.unverified_vat_mapping_reasons().is_empty());
 
@@ -17451,7 +17765,7 @@ rules:
     }
 
     /// #111, vrai parcours NORMAL facture FOURNISSEUR fictive,
-    /// pack courant réel `tg-2026-v2-1` (published) chargé par le
+    /// pack courant réel `tg-2026-v2-2` (published) chargé par le
     /// résolveur embarqué, sans aucune injection réservée aux
     /// tests : upload -> triage/extraction (providers factices
     /// locaux, aucun appel externe) -> suggestion compte ->
@@ -17459,7 +17773,7 @@ rules:
     /// décision humaine, au-dessous ET au-dessus du seuil montant
     /// du tenant (1 000 000) -> approbation -> POSTED équilibré,
     /// montants calculés par le moteur seul.
-    /// Provenance réelle v2-1 (triplet du manifeste) vérifiée sur
+    /// Provenance réelle v2-2 (triplet du manifeste) vérifiée sur
     /// extraction, proposition HITL et contexte fiscal.
     ///
     /// Ventilation par nature : transport 611 -> 4453, services
@@ -17470,7 +17784,7 @@ rules:
 
         let embedded = CountryPackResolver::embedded()?;
         let current = embedded.explicit_pack(CountryCode::Tg)?;
-        assert_eq!(current.manifest().pack_id, "tg-2026-v2-1");
+        assert_eq!(current.manifest().pack_id, "tg-2026-v2-2");
         assert_eq!(current.manifest().status, CountryPackStatus::Published);
         assert!(current.vat_mapping_book().is_some());
         let provenance = current.provenance();
@@ -17479,7 +17793,7 @@ rules:
             provenance.pack_version.clone(),
             provenance.content_hash.clone(),
         );
-        assert_eq!(expected_provenance.1, "2.1.0");
+        assert_eq!(expected_provenance.1, "2.2.0");
 
         // (compte charge, compte TVA attendu, HT, TVA 18 %, TTC) :
         // transport sous le seuil, services sous le seuil, transport
@@ -17906,8 +18220,8 @@ rules:
         let (app, pool, tokens) = test_app_with_ingestion(Some(ingestion)).await?;
         let embedded = CountryPackResolver::embedded()?;
         let current = embedded.explicit_pack(core_accounting::CountryCode::Tg)?;
-        assert_eq!(current.manifest().pack_id, "tg-2026-v2-1");
-        assert_eq!(current.manifest().pack_version, "2.1.0");
+        assert_eq!(current.manifest().pack_id, "tg-2026-v2-2");
+        assert_eq!(current.manifest().pack_version, "2.2.0");
         let origin = PackProvenance {
             pack_id: "tg-2026-v2".to_owned(),
             pack_version: "2.0.0".to_owned(),
@@ -18726,8 +19040,8 @@ rules:
     }
 
     /// Résolveur embarqué de production (courants
-    /// ci-2026-v2-1/tg-2026-v2-1/sn-2026-v1-2 + relecture
-    /// ci-2026-v1/ci-2026-v2/tg-2026-v2/tg-2026-v1/sn anciens),
+    /// ci-2026-v2-1/tg-2026-v2-2/sn-2026-v1-2 + relecture
+    /// ci-2026-v1/ci-2026-v2/tg-2026-v2-1/tg-2026-v2/tg-2026-v1/sn anciens),
     /// sans injection : les parcours v2/BLOCKED
     /// ci-dessous passent par le pack courant réel.
     fn tg_v2_resolver() -> Result<Arc<core_accounting::country_pack::CountryPackResolver>> {
@@ -18752,10 +19066,10 @@ rules:
 
     /// #111/#141, parcours d'achat schéma 2 sans injection :
     /// version d'extraction par défaut de production (v2 sans
-    /// sélecteur, #140), vrai résolveur embarqué (tg-2026-v2-1
+    /// sélecteur, #140), vrai résolveur embarqué (tg-2026-v2-2
     /// published courant, aucun `with_pack_resolver`), upload ->
     /// extraction v2 persistée -> proposition 611/4453/401
-    /// équilibrée, triplet v2-1 réel, aucun blocage FEC (facture
+    /// équilibrée, triplet v2-2 réel, aucun blocage FEC (facture
     /// sans FEC), PENDING_HITL zéro POSTED ->
     /// approbation humaine -> POSTED. Le test schéma 1 ci-dessus
     /// est conservé.
@@ -18835,11 +19149,11 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(row.0, "2");
-        assert_eq!(row.1, "tg-2026-v2-1");
-        assert_eq!(row.2, "2.1.0");
+        assert_eq!(row.1, "tg-2026-v2-2");
+        assert_eq!(row.2, "2.2.0");
         assert_eq!(
             row.3,
-            "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
+            "sha256:7622a5d070d379a8e8e4bedf5a9c226347fc04812f703a0da10f113e58733811"
         );
         assert_eq!((row.4, row.5), (0, 1), "zéro POSTED avant décision humaine");
         let (status, detail) =
@@ -20140,10 +20454,10 @@ rules:
         .fetch_one(&pool)
         .await?;
         assert_eq!(row.0, "2");
-        assert_eq!(row.1, "tg-2026-v2-1");
+        assert_eq!(row.1, "tg-2026-v2-2");
         assert_eq!(row.2, "extraction-v2-tg");
         let normalized: Value = serde_json::from_str(&row.3)?;
-        assert_eq!(normalized["pack_provenance"]["pack_id"], "tg-2026-v2-1");
+        assert_eq!(normalized["pack_provenance"]["pack_id"], "tg-2026-v2-2");
         assert_eq!(
             normalized["extraction_v2_pack_provenance"]["pack_id"],
             "extraction-v2-tg"

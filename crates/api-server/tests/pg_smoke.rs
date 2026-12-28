@@ -4418,7 +4418,7 @@ async fn pg_smoke_reports_trial_balance_and_vat() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{vat}");
-    assert_eq!(vat["pack_id"], "tg-2026-v2-1");
+    assert_eq!(vat["pack_id"], "tg-2026-v2-2");
     assert_eq!(vat["collected_xof"], "36000");
     assert_eq!(vat["recoverable_total_xof"], "9000");
     assert_eq!(vat["net"]["account_code"], "4441");
@@ -4435,6 +4435,188 @@ async fn pg_smoke_reports_trial_balance_and_vat() -> Result<()> {
         &other_token,
         "GET",
         &format!("/tenants/{tenant}/reports/vat?from=2026-12-01&to=2026-12-31"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+/// #192 sur PostgreSQL 17 : agrégats récap retenues par
+/// nature/fournisseur, dates bornées, ancienne écriture sans
+/// snapshot exclue, isolation tenant, marquage PATCH audité.
+/// Données fictives, suffixe unique par run.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_withholdings_recap() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    // Catalogue semé par le test lui-même : en base fraîche, le
+    // compte 447 doit exister (FK journal_lines), sans dépendre
+    // d'un smoke précédent sur la même base.
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-wh-{s}");
+    let other = format!("other-wh-{s}");
+    let tp99 = format!("tp99-{s}");
+    let tp98 = format!("tp98-{s}");
+    let context = |nature: &str, rule: &str, rate: i64, base: i64, amount: i64, tp: &str| {
+        format!(
+            r#"{{"country":"TG","withholding":{{"nature":"{nature}","rule_id":"{rule}","rate_bp":{rate},"base_xof":"{base}","amount_xof":"{amount}","account_code":"447","account_label":"Retenues fictives","third_party_id":"{tp}","supplier_name":"Prestataire Fictif","annexe_nominative_required":false,"deadline":"2026-07-15","motive":null}}}}"#
+        )
+    };
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at, country_pack_id)
+         VALUES ('{tenant}', 'Cabinet Fictif TG', 'TG', 'now', 'tg-2026-v2-2'),
+                ('{other}', 'Autre Cabinet', 'TG', 'now', 'tg-2026-v2-2');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'HA', 'Journal des achats', 'PURCHASES');
+         INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, is_resident, created_at)
+         VALUES ('{tp99}', '{tenant}', 'SUPPLIER', 'Prestataire Fictif', 'NIF-FICTIF', 1, 'now'),
+                ('{tp98}', '{tenant}', 'SUPPLIER', 'Non Résident Fictif', NULL, 0, 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+    // Écritures fictives nees DRAFT puis POSTED : art. 99 juin, art. 98 juin,
+    // art. 99 juillet (hors bornes juin), ancienne sans snapshot.
+    for (id, date, ctx, amount) in [
+        (
+            format!("e99-{s}"),
+            "2026-06-15",
+            context("ART99", "TG_WITHHOLDING_ART99_5", 500, 100000, 5000, &tp99),
+            5000,
+        ),
+        (
+            format!("e98-{s}"),
+            "2026-06-20",
+            context(
+                "ART98",
+                "TG_WITHHOLDING_ART98_NON_RESIDENT",
+                2000,
+                50000,
+                10000,
+                &tp98,
+            ),
+            10000,
+        ),
+        (
+            format!("e99j-{s}"),
+            "2026-07-10",
+            context("ART99", "TG_WITHHOLDING_ART99_5", 500, 100000, 5000, &tp99),
+            5000,
+        ),
+        (format!("eold-{s}"), "2026-06-05", "{}".to_owned(), 7000),
+    ] {
+        sqlx::query(
+            "INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, tax_context_json, created_at)
+             VALUES ($1, $2, 'HA', $3, 'Retenue fictive', 'DRAFT', $4, 'now')",
+        )
+        .bind(&id)
+        .bind(&tenant)
+        .bind(date)
+        .bind(&ctx)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO journal_lines
+             (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role)
+             VALUES ($1, $2, $3, 1, '447', 0, $4, 'WITHHOLDING')",
+        )
+        .bind(format!("l-{id}"))
+        .bind(&tenant)
+        .bind(&id)
+        .bind(amount)
+        .execute(&pool)
+        .await?;
+        // Contrepartie equilibree puis transition POSTED : le garde
+        // de naissance refuse une ecriture creee directement POSTED.
+        sqlx::query(
+            "INSERT INTO journal_lines
+             (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role)
+             VALUES ($1, $2, $3, 2, '604', $4, 0, 'OTHER')",
+        )
+        .bind(format!("ld-{id}"))
+        .bind(&tenant)
+        .bind(&id)
+        .bind(amount)
+        .execute(&pool)
+        .await?;
+        sqlx::query("UPDATE journal_entries SET status = 'POSTED', posted_at = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(date)
+            .execute(&pool)
+            .await?;
+    }
+    let token = Uuid::new_v4().simple().to_string();
+    let token_other = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-smoke".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other.clone(),
+                actor_id: "pg-smoke-other".to_owned(),
+                token: token_other.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+    // Marquage cabinet sur PG (migration 0031), audité.
+    let (status, patched) = request(
+        app.clone(),
+        &token,
+        "PATCH",
+        &format!("/tenants/{tenant}/third-parties/{tp99}"),
+        r#"{"withholding_subject":true}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["withholding_subject"], true);
+    // Récap juin borné : 5 000 (art. 99) + 10 000 (art. 98),
+    // juillet et ancienne écriture exclues.
+    let (status, recap) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/withholdings?from=2026-06-01&to=2026-06-30"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{recap}");
+    assert_eq!(recap["total_xof"], "15000");
+    let months = recap["months"].as_array().expect("months");
+    assert_eq!(months.len(), 2, "{recap}");
+    assert!(months
+        .iter()
+        .any(|m| m["nature"] == "ART99" && m["deadline"] == "2026-07-15"));
+    assert!(months
+        .iter()
+        .any(|m| m["nature"] == "ART98" && m["deadline"] == "2026-07-31"));
+    let suppliers = recap["suppliers"].as_array().expect("suppliers");
+    assert_eq!(suppliers.len(), 2, "{recap}");
+    // Isolation : l'autre tenant ne lit pas ce récap.
+    let (status, _) = request(
+        app,
+        &token_other,
+        "GET",
+        &format!("/tenants/{tenant}/withholdings?from=2026-06-01&to=2026-06-30"),
         "",
     )
     .await?;

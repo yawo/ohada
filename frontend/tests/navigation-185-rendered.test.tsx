@@ -18,6 +18,7 @@ const EXPECTED = [
   { label: "Grand livre", href: "/ledger" },
   { label: "États", href: "/etats" },
   { label: "Rapprochement", href: "/reconciliation" },
+  { label: "Retenues TG", href: "/withholdings" },
   { label: "Importer", href: "/upload" },
   { label: "Réglages", href: "/settings" },
 ]
@@ -55,6 +56,10 @@ function mockApi(route: string) {
       })
     if (path === `/tenants/${TENANT}/journals`)
       return Response.json({ journals: [] })
+    if (path === `/tenants/${TENANT}/withholdings`)
+      return Response.json({ from: "2026-06-01", to: "2026-06-30", months: [], suppliers: [], total_xof: "0" })
+    if (path === `/tenants/${TENANT}/third-parties`)
+      return Response.json({ third_parties: [] })
     return Response.json({ error: "not found" }, { status: 404 })
   }))
   render(

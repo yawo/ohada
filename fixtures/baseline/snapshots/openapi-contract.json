@@ -157,6 +157,15 @@
     "/tenants/{tenant_id}/third-parties": [
       "get"
     ],
+    "/tenants/{tenant_id}/third-parties/{third_party_id}": [
+      "patch"
+    ],
+    "/tenants/{tenant_id}/withholdings": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/withholdings/attestation": [
+      "get"
+    ],
     "/webhooks/whatsapp": [
       "get",
       "post"
@@ -259,5 +268,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "9c71f09ccfb8fc74a56ca8fd69180f70d1acab1296542cf5c727ed99b388f559"
+  "sha256_canonical": "871787587fe87d5f6dbe873ea2f3a1223444de8e06f6c0c9ccf5ff9dddc1dd7d"
 }

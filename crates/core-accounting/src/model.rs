@@ -267,6 +267,9 @@ pub enum HitlReasonCode {
     ExtractionInconsistent,
     /// Proposition IA : validation humaine systematique, meme a confiance elevee (#92).
     HumanValidationRequired,
+    /// Retenue à la source TG (#192) : motif explicite à relire
+    /// (inconnu, dispense, pack sans mapping), non bloquant.
+    WithholdingReview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

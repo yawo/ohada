@@ -159,24 +159,24 @@ const EMBEDDED_CURRENT_PACKS: [EmbeddedPack; 3] = [
         ],
     },
     EmbeddedPack {
-        manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v2-1/manifest.yaml"),
+        manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v2-2/manifest.yaml"),
         files: &[
             (
-                "country-packs/tg/tg-2026-v2-1/tax_rules.yaml",
-                include_bytes!("../../../../country-packs/tg/tg-2026-v2-1/tax_rules.yaml"),
+                "country-packs/tg/tg-2026-v2-2/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2-2/tax_rules.yaml"),
             ),
             (
-                "country-packs/tg/tg-2026-v2-1/hitl_policies.yaml",
-                include_bytes!("../../../../country-packs/tg/tg-2026-v2-1/hitl_policies.yaml"),
+                "country-packs/tg/tg-2026-v2-2/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2-2/hitl_policies.yaml"),
             ),
             (
-                "country-packs/tg/tg-2026-v2-1/journal_codes.yaml",
-                include_bytes!("../../../../country-packs/tg/tg-2026-v2-1/journal_codes.yaml"),
+                "country-packs/tg/tg-2026-v2-2/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2-2/journal_codes.yaml"),
             ),
             (
-                "country-packs/tg/tg-2026-v2-1/vat_account_mappings.yaml",
+                "country-packs/tg/tg-2026-v2-2/vat_account_mappings.yaml",
                 include_bytes!(
-                    "../../../../country-packs/tg/tg-2026-v2-1/vat_account_mappings.yaml"
+                    "../../../../country-packs/tg/tg-2026-v2-2/vat_account_mappings.yaml"
                 ),
             ),
         ],
@@ -214,7 +214,30 @@ const EMBEDDED_CURRENT_PACKS: [EmbeddedPack; 3] = [
 /// reporté sur le pack courant ni sur le dernier pack. Aucun
 /// nouveau traitement ne peut les recevoir par l'affectation
 /// explicite.
-const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 6] = [
+const EMBEDDED_REREAD_PACKS: [EmbeddedPack; 7] = [
+    EmbeddedPack {
+        manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v2-1/manifest.yaml"),
+        files: &[
+            (
+                "country-packs/tg/tg-2026-v2-1/tax_rules.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2-1/tax_rules.yaml"),
+            ),
+            (
+                "country-packs/tg/tg-2026-v2-1/hitl_policies.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2-1/hitl_policies.yaml"),
+            ),
+            (
+                "country-packs/tg/tg-2026-v2-1/journal_codes.yaml",
+                include_bytes!("../../../../country-packs/tg/tg-2026-v2-1/journal_codes.yaml"),
+            ),
+            (
+                "country-packs/tg/tg-2026-v2-1/vat_account_mappings.yaml",
+                include_bytes!(
+                    "../../../../country-packs/tg/tg-2026-v2-1/vat_account_mappings.yaml"
+                ),
+            ),
+        ],
+    },
     EmbeddedPack {
         manifest_yaml: include_str!("../../../../country-packs/tg/tg-2026-v2/manifest.yaml"),
         files: &[
@@ -497,7 +520,7 @@ impl CountryPackResolver {
     pub fn explicit_pack_id(country: CountryCode) -> &'static str {
         match country {
             CountryCode::Ci => "ci-2026-v2-1",
-            CountryCode::Tg => "tg-2026-v2-1",
+            CountryCode::Tg => "tg-2026-v2-2",
             // #112 : affectation explicite SN 1.2.0 published,
             // e-facture hors périmètre ; création tenant gardée par
             // OHADA_SN_ENABLED, aucun repli CI/TG.
@@ -780,10 +803,10 @@ mod tests {
     const SPECS_JOURNALS: &[u8] = include_bytes!("../../../../specs/journal_codes.yaml");
 
     #[test]
-    fn embedded_current_packs_are_ci_v2_1_reviewed_tg_v2_1_and_sn_v1_2_published() {
+    fn embedded_current_packs_are_ci_v2_1_reviewed_tg_v2_2_and_sn_v1_2_published() {
         let resolver = CountryPackResolver::embedded().expect("embedded packs load");
         // Registre de relecture complet vs jeu courant affectable.
-        assert_eq!(resolver.packs().len(), 9);
+        assert_eq!(resolver.packs().len(), 10);
         let current_ids: Vec<&str> = resolver
             .current_packs()
             .iter()
@@ -791,12 +814,13 @@ mod tests {
             .collect();
         assert_eq!(
             current_ids,
-            ["ci-2026-v2-1", "tg-2026-v2-1", "sn-2026-v1-2"]
+            ["ci-2026-v2-1", "tg-2026-v2-2", "sn-2026-v1-2"]
         );
         assert!(resolver.is_current_pack("ci-2026-v2-1"));
         assert!(!resolver.is_current_pack("ci-2026-v1"));
         assert!(!resolver.is_current_pack("ci-2026-v2"));
-        assert!(resolver.is_current_pack("tg-2026-v2-1"));
+        assert!(resolver.is_current_pack("tg-2026-v2-2"));
+        assert!(!resolver.is_current_pack("tg-2026-v2-1"));
         assert!(!resolver.is_current_pack("tg-2026-v2"));
         assert!(!resolver.is_current_pack("tg-2026-v1"));
         assert!(resolver.is_current_pack("sn-2026-v1-2"));
@@ -808,7 +832,7 @@ mod tests {
         );
         assert_eq!(
             CountryPackResolver::explicit_pack_id(CountryCode::Tg),
-            "tg-2026-v2-1"
+            "tg-2026-v2-2"
         );
         assert_eq!(
             CountryPackResolver::explicit_pack_id(CountryCode::Sn),
@@ -891,8 +915,8 @@ mod tests {
         let tg = resolver
             .resolve_explicit(CountryCode::Tg, "2026-06-15")
             .expect("TG current resolves");
-        assert_eq!(tg.manifest.pack_id, "tg-2026-v2-1");
-        assert_eq!(tg.manifest.pack_version, "2.1.0");
+        assert_eq!(tg.manifest.pack_id, "tg-2026-v2-2");
+        assert_eq!(tg.manifest.pack_version, "2.2.0");
         // published : les sept mappings TVA (revue 2026-12-23)
         // et les six règles fiscales restantes (revue 2026-12-24)
         // sont vérifiés ; FEC documentaire seulement, sans
@@ -941,17 +965,56 @@ mod tests {
             .expert_validation
             .as_ref()
             .expect("expert validation preserved");
-        assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-24"));
-        assert!(validation.sources[0].contains("4431/4441/4449/4451/4452/4453/4454"));
+        assert_eq!(validation.reviewed_on.as_deref(), Some("2026-12-28"));
+        assert!(validation.sources[1].contains("447"));
         let mappings = tg.vat_mapping_book().expect("real VAT mappings loaded");
-        assert_eq!(mappings.mappings.len(), 7);
+        assert_eq!(mappings.mappings.len(), 9);
         assert!(mappings.mappings.iter().all(|mapping| mapping.verified));
         assert!(tg.unverified_vat_mapping_reasons().is_empty());
         assert_eq!(
             tg.manifest.content_hash,
+            "sha256:7622a5d070d379a8e8e4bedf5a9c226347fc04812f703a0da10f113e58733811"
+        );
+        assert_eq!(tg.provenance().pack_version, "2.2.0");
+        // #192 : les deux mappings de retenue partagent le compte
+        // collectif 447, vérifiés, libellés exacts ; jamais 4478.
+        for (role, label) in [
+            (
+                crate::country_pack::VatMappingRole::TgWithholdingArt99Resident,
+                "Retenues art. 99 LPF, prestataires résidents",
+            ),
+            (
+                crate::country_pack::VatMappingRole::TgWithholdingArt98NonResident,
+                "Retenues art. 98 LPF, non-résidents",
+            ),
+        ] {
+            let mapping = mappings.find(role).expect("withholding mapping");
+            assert_eq!(mapping.account_code, "447");
+            assert_eq!(mapping.label, label);
+            assert!(mapping.verified);
+        }
+        // tg-2026-v2-1 intact en relecture seule par triplet
+        // exact : l'ancien triplet ne résout jamais vers v2-2 et
+        // v2-1 n'est plus affectable aux nouveaux traitements.
+        let old_tg = resolver
+            .resolve_named(CountryCode::Tg, "tg-2026-v2-1")
+            .expect("TG v2-1 reread");
+        assert_eq!(old_tg.manifest.pack_version, "2.1.0");
+        assert_eq!(
+            old_tg.manifest.content_hash,
             "sha256:8e0b9dd2699f69d35f4555cab312e293006c562031d57263cd28f18e883966c1"
         );
-        assert_eq!(tg.provenance().pack_version, "2.1.0");
+        assert_eq!(
+            resolver
+                .resolve_provenance(CountryCode::Tg, &old_tg.provenance())
+                .expect("old triplet exact")
+                .provenance(),
+            old_tg.provenance()
+        );
+        assert!(matches!(
+            resolver.resolve(CountryCode::Tg, "tg-2026-v2-1", "2026-06-15"),
+            Err(CountryPackError::UnknownPackId(_))
+        ));
 
         // SN 1.2.0 published, e-facture hors périmètre : 5 règles
         // vérifiées, aucune règle e-facture, 8 mappings vérifiés.
@@ -1023,7 +1086,7 @@ mod tests {
             "tax_rules CI 2.1.0 : revue partielle, pas la copie v1"
         );
         assert_eq!(
-            EMBEDDED_REREAD_PACKS[4].files[0].1, CI_SPECS_TAX,
+            EMBEDDED_REREAD_PACKS[6].files[0].1, CI_SPECS_TAX,
             "tax_rules CI v1 intact à l'octet en relecture"
         );
         assert_eq!(
@@ -1035,34 +1098,42 @@ mod tests {
             "tax_rules TG v2-1 : six règles revues, pas la copie v1"
         );
         assert_eq!(
-            EMBEDDED_REREAD_PACKS[0].files[0].1, TG_SPECS_TAX,
+            EMBEDDED_REREAD_PACKS[1].files[0].1, TG_SPECS_TAX,
             "tax_rules TG v2 intact à l'octet"
         );
         assert_eq!(
-            EMBEDDED_REREAD_PACKS[1].files[0].1, TG_SPECS_TAX,
+            EMBEDDED_REREAD_PACKS[2].files[0].1, TG_SPECS_TAX,
             "tax_rules TG v1 intact à l'octet"
         );
-        // Mappings TVA inchangés à l'octet entre 2.0.0 et 2.1.0.
-        assert_eq!(
+        // #192 : règles/politiques/journaux inchangés à l'octet
+        // entre 2.1.0 (relecture) et 2.2.0 (courant) ; seuls les
+        // mappings gagnent les deux retenues 447.
+        for index in 0..3 {
+            assert_eq!(
+                EMBEDDED_CURRENT_PACKS[1].files[index].1, EMBEDDED_REREAD_PACKS[0].files[index].1,
+                "fichier TG inchangé entre 2.1.0 et 2.2.0"
+            );
+        }
+        assert_ne!(
             EMBEDDED_CURRENT_PACKS[1].files[3].1, EMBEDDED_REREAD_PACKS[0].files[3].1,
-            "vat_account_mappings inchangé"
+            "vat_account_mappings augmenté des retenues #192"
         );
         // CI/TG : HITL/journaux copies specs. SN : politiques
         // propres, 1.2.0 identiques à 1.1.0.
         for embedded in EMBEDDED_CURRENT_PACKS[..2]
             .iter()
-            .chain(&EMBEDDED_REREAD_PACKS[..2])
-            .chain(&EMBEDDED_REREAD_PACKS[4..])
+            .chain(&EMBEDDED_REREAD_PACKS[..3])
+            .chain(&EMBEDDED_REREAD_PACKS[5..])
         {
             assert_eq!(embedded.files[1].1, SPECS_HITL);
             assert_eq!(embedded.files[2].1, SPECS_JOURNALS);
         }
         assert_eq!(
-            EMBEDDED_REREAD_PACKS[3].files[1].1,
+            EMBEDDED_REREAD_PACKS[4].files[1].1,
             EMBEDDED_CURRENT_PACKS[2].files[1].1
         );
         assert_eq!(
-            EMBEDDED_REREAD_PACKS[3].files[2].1,
+            EMBEDDED_REREAD_PACKS[4].files[2].1,
             EMBEDDED_CURRENT_PACKS[2].files[2].1
         );
     }
@@ -1090,7 +1161,7 @@ mod tests {
                 Err(CountryPackError::UnknownPackId(_))
             ));
         }
-        for pack_id in ["tg-2026-v2", "tg-2026-v1"] {
+        for pack_id in ["tg-2026-v2-1", "tg-2026-v2", "tg-2026-v1"] {
             assert!(matches!(
                 resolver
                     .clone()
@@ -1269,7 +1340,7 @@ mod tests {
             .explicit_pack(CountryCode::Tg)
             .expect("TG current")
             .clone();
-        assert_eq!(current.manifest.pack_id, "tg-2026-v2-1");
+        assert_eq!(current.manifest.pack_id, "tg-2026-v2-2");
         // Historique fictif : même identifiant, version 1.0.0,
         // période close fin 2026, empreinte recalculée.
         let mut historical = current.clone();
@@ -1289,7 +1360,7 @@ mod tests {
             vec![current.clone()],
             vec![historical],
         )
-        .expect("registry with two versions of tg-2026-v2-1");
+        .expect("registry with two versions of tg-2026-v2-2");
         let reread = resolver
             .resolve_provenance(CountryCode::Tg, &historical_provenance)
             .expect("exact historical triplet resolves");
@@ -1316,7 +1387,7 @@ mod tests {
         ));
         // Nom seul ambigu, affectation courante inchangée.
         assert!(matches!(
-            resolver.resolve_named(CountryCode::Tg, "tg-2026-v2-1"),
+            resolver.resolve_named(CountryCode::Tg, "tg-2026-v2-2"),
             Err(CountryPackError::AmbiguousPackId(_))
         ));
         assert_eq!(
@@ -1344,12 +1415,12 @@ mod tests {
             .explicit_pack(CountryCode::Ci)
             .expect("CI current")
             .clone();
-        // tg-2026-v2-1 (affecté par défaut à TG) seulement en
+        // tg-2026-v2-2 (affecté par défaut à TG) seulement en
         // relecture ; seul ci-2026-v2-1 est courant.
         let resolver =
             CountryPackResolver::from_current_and_reread_packs(vec![ci], vec![tg_v2.clone()])
                 .expect("registry with TG pack in reread only");
-        assert!(!resolver.is_current_pack("tg-2026-v2-1"));
+        assert!(!resolver.is_current_pack("tg-2026-v2-2"));
         assert!(matches!(
             resolver.resolve_explicit(CountryCode::Tg, "2026-06-15"),
             Err(CountryPackError::UnknownPackId(_))
@@ -1359,13 +1430,13 @@ mod tests {
             Err(CountryPackError::UnknownPackId(_))
         ));
         assert!(matches!(
-            resolver.resolve(CountryCode::Tg, "tg-2026-v2-1", "2026-06-15"),
+            resolver.resolve(CountryCode::Tg, "tg-2026-v2-2", "2026-06-15"),
             Err(CountryPackError::UnknownPackId(_))
         ));
         assert!(matches!(
             resolver
                 .clone()
-                .with_explicit_assignment(CountryCode::Tg, "tg-2026-v2-1"),
+                .with_explicit_assignment(CountryCode::Tg, "tg-2026-v2-2"),
             Err(CountryPackError::UnknownPackId(_))
         ));
         // Relecture par triplet exact toujours possible.
@@ -1411,7 +1482,7 @@ mod tests {
         assert!(matches!(
             resolver.resolve_explicit(CountryCode::Tg, "2025-12-31"),
             Err(CountryPackError::PackNotEffectiveOnDate { ref pack_id, .. })
-                if pack_id == "tg-2026-v2-1"
+                if pack_id == "tg-2026-v2-2"
         ));
         assert!(matches!(
             resolver.resolve_explicit(CountryCode::Tg, ""),

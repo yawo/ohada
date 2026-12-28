@@ -42,6 +42,8 @@ MIGRATIONS = {
         ROOT / "migrations/sqlite/0028_demo_link_operator_targets_cascade.sql",
         ROOT / "migrations/0029_wave_statement_sync.sql",
         ROOT / "migrations/0030_wave_sync_claims.sql",
+        ROOT / "migrations/0031_third_party_withholding_subject.sql",
+        ROOT / "migrations/sqlite/0032_hitl_reason_withholding_review_sqlite.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -75,6 +77,8 @@ MIGRATIONS = {
         ROOT / "migrations/pg/0028_demo_link_operator_targets_cascade.sql",
         ROOT / "migrations/0029_wave_statement_sync.sql",
         ROOT / "migrations/0030_wave_sync_claims.sql",
+        ROOT / "migrations/0031_third_party_withholding_subject.sql",
+        ROOT / "migrations/pg/0032_hitl_reason_withholding_review_pg.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"

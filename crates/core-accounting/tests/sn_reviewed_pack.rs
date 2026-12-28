@@ -278,6 +278,6 @@ fn sn_published_v1_2_loader_and_reviewed_v1_1_publish_refused() {
             .expect("TG")
             .manifest()
             .pack_id,
-        "tg-2026-v2-1"
+        "tg-2026-v2-2"
     );
 }

@@ -20,6 +20,11 @@ import { ConfidenceBadge } from "@/components/ocr/ConfidenceBadge"
 import { DocumentViewer, OcrReview } from "@/components/ocr/OcrReview"
 import { ArrowLeft, Check, ChevronRight, FileText, Info, Lock, PenLine, TriangleAlert } from "lucide-react"
 import { formatXof } from "@/lib/money"
+import {
+  formatRateBp,
+  withholdingFromTaxContext,
+  withholdingMotiveFromTaxContext,
+} from "@/features/withholding/withholding"
 import { cn } from "@/lib/utils"
 import {
   parseExtraction,
@@ -83,6 +88,7 @@ type Resolution =
 function CorrectionForm({
   taskId,
   initialLines,
+  withholding,
   note,
   disabled,
   onPendingChange,
@@ -90,6 +96,8 @@ function CorrectionForm({
 }: {
   taskId: string
   initialLines: JournalLineView[]
+  /** Retenue TG persistée (#192), corrigeable taux/assiette/montant. */
+  withholding: { rateBp: number; baseXof: string } | null
   note: string
   /** Une autre résolution est en cours : aucune double soumission. */
   disabled: boolean
@@ -108,14 +116,36 @@ function CorrectionForm({
       tax_rule_id: line.tax_rule_id,
     })),
   )
+  const [withholdingRateBp, setWithholdingRateBp] = useState(
+    withholding?.rateBp ?? 0,
+  )
+  const [withholdingBase, setWithholdingBase] = useState(
+    withholding?.baseXof ?? "0",
+  )
+  const withholdingChanged =
+    withholding !== null &&
+    (withholdingRateBp !== withholding.rateBp ||
+      withholdingBase !== withholding.baseXof)
   const [errors, setErrors] = useState<string[]>([])
   const [dirty, setDirty] = useState(false)
   const submitting = useRef(false)
-  const validation = validateCorrectionLines(lines, note)
+  const validation = validateCorrectionLines(
+      lines,
+      note,
+      withholdingChanged
+        ? { rate_bp: withholdingRateBp, base_xof: withholdingBase }
+        : null,
+    )
   const summary = summarizeCorrectionLines(lines)
   const correct = useMutation({
     mutationFn: () => {
-      const validation = validateCorrectionLines(lines, note)
+      const validation = validateCorrectionLines(
+      lines,
+      note,
+      withholdingChanged
+        ? { rate_bp: withholdingRateBp, base_xof: withholdingBase }
+        : null,
+    )
       if (!validation.ok) throw new Error(validation.errors.join(" "))
       return correctHitlTask(taskId, validation.body)
     },
@@ -137,6 +167,34 @@ function CorrectionForm({
       current.map((line, i) => (i === index ? { ...line, ...patch } : line)),
     )
   }
+  function applyWithholding(rateBp: number, base: string) {
+    if (!/^\d+$/.test(base.trim())) return
+    const amount = Number(
+      (BigInt(base.trim()) * BigInt(rateBp) + 5000n) / 10000n,
+    )
+    setDirty(true)
+    setErrors([])
+    setLines((current) => {
+      const withholdingIndex = current.findIndex(
+        (line) => line.line_role === "WITHHOLDING",
+      )
+      const supplierIndex = current.findIndex(
+        (line) => line.line_role === "THIRD_PARTY",
+      )
+      if (withholdingIndex < 0 || supplierIndex < 0) return current
+      const oldAmount = Number(current[withholdingIndex].credit || "0")
+      return current.map((line, index) => {
+        if (index === withholdingIndex)
+          return { ...line, debit: "0", credit: String(amount) }
+        if (index === supplierIndex)
+          return {
+            ...line,
+            credit: String(Number(line.credit || "0") + oldAmount - amount),
+          }
+        return line
+      })
+    })
+  }
   const formDisabled = disabled || correct.isPending
   return (
     <form
@@ -144,7 +202,13 @@ function CorrectionForm({
       onSubmit={(event) => {
         event.preventDefault()
         if (formDisabled || submitting.current) return
-        const currentValidation = validateCorrectionLines(lines, note)
+        const currentValidation = validateCorrectionLines(
+      lines,
+      note,
+      withholdingChanged
+        ? { rate_bp: withholdingRateBp, base_xof: withholdingBase }
+        : null,
+    )
         if (!currentValidation.ok) {
           setErrors(currentValidation.errors)
           return
@@ -222,6 +286,47 @@ function CorrectionForm({
           </li>
         ))}
       </ul>
+      {withholding !== null && (
+        <fieldset className="grid gap-2 rounded-md border p-3 sm:grid-cols-2">
+          <legend className="px-1 text-sm font-semibold">
+            Retenue à la source (TG)
+          </legend>
+          <label className="grid gap-1 text-xs">
+            Taux corrigé (%)
+            <input
+              className="min-w-0 rounded-md border bg-background px-2 py-1.5 text-sm"
+              disabled={formDisabled}
+              inputMode="decimal"
+              value={String(withholdingRateBp / 100)}
+              onChange={(event) => {
+                const pct = Number(event.target.value.replace(",", "."))
+                if (!Number.isFinite(pct)) return
+                const rateBp = Math.round(pct * 100)
+                setWithholdingRateBp(rateBp)
+                applyWithholding(rateBp, withholdingBase)
+              }}
+            />
+          </label>
+          <label className="grid gap-1 text-xs">
+            Assiette HT corrigée (XOF, note requise si changée)
+            <input
+              className="min-w-0 rounded-md border bg-background px-2 py-1.5 text-sm"
+              disabled={formDisabled}
+              inputMode="numeric"
+              value={withholdingBase}
+              onChange={(event) => {
+                setWithholdingBase(event.target.value)
+                applyWithholding(withholdingRateBp, event.target.value)
+              }}
+            />
+          </label>
+          <p className="text-xs text-muted-foreground sm:col-span-2">
+            Le montant de la ligne de retenue et la contrepartie fournisseur
+            sont rééquilibrés exactement ; la correction est auditée avec
+            l'original. Une écriture déséquilibrée est refusée.
+          </p>
+        </fieldset>
+      )}
       <p role="status" className="text-sm">
         Totaux : débit {formatXof(summary.totalDebit)} · crédit{" "}
         {formatXof(summary.totalCredit)} ·{" "}
@@ -403,6 +508,10 @@ export function HitlDetail({
   const provenance =
     extractionView?.packProvenance ??
     provenanceFromTaxContext(data.entry?.tax_context)
+  const withholdingView = withholdingFromTaxContext(data.entry?.tax_context)
+  const withholdingMotive = withholdingMotiveFromTaxContext(
+    data.entry?.tax_context,
+  )
   const airsiRatePct =
     extractionView?.lines.find((line) => line.airsiRatePct !== null)
       ?.airsiRatePct ?? null
@@ -792,6 +901,58 @@ export function HitlDetail({
                       Retenue AIRSI sur cet achat : <strong className="text-[var(--review-ink)]">{formatXof(proposal.total_airsi_xof).replace(/ /g, " ")}</strong>.
                     </p>
                   )}
+                  {withholdingView !== null && (
+                    <div
+                      aria-label="Retenue à la source"
+                      className="mt-3 rounded-lg border border-[var(--review-rule)] bg-[var(--review-sand)] p-4 text-sm"
+                    >
+                      <p className="font-semibold">
+                        Retenue à la source — art.{" "}
+                        {withholdingView.nature === "ART98" ? "98" : "99"} LPF
+                        (Togo)
+                      </p>
+                      <dl className="mt-2 grid gap-1 sm:grid-cols-2">
+                        <div>
+                          <dt className="text-xs text-[var(--review-dim)]">Assiette HT</dt>
+                          <dd className="font-semibold">{formatXof(withholdingView.base_xof)}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-xs text-[var(--review-dim)]">Taux</dt>
+                          <dd className="font-semibold">{formatRateBp(withholdingView.rate_bp)}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-xs text-[var(--review-dim)]">
+                            Montant retenu (compte {withholdingView.account_code})
+                          </dt>
+                          <dd className="font-semibold">{formatXof(withholdingView.amount_xof)}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-xs text-[var(--review-dim)]">Échéance de reversement</dt>
+                          <dd className="font-semibold">{withholdingView.deadline}</dd>
+                        </div>
+                      </dl>
+                      <p className="mt-2 text-[13px] text-[var(--review-dim)]">
+                        Règle {withholdingView.rule_id} · {withholdingView.account_label}
+                        {withholdingView.annexe_nominative_required
+                          ? " · annexe nominative obligatoire au versement"
+                          : ""}
+                      </p>
+                      {withholdingView.motive && (
+                        <p className="mt-1 text-[13px]">{withholdingView.motive.message}</p>
+                      )}
+                    </div>
+                  )}
+                  {withholdingView === null && withholdingMotive !== null && (
+                    <div
+                      aria-label="Retenue à la source"
+                      className="mt-3 rounded-lg border border-dashed border-[var(--review-rule)] p-4 text-sm"
+                    >
+                      <p className="font-semibold">Retenue à la source — aucune retenue proposée</p>
+                      <p className="mt-1 text-[13px] text-[var(--review-dim)]">
+                        {withholdingMotive.message}
+                      </p>
+                    </div>
+                  )}
                   {proposal?.status === "PROPOSED" && !isOpen && data.task.status === "CORRECTED" && (
                     <p className="mt-2 text-sm text-[var(--review-dim)]">
                       Les lignes ci-dessus sont les lignes corrigées comptabilisées.
@@ -905,7 +1066,7 @@ export function HitlDetail({
             </div>
             {resolve.isError && <p role="alert" className="text-sm text-destructive">{resolve.error.message}</p>}
             {showCorrect && (
-              <CorrectionForm taskId={taskId} initialLines={data.lines} note={note} disabled={resolve.isPending} onPendingChange={setCorrecting} onDone={(response) => { setShowCorrect(false); setResolution({ kind: "correction", response }) }} />
+              <CorrectionForm taskId={taskId} initialLines={data.lines} withholding={withholdingView ? { rateBp: withholdingView.rate_bp, baseXof: withholdingView.base_xof } : null} note={note} disabled={resolve.isPending} onPendingChange={setCorrecting} onDone={(response) => { setShowCorrect(false); setResolution({ kind: "correction", response }) }} />
             )}
           </>
         )}

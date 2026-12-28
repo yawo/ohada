@@ -13,6 +13,10 @@
 use crate::country_pack::{VatAccountMappingBook, VatMappingRole};
 use crate::model::{AccountCatalog, AccountCode, CountryCode, LineRole, Side, Xof};
 use crate::tax::{TaxRuleBook, TaxRuleKind};
+use crate::withholding::{
+    decide_tg_withholding, WithholdingDecision, WithholdingFacts, WithholdingMotive,
+    WithholdingOutcome,
+};
 use serde::Serialize;
 
 /// Compte fournisseur, contrepartie créditrice d'une facture d'achat.
@@ -100,6 +104,11 @@ pub struct PurchaseProposalInput {
     pub total_vat: Option<i64>,
     pub total_ttc: Option<i64>,
     pub suggestions: Vec<SuggestedPurchaseAccount>,
+    /// Faits de retenue TG (#192) assemblés par l'appelant
+    /// (marquage cabinet du tiers + attestation/dispense/NIF de
+    /// l'extraction). `None` hors TG ou tiers non résolu : aucune
+    /// retenue, comportement antérieur inchangé (CI/SN compris).
+    pub withholding_facts: Option<WithholdingFacts>,
 }
 
 /// Motif de refus, affichable tel quel. Aucune écriture n'est créée.
@@ -246,6 +255,13 @@ pub struct PurchaseEntryProposal {
     /// proposition reste PENDING_HITL, jamais de POSTED sans
     /// action humaine.
     pub hitl_warnings: Vec<HitlWarning>,
+    /// Retenue TG appliquée (#192), ligne créditrice au compte du
+    /// mapping pack et contrepartie fournisseur nette. `None` si
+    /// aucune retenue ; le motif explicite est alors dans
+    /// `withholding_motive` quand des faits TG étaient fournis.
+    pub withholding: Option<Box<WithholdingDecision>>,
+    pub withholding_motive: Option<Box<WithholdingMotive>>,
+    pub total_withholding_xof: i64,
     pub total_debit_xof: i64,
     pub total_credit_xof: i64,
 }
@@ -759,12 +775,84 @@ pub fn propose_purchase_entry_with_vat_mappings(
             candidate_rank: None,
         });
     }
+    // --- Retenue TG art. 98/99 (#192) : assiette brute HT des
+    // lignes de prestations (charges 61/62/63 suggérées), taux et
+    // compte du pack résolu, jamais en dur. Contrepartie
+    // fournisseur au net (TTC - retenue), équilibre exact ; la
+    // proposition reste PENDING_HITL (ADR-001). Hors TG ou sans
+    // faits, aucun changement (CI/SN inchangés).
+    let (withholding, withholding_motive) = match (&input.withholding_facts, input.country) {
+        (Some(facts), CountryCode::Tg) => {
+            let base: i64 = lines
+                .iter()
+                .filter(|line| line.role == LineRole::Principal)
+                .filter(|line| {
+                    line.account_code.starts_with("61")
+                        || line.account_code.starts_with("62")
+                        || line.account_code.starts_with("63")
+                })
+                .map(|line| line.amount_xof)
+                .sum();
+            let document_date = input.issue_date.as_deref().unwrap_or_default();
+            match decide_tg_withholding(facts, base, document_date, tax_book, vat_mappings) {
+                WithholdingOutcome::Applied(decision) => {
+                    let motive = decision.motive.clone();
+                    (Some(decision), Some(Box::new(motive)))
+                }
+                WithholdingOutcome::None(motive) => {
+                    // Motif explicite visible en revue : inconnu,
+                    // dispense, pack sans mapping… jamais silencieux
+                    // quand le cabinet/extraction a fourni des faits.
+                    hitl_warnings.push(HitlWarning {
+                        policy_id: format!("TG_WITHHOLDING_{}", motive.code),
+                        detail: motive.message.clone(),
+                    });
+                    (None, Some(Box::new(motive)))
+                }
+            }
+        }
+        _ => (None, None),
+    };
+    let withholding_amount = withholding
+        .as_ref()
+        .map(|decision| decision.amount_xof)
+        .unwrap_or(0);
+    if withholding_amount >= total_ttc && withholding_amount > 0 {
+        return ProposalOutcome::Refused(vec![ProposalRefusal::new(
+            ProposalRefusalCode::TotalsInconsistent,
+            "Retenue supérieure ou égale au TTC : contrepartie fournisseur nette impossible, aucune écriture proposée.",
+        )]);
+    }
+    if let Some(decision) = &withholding {
+        let mut account_refusals = Vec::new();
+        check_counterpart_account(
+            catalog,
+            &decision.account_code,
+            "retenue à la source",
+            &mut account_refusals,
+        );
+        if !account_refusals.is_empty() {
+            return ProposalOutcome::Refused(account_refusals);
+        }
+        lines.push(ProposedEntryLine {
+            line_no: 0,
+            line_ref: None,
+            account_code: decision.account_code.clone(),
+            side: Side::Credit,
+            amount_xof: decision.amount_xof,
+            role: LineRole::Withholding,
+            label: Some(decision.account_label.clone()),
+            tax_rule_id: Some(decision.rule_id.clone()),
+            confidence_bp: None,
+            candidate_rank: None,
+        });
+    }
     lines.push(ProposedEntryLine {
         line_no: 0,
         line_ref: None,
         account_code: SUPPLIER_ACCOUNT.to_owned(),
         side: Side::Credit,
-        amount_xof: total_ttc,
+        amount_xof: total_ttc - withholding_amount,
         role: LineRole::ThirdParty,
         label: input.supplier_name.clone(),
         tax_rule_id: None,
@@ -787,6 +875,9 @@ pub fn propose_purchase_entry_with_vat_mappings(
         total_ttc_xof: total_ttc,
         total_airsi_xof: 0,
         hitl_warnings,
+        withholding,
+        withholding_motive,
+        total_withholding_xof: withholding_amount,
         total_debit_xof: total_debit,
         total_credit_xof: total_ttc,
     })
@@ -864,6 +955,7 @@ mod tests {
             total_vat: totals.1,
             total_ttc: totals.2,
             suggestions,
+            withholding_facts: None,
         }
     }
 
@@ -998,6 +1090,127 @@ mod tests {
     ) -> ProposalOutcome {
         let book = TaxRuleBook::for_country(CountryCode::Tg).expect("tg tax book");
         propose_purchase_entry_with_vat_mappings(input, &catalog(), &book, mappings)
+    }
+
+    fn tg_v2_2_mappings() -> VatAccountMappingBook {
+        VatAccountMappingBook::from_yaml(include_str!(
+            "../../../country-packs/tg/tg-2026-v2-2/vat_account_mappings.yaml"
+        ))
+        .expect("tg-2026-v2-2 mappings")
+    }
+
+    fn withholding_facts() -> crate::withholding::WithholdingFacts {
+        crate::withholding::WithholdingFacts {
+            third_party_id: Some("tp-fictif".to_owned()),
+            supplier_name: Some("Prestataire Fictif".to_owned()),
+            subject: Some(true),
+            is_resident: Some(true),
+            attestation: crate::withholding::AttestationFact::PresentValidDate,
+            attestation_reference: Some("ATT-FICTIVE".to_owned()),
+            attestation_expiry: Some("2026-12-31".to_owned()),
+            attestation_confidence_bp: Some(9_500),
+            has_nif: true,
+            exemption_valid: false,
+            exemption_reference: None,
+            match_ambiguous: false,
+        }
+    }
+
+    /// #192 : retenue sur le brut HT des prestations, 401 au net,
+    /// ligne 447 rôle Withholding, équilibre exact au XOF.
+    #[test]
+    fn tg_withholding_balanced_supplier_net() {
+        let mut input = tg_input("622");
+        input.issue_date = Some("2026-06-15".to_owned());
+        input.withholding_facts = Some(withholding_facts());
+        let ProposalOutcome::Proposed(proposal) =
+            propose_tg_with_mappings(&input, Some(&tg_v2_2_mappings()))
+        else {
+            panic!("expected proposal");
+        };
+        let withholding = proposal.withholding.expect("withholding applied");
+        assert_eq!(withholding.base_xof, 100_000);
+        assert_eq!(withholding.amount_xof, 3_000);
+        assert_eq!(proposal.total_withholding_xof, 3_000);
+        let line_447 = proposal
+            .lines
+            .iter()
+            .find(|line| line.role == LineRole::Withholding)
+            .expect("withholding line");
+        assert_eq!(line_447.account_code, "447");
+        assert_eq!(line_447.side, Side::Credit);
+        assert_eq!(line_447.amount_xof, 3_000);
+        assert_eq!(
+            line_447.tax_rule_id.as_deref(),
+            Some("TG_WITHHOLDING_ART99_3")
+        );
+        let supplier = proposal
+            .lines
+            .iter()
+            .find(|line| line.account_code == SUPPLIER_ACCOUNT)
+            .expect("supplier line");
+        assert_eq!(supplier.amount_xof, 118_000 - 3_000);
+        assert_eq!(proposal.total_debit_xof, proposal.total_credit_xof);
+        assert_eq!(proposal.total_credit_xof, 118_000);
+    }
+
+    /// #192 : assiette = seules lignes de prestations (62/63),
+    /// jamais les biens ni le TTC ; inconnu = aucune retenue +
+    /// motif explicite ; CI inchangé même avec des faits.
+    #[test]
+    fn tg_withholding_base_service_lines_only_and_unknown() {
+        let mut input = input(
+            vec![
+                line("L1", Some(100_000), Some(1800), Some(18_000), Some(118_000)),
+                line("L2", Some(50_000), Some(1800), Some(9_000), Some(59_000)),
+            ],
+            vec![suggestion("L1", Some("622")), suggestion("L2", Some("604"))],
+            (Some(150_000), Some(27_000), Some(177_000)),
+        );
+        input.country = CountryCode::Tg;
+        input.issue_date = Some("2026-06-15".to_owned());
+        input.withholding_facts = Some(withholding_facts());
+        let ProposalOutcome::Proposed(proposal) =
+            propose_tg_with_mappings(&input, Some(&tg_v2_2_mappings()))
+        else {
+            panic!("expected proposal");
+        };
+        assert_eq!(
+            proposal.withholding.expect("applied").base_xof,
+            100_000,
+            "biens 604 exclus de l'assiette"
+        );
+
+        let mut unknown = tg_input("622");
+        unknown.issue_date = Some("2026-06-15".to_owned());
+        let mut facts = withholding_facts();
+        facts.subject = None;
+        unknown.withholding_facts = Some(facts);
+        let ProposalOutcome::Proposed(proposal) =
+            propose_tg_with_mappings(&unknown, Some(&tg_v2_2_mappings()))
+        else {
+            panic!("expected proposal");
+        };
+        assert!(proposal.withholding.is_none());
+        assert_eq!(
+            proposal.withholding_motive.expect("motive").code,
+            "SUBJECT_UNKNOWN"
+        );
+        assert!(proposal
+            .lines
+            .iter()
+            .all(|line| line.role != LineRole::Withholding));
+        assert_eq!(proposal.total_debit_xof, proposal.total_credit_xof);
+
+        // CI : faits ignorés, aucune ligne de retenue.
+        let mut ci = tg_input("622");
+        ci.country = CountryCode::Ci;
+        ci.withholding_facts = Some(withholding_facts());
+        let ProposalOutcome::Proposed(proposal) = propose(&ci) else {
+            panic!("expected CI proposal");
+        };
+        assert!(proposal.withholding.is_none());
+        assert!(proposal.withholding_motive.is_none());
     }
 
     fn tg_input(account: &str) -> PurchaseProposalInput {

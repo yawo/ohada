@@ -378,6 +378,31 @@ avant décision humaine.
 
 ### 3.3 Retenues à la source — prestataires résidents (art. 99 LPF)
 
+- [x] **TG-WITHHOLDING-COMPTE-447** — Décision produit (#192), source :
+  confirmation écrite de l'expert-comptable togolais : les retenues
+  art. 99 (résidents) et art. 98 (non-résidents) sont comptabilisées
+  au **crédit du compte collectif `447`** « État, impôts retenus à la
+  source » (imputable, CREDIT au catalogue), subdivision selon le plan
+  de comptes du cabinet. Ni `4478` (réservé aux retenues AIRSI CI,
+  § 2.3) ni nouveau sous-compte `447x` créé par le produit ; la nature
+  (art. 98/99) est distinguée par le rôle et la règle, pas par le
+  compte. Mappings `TG_WITHHOLDING_ART99_RESIDENT` (« Retenues art. 99
+  LPF, prestataires résidents ») et `TG_WITHHOLDING_ART98_NON_RESIDENT`
+  (« Retenues art. 98 LPF, non-résidents »), `verified: true`, portés
+  par le pack `tg-2026-v2-2` (2.2.0, publié, affecté aux nouveaux
+  traitements TG) : copie de `tg-2026-v2-1` (2.1.0) augmentée de ces
+  deux mappings, `tg-2026-v2-1` intact et résoluble par triplet exact
+  en relecture seule — aucun dossier existant n'est réinterprété et
+  l'ancien triplet ne résout jamais vers le pack muté. Le moteur ne
+  code jamais `447` en dur : il résout le rôle dans les données du
+  pack. Assiette : brut HT des lignes de prestations ; contrepartie
+  fournisseur `401` au net (TTC − retenue), équilibre exact ;
+  proposition toujours `PENDING_HITL` (ADR-001), marquage
+  « assujetti » et résidence saisis par le cabinet sur le tiers,
+  jamais déduits par l'IA ; inconnu = aucune retenue, motif explicite.
+  - Validé : [x] — Validateur : expert-comptable togolais
+    (confirmation écrite citée, non reproduite)
+
 - [x] **TG_WITHHOLDING_ART99_3** — Énoncé actuel : retenue de 3 % pour un
   prestataire résident avec attestation de régularité fiscale en cours de
   validité (art. 99 LPF). Versement au plus tard le 15 du mois suivant,

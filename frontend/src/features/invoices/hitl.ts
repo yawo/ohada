@@ -425,6 +425,7 @@ export type CorrectionValidation =
 export function validateCorrectionLines(
   lines: CorrectionLineForm[],
   note?: string,
+  withholding?: { rate_bp: number; base_xof: string } | null,
 ): CorrectionValidation {
   const errors: string[] = []
   if (lines.length < 2) {
@@ -483,7 +484,13 @@ export function validateCorrectionLines(
   if (errors.length > 0) return { ok: false, errors }
   return {
     ok: true,
-    body: { note: note?.trim() ? note.trim() : null, lines: bodyLines },
+    body: {
+      note: note?.trim() ? note.trim() : null,
+      lines: bodyLines,
+      // Correction explicite de la retenue TG (#192), auditée
+      // côté serveur avec trace de l'original.
+      ...(withholding ? { withholding } : {}),
+    },
   }
 }
 

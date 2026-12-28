@@ -57,6 +57,33 @@ pub enum VatMappingRole {
     /// pack n'est tenu de le porter, aucun branchement moteur.
     #[serde(rename = "SN_WITHHOLDING_ART200_201")]
     SnWithholdingArt200201,
+    /// Retenues TG art. 99 LPF, prestataires résidents (#192) :
+    /// compte collectif 447 confirmé par écrit par l'expert
+    /// togolais (crédit, subdivision selon le plan de comptes),
+    /// jamais 4478 (AIRSI CI) ni un nouveau 447x. Rôle optionnel,
+    /// hors des sept rôles TVA requis.
+    #[serde(rename = "TG_WITHHOLDING_ART99_RESIDENT")]
+    TgWithholdingArt99Resident,
+    /// Retenues TG art. 98 LPF, prestataires non-résidents
+    /// (#192) : même compte collectif 447 que l'art. 99, nature
+    /// distinguée par le rôle et la règle, pas par le compte.
+    #[serde(rename = "TG_WITHHOLDING_ART98_NON_RESIDENT")]
+    TgWithholdingArt98NonResident,
+}
+
+impl VatMappingRole {
+    /// Rôles de retenue à la source : plusieurs natures peuvent
+    /// partager le même compte collectif (447 TG art. 98/99),
+    /// la distinction vit dans le rôle et la règle fiscale.
+    pub fn is_withholding(self) -> bool {
+        matches!(
+            self,
+            Self::AirsiWithholding
+                | Self::SnWithholdingArt200201
+                | Self::TgWithholdingArt99Resident
+                | Self::TgWithholdingArt98NonResident
+        )
+    }
 }
 
 impl VatMappingRole {
@@ -134,7 +161,12 @@ impl VatAccountMappingBook {
         }
         let mut ids = BTreeSet::new();
         let mut roles = BTreeSet::new();
-        let mut accounts = BTreeSet::new();
+        // Compte -> rôles qui le portent : un compte collectif de
+        // retenues peut être partagé entre natures de retenue
+        // (447 TG art. 98/99, #192), jamais avec un rôle TVA ni
+        // entre rôles TVA.
+        let mut accounts: std::collections::BTreeMap<&str, Vec<VatMappingRole>> =
+            std::collections::BTreeMap::new();
         for mapping in &self.mappings {
             if mapping.id.trim().is_empty() || !ids.insert(mapping.id.as_str()) {
                 return Err(invalid(format!("id dupliqué ou vide: {}", mapping.id)));
@@ -156,12 +188,17 @@ impl VatAccountMappingBook {
                     mapping.account_code
                 )));
             }
-            if !accounts.insert(mapping.account_code.as_str()) {
+            let sharing = accounts.entry(mapping.account_code.as_str()).or_default();
+            if !sharing.is_empty()
+                && !(mapping.role.is_withholding()
+                    && sharing.iter().all(|role| role.is_withholding()))
+            {
                 return Err(invalid(format!(
                     "compte dupliqué: {}",
                     mapping.account_code
                 )));
             }
+            sharing.push(mapping.role);
             if mapping.label.trim().is_empty() || mapping.source.trim().is_empty() {
                 return Err(invalid(format!(
                     "libellé ou source manquant: {}",

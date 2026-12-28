@@ -113,7 +113,7 @@ fn embedded_resolver_sn_assignment_is_published_v1_2_no_fallback() {
             .expect("TG")
             .manifest()
             .pack_id,
-        "tg-2026-v2-1"
+        "tg-2026-v2-2"
     );
 }
 
