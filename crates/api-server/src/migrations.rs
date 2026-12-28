@@ -171,6 +171,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0031_third_party_withholding_subject.sql",
         include_str!("../../../migrations/0031_third_party_withholding_subject.sql"),
     ),
+    (
+        "0032_hitl_reason_withholding_review_sqlite.sql",
+        include_str!("../../../migrations/sqlite/0032_hitl_reason_withholding_review_sqlite.sql"),
+    ),
 ];
 
 /// (nom de version, contenu SQL) dans l'ordre d'application PostgreSQL.
@@ -303,6 +307,10 @@ const PG_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0031_third_party_withholding_subject.sql",
         include_str!("../../../migrations/0031_third_party_withholding_subject.sql"),
+    ),
+    (
+        "0032_hitl_reason_withholding_review_pg.sql",
+        include_str!("../../../migrations/pg/0032_hitl_reason_withholding_review_pg.sql"),
     ),
 ];
 
@@ -539,6 +547,51 @@ mod tests {
             !tables.contains(&"account_embeddings".to_string()),
             "account_embeddings must be absent without the sqlite-vec extension"
         );
+        let _ = std::fs::remove_file(&dir);
+        Ok(())
+    }
+
+    /// #192 : sur le schema reel migre (pas le schema de test fait
+    /// main), le motif WITHHOLDING_REVIEW est accepte par le CHECK
+    /// 0032 et un code inconnu reste refuse.
+    #[tokio::test]
+    async fn sqlite_hitl_reason_withholding_review_check() -> Result<()> {
+        let dir = std::env::temp_dir().join("ohada-migration-0032-test.db");
+        let _ = std::fs::remove_file(&dir);
+        let file_url = format!("sqlite:{}", dir.display());
+        run_migrations_with_vec_extension(&file_url, None).await?;
+        let options =
+            sqlx::sqlite::SqliteConnectOptions::from_str(&file_url)?.create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at)
+             VALUES ('tenant-tg', 'Cabinet fictif', 'TG', 'now');
+             INSERT INTO journal_codes (tenant_id, code, label, kind)
+             VALUES ('tenant-tg', 'HA', 'Journal des achats', 'PURCHASES');
+             INSERT INTO journal_entries
+               (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('entry-wh', 'tenant-tg', 'HA', '2026-06-15', 'facture fictive',
+                     'PENDING_HITL', 'now');
+             INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at)
+             VALUES ('task-wh', 'tenant-tg', 'entry-wh', 'OPEN', 'now');
+             INSERT INTO hitl_reasons
+               (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json)
+             VALUES ('reason-wh', 'tenant-tg', 'task-wh', 'WITHHOLDING_REVIEW',
+                     'WARNING', 'TG_WITHHOLDING_SUBJECT_UNKNOWN', '{}');",
+        )
+        .execute(&pool)
+        .await?;
+        let bogus = sqlx::query(
+            "INSERT INTO hitl_reasons
+               (id, tenant_id, task_id, reason_code, severity)
+             VALUES ('reason-bogus', 'tenant-tg', 'task-wh', 'CODE_INCONNU', 'WARNING')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(bogus.is_err(), "unknown reason code must stay refused");
         let _ = std::fs::remove_file(&dir);
         Ok(())
     }
