@@ -1256,6 +1256,8 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants",
     "/tenants/:tenant_id/accounts",
     "/tenants/:tenant_id/tax-rules",
+    "/tenants/:tenant_id/reports/trial-balance",
+    "/tenants/:tenant_id/reports/vat",
     "/tenants/:tenant_id/documents/:doc_id/file",
     "/tenants/:tenant_id/settings",
     "/tenants/:tenant_id/financial-accounts",
@@ -2337,6 +2339,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/tenants/:tenant_id/accounts", get(list_accounts))
         .route("/tenants/:tenant_id/tax-rules", get(list_tax_rules))
+        .route(
+            "/tenants/:tenant_id/reports/trial-balance",
+            get(report_trial_balance),
+        )
+        .route("/tenants/:tenant_id/reports/vat", get(report_vat))
         .route("/tenants/:tenant_id/journals", get(list_journals))
         .route("/tenants/:tenant_id/third-parties", get(list_third_parties))
         .route(
@@ -5086,6 +5093,431 @@ async fn list_tax_rules(
         })
         .collect();
     Ok(Json(json!({ "country": country, "tax_rules": tax_rules })))
+}
+
+/// Période d'un état (#193) : `from`/`to` obligatoires, dates
+/// `YYYY-MM-DD` réelles, bornes inclusives, `from <= to`. Toute
+/// période invalide est refusée (400), jamais corrigée en silence.
+#[derive(Deserialize)]
+struct ReportPeriodQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+fn valid_report_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let parse =
+        |range: std::ops::Range<usize>| value.get(range).and_then(|part| part.parse::<i64>().ok());
+    let (Some(year), Some(month), Some(day)) = (parse(0..4), parse(5..7), parse(8..10)) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || day < 1 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= days_in_month
+}
+
+fn report_period(query: &ReportPeriodQuery) -> Result<(&str, &str), ApiError> {
+    let (Some(from), Some(to)) = (query.from.as_deref(), query.to.as_deref()) else {
+        return Err(bad_request("invalid period: from and to are required"));
+    };
+    if !valid_report_date(from) || !valid_report_date(to) || from > to {
+        return Err(bad_request("invalid period"));
+    }
+    Ok((from, to))
+}
+
+/// Pays du dossier pour un état (#193) : tenant du principal
+/// seulement (déjà contrôlé par `require_tenant_path`). Un dossier
+/// SN flag fermé reste hors service, sans repli CI/TG (#112).
+async fn report_tenant_country(state: &AppState, tenant_id: &str) -> Result<CountryCode, ApiError> {
+    let Some(tenant) = load_tenant_ledger_settings(&state.pool, tenant_id).await? else {
+        return Err(bad_request("tenant not registered"));
+    };
+    if tenant.country == CountryCode::Sn && !state.sn_enabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SN tenant out of service: SN disabled by feature flag OHADA_SN_ENABLED",
+        ));
+    }
+    Ok(tenant.country)
+}
+
+fn country_code_label(country: CountryCode) -> &'static str {
+    match country {
+        CountryCode::Ci => "CI",
+        CountryCode::Tg => "TG",
+        CountryCode::Sn => "SN",
+    }
+}
+
+/// `GET /tenants/{tenant_id}/reports/trial-balance?from&to` (#193,
+/// scope read) : balance générale de la période. Comptes
+/// mouvementés seulement (écritures POSTED, dates inclusives,
+/// extournes comprises : elles compensent naturellement), tri par
+/// code, totaux généraux, solde signé (débit - crédit) et sens.
+/// Montants i64 XOF sérialisés en string. Aucun à-nouveau inventé :
+/// `has_opening_entry` dit si le dossier porte une écriture POSTED
+/// sur un journal d'à-nouveaux (kind OPENING), à quelque date que
+/// ce soit ; l'écran l'indique quand il n'y en a aucune.
+async fn report_trial_balance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<ReportPeriodQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let (from, to) = report_period(&query)?;
+    let country = report_tenant_country(&state, &tenant_id).await?;
+    let rows = sqlx::query(
+        "SELECT l.account_code AS account_code, a.label AS label, \
+                CAST(COALESCE(SUM(l.debit), 0) AS BIGINT) AS total_debit_xof, \
+                CAST(COALESCE(SUM(l.credit), 0) AS BIGINT) AS total_credit_xof \
+         FROM journal_entries e \
+         JOIN journal_lines l ON l.tenant_id = e.tenant_id AND l.entry_id = e.id \
+         LEFT JOIN accounts a ON a.code = l.account_code \
+         WHERE e.tenant_id = $1 AND e.status = 'POSTED' \
+           AND e.entry_date >= $2 AND e.entry_date <= $3 \
+         GROUP BY l.account_code, a.label \
+         ORDER BY l.account_code",
+    )
+    .bind(&tenant_id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut accounts = Vec::with_capacity(rows.len());
+    let mut total_debit = 0i64;
+    let mut total_credit = 0i64;
+    for row in &rows {
+        let debit: i64 = row.try_get("total_debit_xof")?;
+        let credit: i64 = row.try_get("total_credit_xof")?;
+        total_debit = total_debit
+            .checked_add(debit)
+            .ok_or_else(ApiError::internal)?;
+        total_credit = total_credit
+            .checked_add(credit)
+            .ok_or_else(ApiError::internal)?;
+        let balance = debit.checked_sub(credit).ok_or_else(ApiError::internal)?;
+        accounts.push(json!({
+            "account_code": row.try_get::<String, _>("account_code")?,
+            "label": row.try_get::<Option<String>, _>("label")?,
+            "total_debit_xof": debit.to_string(),
+            "total_credit_xof": credit.to_string(),
+            "balance_xof": balance.to_string(),
+            "balance_side": if balance > 0 { "DEBIT" } else if balance < 0 { "CREDIT" } else { "ZERO" },
+        }));
+    }
+    let opening_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM journal_entries e \
+         JOIN journal_codes j ON j.tenant_id = e.tenant_id AND j.code = e.journal_code \
+         WHERE e.tenant_id = $1 AND e.status = 'POSTED' AND j.kind = 'OPENING'",
+    )
+    .bind(&tenant_id)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(Json(json!({
+        "tenant_id": tenant_id,
+        "country_code": country_code_label(country),
+        "from": from,
+        "to": to,
+        "accounts": accounts,
+        "total_debit_xof": total_debit.to_string(),
+        "total_credit_xof": total_credit.to_string(),
+        "has_opening_entry": opening_count > 0,
+    })))
+}
+
+/// Rôles TVA de mouvement de l'état (#193), dans l'ordre d'affichage :
+/// collectée puis récupérable ventilée par nature. Les comptes
+/// viennent du pack résolu pour le dossier, jamais en dur ; les
+/// rôles optionnels (AIRSI, retenues SN) sont hors état TVA.
+fn vat_report_roles() -> [core_accounting::country_pack::VatMappingRole; 5] {
+    use core_accounting::country_pack::VatMappingRole;
+    [
+        VatMappingRole::VatCollected,
+        VatMappingRole::VatRecoverableFixedAssets,
+        VatMappingRole::VatRecoverablePurchases,
+        VatMappingRole::VatRecoverableOther1,
+        VatMappingRole::VatRecoverableOther2,
+    ]
+}
+
+fn vat_role_name(role: core_accounting::country_pack::VatMappingRole) -> &'static str {
+    use core_accounting::country_pack::VatMappingRole;
+    match role {
+        VatMappingRole::VatDue => "VAT_DUE",
+        VatMappingRole::VatCreditCarryForward => "VAT_CREDIT_CARRY_FORWARD",
+        VatMappingRole::VatRecoverableFixedAssets => "VAT_RECOVERABLE_FIXED_ASSETS",
+        VatMappingRole::VatRecoverablePurchases => "VAT_RECOVERABLE_PURCHASES",
+        VatMappingRole::VatRecoverableOther1 => "VAT_RECOVERABLE_OTHER_1",
+        VatMappingRole::VatRecoverableOther2 => "VAT_RECOVERABLE_OTHER_2",
+        VatMappingRole::VatCollected => "VAT_COLLECTED",
+        VatMappingRole::AirsiWithholding => "AIRSI_WITHHOLDING",
+        VatMappingRole::SnWithholdingArt200201 => "SN_WITHHOLDING_ART200_201",
+    }
+}
+
+/// `GET /tenants/{tenant_id}/reports/vat?from&to` (#193, scope
+/// read) : état TVA de la période, par rôle du pack résolu pour le
+/// dossier (aucun compte en dur, multi-pays par les rôles).
+/// Collectée = crédit - débit du compte du rôle VAT_COLLECTED sur
+/// les écritures POSTED de la période (extournes comprises) ;
+/// récupérable par nature = débit - crédit de chaque rôle
+/// VAT_RECOVERABLE_* ; net = collectée - récupérable totale, porté
+/// par le rôle VAT_DUE si positif, VAT_CREDIT_CARRY_FORWARD si
+/// négatif. La base HT est reprise des lignes PRINCIPAL des mêmes
+/// écritures quand elle existe (jamais recalculée à l'envers depuis
+/// la TVA) ; sans ligne principale, ou quand une écriture mélange
+/// plusieurs natures récupérables sans ventilation possible, la
+/// base de la nature concernée est `null`, pas une fausse valeur.
+/// Un mapping non vérifié du pack est signalé
+/// (`unverified_mappings`) sans bloquer l'état ni la balance.
+async fn report_vat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<ReportPeriodQuery>,
+) -> Result<Json<Value>, ApiError> {
+    use core_accounting::country_pack::{CountryPackResolver, VatMappingRole};
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let (from, to) = report_period(&query)?;
+    let country = report_tenant_country(&state, &tenant_id).await?;
+    let embedded;
+    let resolver = match &state.country_pack_resolver {
+        Some(injected) => injected.as_ref(),
+        None => {
+            embedded = CountryPackResolver::embedded().map_err(|_| ApiError::internal())?;
+            embedded
+        }
+    };
+    let pack = resolver
+        .explicit_pack(country)
+        .map_err(|_| ApiError::internal())?;
+    let book = pack.vat_mapping_book().ok_or_else(ApiError::internal)?;
+    let unverified_mappings: Vec<Value> = VatMappingRole::REQUIRED
+        .iter()
+        .filter_map(|role| book.find(*role))
+        .filter(|mapping| !mapping.verified)
+        .map(|mapping| {
+            json!({
+                "role": vat_role_name(mapping.role),
+                "account_code": mapping.account_code,
+                "label": mapping.label,
+                "verified": false,
+            })
+        })
+        .collect();
+    // Lignes des écritures POSTED de la période portant au moins
+    // une ligne sur un compte TVA du pack : mouvements TVA et
+    // lignes principales (base HT) des mêmes écritures.
+    let vat_accounts: Vec<&str> = vat_report_roles()
+        .iter()
+        .filter_map(|role| book.find(*role))
+        .map(|mapping| mapping.account_code.as_str())
+        .collect();
+    let placeholders = vat_accounts
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format!("${}", index + 4))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = {
+        let sql = format!(
+            "SELECT e.id AS entry_id, l.account_code AS account_code, \
+                    l.debit AS debit, l.credit AS credit, l.line_role AS line_role \
+             FROM journal_entries e \
+             JOIN journal_lines l ON l.tenant_id = e.tenant_id AND l.entry_id = e.id \
+             WHERE e.tenant_id = $1 AND e.status = 'POSTED' \
+               AND e.entry_date >= $2 AND e.entry_date <= $3 \
+               AND EXISTS (SELECT 1 FROM journal_lines v \
+                           WHERE v.tenant_id = e.tenant_id AND v.entry_id = e.id \
+                             AND v.account_code IN ({placeholders})) \
+             ORDER BY e.id, l.line_no"
+        );
+        let mut query = sqlx::query(&sql).bind(&tenant_id).bind(from).bind(to);
+        for account in &vat_accounts {
+            query = query.bind(*account);
+        }
+        query.fetch_all(&state.pool).await?
+    };
+    // Agrégation par rôle, arithmétique i64 contrôlée.
+    struct RoleTotals {
+        amount: i64,
+        base: i64,
+        has_base: bool,
+        base_ambiguous: bool,
+    }
+    let roles = vat_report_roles();
+    let mut totals: Vec<RoleTotals> = roles
+        .iter()
+        .map(|_| RoleTotals {
+            amount: 0,
+            base: 0,
+            has_base: false,
+            base_ambiguous: false,
+        })
+        .collect();
+    let role_index = |account_code: &str| {
+        roles.iter().position(|role| {
+            book.find(*role)
+                .is_some_and(|mapping| mapping.account_code == account_code)
+        })
+    };
+    let mut current_entry: Option<String> = None;
+    let mut entry_roles: Vec<usize> = Vec::new();
+    let mut entry_principal_debit = 0i64;
+    let mut entry_principal_credit = 0i64;
+    let mut entry_has_principal = false;
+    // Clôture d'une écriture : base HT reprise des lignes
+    // principales, du côté de la nature (collectée : crédit -
+    // débit ; récupérable : débit - crédit).
+    macro_rules! close_entry {
+        () => {
+            if current_entry.is_some() {
+                let recoverable_roles: Vec<usize> = entry_roles
+                    .iter()
+                    .copied()
+                    .filter(|index| roles[*index] != VatMappingRole::VatCollected)
+                    .collect();
+                for index in &entry_roles {
+                    if !entry_has_principal {
+                        continue;
+                    }
+                    if roles[*index] == VatMappingRole::VatCollected {
+                        let base = entry_principal_credit
+                            .checked_sub(entry_principal_debit)
+                            .ok_or_else(ApiError::internal)?;
+                        totals[*index].base = totals[*index]
+                            .base
+                            .checked_add(base)
+                            .ok_or_else(ApiError::internal)?;
+                        totals[*index].has_base = true;
+                    } else if recoverable_roles.len() == 1 {
+                        let base = entry_principal_debit
+                            .checked_sub(entry_principal_credit)
+                            .ok_or_else(ApiError::internal)?;
+                        totals[*index].base = totals[*index]
+                            .base
+                            .checked_add(base)
+                            .ok_or_else(ApiError::internal)?;
+                        totals[*index].has_base = true;
+                    } else {
+                        // Plusieurs natures récupérables dans la même
+                        // écriture : la base principale ne se ventile
+                        // pas sans inventer, elle est signalée absente.
+                        totals[*index].base_ambiguous = true;
+                    }
+                }
+            }
+        };
+    }
+    for row in &rows {
+        let entry_id: String = row.try_get("entry_id")?;
+        if current_entry.as_deref() != Some(entry_id.as_str()) {
+            close_entry!();
+            current_entry = Some(entry_id);
+            entry_roles.clear();
+            entry_principal_debit = 0;
+            entry_principal_credit = 0;
+            entry_has_principal = false;
+        }
+        let account_code: String = row.try_get("account_code")?;
+        let debit: i64 = row.try_get("debit")?;
+        let credit: i64 = row.try_get("credit")?;
+        if let Some(index) = role_index(&account_code) {
+            let movement = if roles[index] == VatMappingRole::VatCollected {
+                credit.checked_sub(debit)
+            } else {
+                debit.checked_sub(credit)
+            }
+            .ok_or_else(ApiError::internal)?;
+            totals[index].amount = totals[index]
+                .amount
+                .checked_add(movement)
+                .ok_or_else(ApiError::internal)?;
+            if !entry_roles.contains(&index) {
+                entry_roles.push(index);
+            }
+        } else if row.try_get::<String, _>("line_role")? == "PRINCIPAL" {
+            entry_has_principal = true;
+            entry_principal_debit = entry_principal_debit
+                .checked_add(debit)
+                .ok_or_else(ApiError::internal)?;
+            entry_principal_credit = entry_principal_credit
+                .checked_add(credit)
+                .ok_or_else(ApiError::internal)?;
+        }
+    }
+    close_entry!();
+    let mut role_rows = Vec::with_capacity(roles.len());
+    let mut collected = 0i64;
+    let mut recoverable_total = 0i64;
+    for (index, role) in roles.iter().enumerate() {
+        let mapping = book.find(*role).ok_or_else(ApiError::internal)?;
+        if *role == VatMappingRole::VatCollected {
+            collected = totals[index].amount;
+        } else {
+            recoverable_total = recoverable_total
+                .checked_add(totals[index].amount)
+                .ok_or_else(ApiError::internal)?;
+        }
+        role_rows.push(json!({
+            "role": vat_role_name(*role),
+            "account_code": mapping.account_code,
+            "label": mapping.label,
+            "verified": mapping.verified,
+            "amount_xof": totals[index].amount.to_string(),
+            "base_xof": if totals[index].has_base && !totals[index].base_ambiguous {
+                json!(totals[index].base.to_string())
+            } else {
+                Value::Null
+            },
+        }));
+    }
+    let net = collected
+        .checked_sub(recoverable_total)
+        .ok_or_else(ApiError::internal)?;
+    let net_role = if net >= 0 {
+        VatMappingRole::VatDue
+    } else {
+        VatMappingRole::VatCreditCarryForward
+    };
+    let net_mapping = book.find(net_role).ok_or_else(ApiError::internal)?;
+    Ok(Json(json!({
+        "tenant_id": tenant_id,
+        "country_code": country_code_label(country),
+        "pack_id": pack.manifest().pack_id,
+        "pack_version": pack.manifest().pack_version,
+        "from": from,
+        "to": to,
+        "roles": role_rows,
+        "collected_xof": collected.to_string(),
+        "recoverable_total_xof": recoverable_total.to_string(),
+        "net": {
+            "role": vat_role_name(net_role),
+            "account_code": net_mapping.account_code,
+            "label": net_mapping.label,
+            "verified": net_mapping.verified,
+            "amount_xof": net.checked_abs().ok_or_else(ApiError::internal)?.to_string(),
+            "signed_amount_xof": net.to_string(),
+            "side": if net > 0 { "DUE" } else if net < 0 { "CREDIT_CARRY_FORWARD" } else { "ZERO" },
+        },
+        "unverified_mappings": unverified_mappings,
+    })))
 }
 
 async fn list_journals(
@@ -14342,6 +14774,617 @@ mod tests {
         assert_eq!(unavailable_status, StatusCode::SERVICE_UNAVAILABLE);
         let _ = std::fs::remove_dir_all(&storage_dir);
         Ok(())
+    }
+
+    /// #193 : écriture persistée de fixture (état + lignes), via le
+    /// pool du harness — les états sont ensuite lus par le vrai
+    /// chemin HTTP, jamais par un helper d'agrégation.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_report_entry(
+        pool: &AnyPool,
+        tenant_id: &str,
+        entry_id: &str,
+        journal_code: &str,
+        entry_date: &str,
+        status: &str,
+        reverses_entry_id: Option<&str>,
+        lines: &[(&str, i64, i64, &str)],
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO journal_entries \
+             (id, tenant_id, journal_code, entry_date, description, status, \
+              reverses_entry_id, created_at, posted_at) \
+             VALUES ($1, $2, $3, $4, 'fixture etats 193', $5, $6, 'now', $7)",
+        )
+        .bind(entry_id)
+        .bind(tenant_id)
+        .bind(journal_code)
+        .bind(entry_date)
+        .bind(status)
+        .bind(reverses_entry_id)
+        .bind(if status == "POSTED" {
+            Some(entry_date)
+        } else {
+            None
+        })
+        .execute(pool)
+        .await?;
+        for (index, (account_code, debit, credit, line_role)) in lines.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO journal_lines \
+                 (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(format!("{entry_id}-l{}", index + 1))
+            .bind(tenant_id)
+            .bind(entry_id)
+            .bind(i64::try_from(index + 1)?)
+            .bind(account_code)
+            .bind(debit)
+            .bind(credit)
+            .bind(line_role)
+            .execute(pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// #193 : dossier TG fictif complet (vente, achats, transport,
+    /// services extérieurs, immobilisation, extourne, écritures non
+    /// POSTED, à-nouveau) + dossier CI fictif. Balance : comptes
+    /// mouvementés seulement, totaux débit = crédit, soldes signés,
+    /// extourne compensée, non-POSTED exclues, isolation tenant.
+    /// TVA TG : collectée, récupérable ventilée, bases HT reprises,
+    /// net crédit reporté ; TVA CI : mêmes états, comptes du pack
+    /// CI, net dû. Période vide explicite, période invalide refusée,
+    /// scope read exigé, tenant du principal seulement.
+    #[tokio::test]
+    async fn reports_trial_balance_and_vat_tg_ci() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        sqlx::raw_sql(
+            "INSERT INTO accounts (code, label, class, normal_balance, is_postable) VALUES \
+             ('241', 'Matériel fictif', 2, 'DEBIT', 1), \
+             ('4441', 'État, TVA due', 4, 'CREDIT', 1), \
+             ('4449', 'État, crédit de TVA à reporter', 4, 'DEBIT', 1) \
+             ON CONFLICT (code) DO NOTHING;",
+        )
+        .execute(&pool)
+        .await?;
+        // TG (tenant-b) : à-nouveau POSTED en janvier, hors période.
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r193-tg-opening",
+            "AN",
+            "2026-01-01",
+            "POSTED",
+            None,
+            &[("521", 5000, 0, "OTHER"), ("401", 0, 5000, "OTHER")],
+        )
+        .await?;
+        // Vente : base HT 100 000, TVA collectée 18 000.
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r193-tg-sale",
+            "VE",
+            "2026-12-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 118000, 0, "THIRD_PARTY"),
+                ("701", 0, 100000, "PRINCIPAL"),
+                ("4431", 0, 18000, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        // Achats / transport / services extérieurs / immobilisation.
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r193-tg-purchases",
+            "HA",
+            "2026-12-10",
+            "POSTED",
+            None,
+            &[
+                ("604", 50000, 0, "PRINCIPAL"),
+                ("4452", 9000, 0, "VAT_INPUT"),
+                ("401", 0, 59000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r193-tg-transport",
+            "HA",
+            "2026-12-11",
+            "POSTED",
+            None,
+            &[
+                ("611", 10000, 0, "PRINCIPAL"),
+                ("4453", 1800, 0, "VAT_INPUT"),
+                ("401", 0, 11800, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r193-tg-services",
+            "HA",
+            "2026-12-12",
+            "POSTED",
+            None,
+            &[
+                ("622", 20000, 0, "PRINCIPAL"),
+                ("4454", 3600, 0, "VAT_INPUT"),
+                ("401", 0, 23600, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r193-tg-fixed",
+            "HA",
+            "2026-12-13",
+            "POSTED",
+            None,
+            &[
+                ("241", 200000, 0, "PRINCIPAL"),
+                ("4451", 36000, 0, "VAT_INPUT"),
+                ("401", 0, 236000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        // Petite vente puis son extourne : solde revenu au net.
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r193-tg-sale2",
+            "VE",
+            "2026-12-20",
+            "POSTED",
+            None,
+            &[
+                ("411", 11800, 0, "THIRD_PARTY"),
+                ("701", 0, 10000, "PRINCIPAL"),
+                ("4431", 0, 1800, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "r193-tg-sale2-reversal",
+            "VE",
+            "2026-12-21",
+            "POSTED",
+            Some("r193-tg-sale2"),
+            &[
+                ("411", 0, 11800, "THIRD_PARTY"),
+                ("701", 10000, 0, "PRINCIPAL"),
+                ("4431", 1800, 0, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        // Non POSTED : exclues des deux états, montants énormes.
+        for (suffix, status) in [
+            ("pending", "PENDING_HITL"),
+            ("draft", "DRAFT"),
+            ("rejected", "REJECTED"),
+        ] {
+            seed_report_entry(
+                &pool,
+                "tenant-b",
+                &format!("r193-tg-{suffix}"),
+                "VE",
+                "2026-12-15",
+                status,
+                None,
+                &[
+                    ("411", 999000, 0, "THIRD_PARTY"),
+                    ("4431", 0, 999000, "VAT_OUTPUT"),
+                ],
+            )
+            .await?;
+        }
+        // CI (tenant-a) : vente > achats, net dû ; aucun à-nouveau.
+        seed_report_entry(
+            &pool,
+            "tenant-a",
+            "r193-ci-sale",
+            "VE",
+            "2026-12-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 236000, 0, "THIRD_PARTY"),
+                ("701", 0, 200000, "PRINCIPAL"),
+                ("4431", 0, 36000, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-a",
+            "r193-ci-purchases",
+            "HA",
+            "2026-12-10",
+            "POSTED",
+            None,
+            &[
+                ("604", 50000, 0, "PRINCIPAL"),
+                ("4452", 9000, 0, "VAT_INPUT"),
+                ("401", 0, 59000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+
+        // --- Balance TG, décembre 2026, bornes inclusives.
+        let (status, balance) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/trial-balance?from=2026-12-01&to=2026-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{balance}");
+        assert_eq!(balance["country_code"], "TG");
+        assert_eq!(balance["has_opening_entry"], true);
+        assert_eq!(balance["total_debit_xof"], "472000");
+        assert_eq!(balance["total_credit_xof"], "472000");
+        let accounts = balance["accounts"].as_array().expect("accounts");
+        let codes: Vec<&str> = accounts
+            .iter()
+            .filter_map(|row| row["account_code"].as_str())
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                "241", "401", "411", "4431", "4451", "4452", "4453", "4454", "604", "611", "622",
+                "701"
+            ],
+            "comptes mouvementés seulement, tri par code, 521 (à-nouveau janvier) absent"
+        );
+        let by_code = |code: &str| {
+            accounts
+                .iter()
+                .find(|row| row["account_code"] == code)
+                .expect("account row")
+                .clone()
+        };
+        // Extourne comprise : 4431 débit 1 800 / crédit 19 800.
+        assert_eq!(by_code("4431")["total_debit_xof"], "1800");
+        assert_eq!(by_code("4431")["total_credit_xof"], "19800");
+        assert_eq!(by_code("4431")["balance_xof"], "-18000");
+        assert_eq!(by_code("4431")["balance_side"], "CREDIT");
+        assert_eq!(by_code("411")["balance_xof"], "118000");
+        assert_eq!(by_code("411")["balance_side"], "DEBIT");
+        assert_eq!(by_code("401")["balance_xof"], "-330400");
+
+        // --- TVA TG : collectée 18 000, récupérable ventilée
+        // 36 000 + 9 000 + 1 800 + 3 600 = 50 400, net crédit 32 400.
+        let (status, vat) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/vat?from=2026-12-01&to=2026-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{vat}");
+        assert_eq!(vat["pack_id"], "tg-2026-v2-1");
+        assert_eq!(vat["collected_xof"], "18000");
+        assert_eq!(vat["recoverable_total_xof"], "50400");
+        assert_eq!(vat["net"]["role"], "VAT_CREDIT_CARRY_FORWARD");
+        assert_eq!(vat["net"]["account_code"], "4449");
+        assert_eq!(vat["net"]["amount_xof"], "32400");
+        assert_eq!(vat["net"]["signed_amount_xof"], "-32400");
+        assert_eq!(vat["net"]["side"], "CREDIT_CARRY_FORWARD");
+        assert_eq!(vat["unverified_mappings"].as_array().map(Vec::len), Some(0));
+        let roles = vat["roles"].as_array().expect("roles");
+        let by_role = |role: &str| {
+            roles
+                .iter()
+                .find(|row| row["role"] == role)
+                .expect("role row")
+                .clone()
+        };
+        assert_eq!(by_role("VAT_COLLECTED")["account_code"], "4431");
+        assert_eq!(by_role("VAT_COLLECTED")["amount_xof"], "18000");
+        assert_eq!(by_role("VAT_COLLECTED")["base_xof"], "100000");
+        assert_eq!(
+            by_role("VAT_RECOVERABLE_FIXED_ASSETS")["amount_xof"],
+            "36000"
+        );
+        assert_eq!(
+            by_role("VAT_RECOVERABLE_FIXED_ASSETS")["base_xof"],
+            "200000"
+        );
+        assert_eq!(by_role("VAT_RECOVERABLE_PURCHASES")["amount_xof"], "9000");
+        assert_eq!(by_role("VAT_RECOVERABLE_PURCHASES")["base_xof"], "50000");
+        assert_eq!(by_role("VAT_RECOVERABLE_OTHER_1")["account_code"], "4453");
+        assert_eq!(by_role("VAT_RECOVERABLE_OTHER_1")["amount_xof"], "1800");
+        assert_eq!(by_role("VAT_RECOVERABLE_OTHER_1")["base_xof"], "10000");
+        assert_eq!(by_role("VAT_RECOVERABLE_OTHER_2")["account_code"], "4454");
+        assert_eq!(by_role("VAT_RECOVERABLE_OTHER_2")["amount_xof"], "3600");
+        assert_eq!(by_role("VAT_RECOVERABLE_OTHER_2")["base_xof"], "20000");
+
+        // --- CI : mêmes états, pack CI, net dû 27 000 sur 4441,
+        // aucun à-nouveau, isolation (aucun montant TG).
+        let (status, vat_ci) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/vat?from=2026-12-01&to=2026-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{vat_ci}");
+        assert_eq!(vat_ci["pack_id"], "ci-2026-v2-1");
+        assert_eq!(vat_ci["collected_xof"], "36000");
+        assert_eq!(vat_ci["recoverable_total_xof"], "9000");
+        assert_eq!(vat_ci["net"]["role"], "VAT_DUE");
+        assert_eq!(vat_ci["net"]["account_code"], "4441");
+        assert_eq!(vat_ci["net"]["amount_xof"], "27000");
+        assert_eq!(vat_ci["net"]["side"], "DUE");
+        let (status, balance_ci) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/trial-balance?from=2026-12-01&to=2026-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{balance_ci}");
+        assert_eq!(balance_ci["has_opening_entry"], false);
+        assert_eq!(balance_ci["total_debit_xof"], "295000");
+        assert_eq!(balance_ci["total_credit_xof"], "295000");
+
+        // --- Période vide : état vide explicite, pas d'erreur.
+        let (status, empty) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/trial-balance?from=2027-02-01&to=2027-02-28",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["accounts"].as_array().map(Vec::len), Some(0));
+        assert_eq!(empty["total_debit_xof"], "0");
+        let (status, empty_vat) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/vat?from=2027-02-01&to=2027-02-28",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{empty_vat}");
+        assert_eq!(empty_vat["collected_xof"], "0");
+        assert_eq!(empty_vat["net"]["side"], "ZERO");
+        assert!(empty_vat["roles"][0]["base_xof"].is_null());
+
+        // --- Période invalide refusée.
+        for uri in [
+            "/tenants/tenant-b/reports/trial-balance",
+            "/tenants/tenant-b/reports/trial-balance?from=2026-12-31&to=2026-12-01",
+            "/tenants/tenant-b/reports/vat?from=2026-02-30&to=2026-03-01",
+            "/tenants/tenant-b/reports/vat?from=decembre&to=2026-12-31",
+        ] {
+            let (status, _) = fetch_json_req(app.clone(), &tokens.b, "GET", uri, "").await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
+
+        // --- Tenant du principal seulement + scope read exigé.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-a/reports/vat?from=2026-12-01&to=2026-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let hitl_only = "r193-hitl-only-token";
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+             VALUES ('r193-token', 'tenant-b', 'reviewer', $1, 'hitl', 'now')",
+        )
+        .bind(hash_token(&tokens.hash_key, hitl_only)?)
+        .execute(&pool)
+        .await?;
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            hitl_only,
+            "GET",
+            "/tenants/tenant-b/reports/trial-balance?from=2026-12-01&to=2026-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    /// #193 : mapping non vérifié signalé dans l'état TVA, balance
+    /// toujours disponible. Pack CI injecté dans ce test seulement
+    /// (mappings 4401-4407 non vérifiés, comme le test #111) : les
+    /// comptes de l'état viennent du pack injecté, pas du code.
+    #[tokio::test]
+    async fn reports_vat_unverified_mapping_signalled_balance_available() -> Result<()> {
+        use core_accounting::country_pack::{
+            sha256_content_hash, AccountingRegime, CountryPackCurrency, CountryPackManifest,
+            CountryPackResolver, CountryPackRuleFiles, CountryPackStatus, ResolvedCountryPack,
+            RuleFileReference, VatAccountMappingBook,
+        };
+        const TAX_RULES_YAML: &str = "version: 1\ncountry: CI\nrules:\n  - id: TEST_E_INVOICE\n    country: CI\n    kind: E_INVOICE\n    rate_bp: null\n    amount_xof: null\n    effective_from: null\n    effective_to: null\n    source_url: null\n    verified: true\n    verification_note: \"Fixture de test uniquement.\"\n    scope: \"Fixture de test uniquement.\"\n";
+        let roles = [
+            ("TEST_VAT_DUE", "VAT_DUE", "4401"),
+            ("TEST_VAT_CREDIT", "VAT_CREDIT_CARRY_FORWARD", "4402"),
+            ("TEST_VAT_FIXED", "VAT_RECOVERABLE_FIXED_ASSETS", "4403"),
+            ("TEST_VAT_PURCHASES", "VAT_RECOVERABLE_PURCHASES", "4404"),
+            ("TEST_VAT_OTHER_1", "VAT_RECOVERABLE_OTHER_1", "4405"),
+            ("TEST_VAT_OTHER_2", "VAT_RECOVERABLE_OTHER_2", "4406"),
+            ("TEST_VAT_COLLECTED", "VAT_COLLECTED", "4407"),
+        ];
+        let mut mappings_yaml = String::from("version: 1\ncountry: CI\nmappings:\n");
+        for (id, role, account) in roles {
+            mappings_yaml.push_str(&format!(
+                "  - id: {id}\n    country: CI\n    role: {role}\n    \
+                 account_code: \"{account}\"\n    label: \"Mapping de test {id}\"\n    \
+                 verified: false\n    \
+                 verification_note: \"Motif de test {id} : validation expert en attente.\"\n    \
+                 source: \"fixture injectée dans le test\"\n    scope: null\n"
+            ));
+        }
+        let reference = |path: &str, contents: &str| RuleFileReference {
+            path: path.to_owned(),
+            schema_version: 1,
+            sha256: sha256_content_hash(contents.as_bytes()),
+        };
+        let mut manifest = CountryPackManifest {
+            manifest_schema_version: 1,
+            country_code: CountryCode::Ci,
+            pack_id: "ci-2026-v2-1".to_owned(),
+            pack_version: "0.1.0".to_owned(),
+            finance_law_year: 2026,
+            effective_from: "2026-01-01".to_owned(),
+            effective_to: None,
+            status: CountryPackStatus::Draft,
+            content_hash: String::new(),
+            currency: CountryPackCurrency::Xof,
+            supported_regimes: vec![AccountingRegime::Normal],
+            rule_files: CountryPackRuleFiles {
+                tax_rules: Some(reference("tax_rules.yaml", TAX_RULES_YAML)),
+                hitl_policies: Some(reference(
+                    "hitl_policies.yaml",
+                    "version: 1\npolicies: []\n",
+                )),
+                journal_mappings: Some(reference(
+                    "journal_codes.yaml",
+                    "verified: false\njournals: []\n",
+                )),
+                chart_overrides: None,
+                filing_calendars: None,
+                prompt_rules: None,
+                vat_account_mappings: Some(reference("vat_account_mappings.yaml", &mappings_yaml)),
+            },
+            expert_validation: None,
+        };
+        manifest.refresh_content_hash()?;
+        let manifest_json = serde_json::to_string(&manifest)?;
+        let manifest = CountryPackManifest::from_json_with_file_contents(
+            &manifest_json,
+            [
+                ("tax_rules.yaml", TAX_RULES_YAML.as_bytes()),
+                (
+                    "hitl_policies.yaml",
+                    "version: 1\npolicies: []\n".as_bytes(),
+                ),
+                (
+                    "journal_codes.yaml",
+                    "verified: false\njournals: []\n".as_bytes(),
+                ),
+                ("vat_account_mappings.yaml", mappings_yaml.as_bytes()),
+            ],
+        )?;
+        let pack = ResolvedCountryPack::with_vat_mapping_book(
+            manifest,
+            TaxRuleBook::from_yaml(TAX_RULES_YAML)?,
+            Some(VatAccountMappingBook::from_yaml(&mappings_yaml)?),
+        )?;
+        let resolver = CountryPackResolver::from_packs(vec![pack])?;
+        let (app, pool, tokens) = test_app_with_pack_resolver(resolver).await?;
+        // Vente sur le compte collecté du pack injecté (4407).
+        seed_report_entry(
+            &pool,
+            "tenant-a",
+            "r193-unverified-sale",
+            "VE",
+            "2026-12-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 11800, 0, "THIRD_PARTY"),
+                ("701", 0, 10000, "PRINCIPAL"),
+                ("4407", 0, 1800, "VAT_OUTPUT"),
+            ],
+        )
+        .await?;
+        let (status, vat) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/reports/vat?from=2026-12-01&to=2026-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{vat}");
+        assert_eq!(vat["collected_xof"], "1800");
+        assert_eq!(vat["net"]["account_code"], "4401");
+        assert_eq!(vat["net"]["verified"], false);
+        let unverified = vat["unverified_mappings"].as_array().expect("unverified");
+        assert_eq!(unverified.len(), 7);
+        assert!(unverified
+            .iter()
+            .any(|row| row["role"] == "VAT_COLLECTED" && row["account_code"] == "4407"));
+        // Balance toujours disponible malgré les mappings non vérifiés.
+        let (status, balance) = fetch_json_req(
+            app,
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-a/reports/trial-balance?from=2026-12-01&to=2026-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{balance}");
+        assert_eq!(balance["total_debit_xof"], "11800");
+        assert_eq!(balance["total_credit_xof"], "11800");
+        Ok(())
+    }
+
+    /// #193 : dossier SN flag fermé hors service sur les deux
+    /// états, sans repli CI/TG.
+    #[tokio::test]
+    async fn reports_sn_flag_closed_out_of_service() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at) \
+             VALUES ('tenant-sn', 'Cabinet SN fictif', 'SN', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let sn_token = "r193-sn-token";
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+             VALUES ('r193-sn-token-id', 'tenant-sn', 'reader', $1, 'read', 'now')",
+        )
+        .bind(hash_token(&tokens.hash_key, sn_token)?)
+        .execute(&pool)
+        .await?;
+        for uri in [
+            "/tenants/tenant-sn/reports/trial-balance?from=2026-12-01&to=2026-12-31",
+            "/tenants/tenant-sn/reports/vat?from=2026-12-01&to=2026-12-31",
+        ] {
+            let (status, value) = fetch_json_req(app.clone(), sn_token, "GET", uri, "").await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri} {value}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_period_validation() {
+        assert!(valid_report_date("2026-12-31"));
+        assert!(valid_report_date("2028-02-29"));
+        assert!(!valid_report_date("2026-02-29"));
+        assert!(!valid_report_date("2026-13-01"));
+        assert!(!valid_report_date("2026-1-01"));
+        assert!(!valid_report_date(""));
     }
 
     #[test]

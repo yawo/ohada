@@ -1,4 +1,4 @@
-// Navigateur #185 : même barre vert pin sur les six routes
+// Navigateur #185 : même barre vert pin sur les routes
 // authentifiées (1440 px, captures docs/navigation-185/), entrées
 // françaises même ordre, logo/pays/dossier/Copilot visibles, entrée
 // active correcte ; mobile 320/390 px sans débordement ni
@@ -17,6 +17,7 @@ const ROUTES = [
   { path: "/", label: "Accueil", shot: "accueil" },
   { path: "/invoices", label: "Factures / HITL", shot: "factures" },
   { path: "/ledger", label: "Grand livre", shot: "grand-livre" },
+  { path: "/etats", label: "États", shot: "etats" },
   { path: "/reconciliation", label: "Rapprochement", shot: "rapprochement" },
   { path: "/upload", label: "Importer", shot: "importer" },
   { path: "/settings", label: "Réglages", shot: "reglages" },
@@ -97,6 +98,11 @@ async function mockApi(page: Page) {
       return json({ financial_accounts: [] })
     if (pathname === `/tenants/${TENANT}/journal-entries`)
       return json({ entries: [] })
+    if (pathname === `/tenants/${TENANT}/reports/trial-balance`)
+      return json({
+        tenant_id: TENANT, country_code: "TG", from: "2026-12-01", to: "2026-12-31",
+        accounts: [], total_debit_xof: "0", total_credit_xof: "0", has_opening_entry: false,
+      })
     if (pathname === `/tenants/${TENANT}/journals`)
       return json({ journals: [] })
     return json({ error: "not found" }, 404)
