@@ -16,6 +16,7 @@ const EXPECTED = [
   { label: "Accueil", href: "/" },
   { label: "Factures / HITL", href: "/invoices" },
   { label: "Grand livre", href: "/ledger" },
+  { label: "États", href: "/etats" },
   { label: "Rapprochement", href: "/reconciliation" },
   { label: "Importer", href: "/upload" },
   { label: "Réglages", href: "/settings" },
@@ -47,6 +48,11 @@ function mockApi(route: string) {
       return Response.json({ financial_accounts: [] })
     if (path === `/tenants/${TENANT}/journal-entries`)
       return Response.json({ entries: [] })
+    if (path === `/tenants/${TENANT}/reports/trial-balance`)
+      return Response.json({
+        tenant_id: TENANT, country_code: "TG", from: "2026-12-01", to: "2026-12-31",
+        accounts: [], total_debit_xof: "0", total_credit_xof: "0", has_opening_entry: false,
+      })
     if (path === `/tenants/${TENANT}/journals`)
       return Response.json({ journals: [] })
     return Response.json({ error: "not found" }, { status: 404 })

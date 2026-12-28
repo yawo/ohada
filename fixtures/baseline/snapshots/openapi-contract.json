@@ -128,6 +128,12 @@
     "/tenants/{tenant_id}/match-suggestions": [
       "get"
     ],
+    "/tenants/{tenant_id}/reports/trial-balance": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/vat": [
+      "get"
+    ],
     "/tenants/{tenant_id}/settings": [
       "get",
       "patch"
@@ -237,6 +243,12 @@
     "TenantSettingsPatch",
     "ThirdPartyListResponse",
     "ThirdPartyView",
+    "TrialBalanceAccount",
+    "TrialBalanceReport",
+    "VatReport",
+    "VatReportNet",
+    "VatReportRole",
+    "VatUnverifiedMapping",
     "WaveSyncBatch",
     "WaveSyncBatchListResponse",
     "WaveSyncCandidate",
@@ -247,5 +259,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "b9df22cb5675949ccfb9df4f39778c26588b00511c619c8919c182464a0ddb5e"
+  "sha256_canonical": "9c71f09ccfb8fc74a56ca8fd69180f70d1acab1296542cf5c727ed99b388f559"
 }

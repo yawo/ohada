@@ -3,6 +3,7 @@ import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from
 import { useQuery } from "@tanstack/react-query"
 import { Landmark } from "lucide-react"
 import LedgerPage from "@/features/ledger/LedgerPage"
+import ReportsPage from "@/features/reports/ReportsPage"
 import ReconciliationPage from "@/features/reconciliation/ReconciliationPage"
 import InvoicesPage from "@/features/invoices/InvoicesPage"
 import SettingsPage from "@/features/settings/SettingsPage"
@@ -25,6 +26,7 @@ const navItems = [
   { to: "/", label: "Accueil", end: true },
   { to: "/invoices", label: "Factures / HITL", end: false },
   { to: "/ledger", label: "Grand livre", end: false },
+  { to: "/etats", label: "États", end: false },
   { to: "/reconciliation", label: "Rapprochement", end: false },
   { to: "/upload", label: "Importer", end: false },
   { to: "/settings", label: "Réglages", end: false },
@@ -220,6 +222,7 @@ export default function App() {
           <Route path="/connexion/demo" element={<DemoPage />} />
           <Route path="/" element={<Protected><DashboardPage /></Protected>} />
           <Route path="/ledger" element={<Protected><LedgerPage /></Protected>} />
+          <Route path="/etats" element={<Protected><ReportsPage /></Protected>} />
           <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />
           <Route path="/invoices" element={<Protected><InvoicesPage /></Protected>} />
           <Route path="/upload" element={<Protected><UploadPage /></Protected>} />

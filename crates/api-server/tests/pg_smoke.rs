@@ -4297,3 +4297,147 @@ async fn pg_smoke_whatsapp_intake_and_received_list() -> Result<()> {
     let _ = std::fs::remove_dir_all(storage_dir);
     Ok(())
 }
+
+/// #193 : balance générale + état TVA sur PostgreSQL réel (agrégats
+/// SUM(BIGINT) lus en i64, isolation tenant). Volume réel de lignes :
+/// 200 ventes fictives POSTED + 1 achat, totaux exacts.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_reports_trial_balance_and_vat() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke reports: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-reports-{s}");
+    let other_tenant = format!("other-reports-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet rapports PG', 'TG', 'now'),
+                ('{other_tenant}', 'Autre cabinet PG', 'TG', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'VE', 'Journal des ventes', 'SALES'),
+                ('{tenant}', 'HA', 'Journal des achats', 'PURCHASES'),
+                ('{other_tenant}', 'VE', 'Journal des ventes', 'SALES');"
+    ))
+    .execute(&pool)
+    .await?;
+    // 200 ventes : base 1 000, TVA collectée 180 chacune.
+    for i in 0..200 {
+        let entry = format!("sale-{s}-{i}");
+        sqlx::raw_sql(&format!(
+            "INSERT INTO journal_entries
+             (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('{entry}', '{tenant}', 'VE', '2026-12-05', 'vente fictive', 'PENDING_HITL', 'now');
+             INSERT INTO journal_lines
+             (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+             VALUES ('{entry}-a', '{entry}', 1, '411', 1180, 0, 'THIRD_PARTY', '{tenant}'),
+                    ('{entry}-b', '{entry}', 2, '702', 0, 1000, 'PRINCIPAL', '{tenant}'),
+                    ('{entry}-c', '{entry}', 3, '4431', 0, 180, 'VAT_OUTPUT', '{tenant}');
+             UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-12-05'
+             WHERE id = '{entry}';"
+        ))
+        .execute(&pool)
+        .await?;
+    }
+    // Un achat : base 50 000, TVA récupérable achats 9 000.
+    // Une vente énorme chez l'autre tenant : isolation.
+    sqlx::raw_sql(&format!(
+        "INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('purchase-{s}', '{tenant}', 'HA', '2026-12-10', 'achat fictif', 'PENDING_HITL', 'now'),
+                ('other-sale-{s}', '{other_tenant}', 'VE', '2026-12-05', 'vente autre tenant', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+         VALUES ('purchase-{s}-a', 'purchase-{s}', 1, '602', 50000, 0, 'PRINCIPAL', '{tenant}'),
+                ('purchase-{s}-b', 'purchase-{s}', 2, '4452', 9000, 0, 'VAT_INPUT', '{tenant}'),
+                ('purchase-{s}-c', 'purchase-{s}', 3, '401', 0, 59000, 'THIRD_PARTY', '{tenant}'),
+                ('other-sale-{s}-a', 'other-sale-{s}', 1, '411', 999000, 0, 'THIRD_PARTY', '{other_tenant}'),
+                ('other-sale-{s}-b', 'other-sale-{s}', 2, '4431', 0, 999000, 'VAT_OUTPUT', '{other_tenant}');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-12-10'
+         WHERE id = 'purchase-{s}';
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-12-05'
+         WHERE id = 'other-sale-{s}';"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let token = Uuid::new_v4().simple().to_string();
+    let other_token = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-reports".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Read],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "pg-reports-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Read],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+
+    // Balance : débit = crédit = 200 x 1 180 + 59 000 = 295 000.
+    let (status, balance) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/reports/trial-balance?from=2026-12-01&to=2026-12-31"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{balance}");
+    assert_eq!(balance["total_debit_xof"], "295000");
+    assert_eq!(balance["total_credit_xof"], "295000");
+    assert_eq!(balance["has_opening_entry"], false);
+
+    // TVA : collectée 36 000 (base 200 000), récupérable 9 000
+    // (base 50 000), net dû 27 000 sur 4441.
+    let (status, vat) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/reports/vat?from=2026-12-01&to=2026-12-31"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{vat}");
+    assert_eq!(vat["pack_id"], "tg-2026-v2-1");
+    assert_eq!(vat["collected_xof"], "36000");
+    assert_eq!(vat["recoverable_total_xof"], "9000");
+    assert_eq!(vat["net"]["account_code"], "4441");
+    assert_eq!(vat["net"]["amount_xof"], "27000");
+    let collected = vat["roles"]
+        .as_array()
+        .and_then(|roles| roles.iter().find(|role| role["role"] == "VAT_COLLECTED"))
+        .expect("rôle collectée");
+    assert_eq!(collected["base_xof"], "200000");
+
+    // Isolation : l'autre tenant ne lit pas les états du premier.
+    let (status, _) = request(
+        app,
+        &other_token,
+        "GET",
+        &format!("/tenants/{tenant}/reports/vat?from=2026-12-01&to=2026-12-31"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}

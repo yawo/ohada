@@ -3122,6 +3122,122 @@
           }
         }
       }
+    },
+    "/tenants/{tenant_id}/reports/trial-balance": {
+      "get": {
+        "operationId": "getTrialBalanceReport",
+        "summary": "Balance générale de la période",
+        "description": "Exige le scope read, tenant du principal seulement. Comptes mouvementés seulement, écritures POSTED, dates inclusives, extournes comprises, tri par code, solde signé (débit - crédit) et sens, totaux généraux, montants i64 XOF en string. Période invalide refusée (400). Aucun à-nouveau inventé : has_opening_entry indique si le dossier porte une écriture POSTED sur un journal d'à-nouveaux. Dossier SN flag fermé : 403, sans repli.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "description": "Début de période inclus (YYYY-MM-DD)",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "description": "Fin de période incluse (YYYY-MM-DD)",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Balance générale de la période",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrialBalanceReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/reports/vat": {
+      "get": {
+        "operationId": "getVatReport",
+        "summary": "État TVA de la période",
+        "description": "Exige le scope read, tenant du principal seulement. Par rôle du pack résolu pour le dossier (aucun compte en dur) : TVA collectée, TVA récupérable ventilée par nature (immobilisations, achats, transport, services extérieurs), net porté par VAT_DUE ou VAT_CREDIT_CARRY_FORWARD selon le sens. Écritures POSTED, dates inclusives, extournes comprises. Base HT reprise des lignes principales quand elle existe, jamais recalculée à l'envers ; null si absente ou non ventilable. Mapping non vérifié signalé dans unverified_mappings, sans bloquer la balance. Période invalide refusée (400). Dossier SN flag fermé : 403, sans repli.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "description": "Début de période inclus (YYYY-MM-DD)",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "description": "Fin de période incluse (YYYY-MM-DD)",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "État TVA de la période",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VatReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6580,6 +6696,291 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/WaveSyncBatch"
+            }
+          }
+        }
+      },
+      "TrialBalanceAccount": {
+        "type": "object",
+        "required": [
+          "account_code",
+          "label",
+          "total_debit_xof",
+          "total_credit_xof",
+          "balance_xof",
+          "balance_side"
+        ],
+        "properties": {
+          "account_code": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total_debit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "total_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "balance_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "balance_side": {
+            "type": "string",
+            "enum": [
+              "DEBIT",
+              "CREDIT",
+              "ZERO"
+            ]
+          }
+        }
+      },
+      "TrialBalanceReport": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "country_code",
+          "from",
+          "to",
+          "accounts",
+          "total_debit_xof",
+          "total_credit_xof",
+          "has_opening_entry"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG",
+              "SN"
+            ]
+          },
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TrialBalanceAccount"
+            }
+          },
+          "total_debit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "total_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "has_opening_entry": {
+            "type": "boolean"
+          }
+        }
+      },
+      "VatReportRole": {
+        "type": "object",
+        "required": [
+          "role",
+          "account_code",
+          "label",
+          "verified",
+          "amount_xof",
+          "base_xof"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "VAT_COLLECTED",
+              "VAT_RECOVERABLE_FIXED_ASSETS",
+              "VAT_RECOVERABLE_PURCHASES",
+              "VAT_RECOVERABLE_OTHER_1",
+              "VAT_RECOVERABLE_OTHER_2"
+            ]
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "verified": {
+            "type": "boolean"
+          },
+          "amount_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "base_xof": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^-?[0-9]+$",
+            "description": "Base HT reprise des lignes principales, null si absente ou non ventilable"
+          }
+        }
+      },
+      "VatReportNet": {
+        "type": "object",
+        "required": [
+          "role",
+          "account_code",
+          "label",
+          "verified",
+          "amount_xof",
+          "signed_amount_xof",
+          "side"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "VAT_DUE",
+              "VAT_CREDIT_CARRY_FORWARD"
+            ]
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "verified": {
+            "type": "boolean"
+          },
+          "amount_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "signed_amount_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "DUE",
+              "CREDIT_CARRY_FORWARD",
+              "ZERO"
+            ]
+          }
+        }
+      },
+      "VatUnverifiedMapping": {
+        "type": "object",
+        "required": [
+          "role",
+          "account_code",
+          "label",
+          "verified"
+        ],
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "verified": {
+            "type": "boolean",
+            "enum": [
+              false
+            ]
+          }
+        }
+      },
+      "VatReport": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "country_code",
+          "pack_id",
+          "pack_version",
+          "from",
+          "to",
+          "roles",
+          "collected_xof",
+          "recoverable_total_xof",
+          "net",
+          "unverified_mappings"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG",
+              "SN"
+            ]
+          },
+          "pack_id": {
+            "type": "string"
+          },
+          "pack_version": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatReportRole"
+            }
+          },
+          "collected_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "recoverable_total_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "net": {
+            "$ref": "#/components/schemas/VatReportNet"
+          },
+          "unverified_mappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatUnverifiedMapping"
             }
           }
         }

@@ -1,0 +1,386 @@
+// Écran « États » (#193) : balance générale et état TVA du mois,
+// deux onglets, sélecteur de période (mois courant par défaut),
+// états vides explicites, export CSV par onglet identique à
+// l'écran. Le serveur agrège (écritures POSTED, rôles du pack du
+// dossier) ; l'écran affiche, signale les mappings non vérifiés et
+// l'absence d'écriture d'ouverture, sans inventer de valeur.
+
+import { useState } from "react"
+import { useQuery } from "@tanstack/react-query"
+import { Download } from "lucide-react"
+import { Button } from "@/components/ui/button.tsx"
+import { DateField } from "@/components/DateField.tsx"
+import { isApiError } from "@/api/client.ts"
+import { useTenant } from "@/api/tenant.ts"
+import { cn } from "@/lib/utils.ts"
+import { formatXof } from "@/lib/money.ts"
+import {
+  currentMonthPeriod,
+  loadTrialBalance,
+  loadVatReport,
+  trialBalanceCsv,
+  vatReportCsv,
+  vatRoleLabel,
+  type ReportPeriod,
+  type TrialBalanceReport,
+  type VatReport,
+} from "./reports.ts"
+
+const NBSP = "\u00a0"
+
+function xof(value: string): string {
+  return formatXof(value).replace(/ /g, NBSP)
+}
+
+function xofAmount(value: string): string {
+  return xof(value).replace(`${NBSP}XOF`, "")
+}
+
+const dateFormatter = new Intl.DateTimeFormat("fr-FR", {
+  day: "2-digit",
+  month: "long",
+  year: "numeric",
+  timeZone: "UTC",
+})
+
+function periodLabel(period: ReportPeriod): string {
+  const from = new Date(`${period.from}T00:00:00Z`)
+  const to = new Date(`${period.to}T00:00:00Z`)
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
+    return `du ${period.from} au ${period.to}`
+  }
+  return `du ${dateFormatter.format(from)} au ${dateFormatter.format(to)}`
+}
+
+function downloadCsv(filename: string, content: string) {
+  const blob = new Blob(["\uFEFF" + content], { type: "text/csv;charset=utf-8" })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement("a")
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+const SIDE_LABELS = { DEBIT: "Débit", CREDIT: "Crédit", ZERO: "Soldé" } as const
+
+function BalanceTab({
+  report,
+  period,
+}: {
+  report: TrialBalanceReport
+  period: ReportPeriod
+}) {
+  if (report.accounts.length === 0) {
+    return (
+      <div className="rounded-lg bg-[var(--review-sand)] px-4 py-6 text-center">
+        <p className="font-bold text-[var(--review-ink)]">
+          Aucune écriture comptabilisée sur la période
+        </p>
+        <p className="mt-1 text-sm text-[var(--review-dim)]">
+          La balance {periodLabel(period)} est vide : aucun compte mouvementé.
+          Choisissez une autre période ou comptabilisez des écritures.
+        </p>
+      </div>
+    )
+  }
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[340px] border-collapse text-[13px] sm:text-sm">
+        <thead>
+          <tr className="border-b-2 border-[var(--review-rule)] text-left text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]">
+            <th className="py-2 pr-3">Compte</th>
+            <th className="hidden py-2 pr-3 md:table-cell">Libellé</th>
+            <th className="py-2 pr-3 text-right">Total débit (XOF)</th>
+            <th className="py-2 pr-3 text-right">Total crédit (XOF)</th>
+            <th className="py-2 pr-3 text-right">Solde (XOF)</th>
+            <th className="hidden py-2 sm:table-cell">Sens</th>
+          </tr>
+        </thead>
+        <tbody>
+          {report.accounts.map((account) => (
+            <tr
+              key={account.account_code}
+              className="border-b border-[var(--review-rule)] text-[var(--review-ink)]"
+            >
+              <td className="py-2 pr-3 font-bold tabular-nums">{account.account_code}</td>
+              <td className="hidden py-2 pr-3 md:table-cell">{account.label ?? "—"}</td>
+              <td className="py-2 pr-3 text-right tabular-nums">
+                {xofAmount(account.total_debit_xof)}
+              </td>
+              <td className="py-2 pr-3 text-right tabular-nums">
+                {xofAmount(account.total_credit_xof)}
+              </td>
+              <td className="py-2 pr-3 text-right font-bold tabular-nums">
+                {xofAmount(account.balance_xof)}
+              </td>
+              <td className="hidden py-2 sm:table-cell">{SIDE_LABELS[account.balance_side]}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr className="border-t-2 border-[var(--review-rule)] font-bold text-[var(--review-ink)]">
+            <td className="py-2 pr-3" colSpan={2}>
+              Totaux généraux
+            </td>
+            <td className="py-2 pr-3 text-right tabular-nums">
+              {xofAmount(report.total_debit_xof)}
+            </td>
+            <td className="py-2 pr-3 text-right tabular-nums">
+              {xofAmount(report.total_credit_xof)}
+            </td>
+            <td className="py-2 pr-3" />
+            <td className="hidden py-2 sm:table-cell" />
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  )
+}
+
+function VatTab({ report, period }: { report: VatReport; period: ReportPeriod }) {
+  const isEmpty =
+    report.collected_xof === "0" && report.recoverable_total_xof === "0"
+  return (
+    <div className="grid gap-4">
+      {report.unverified_mappings.length > 0 ? (
+        <div
+          role="alert"
+          className="rounded-lg bg-[var(--review-amber-bg)] px-4 py-3 text-sm text-[var(--review-gold-ink)]"
+        >
+          <p className="font-bold">Mapping TVA non vérifié dans le pack du dossier</p>
+          <p className="mt-0.5">
+            {report.unverified_mappings
+              .map((mapping) => `${mapping.account_code} (${mapping.label})`)
+              .join(", ")}
+            . L'état TVA est affiché à titre indicatif ; la balance reste
+            disponible.
+          </p>
+        </div>
+      ) : null}
+      {isEmpty ? (
+        <div className="rounded-lg bg-[var(--review-sand)] px-4 py-6 text-center">
+          <p className="font-bold text-[var(--review-ink)]">
+            Aucune TVA sur la période
+          </p>
+          <p className="mt-1 text-sm text-[var(--review-dim)]">
+            Aucune écriture comptabilisée avec TVA {periodLabel(period)} :
+            collectée et récupérable sont à zéro.
+          </p>
+        </div>
+      ) : null}
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[340px] border-collapse text-[13px] sm:text-sm">
+          <thead>
+            <tr className="border-b-2 border-[var(--review-rule)] text-left text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]">
+              <th className="py-2 pr-3">Nature</th>
+              <th className="py-2 pr-3">Compte</th>
+              <th className="hidden py-2 pr-3 md:table-cell">Libellé du pack</th>
+              <th className="py-2 pr-3 text-right">Base HT (XOF)</th>
+              <th className="py-2 text-right">Montant (XOF)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {report.roles.map((role) => (
+              <tr
+                key={role.role}
+                className="border-b border-[var(--review-rule)] text-[var(--review-ink)]"
+              >
+                <td className="py-2 pr-3 font-bold">{vatRoleLabel(role.role)}</td>
+                <td className="py-2 pr-3 tabular-nums">{role.account_code}</td>
+                <td className="hidden py-2 pr-3 md:table-cell">
+                  {role.label}
+                  {!role.verified ? (
+                    <span className="ml-2 rounded-full bg-[var(--review-amber-bg)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--review-gold-ink)]">
+                      non vérifié
+                    </span>
+                  ) : null}
+                </td>
+                <td className="py-2 pr-3 text-right tabular-nums">
+                  {role.base_xof === null ? "—" : xofAmount(role.base_xof)}
+                </td>
+                <td className="py-2 text-right font-bold tabular-nums">
+                  {xofAmount(role.amount_xof)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t-2 border-[var(--review-rule)] text-[var(--review-ink)]">
+              <td className="py-2 pr-3 font-bold" colSpan={4}>
+                TVA récupérable totale
+              </td>
+              <td className="py-2 text-right font-bold tabular-nums">
+                {xofAmount(report.recoverable_total_xof)}
+              </td>
+            </tr>
+            <tr className="font-bold text-[var(--review-ink)]">
+              <td className="py-2 pr-3" colSpan={4}>
+                {report.net.side === "CREDIT_CARRY_FORWARD"
+                  ? `Crédit de TVA à reporter (${report.net.account_code} — ${report.net.label})`
+                  : report.net.side === "DUE"
+                    ? `TVA nette due (${report.net.account_code} — ${report.net.label})`
+                    : "TVA nette nulle"}
+              </td>
+              <td className="py-2 text-right tabular-nums">
+                {xofAmount(report.net.amount_xof)}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <p className="text-xs text-[var(--review-dim)]">
+        Base HT reprise des lignes principales des écritures quand elle
+        existe (jamais recalculée depuis la TVA) ; « — » quand elle est
+        absente ou non ventilable. Pack {report.pack_id} {report.pack_version}.
+      </p>
+    </div>
+  )
+}
+
+export default function ReportsPage() {
+  const tenant = useTenant()
+  const tenantId = tenant.tenantId ?? ""
+  const [tab, setTab] = useState<"balance" | "vat">("balance")
+  const [period, setPeriod] = useState<ReportPeriod>(() => currentMonthPeriod())
+  const periodValid =
+    /^\d{4}-\d{2}-\d{2}$/.test(period.from) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(period.to) &&
+    period.from <= period.to
+
+  const balance = useQuery({
+    queryKey: ["reports", "trial-balance", tenantId, period.from, period.to],
+    enabled: tenantId !== "" && periodValid && tab === "balance",
+    retry: false,
+    queryFn: ({ signal }) => loadTrialBalance(tenantId, period, signal),
+  })
+  const vat = useQuery({
+    queryKey: ["reports", "vat", tenantId, period.from, period.to],
+    enabled: tenantId !== "" && periodValid && tab === "vat",
+    retry: false,
+    queryFn: ({ signal }) => loadVatReport(tenantId, period, signal),
+  })
+  const active = tab === "balance" ? balance : vat
+
+  return (
+    <section className="grid gap-4">
+      <div>
+        <h1 className="font-serif text-3xl text-[var(--review-ink)]">États</h1>
+        <p className="mt-1 text-sm text-[var(--review-dim)]">
+          Balance générale et état TVA, sur les écritures comptabilisées de la
+          période {periodLabel(period)}.
+        </p>
+      </div>
+
+      <div className="flex flex-wrap items-start gap-3">
+        <div
+          role="tablist"
+          aria-label="Type d'état"
+          className="flex rounded-lg border border-[var(--review-rule)] bg-[var(--review-panel)] p-1"
+        >
+          {(
+            [
+              { value: "balance", label: "Balance" },
+              { value: "vat", label: "TVA" },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.value}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.value}
+              onClick={() => setTab(item.value)}
+              className={cn(
+                "rounded-md px-4 py-2 text-sm font-bold text-[#585254]",
+                tab === item.value && "bg-[#123a33] text-white",
+              )}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <DateField
+          label="Début de période"
+          required
+          labelClassName="text-[11px] font-bold text-[var(--review-dim)]"
+          inputClassName="min-h-[35px] w-[145px] rounded-md border border-[var(--review-rule)] bg-white px-2.5 py-1 text-xs font-medium text-[var(--review-ink)]"
+          value={period.from}
+          onChange={(from) => setPeriod((current) => ({ ...current, from }))}
+        />
+        <DateField
+          label="Fin de période"
+          required
+          labelClassName="text-[11px] font-bold text-[var(--review-dim)]"
+          inputClassName="min-h-[35px] w-[145px] rounded-md border border-[var(--review-rule)] bg-white px-2.5 py-1 text-xs font-medium text-[var(--review-ink)]"
+          value={period.to}
+          onChange={(to) => setPeriod((current) => ({ ...current, to }))}
+        />
+        <Button
+          type="button"
+          variant="outline"
+          disabled={
+            tab === "balance" ? balance.data === undefined : vat.data === undefined
+          }
+          onClick={() => {
+            if (tab === "balance" && balance.data) {
+              downloadCsv(
+                `balance-${period.from}-${period.to}.csv`,
+                trialBalanceCsv(balance.data),
+              )
+            } else if (tab === "vat" && vat.data) {
+              downloadCsv(
+                `tva-${period.from}-${period.to}.csv`,
+                vatReportCsv(vat.data),
+              )
+            }
+          }}
+        >
+          <Download aria-hidden className="size-4" />
+          Exporter en CSV
+        </Button>
+      </div>
+
+      {!periodValid ? (
+        <p role="alert" className="rounded-lg bg-[var(--review-red-bg)] px-4 py-3 text-sm font-bold text-[var(--review-red)]">
+          Période invalide : la date de début doit précéder la date de fin.
+        </p>
+      ) : active.isLoading ? (
+        <p role="status" className="text-sm text-[var(--review-dim)]">
+          Chargement de l'état…
+        </p>
+      ) : active.isError ? (
+        <div role="alert" className="rounded-lg bg-[var(--review-red-bg)] px-4 py-3 text-sm text-[var(--review-red)]">
+          <p className="font-bold">État indisponible</p>
+          <p className="mt-0.5">
+            {isApiError(active.error)
+              ? active.error.message
+              : "Le service n'a pas répondu."}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            className="mt-3"
+            onClick={() => void active.refetch()}
+          >
+            Réessayer
+          </Button>
+        </div>
+      ) : tab === "balance" && balance.data ? (
+        <div className="grid gap-3 rounded-xl bg-[var(--review-panel)] p-4 shadow-sm">
+          {!balance.data.has_opening_entry ? (
+            <p className="rounded-lg bg-[var(--review-sand)] px-3 py-2 text-sm text-[var(--review-dim)]">
+              Aucune écriture d'ouverture (à-nouveaux) dans ce dossier : la
+              balance ne porte que sur les écritures de la période, sans
+              reprise inventée.
+            </p>
+          ) : null}
+          <BalanceTab report={balance.data} period={period} />
+        </div>
+      ) : tab === "vat" && vat.data ? (
+        <div className="rounded-xl bg-[var(--review-panel)] p-4 shadow-sm">
+          <VatTab report={vat.data} period={period} />
+        </div>
+      ) : null}
+    </section>
+  )
+}

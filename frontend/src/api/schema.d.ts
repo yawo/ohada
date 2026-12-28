@@ -984,6 +984,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/reports/trial-balance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Balance générale de la période
+         * @description Exige le scope read, tenant du principal seulement. Comptes mouvementés seulement, écritures POSTED, dates inclusives, extournes comprises, tri par code, solde signé (débit - crédit) et sens, totaux généraux, montants i64 XOF en string. Période invalide refusée (400). Aucun à-nouveau inventé : has_opening_entry indique si le dossier porte une écriture POSTED sur un journal d'à-nouveaux. Dossier SN flag fermé : 403, sans repli.
+         */
+        get: operations["getTrialBalanceReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/vat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * État TVA de la période
+         * @description Exige le scope read, tenant du principal seulement. Par rôle du pack résolu pour le dossier (aucun compte en dur) : TVA collectée, TVA récupérable ventilée par nature (immobilisations, achats, transport, services extérieurs), net porté par VAT_DUE ou VAT_CREDIT_CARRY_FORWARD selon le sens. Écritures POSTED, dates inclusives, extournes comprises. Base HT reprise des lignes principales quand elle existe, jamais recalculée à l'envers ; null si absente ou non ventilable. Mapping non vérifié signalé dans unverified_mappings, sans bloquer la balance. Période invalide refusée (400). Dossier SN flag fermé : 403, sans repli.
+         */
+        get: operations["getVatReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1921,6 +1961,82 @@ export interface components {
         };
         WaveSyncBatchListResponse: {
             batches: components["schemas"]["WaveSyncBatch"][];
+        };
+        TrialBalanceAccount: {
+            account_code: string;
+            label: string | null;
+            /** @description Montant i64 XOF en string */
+            total_debit_xof: string;
+            /** @description Montant i64 XOF en string */
+            total_credit_xof: string;
+            /** @description Montant i64 XOF en string */
+            balance_xof: string;
+            /** @enum {string} */
+            balance_side: "DEBIT" | "CREDIT" | "ZERO";
+        };
+        TrialBalanceReport: {
+            tenant_id: string;
+            /** @enum {string} */
+            country_code: "CI" | "TG" | "SN";
+            /** Format: date */
+            from: string;
+            /** Format: date */
+            to: string;
+            accounts: components["schemas"]["TrialBalanceAccount"][];
+            /** @description Montant i64 XOF en string */
+            total_debit_xof: string;
+            /** @description Montant i64 XOF en string */
+            total_credit_xof: string;
+            has_opening_entry: boolean;
+        };
+        VatReportRole: {
+            /** @enum {string} */
+            role: "VAT_COLLECTED" | "VAT_RECOVERABLE_FIXED_ASSETS" | "VAT_RECOVERABLE_PURCHASES" | "VAT_RECOVERABLE_OTHER_1" | "VAT_RECOVERABLE_OTHER_2";
+            account_code: string;
+            label: string;
+            verified: boolean;
+            /** @description Montant i64 XOF en string */
+            amount_xof: string;
+            /** @description Base HT reprise des lignes principales, null si absente ou non ventilable */
+            base_xof: string | null;
+        };
+        VatReportNet: {
+            /** @enum {string} */
+            role: "VAT_DUE" | "VAT_CREDIT_CARRY_FORWARD";
+            account_code: string;
+            label: string;
+            verified: boolean;
+            /** @description Montant i64 XOF en string */
+            amount_xof: string;
+            /** @description Montant i64 XOF en string */
+            signed_amount_xof: string;
+            /** @enum {string} */
+            side: "DUE" | "CREDIT_CARRY_FORWARD" | "ZERO";
+        };
+        VatUnverifiedMapping: {
+            role: string;
+            account_code: string;
+            label: string;
+            /** @enum {boolean} */
+            verified: false;
+        };
+        VatReport: {
+            tenant_id: string;
+            /** @enum {string} */
+            country_code: "CI" | "TG" | "SN";
+            pack_id: string;
+            pack_version: string;
+            /** Format: date */
+            from: string;
+            /** Format: date */
+            to: string;
+            roles: components["schemas"]["VatReportRole"][];
+            /** @description Montant i64 XOF en string */
+            collected_xof: string;
+            /** @description Montant i64 XOF en string */
+            recoverable_total_xof: string;
+            net: components["schemas"]["VatReportNet"];
+            unverified_mappings: components["schemas"]["VatUnverifiedMapping"][];
         };
     };
     responses: {
@@ -3801,6 +3917,62 @@ export interface operations {
                     };
                 };
             };
+        };
+    };
+    getTrialBalanceReport: {
+        parameters: {
+            query: {
+                /** @description Début de période inclus (YYYY-MM-DD) */
+                from: string;
+                /** @description Fin de période incluse (YYYY-MM-DD) */
+                to: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Balance générale de la période */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrialBalanceReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getVatReport: {
+        parameters: {
+            query: {
+                /** @description Début de période inclus (YYYY-MM-DD) */
+                from: string;
+                /** @description Fin de période incluse (YYYY-MM-DD) */
+                to: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description État TVA de la période */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VatReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
         };
     };
 }
