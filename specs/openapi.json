@@ -3909,6 +3909,388 @@
           }
         }
       }
+    },
+    "/tenants/{tenant_id}/vat/declarations/{period}": {
+      "get": {
+        "operationId": "getVatDeclaration",
+        "summary": "Déclaration TVA du mois",
+        "description": "Exige le scope read, tenant du principal seulement. Déclaration calculée, jamais figée : écritures POSTED du mois (rôles du pack, mêmes chiffres que l'état TVA #193 sur la même période) plus solde du compte de crédit du pack à la veille du mois (crédit antérieur, jamais une mémoire de déclaration). PROVISIONAL si le mois est ouvert, FINAL (arrêtée) s'il est clos (#196) ; la déclaration ne clôture jamais le mois. Ventilation par taux via tax_rule_id du pack, seau règle inconnue jamais fusionné. Contrôles structurés (pièces en attente exclues mais nommées, crédit antérieur non comptabilisé avec brouillon de report proposé, écart de dépôt). Dossier non assujetti (#197) : bandeau, chiffres inchangés. Mois sans TVA : déclaration à zéro explicite.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Déclaration TVA du mois",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VatDeclaration"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/vat/declarations/{period}/register": {
+      "get": {
+        "operationId": "getVatRegister",
+        "summary": "Registre TVA du mois",
+        "description": "Exige le scope read. Une ligne par opération TVA POSTED du mois (date, document, tiers, référence facture, base HT reprise des lignes principales ou null, taux du pack via tax_rule_id ou règle inconnue, TVA signée, sens, compte et rôle du pack, état vérifié). Pagination par curseur (dernier id de ligne rendu), filtres direction et q. La somme du registre par rôle égale les totaux de la déclaration.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "COLLECTED",
+                "DEDUCTIBLE"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Registre TVA du mois",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VatRegisterPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/vat/declarations/{period}/declaration.csv": {
+      "get": {
+        "operationId": "getVatDeclarationCsv",
+        "summary": "Déclaration TVA du mois en CSV",
+        "description": "Exige le scope read. Mêmes chiffres que l'écran, générés depuis le même calcul.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Déclaration TVA en CSV",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/vat/declarations/{period}/register.csv": {
+      "get": {
+        "operationId": "getVatRegisterCsv",
+        "summary": "Registre TVA du mois en CSV",
+        "description": "Exige le scope read. Registre complet, mêmes lignes que l'écran.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Registre TVA en CSV",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/vat/declarations/{period}/filing": {
+      "post": {
+        "operationId": "postVatFiling",
+        "summary": "Enregistrer le dépôt manuel de la déclaration",
+        "description": "Exige le scope hitl. Le dépôt reste manuel (portail OTR) : rien n'est transmis, l'application enregistre date, acteur, référence, note et totaux tels que déposés. 409 vat_declaration_not_final si le mois n'est pas clos, 409 vat_filing_exists si un dépôt actif existe déjà (double envoi ; révoquer d'abord). Audit VAT_DECLARATION_FILED. Renvoie la déclaration recalculée avec le dépôt.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VatFilingRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Déclaration avec dépôt enregistré",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VatDeclaration"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/vat/declarations/{period}/filing/{filing_id}": {
+      "delete": {
+        "operationId": "deleteVatFiling",
+        "summary": "Révoquer un dépôt de déclaration TVA",
+        "description": "Exige le scope settings, motif obligatoire. Révocation tracée (audit VAT_DECLARATION_FILING_REVOKED), 404 hors dossier/mois, 409 si déjà révoqué. Après révocation, un nouveau dépôt peut être enregistré. Renvoie la déclaration recalculée.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "description": "Mois YYYY-MM",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            }
+          },
+          {
+            "name": "filing_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VatFilingRevokeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Déclaration après révocation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VatDeclaration"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -8495,6 +8877,854 @@
             "items": {
               "$ref": "#/components/schemas/PeriodPackageExport"
             }
+          }
+        }
+      },
+      "VatDeclarationRoleTotal": {
+        "type": "object",
+        "required": [
+          "role",
+          "account_code",
+          "label",
+          "verified",
+          "amount_xof",
+          "base_xof",
+          "base_complete"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "VAT_COLLECTED",
+              "VAT_RECOVERABLE_FIXED_ASSETS",
+              "VAT_RECOVERABLE_PURCHASES",
+              "VAT_RECOVERABLE_OTHER_1",
+              "VAT_RECOVERABLE_OTHER_2"
+            ]
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "verified": {
+            "type": "boolean"
+          },
+          "amount_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "base_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string",
+            "nullable": true
+          },
+          "base_complete": {
+            "type": "boolean"
+          }
+        }
+      },
+      "VatPriorCreditOrigin": {
+        "type": "object",
+        "required": [
+          "kind",
+          "as_of",
+          "previous_period",
+          "previous_period_credit_to_carry_xof",
+          "booked",
+          "unbooked_credit_xof",
+          "excess_credit_xof"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "CREDIT_ACCOUNT_BALANCE"
+            ]
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date"
+          },
+          "previous_period": {
+            "type": "string"
+          },
+          "previous_period_credit_to_carry_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "booked": {
+            "type": "boolean"
+          },
+          "unbooked_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "excess_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          }
+        }
+      },
+      "VatDeclarationTotals": {
+        "type": "object",
+        "required": [
+          "collected_xof",
+          "collected_role",
+          "recoverable_total_xof",
+          "recoverable_by_nature",
+          "prior_credit_xof",
+          "prior_credit_account_code",
+          "prior_credit_account_label",
+          "prior_credit_origin",
+          "net_before_prior_credit_xof",
+          "net_due_xof",
+          "credit_to_carry_xof",
+          "side",
+          "net_account_code",
+          "net_account_label"
+        ],
+        "properties": {
+          "collected_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "collected_role": {
+            "$ref": "#/components/schemas/VatDeclarationRoleTotal"
+          },
+          "recoverable_total_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "recoverable_by_nature": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatDeclarationRoleTotal"
+            }
+          },
+          "prior_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "prior_credit_account_code": {
+            "type": "string"
+          },
+          "prior_credit_account_label": {
+            "type": "string"
+          },
+          "prior_credit_origin": {
+            "$ref": "#/components/schemas/VatPriorCreditOrigin"
+          },
+          "net_before_prior_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "net_due_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "credit_to_carry_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "DUE",
+              "CREDIT_CARRY_FORWARD",
+              "ZERO"
+            ]
+          },
+          "net_account_code": {
+            "type": "string"
+          },
+          "net_account_label": {
+            "type": "string"
+          }
+        }
+      },
+      "VatRateSplitBucket": {
+        "type": "object",
+        "required": [
+          "direction",
+          "role",
+          "account_code",
+          "account_label",
+          "tax_rule_id",
+          "rate_bp",
+          "rule_verified",
+          "unknown_rule",
+          "base_xof",
+          "base_complete",
+          "amount_xof",
+          "line_count"
+        ],
+        "properties": {
+          "direction": {
+            "type": "string",
+            "enum": [
+              "COLLECTED",
+              "DEDUCTIBLE"
+            ]
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "VAT_COLLECTED",
+              "VAT_RECOVERABLE_FIXED_ASSETS",
+              "VAT_RECOVERABLE_PURCHASES",
+              "VAT_RECOVERABLE_OTHER_1",
+              "VAT_RECOVERABLE_OTHER_2"
+            ]
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "account_label": {
+            "type": "string"
+          },
+          "tax_rule_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "rate_bp": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "description": "Taux du pack via tax_rule_id, jamais un taux libre ; null = règle inconnue"
+          },
+          "rule_verified": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "unknown_rule": {
+            "type": "boolean"
+          },
+          "base_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string",
+            "nullable": true
+          },
+          "base_complete": {
+            "type": "boolean"
+          },
+          "amount_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "line_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "VatDeclarationControl": {
+        "type": "object",
+        "required": [
+          "code",
+          "severity",
+          "count",
+          "screen",
+          "items"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "PENDING_HITL_PIECES",
+              "UNPOSTED_ENTRIES",
+              "BLOCKED_PIECES",
+              "UNKNOWN_TAX_RULE",
+              "UNVERIFIED_TAX_RULE",
+              "BASE_NOT_ALLOCATED",
+              "UNVERIFIED_VAT_MAPPINGS",
+              "VAT_NOT_LIABLE",
+              "VAT_SITUATION_UNDECLARED",
+              "PRIOR_CREDIT_NOT_BOOKED",
+              "PRIOR_CREDIT_EXCESS",
+              "CREDIT_ACCOUNT_CREDIT_BALANCE",
+              "FILING_DRIFT"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "WARNING"
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "screen": {
+            "type": "string",
+            "enum": [
+              "hitl",
+              "ledger",
+              "reports",
+              "settings",
+              "vat"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "VatProposedCarryLine": {
+        "type": "object",
+        "required": [
+          "account_code",
+          "label",
+          "debit_xof",
+          "credit_xof",
+          "line_role"
+        ],
+        "properties": {
+          "account_code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "debit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "line_role": {
+            "type": "string",
+            "enum": [
+              "OTHER"
+            ]
+          }
+        }
+      },
+      "VatProposedCarryEntry": {
+        "type": "object",
+        "required": [
+          "status",
+          "entry_date",
+          "journal_code",
+          "description",
+          "amount_xof",
+          "lines",
+          "total_debit_xof",
+          "total_credit_xof"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "DRAFT_PROPOSED"
+            ]
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "journal_code": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "amount_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatProposedCarryLine"
+            }
+          },
+          "total_debit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "total_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          }
+        }
+      },
+      "VatFiledTotals": {
+        "type": "object",
+        "required": [
+          "collected_xof",
+          "recoverable_total_xof",
+          "prior_credit_xof",
+          "net_due_xof",
+          "credit_to_carry_xof"
+        ],
+        "properties": {
+          "collected_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "recoverable_total_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "prior_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "net_due_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "credit_to_carry_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          }
+        }
+      },
+      "VatFilingDifference": {
+        "type": "object",
+        "required": [
+          "field",
+          "filed_xof",
+          "current_xof",
+          "gap_xof"
+        ],
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "filed_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "current_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "gap_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string",
+            "nullable": true
+          }
+        }
+      },
+      "VatFilingDrift": {
+        "type": "object",
+        "required": [
+          "has_drift",
+          "differences"
+        ],
+        "properties": {
+          "has_drift": {
+            "type": "boolean"
+          },
+          "differences": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatFilingDifference"
+            }
+          }
+        }
+      },
+      "VatFiling": {
+        "type": "object",
+        "required": [
+          "id",
+          "filed_at",
+          "filed_by",
+          "reference",
+          "note",
+          "totals",
+          "created_at",
+          "revoked_at",
+          "revoked_by",
+          "revoke_note",
+          "drift"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "filed_at": {
+            "type": "string",
+            "format": "date"
+          },
+          "filed_by": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string",
+            "nullable": true
+          },
+          "note": {
+            "type": "string",
+            "nullable": true
+          },
+          "totals": {
+            "$ref": "#/components/schemas/VatFiledTotals"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "revoked_by": {
+            "type": "string",
+            "nullable": true
+          },
+          "revoke_note": {
+            "type": "string",
+            "nullable": true
+          },
+          "drift": {
+            "$ref": "#/components/schemas/VatFilingDrift"
+          }
+        }
+      },
+      "VatDeclaration": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "tenant_name",
+          "period",
+          "period_start",
+          "period_end",
+          "status",
+          "period_status",
+          "country_code",
+          "pack_id",
+          "pack_version",
+          "pack_content_hash",
+          "vat_liable",
+          "vat_liable_label",
+          "totals",
+          "rate_split",
+          "register_line_count",
+          "controls",
+          "proposed_carry_entry",
+          "latest_filing",
+          "filings"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "tenant_name": {
+            "type": "string",
+            "nullable": true
+          },
+          "period": {
+            "type": "string"
+          },
+          "period_start": {
+            "type": "string",
+            "format": "date"
+          },
+          "period_end": {
+            "type": "string",
+            "format": "date"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PROVISIONAL",
+              "FINAL"
+            ],
+            "description": "PROVISIONAL = provisoire (mois ouvert), FINAL = arrêtée (mois clos #196)"
+          },
+          "period_status": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "CLOSED"
+            ]
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG",
+              "SN"
+            ]
+          },
+          "pack_id": {
+            "type": "string"
+          },
+          "pack_version": {
+            "type": "string"
+          },
+          "pack_content_hash": {
+            "type": "string"
+          },
+          "vat_liable": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "vat_liable_label": {
+            "type": "string",
+            "enum": [
+              "non déclarée",
+              "assujetti",
+              "non assujetti"
+            ]
+          },
+          "totals": {
+            "$ref": "#/components/schemas/VatDeclarationTotals"
+          },
+          "rate_split": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatRateSplitBucket"
+            }
+          },
+          "register_line_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatDeclarationControl"
+            }
+          },
+          "proposed_carry_entry": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/VatProposedCarryEntry"
+              }
+            ],
+            "nullable": true
+          },
+          "latest_filing": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/VatFiling"
+              }
+            ],
+            "nullable": true
+          },
+          "filings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatFiling"
+            }
+          }
+        }
+      },
+      "VatRegisterRow": {
+        "type": "object",
+        "required": [
+          "id",
+          "entry_id",
+          "entry_date",
+          "description",
+          "document_id",
+          "invoice_reference",
+          "third_party_id",
+          "third_party_name",
+          "base_xof",
+          "rate_bp",
+          "tax_rule_id",
+          "rule_verified",
+          "unknown_rule",
+          "amount_xof",
+          "direction",
+          "role",
+          "account_code",
+          "account_label",
+          "mapping_verified",
+          "verified",
+          "reverses_entry_id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "description": {
+            "type": "string"
+          },
+          "document_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "invoice_reference": {
+            "type": "string",
+            "nullable": true
+          },
+          "third_party_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "third_party_name": {
+            "type": "string",
+            "nullable": true
+          },
+          "base_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string",
+            "nullable": true
+          },
+          "rate_bp": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "tax_rule_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "rule_verified": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "unknown_rule": {
+            "type": "boolean"
+          },
+          "amount_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "COLLECTED",
+              "DEDUCTIBLE"
+            ]
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "VAT_COLLECTED",
+              "VAT_RECOVERABLE_FIXED_ASSETS",
+              "VAT_RECOVERABLE_PURCHASES",
+              "VAT_RECOVERABLE_OTHER_1",
+              "VAT_RECOVERABLE_OTHER_2"
+            ]
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "account_label": {
+            "type": "string"
+          },
+          "mapping_verified": {
+            "type": "boolean"
+          },
+          "verified": {
+            "type": "boolean"
+          },
+          "reverses_entry_id": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "VatRegisterPage": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "period",
+          "rows",
+          "total_count",
+          "next_cursor"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "period": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VatRegisterRow"
+            }
+          },
+          "total_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "next_cursor": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "VatFilingRequest": {
+        "type": "object",
+        "required": [
+          "filed_at"
+        ],
+        "properties": {
+          "filed_at": {
+            "type": "string",
+            "format": "date",
+            "description": "Date du dépôt manuel (portail OTR), YYYY-MM-DD"
+          },
+          "reference": {
+            "type": "string",
+            "nullable": true
+          },
+          "note": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "VatFilingRevokeRequest": {
+        "type": "object",
+        "required": [
+          "note"
+        ],
+        "properties": {
+          "note": {
+            "type": "string",
+            "description": "Motif de révocation, obligatoire"
           }
         }
       }

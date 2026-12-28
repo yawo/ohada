@@ -213,7 +213,7 @@ pub(crate) fn unacknowledged_warnings(
         .collect()
 }
 
-async fn pack_for(
+pub(crate) async fn pack_for(
     state: &AppState,
     tenant_id: &str,
 ) -> Result<

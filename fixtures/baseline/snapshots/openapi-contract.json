@@ -179,6 +179,24 @@
     "/tenants/{tenant_id}/third-parties/{third_party_id}": [
       "patch"
     ],
+    "/tenants/{tenant_id}/vat/declarations/{period}": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/vat/declarations/{period}/declaration.csv": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/vat/declarations/{period}/filing": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/vat/declarations/{period}/filing/{filing_id}": [
+      "delete"
+    ],
+    "/tenants/{tenant_id}/vat/declarations/{period}/register": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/vat/declarations/{period}/register.csv": [
+      "get"
+    ],
     "/tenants/{tenant_id}/withholdings": [
       "get"
     ],
@@ -288,6 +306,22 @@
     "ThirdPartyView",
     "TrialBalanceAccount",
     "TrialBalanceReport",
+    "VatDeclaration",
+    "VatDeclarationControl",
+    "VatDeclarationRoleTotal",
+    "VatDeclarationTotals",
+    "VatFiledTotals",
+    "VatFiling",
+    "VatFilingDifference",
+    "VatFilingDrift",
+    "VatFilingRequest",
+    "VatFilingRevokeRequest",
+    "VatPriorCreditOrigin",
+    "VatProposedCarryEntry",
+    "VatProposedCarryLine",
+    "VatRateSplitBucket",
+    "VatRegisterPage",
+    "VatRegisterRow",
     "VatReport",
     "VatReportNet",
     "VatReportRole",
@@ -302,5 +336,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "7411e9720a6dd0a341ee1a6d15d950a0cbf8e2ab913e8eeb0afefcd340dbd718"
+  "sha256_canonical": "90aa925a4b8aead78140a5d44ae8df8997019cf1de8ee64db1704b801a9f9990"
 }

@@ -5167,3 +5167,201 @@ async fn pg_smoke_period_close() -> Result<()> {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     Ok(())
 }
+
+/// #201 sur PostgreSQL 17 : report du crédit de janvier en février
+/// (solde du compte de crédit du pack), déclaration arrêtée après
+/// clôture, dépôt manuel, double envoi refusé par l'index unique
+/// partiel, réouverture + correction = écart signalé, isolation.
+/// Données fictives, suffixe unique par run.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_vat_declaration() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke vat declaration: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-vatdecl-{s}");
+    let other = format!("other-vatdecl-{s}");
+    // Janvier : achat TVA 18 000, vente TVA 9 000, liquidation
+    // comptabilisée le 31 (crédit 9 000 sur le compte de crédit).
+    // Février : vente TVA 36 000. Net dû février = 36 000 - 9 000.
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at, vat_liable)
+         VALUES ('{tenant}', 'Cabinet TVA PG', 'TG', 'now', 1),
+                ('{other}', 'Autre cabinet PG', 'TG', 'now', 1);
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'VE', 'Journal des ventes', 'SALES'),
+                ('{tenant}', 'HA', 'Journal des achats', 'PURCHASES'),
+                ('{tenant}', 'OD', 'Opérations diverses', 'MISC');
+         INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('jan-buy-{s}', '{tenant}', 'HA', '2026-01-10', 'achat fictif', 'PENDING_HITL', 'now'),
+                ('jan-sale-{s}', '{tenant}', 'VE', '2026-01-20', 'vente fictive', 'PENDING_HITL', 'now'),
+                ('jan-liq-{s}', '{tenant}', 'OD', '2026-01-31', 'liquidation TVA fictive', 'PENDING_HITL', 'now'),
+                ('feb-sale-{s}', '{tenant}', 'VE', '2026-02-05', 'vente fictive', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+         (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, tax_rule_id)
+         VALUES ('jan-buy-{s}-a', '{tenant}', 'jan-buy-{s}', 1, '604', 100000, 0, 'PRINCIPAL', NULL),
+                ('jan-buy-{s}-b', '{tenant}', 'jan-buy-{s}', 2, '4452', 18000, 0, 'VAT_INPUT', 'TG_VAT_STANDARD'),
+                ('jan-buy-{s}-c', '{tenant}', 'jan-buy-{s}', 3, '401', 0, 118000, 'THIRD_PARTY', NULL),
+                ('jan-sale-{s}-a', '{tenant}', 'jan-sale-{s}', 1, '411', 59000, 0, 'THIRD_PARTY', NULL),
+                ('jan-sale-{s}-b', '{tenant}', 'jan-sale-{s}', 2, '701', 0, 50000, 'PRINCIPAL', NULL),
+                ('jan-sale-{s}-c', '{tenant}', 'jan-sale-{s}', 3, '4431', 0, 9000, 'VAT_OUTPUT', 'TG_VAT_STANDARD'),
+                ('jan-liq-{s}-a', '{tenant}', 'jan-liq-{s}', 1, '4431', 9000, 0, 'OTHER', NULL),
+                ('jan-liq-{s}-b', '{tenant}', 'jan-liq-{s}', 2, '4449', 9000, 0, 'OTHER', NULL),
+                ('jan-liq-{s}-c', '{tenant}', 'jan-liq-{s}', 3, '4452', 0, 18000, 'OTHER', NULL),
+                ('feb-sale-{s}-a', '{tenant}', 'feb-sale-{s}', 1, '411', 236000, 0, 'THIRD_PARTY', NULL),
+                ('feb-sale-{s}-b', '{tenant}', 'feb-sale-{s}', 2, '701', 0, 200000, 'PRINCIPAL', NULL),
+                ('feb-sale-{s}-c', '{tenant}', 'feb-sale-{s}', 3, '4431', 0, 36000, 'VAT_OUTPUT', 'TG_VAT_STANDARD');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = entry_date
+         WHERE tenant_id = '{tenant}';"
+    ))
+    .execute(&pool)
+    .await?;
+    let token = Uuid::new_v4().simple().to_string();
+    let other_token = Uuid::new_v4().simple().to_string();
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-vatdecl".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other.clone(),
+                actor_id: "pg-vatdecl-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+    let declaration_uri = format!("/tenants/{tenant}/vat/declarations/2026-02");
+
+    // Provisoire : crédit de janvier reporté depuis le solde.
+    let (status, declaration) = request(app.clone(), &token, "GET", &declaration_uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{declaration}");
+    assert_eq!(declaration["status"], "PROVISIONAL");
+    assert_eq!(declaration["totals"]["collected_xof"], "36000");
+    assert_eq!(declaration["totals"]["prior_credit_xof"], "9000");
+    assert_eq!(declaration["totals"]["net_due_xof"], "27000");
+    // Dépôt mois ouvert : 409.
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("{declaration_uri}/filing"),
+        r#"{"filed_at":"2026-03-10","reference":"OTR-PG-1"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "vat_declaration_not_final");
+
+    // Clôture de février puis dépôt.
+    let (status, controls) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/periods/2026-02/controls"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{controls}");
+    let warnings: Vec<String> = controls["controls"]
+        .as_array()
+        .expect("controls")
+        .iter()
+        .filter(|row| row["severity"] == "WARNING" && row["count"].as_i64() != Some(0))
+        .filter_map(|row| row["code"].as_str().map(str::to_owned))
+        .collect();
+    let body = serde_json::json!({ "acknowledged_warnings": warnings }).to_string();
+    let (status, closed) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/periods/2026-02/close"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    let (status, filed) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("{declaration_uri}/filing"),
+        r#"{"filed_at":"2026-03-10","reference":"OTR-PG-1"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{filed}");
+    assert_eq!(filed["status"], "FINAL");
+    assert_eq!(filed["totals"]["net_due_xof"], "27000");
+    assert_eq!(filed["latest_filing"]["drift"]["has_drift"], false);
+    // Double envoi : 409, un seul dépôt actif en base.
+    let (status, duplicate) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("{declaration_uri}/filing"),
+        r#"{"filed_at":"2026-03-10","reference":"OTR-PG-1"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM vat_filings WHERE tenant_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(active, 1);
+
+    // Réouverture + correction POSTED : écart signalé avec gap.
+    let (status, reopened) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/periods/2026-02/reopen"),
+        r#"{"note":"vente oubliée"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{reopened}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO journal_entries
+         (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('feb-fix-{s}', '{tenant}', 'VE', '2026-02-20', 'vente fictive', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+         (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role, tax_rule_id)
+         VALUES ('feb-fix-{s}-a', '{tenant}', 'feb-fix-{s}', 1, '411', 59000, 0, 'THIRD_PARTY', NULL),
+                ('feb-fix-{s}-b', '{tenant}', 'feb-fix-{s}', 2, '701', 0, 50000, 'PRINCIPAL', NULL),
+                ('feb-fix-{s}-c', '{tenant}', 'feb-fix-{s}', 3, '4431', 0, 9000, 'VAT_OUTPUT', 'TG_VAT_STANDARD');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-02-20'
+         WHERE id = 'feb-fix-{s}';"
+    ))
+    .execute(&pool)
+    .await?;
+    let (status, drifted) = request(app.clone(), &token, "GET", &declaration_uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{drifted}");
+    assert_eq!(drifted["totals"]["net_due_xof"], "36000");
+    assert_eq!(drifted["latest_filing"]["drift"]["has_drift"], true);
+    let differences = drifted["latest_filing"]["drift"]["differences"]
+        .as_array()
+        .expect("écarts");
+    assert!(differences.iter().any(|difference| {
+        difference["field"] == "net_due_xof" && difference["gap_xof"] == "9000"
+    }));
+    // Isolation : l'autre tenant ne lit pas la déclaration.
+    let (status, _) = request(app, &other_token, "GET", &declaration_uri, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}

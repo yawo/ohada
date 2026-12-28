@@ -48,6 +48,7 @@ MIGRATIONS = {
         ROOT / "migrations/sqlite/0034_hitl_reason_fiscal_identity_sqlite.sql",
         ROOT / "migrations/0038_third_party_tax_id_unique.sql",
         ROOT / "migrations/0035_accounting_periods.sql",
+        ROOT / "migrations/0036_vat_filings.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -87,6 +88,7 @@ MIGRATIONS = {
         ROOT / "migrations/pg/0034_hitl_reason_fiscal_identity_pg.sql",
         ROOT / "migrations/0038_third_party_tax_id_unique.sql",
         ROOT / "migrations/0035_accounting_periods.sql",
+        ROOT / "migrations/0036_vat_filings.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
