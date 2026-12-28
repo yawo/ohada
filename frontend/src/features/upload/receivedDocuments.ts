@@ -15,7 +15,7 @@ export function channelLabel(channel: ReceivedDocument["channel"]): string {
     case "UPLOAD":
       return "Import"
     case "EMAIL":
-      return "E-mail"
+      return "Courriel"
     case "BANK_STATEMENT":
       return "Relevé bancaire"
     case "MOBILE_MONEY_STATEMENT":

@@ -205,7 +205,7 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
     mimeType: "application/pdf",
     buffer: readFileSync(path.join(fixtures, "invoice.pdf.txt")),
   })
-  await page.getByRole("button", { name: "Envoyer la pièce" }).click()
+  await page.getByRole("button", { name: "Importer la pièce" }).click()
   await expect(
     page.getByText("Proposition envoyée en validation humaine."),
   ).toBeVisible()
@@ -276,7 +276,7 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
       response.request().method() === "POST" &&
       new URL(response.url()).pathname === "/documents",
   )
-  await page.getByRole("button", { name: "Envoyer la pièce" }).click()
+  await page.getByRole("button", { name: "Importer la pièce" }).click()
   const statementResponse = await statementImport
   expect(statementResponse.status()).toBe(201)
   const statementDocumentId: string = (await statementResponse.json()).document.id
@@ -353,7 +353,7 @@ test("pilote Togo : facture approuvée puis relevé rapproché, sans doublon", a
       response.request().method() === "POST" &&
       new URL(response.url()).pathname === "/documents",
   )
-  await page.getByRole("button", { name: "Envoyer la pièce" }).click()
+  await page.getByRole("button", { name: "Importer la pièce" }).click()
   const reimportResponse = await reimport
   // Refus pour doublon précis : 409, code et document d'origine.
   expect(reimportResponse.status()).toBe(409)

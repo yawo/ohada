@@ -145,6 +145,16 @@ afterEach(() => {
 
 test("liste vide explicite", async () => {
   mockApi([])
+  // #190 : H1 et libellés en français, cohérents avec « Importer ».
+  expect(
+    await screen.findByRole("heading", { level: 1, name: "Importer des pièces" }),
+  ).toBeTruthy()
+  expect(screen.getByLabelText(/Pièce à importer/)).toBeTruthy()
+  expect(
+    screen.getByText(/Choisissez un compte si vous importez un relevé/),
+  ).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Importer la pièce" })).toBeTruthy()
+  expect(screen.queryByText(/Upload|Envoyer|envoi/i)).toBeNull()
   expect(await screen.findByRole("heading", { name: "Pièces reçues" })).toBeTruthy()
   expect(
     await screen.findByText(/Aucune pièce reçue pour le moment/),

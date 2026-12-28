@@ -107,7 +107,7 @@ for (const width of [1440, 320]) {
         "La démo est en lecture seule. Pour importer un document, connectez-vous avec un compte Google autorisé à importer.",
       ),
     ).toBeVisible()
-    await expect(page.getByLabel(/Pièce à envoyer/)).toHaveCount(0)
+    await expect(page.getByLabel(/Pièce à importer/)).toHaveCount(0)
     await expect(page.locator("form")).toHaveCount(0)
     await page.screenshot({
       path: `../docs/correctifs-170/import-demo-${width}.png`,
@@ -156,14 +156,18 @@ test("lecture seule hors démo : refus sans CTA démo", async ({ page }) => {
   await expect(
     page.getByRole("button", { name: /Quitter la démo/ }),
   ).toHaveCount(0)
-  await expect(page.getByLabel(/Pièce à envoyer/)).toHaveCount(0)
+  await expect(page.getByLabel(/Pièce à importer/)).toHaveCount(0)
 })
 
 test("droit hitl : formulaire d'import disponible", async ({ page }) => {
   await mockApi(page, { auth_method: "browser_session", scopes: ["read", "hitl"] })
   await page.goto(`${FRONTEND}/upload`)
-  await expect(page.getByLabel(/Pièce à envoyer/)).toBeVisible()
+  // #190 : titre rendu cohérent avec la navigation « Importer ».
   await expect(
-    page.getByRole("button", { name: "Envoyer la pièce" }),
+    page.getByRole("heading", { level: 1, name: "Importer des pièces" }),
+  ).toBeVisible()
+  await expect(page.getByLabel(/Pièce à importer/)).toBeVisible()
+  await expect(
+    page.getByRole("button", { name: "Importer la pièce" }),
   ).toBeVisible()
 })
