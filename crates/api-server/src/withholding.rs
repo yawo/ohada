@@ -186,10 +186,12 @@ async fn load_rows(
     from: &str,
     to: &str,
 ) -> Result<Vec<WithholdingRow>, ApiError> {
+    // CAST AS BIGINT : sur PostgreSQL, SUM(BIGINT) renvoie NUMERIC,
+    // illisible en i64 par sqlx (SQLite renvoie un entier).
     let rows = sqlx::query(
         "SELECT e.id AS entry_id, e.entry_date, e.tax_context_json, \
                 e.reverses_entry_id, \
-                COALESCE(SUM(l.credit - l.debit), 0) AS amount_xof \
+                CAST(COALESCE(SUM(l.credit - l.debit), 0) AS BIGINT) AS amount_xof \
          FROM journal_entries e \
          JOIN journal_lines l \
            ON l.tenant_id = e.tenant_id AND l.entry_id = e.id \

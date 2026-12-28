@@ -11638,8 +11638,8 @@ mod tests {
         let (line_447, line_401, debit, credit): (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT credit FROM journal_lines WHERE entry_id = $1 AND account_code = '447'), \
                     (SELECT credit FROM journal_lines WHERE entry_id = $1 AND account_code = '401'), \
-                    (SELECT SUM(debit) FROM journal_lines WHERE entry_id = $1), \
-                    (SELECT SUM(credit) FROM journal_lines WHERE entry_id = $1)",
+                    (SELECT CAST(SUM(debit) AS BIGINT) FROM journal_lines WHERE entry_id = $1), \
+                    (SELECT CAST(SUM(credit) AS BIGINT) FROM journal_lines WHERE entry_id = $1)",
         )
         .bind(&entry_id)
         .fetch_one(&pool)
