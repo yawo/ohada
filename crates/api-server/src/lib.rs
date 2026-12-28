@@ -1251,6 +1251,7 @@ pub const API_ROUTES: &[&str] = &[
     "/hitl/:task_id/reject",
     "/hitl/:task_id/replay",
     "/hitl/:task_id/correct-source",
+    "/hitl/:task_id/third-party",
     "/entries/:id/reverse",
     "/health",
     "/healthz",
@@ -2327,6 +2328,7 @@ pub fn router(state: AppState) -> Router {
         .route("/hitl/:task_id/reject", post(reject_task))
         .route("/hitl/:task_id/replay", post(replay_task))
         .route("/hitl/:task_id/correct-source", post(correct_source_task))
+        .route("/hitl/:task_id/third-party", post(attach_third_party_task))
         .route("/entries/:id/reverse", post(reverse_entry))
         // Alias /health : /healthz est un chemin reserve du frontend Google
         // sur *.run.app (404 avant l'app), inutilisable en sonde Cloud Run.
@@ -3020,69 +3022,159 @@ async fn count_tasks(
 }
 
 /// Situation fiscale du dossier et fiche tiers pour la revue
-/// HITL (#197) : état TVA déclaré (non déclarée/assujetti/non
-/// assujetti), fiche du tiers lié à la proposition et NIF proposé
-/// par la pièce (instantané de la proposition, jamais écrit en
-/// silence sur la fiche).
+/// HITL (#197, audit) : l'instantané de la proposition fait foi —
+/// situation TVA à la date de la pièce, identité du dossier et
+/// fiche tiers telles qu'à la proposition ; une modification
+/// ultérieure des réglages ou de la fiche ne réécrit pas la revue
+/// d'une pièce déjà proposée/comptabilisée. Tâche antérieure à
+/// #197 (aucun instantané) : fournisseur lu sur l'extraction
+/// persistée (jamais « non lu » quand la pièce le porte) et
+/// identité courante du dossier, seule disponible.
 async fn fiscal_review_detail(
     pool: &AnyPool,
     tenant_id: &str,
     tax_context: Option<&Value>,
     line_third_party_id: Option<&str>,
+    extraction: Option<&Value>,
 ) -> Result<Value, ApiError> {
-    let tenant_row =
-        sqlx::query("SELECT vat_liable, tax_id, legal_address FROM tenants WHERE id = $1")
-            .bind(tenant_id)
-            .fetch_optional(pool)
-            .await?;
-    let vat_liable = tenant_row
-        .as_ref()
-        .map(|row| row.try_get::<Option<i32>, _>("vat_liable"))
-        .transpose()?
-        .flatten()
-        .map(|value| value != 0);
-    let snapshot = tax_context.map(|context| &context["fiscal_identity"]);
-    let third_party_id = line_third_party_id.map(str::to_owned).or_else(|| {
-        snapshot
-            .and_then(|fiscal| fiscal["third_party_id"].as_str())
+    let snapshot = tax_context
+        .map(|context| &context["fiscal_identity"])
+        .filter(|fiscal| fiscal.is_object());
+    // Repli extraction (tâches pré-#197) : fournisseur v1 ou v2.
+    let extraction_supplier_name = extraction.and_then(|payload| {
+        payload["supplier"]["name"]
+            .as_str()
+            .or_else(|| {
+                payload["normalized"]["extraction"]["parties"]["supplier"]["legal_name"].as_str()
+            })
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
             .map(str::to_owned)
     });
-    let third_party_file = match &third_party_id {
-        Some(id) => {
-            let files = fiscal_identity::load_third_parties(pool, tenant_id, None).await?;
-            files
-                .iter()
-                .find(|file| &file.id == id)
-                .map(fiscal_identity::ThirdPartyFile::to_json)
-        }
-        None => None,
+    let extraction_tax_ids: Vec<String> = extraction
+        .map(|payload| {
+            let mut ids: Vec<String> = payload["normalized"]["extraction"]["parties"]["supplier"]
+                ["tax_identifiers"]
+                .as_array()
+                .map(|identifiers| {
+                    identifiers
+                        .iter()
+                        .filter_map(|identifier| identifier["value"].as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() {
+                if let Some(tax_id) = payload["supplier"]["tax_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    ids.push(tax_id.to_owned());
+                }
+            }
+            ids
+        })
+        .unwrap_or_default();
+    let tenant_row = if snapshot.is_none() {
+        sqlx::query(
+            "SELECT name, vat_liable, vat_liable_since, tax_id, legal_address \
+             FROM tenants WHERE id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        None
     };
+    let tenant_text = |column: &str| -> Option<String> {
+        tenant_row
+            .as_ref()
+            .and_then(|row| row.try_get::<Option<String>, _>(column).ok())
+            .flatten()
+    };
+    let vat_liable: Option<bool> = match snapshot {
+        Some(fiscal) => fiscal["tenant_vat_liable"].as_bool(),
+        None => tenant_row
+            .as_ref()
+            .and_then(|row| row.try_get::<Option<i32>, _>("vat_liable").ok())
+            .flatten()
+            .map(|value| value != 0),
+    };
+    let snapshot_text = |key: &str| -> Option<String> {
+        snapshot.and_then(|fiscal| fiscal[key].as_str().map(str::to_owned))
+    };
+    let third_party_id = line_third_party_id.map(str::to_owned).or_else(|| {
+        snapshot.and_then(|fiscal| fiscal["third_party_id"].as_str().map(str::to_owned))
+    });
+    // Fiche : instantané si présent ; relecture courante seulement
+    // pour un instantané antérieur qui ne portait pas la fiche.
+    let mut third_party_file = snapshot
+        .map(|fiscal| fiscal["third_party_file"].clone())
+        .filter(|file| file.is_object());
+    let ambiguous_ids: Vec<String> = snapshot
+        .and_then(|fiscal| fiscal["ambiguous_third_party_ids"].as_array())
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ambiguous_files = snapshot
+        .map(|fiscal| fiscal["ambiguous_third_parties"].clone())
+        .filter(|files| files.as_array().is_some_and(|files| !files.is_empty()))
+        .unwrap_or_else(|| json!([]));
+    if (third_party_file.is_none() && third_party_id.is_some())
+        || (!ambiguous_ids.is_empty()
+            && ambiguous_files
+                .as_array()
+                .is_some_and(|files| files.is_empty()))
+    {
+        let files = fiscal_identity::load_third_parties(pool, tenant_id, None).await?;
+        if third_party_file.is_none() {
+            third_party_file = third_party_id.as_ref().and_then(|id| {
+                files
+                    .iter()
+                    .find(|file| &file.id == id)
+                    .map(fiscal_identity::ThirdPartyFile::to_json)
+            });
+        }
+        if ambiguous_files
+            .as_array()
+            .is_some_and(|files| files.is_empty())
+        {
+            ambiguous_files = json!(files
+                .iter()
+                .filter(|file| ambiguous_ids.contains(&file.id))
+                .map(fiscal_identity::ThirdPartyFile::to_json)
+                .collect::<Vec<_>>());
+        }
+    }
+    let document_supplier_name =
+        snapshot_text("document_supplier_name").or(extraction_supplier_name);
+    let document_tax_ids = snapshot
+        .map(|fiscal| fiscal["document_tax_ids"].clone())
+        .filter(|ids| ids.as_array().is_some_and(|ids| !ids.is_empty()))
+        .unwrap_or_else(|| json!(extraction_tax_ids));
     Ok(json!({
+        "tenant_name": snapshot_text("tenant_name").or_else(|| tenant_text("name")),
         "tenant_vat_liable": vat_liable,
         "tenant_vat_liable_label": fiscal_identity::vat_liable_label(vat_liable),
-        "tenant_tax_id": tenant_row
-            .as_ref()
-            .map(|row| row.try_get::<Option<String>, _>("tax_id"))
-            .transpose()?
-            .flatten(),
-        "tenant_legal_address": tenant_row
-            .as_ref()
-            .map(|row| row.try_get::<Option<String>, _>("legal_address"))
-            .transpose()?
-            .flatten(),
+        "tenant_vat_liable_since": snapshot_text("tenant_vat_liable_since")
+            .or_else(|| tenant_text("vat_liable_since")),
+        "tenant_tax_id": snapshot_text("tenant_tax_id").or_else(|| tenant_text("tax_id")),
+        "tenant_legal_address": snapshot_text("tenant_legal_address")
+            .or_else(|| tenant_text("legal_address")),
         "third_party_file": third_party_file,
         "proposed_tax_id": snapshot
             .map(|fiscal| fiscal["proposed_tax_id"].clone())
             .unwrap_or(Value::Null),
-        "ambiguous_third_party_ids": snapshot
-            .map(|fiscal| fiscal["ambiguous_third_party_ids"].clone())
-            .unwrap_or_else(|| json!([])),
-        "document_tax_ids": snapshot
-            .map(|fiscal| fiscal["document_tax_ids"].clone())
-            .unwrap_or_else(|| json!([])),
-        "document_supplier_name": snapshot
-            .map(|fiscal| fiscal["document_supplier_name"].clone())
-            .unwrap_or(Value::Null),
+        "ambiguous_third_party_ids": ambiguous_ids,
+        "ambiguous_third_parties": ambiguous_files,
+        "document_tax_ids": document_tax_ids,
+        "document_supplier_name": document_supplier_name,
     }))
 }
 
@@ -3258,6 +3350,7 @@ async fn task_detail(
         &principal.tenant_id,
         tax_context.as_ref(),
         line_third_party_id,
+        extraction.as_ref(),
     )
     .await?;
     Ok(Json(json!({
@@ -3470,6 +3563,7 @@ async fn blocked_task_detail(
         tenant_id,
         blocked_tax_context.as_ref(),
         blocked_line_third_party_id,
+        extraction.as_ref(),
     )
     .await?;
     Ok(Json(json!({
@@ -3683,6 +3777,10 @@ async fn approve_task(
     let mut tx = state.pool.begin().await?;
     if let Some(task) = task_row_tx(&mut tx, &principal.tenant_id, &task_id).await? {
         ensure_extraction_approvable(&task, state.country_pack_resolver().map(|r| &**r))?;
+        ingestion::ensure_third_party_resolved(
+            task.try_get::<Option<String>, _>("tax_context_json")?
+                .as_deref(),
+        )?;
     }
     let entry_id = open_pending_entry(&mut tx, &principal.tenant_id, &task_id).await?;
     sqlx::query(
@@ -3846,6 +3944,10 @@ async fn correct_task(
 
     if task_status == "OPEN" && entry_status == "PENDING_HITL" {
         ensure_extraction_approvable(&task, state.country_pack_resolver().map(|r| &**r))?;
+        ingestion::ensure_third_party_resolved(
+            task.try_get::<Option<String>, _>("tax_context_json")?
+                .as_deref(),
+        )?;
         // Retenue corrigée (#192) : contexte mis à jour avec trace
         // de l'original, dans la même transaction que les lignes.
         let corrected_context = withholding::corrected_tax_context(
@@ -4039,6 +4141,48 @@ async fn correct_source_task(
         Some(value) => Ok(Json(value)),
         None => Err(not_found()),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachThirdPartyRequest {
+    third_party_id: String,
+}
+
+/// Rattachement de la fiche tiers choisie à une tâche HITL ouverte
+/// (audit #197) : tranche l'ambiguïté, recalcule la retenue et
+/// bloque l'approbation tant que ce n'est pas fait. Scope hitl,
+/// dossier du jeton uniquement, audité. Voir
+/// `ingestion::attach_third_party_to_task`.
+async fn attach_third_party_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Json(request): Json<AttachThirdPartyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Hitl).await?;
+    if blocked_case_row(&state.pool, &principal.tenant_id, &task_id)
+        .await?
+        .is_some()
+    {
+        return Err(conflict(
+            "blocked proposal has no entry to attach a third party to; fix the source and replay",
+        ));
+    }
+    let third_party_id = request.third_party_id.trim();
+    if third_party_id.is_empty() {
+        return Err(bad_request("third_party_id must not be empty"));
+    }
+    let outcome = ingestion::attach_third_party_to_task(
+        &state.pool,
+        &principal.tenant_id,
+        &task_id,
+        third_party_id,
+        &principal.actor_id,
+        state.country_pack_resolver().map(|r| &**r),
+    )
+    .await?;
+    Ok(Json(outcome))
 }
 
 #[derive(Deserialize)]
@@ -6604,6 +6748,9 @@ mod tests {
                  name TEXT NOT NULL, tax_id TEXT, is_resident INTEGER, withholding_subject INTEGER,
                  attestation_ref TEXT, attestation_expiry TEXT, created_at TEXT NOT NULL
              );
+             CREATE UNIQUE INDEX uq_third_parties_tenant_tax_id
+                 ON third_parties (tenant_id, trim(tax_id))
+                 WHERE tax_id IS NOT NULL AND trim(tax_id) <> '';
              CREATE TABLE exemption_traces (
                  id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, exemption TEXT NOT NULL,
                  basis TEXT, created_at TEXT NOT NULL
@@ -21910,12 +22057,19 @@ rules:
         .await?;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let created_id = created["id"].as_str().expect("id tiers").to_owned();
+        // Fiche historique portant des espaces autour du NIF, saisie
+        // elle aussi avec espaces : la comparaison trimme des deux
+        // côtés, le 409 nomme le tiers en conflit (revue #200).
+        sqlx::query("UPDATE third_parties SET tax_id = ' NIF-TIERS-197 ' WHERE id = $1")
+            .bind(&created_id)
+            .execute(&pool)
+            .await?;
         let duplicate = request(
             app.clone(),
             &tokens.a,
             "POST",
             "/tenants/tenant-a/third-parties",
-            r#"{"name": "Autre Société", "kind": "SUPPLIER", "tax_id": "NIF-TIERS-197"}"#,
+            r#"{"name": "Autre Société", "kind": "SUPPLIER", "tax_id": "  NIF-TIERS-197  "}"#,
         )
         .await;
         assert_eq!(duplicate.status(), StatusCode::CONFLICT);
@@ -21927,6 +22081,10 @@ rules:
                 .is_some_and(|message| message.contains("Société Fictive")),
             "{duplicate_body}"
         );
+        sqlx::query("UPDATE third_parties SET tax_id = 'NIF-TIERS-197' WHERE id = $1")
+            .bind(&created_id)
+            .execute(&pool)
+            .await?;
         // Même NIF dans un autre dossier : autorisé (isolation).
         let (status, _) = fetch_json_req(
             app.clone(),
@@ -22264,6 +22422,482 @@ rules:
         assert_eq!(
             detail["fiscal_identity"]["proposed_tax_id"],
             "NIF-NOUVEAU-197"
+        );
+        Ok(())
+    }
+
+    /// Audit #197 : ambiguïté tranchée par rattachement explicite
+    /// (approbation bloquée avant, retenue recalculée, attestation
+    /// possible après POSTED), fiche client réutilisée par NIF,
+    /// date d'effet TVA non rétroactive, instantané identité
+    /// insensible aux changements ultérieurs, fournisseur legacy
+    /// lu sur l'extraction, unicité NIF en base.
+    #[tokio::test]
+    async fn fiscal_audit_holes_attach_client_vat_date_snapshot_legacy() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        let payload = |name: &str, tax_id: Option<&str>, date: &str, number: &str| {
+            json!({
+                "schema_version": "1", "document_type": "PURCHASE_INVOICE",
+                "currency": "XOF", "country_code_detected": "TG",
+                "supplier": {"name": name, "tax_id": tax_id,
+                             "tax_id_kind": "NIF", "is_resident": true,
+                             "confidence_bp": 9800},
+                "document": {"number": number, "issue_date": date,
+                             "confidence_bp": 9800},
+                "lines": [{"line_ref": "L1", "description": "Honoraires fictifs",
+                           "amount_ht": 100000, "vat_rate_printed_pct": 18,
+                           "vat_amount": 18000, "amount_ttc": 118000,
+                           "confidence_bp": 9800}],
+                "totals": {"total_ht": 100000, "total_vat": 18000,
+                           "total_ttc": 118000, "arithmetic_consistent": true},
+                "e_invoice": {"kind": "NONE", "qr_code_present": false, "evidence": ""},
+                "tg_tax_attestation": {"status": "PRESENT_VALID_DATE",
+                                       "expiry_date": "2026-12-31"},
+                "mobile_money": {"is_mobile_money": false},
+                "quality": {"overall_confidence_bp": 9800, "flags": []}
+            })
+        };
+        let suggestion = json!({"output": {
+            "overall_confidence_bp": 9999,
+            "decisions": [{"line_ref": "L1", "selected_account": "622",
+                           "confidence_bp": 9999, "candidate_rank": 1}]
+        }});
+        let send = |pool: AnyPool, payload: Value, suggestion: Value, suffix: &'static str| async move {
+            let extraction_id = format!("ext-audit197-{suffix}");
+            let document_id = format!("doc-audit197-{suffix}");
+            sqlx::query("INSERT INTO source_documents (id, tenant_id) VALUES ($1, 'tenant-b')")
+                .bind(&document_id)
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO extractions \
+                 (id, tenant_id, document_id, model, schema_version, payload_json, created_at, \
+                  pack_id, pack_version, content_hash) \
+                 VALUES ($1, 'tenant-b', $2, 'test', '1', $3, 'now', \
+                         'tg-2026-v2-2', '2.2.0', \
+                         'sha256:7622a5d070d379a8e8e4bedf5a9c226347fc04812f703a0da10f113e58733811')",
+            )
+            .bind(&extraction_id)
+            .bind(&document_id)
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO document_imputation_suggestions \
+                 (extraction_id, tenant_id, decision_model, embedding_model, \
+                  embedding_version, prompt_version, output_json, candidates_json, created_at) \
+                 VALUES ($1, 'tenant-b', 'test', 'test', '1', '1', $2, '{}', 'now')",
+            )
+            .bind(&extraction_id)
+            .bind(suggestion["output"].to_string())
+            .execute(&pool)
+            .await?;
+            let outcome = ingestion::send_proposal_to_hitl(
+                &pool,
+                "tenant-b",
+                &document_id,
+                &extraction_id,
+                &payload,
+                &suggestion,
+                core_accounting::CountryCode::Tg,
+                9800,
+                "2026-06-15T00:00:00Z",
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("send_proposal_to_hitl failed: {e:?}"))?
+            .expect("proposal outcome");
+            Ok::<_, anyhow::Error>(outcome)
+        };
+        let create_party = |app: Router, token: String, body: &'static str| async move {
+            let (status, created) =
+                fetch_json_req(app, &token, "POST", "/tenants/tenant-b/third-parties", body)
+                    .await?;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            Ok::<_, anyhow::Error>(created["id"].as_str().expect("id fiche").to_owned())
+        };
+
+        // Identité dossier déclarée, effet au 2026-07-01.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            "/tenants/tenant-b/settings",
+            r#"{"vat_liable": false, "vat_liable_since": "2026-07-01", "tax_id": "NIF-DOSSIER-AUDIT", "legal_address": "Adresse audit, Lomé"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+
+        // --- 1. Ambiguïté : deux homonymes, un seul assujetti. ---
+        let chosen_id = create_party(
+            app.clone(),
+            tokens.b.clone(),
+            r#"{"name": "Prestataire Ambigu Fictif", "kind": "SUPPLIER", "tax_id": "NIF-AMBIGU-A", "is_resident": true, "withholding_subject": true}"#,
+        )
+        .await?;
+        let other_id = create_party(
+            app.clone(),
+            tokens.b.clone(),
+            r#"{"name": "PRESTATAIRE AMBIGU FICTIF", "kind": "SUPPLIER", "is_resident": true, "withholding_subject": false}"#,
+        )
+        .await?;
+        let outcome = send(
+            pool.clone(),
+            payload("Prestataire Ambigu Fictif", None, "2026-06-15", "F-AUDIT-1"),
+            suggestion.clone(),
+            "ambigu",
+        )
+        .await?;
+        let task_id = outcome.hitl_task_id.clone().expect("tâche");
+        let entry_id = outcome.entry_id.clone().expect("écriture");
+        // Pièce de juin, déclaration effet juillet : pas de motif
+        // TVA rétroactif (trou 4), ambiguïté bloquante.
+        let reasons: Vec<(String, String)> =
+            sqlx::query_as("SELECT reason_code, severity FROM hitl_reasons WHERE task_id = $1")
+                .bind(&task_id)
+                .fetch_all(&pool)
+                .await?;
+        assert!(
+            !reasons
+                .iter()
+                .any(|(code, _)| code == "VAT_ON_NON_LIABLE_TENANT"),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons.contains(&(
+                "THIRD_PARTY_FILE_MISMATCH".to_owned(),
+                "BLOCKING".to_owned()
+            )),
+            "{reasons:?}"
+        );
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["fiscal_identity"]["tenant_vat_liable"], Value::Null);
+        assert_eq!(
+            detail["fiscal_identity"]["tenant_vat_liable_label"],
+            "non déclarée"
+        );
+        assert_eq!(
+            detail["fiscal_identity"]["ambiguous_third_parties"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        // Approbation et correction bloquées tant que non tranché.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note": null}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        // Fiche hors candidates refusée, fiche d'un autre dossier 404.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/third-party"),
+            r#"{"third_party_id": "fiche-inconnue"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // Rattachement de la fiche assujettie : retenue 3 % recalculée.
+        let (status, attached) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/third-party"),
+            &format!(r#"{{"third_party_id": "{chosen_id}"}}"#),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{attached}");
+        assert_eq!(attached["withholding_recomputed"], true);
+        assert_eq!(attached["total_withholding_xof"], "3000");
+        assert_eq!(attached["withholding"]["third_party_id"], chosen_id);
+        let (line_447, line_tp, debit, credit): (i64, Option<String>, i64, i64) =
+            sqlx::query_as(
+                "SELECT (SELECT credit FROM journal_lines WHERE entry_id = $1 AND account_code = '447'), \
+                        (SELECT third_party_id FROM journal_lines WHERE entry_id = $1 AND line_role = 'THIRD_PARTY'), \
+                        (SELECT CAST(SUM(debit) AS BIGINT) FROM journal_lines WHERE entry_id = $1), \
+                        (SELECT CAST(SUM(credit) AS BIGINT) FROM journal_lines WHERE entry_id = $1)",
+            )
+            .bind(&entry_id)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!((line_447, debit, credit), (3000, 118000, 118000));
+        assert_eq!(line_tp.as_deref(), Some(chosen_id.as_str()));
+        let _ = other_id;
+
+        // --- 5. Instantané : identité et fiche changent ensuite,
+        // revue/récap/attestation gardent l'instantané. ---
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            "/tenants/tenant-b/settings",
+            r#"{"vat_liable": true, "tax_id": "NIF-DOSSIER-NOUVEAU", "legal_address": "Nouvelle adresse"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            &format!("/tenants/tenant-b/third-parties/{chosen_id}"),
+            r#"{"name": "Prestataire Renommé Fictif", "tax_id": "NIF-AMBIGU-NOUVEAU"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, detail) =
+            fetch_json(app.clone(), &tokens.b, &format!("/hitl/{task_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["fiscal_identity"]["tenant_tax_id"],
+            "NIF-DOSSIER-AUDIT"
+        );
+        assert_eq!(
+            detail["fiscal_identity"]["tenant_legal_address"],
+            "Adresse audit, Lomé"
+        );
+        assert_eq!(
+            detail["fiscal_identity"]["third_party_file"]["name"],
+            "Prestataire Ambigu Fictif"
+        );
+        assert_eq!(
+            detail["fiscal_identity"]["third_party_file"]["tax_id"],
+            "NIF-AMBIGU-A"
+        );
+        assert_eq!(
+            detail["fiscal_identity"]["ambiguous_third_party_ids"],
+            json!([])
+        );
+        // Approbation maintenant possible, attestation sur instantané.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{task_id}/approve"),
+            r#"{"note": null}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "POSTED");
+        let (status, attestation) = fetch_json(
+            app.clone(),
+            &tokens.b,
+            &format!(
+                "/tenants/tenant-b/withholdings/attestation?third_party_id={chosen_id}&from=2026-06-01&to=2026-06-30"
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{attestation}");
+        assert_eq!(attestation["cabinet_tax_id"], "NIF-DOSSIER-AUDIT");
+        assert_eq!(attestation["cabinet_legal_address"], "Adresse audit, Lomé");
+        assert_eq!(attestation["supplier"]["name"], "Prestataire Ambigu Fictif");
+        assert_eq!(attestation["supplier"]["tax_id"], "NIF-AMBIGU-A");
+        assert_eq!(attestation["total_amount_xof"], "3000");
+        let (status, recap) = fetch_json(
+            app.clone(),
+            &tokens.b,
+            "/tenants/tenant-b/withholdings?from=2026-06-01&to=2026-06-30",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{recap}");
+        assert_eq!(
+            recap["suppliers"][0]["supplier_name"],
+            "Prestataire Ambigu Fictif"
+        );
+        assert_eq!(recap["total_xof"], "3000");
+
+        // --- 2. Fiche client portant le NIF : réutilisée telle
+        // quelle, rôle et champs cabinet inchangés, pas de doublon.
+        let client_id = create_party(
+            app.clone(),
+            tokens.b.clone(),
+            r#"{"name": "Client Devenu Prestataire Fictif", "kind": "CUSTOMER", "tax_id": "NIF-CLIENT-AUDIT", "is_resident": true, "withholding_subject": true}"#,
+        )
+        .await?;
+        let outcome = send(
+            pool.clone(),
+            payload(
+                "Autre Nom Sur Pièce",
+                Some("NIF-CLIENT-AUDIT"),
+                "2026-06-20",
+                "F-AUDIT-2",
+            ),
+            suggestion.clone(),
+            "client",
+        )
+        .await?;
+        let client_entry = outcome.entry_id.clone().expect("écriture client");
+        let (line_tp, line_447): (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT third_party_id FROM journal_lines WHERE entry_id = $1 AND line_role = 'THIRD_PARTY'), \
+                    (SELECT credit FROM journal_lines WHERE entry_id = $1 AND account_code = '447')",
+        )
+        .bind(&client_entry)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(line_tp.as_deref(), Some(client_id.as_str()));
+        assert_eq!(line_447, Some(3000));
+        let (kind, count): (String, i64) = sqlx::query_as(
+            "SELECT MAX(kind), COUNT(*) FROM third_parties \
+             WHERE tenant_id = 'tenant-b' AND tax_id = 'NIF-CLIENT-AUDIT'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((kind.as_str(), count), ("CUSTOMER", 1));
+
+        // --- 4. Date d'effet : pièce au jour d'effet, motif présent.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            "/tenants/tenant-b/settings",
+            r#"{"vat_liable": false, "vat_liable_since": "2026-07-01"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let outcome = send(
+            pool.clone(),
+            payload("Fournisseur TVA Fictif", None, "2026-07-01", "F-AUDIT-3"),
+            suggestion.clone(),
+            "tva",
+        )
+        .await?;
+        let vat_task = outcome.hitl_task_id.clone().expect("tâche TVA");
+        let reasons: Vec<(String, String)> =
+            sqlx::query_as("SELECT reason_code, severity FROM hitl_reasons WHERE task_id = $1")
+                .bind(&vat_task)
+                .fetch_all(&pool)
+                .await?;
+        assert!(
+            reasons.contains(&("VAT_ON_NON_LIABLE_TENANT".to_owned(), "BLOCKING".to_owned())),
+            "{reasons:?}"
+        );
+
+        // --- 3. Unicité base : insertion directe doublon refusée,
+        // même NIF autre dossier libre, sans NIF libre.
+        let duplicate = sqlx::query(
+            "INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, created_at) \
+             VALUES ('tp-dup-audit', 'tenant-b', 'SUPPLIER', 'Doublon Fictif', ' NIF-CLIENT-AUDIT ', 'now')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(duplicate.is_err(), "index unique 0038 attendu");
+        sqlx::query(
+            "INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, created_at) \
+             VALUES ('tp-autre-dossier', 'tenant-a', 'SUPPLIER', 'Même NIF Autre Dossier', 'NIF-CLIENT-AUDIT', 'now'), \
+                    ('tp-sans-nif-1', 'tenant-b', 'SUPPLIER', 'Sans NIF Fictif', NULL, 'now'), \
+                    ('tp-sans-nif-2', 'tenant-b', 'SUPPLIER', 'Sans NIF Fictif', NULL, 'now')",
+        )
+        .execute(&pool)
+        .await?;
+
+        // Rattachement sans suggestion recalculable : refusé,
+        // approbation toujours bloquée (pas de perte silencieuse).
+        let amb2_a = create_party(
+            app.clone(),
+            tokens.b.clone(),
+            r#"{"name": "Ambigu Sans Suggestion Fictif", "kind": "SUPPLIER", "is_resident": true, "withholding_subject": true}"#,
+        )
+        .await?;
+        let _amb2_b = create_party(
+            app.clone(),
+            tokens.b.clone(),
+            r#"{"name": "AMBIGU SANS SUGGESTION FICTIF", "kind": "SUPPLIER", "is_resident": true, "withholding_subject": false}"#,
+        )
+        .await?;
+        let outcome = send(
+            pool.clone(),
+            payload(
+                "Ambigu Sans Suggestion Fictif",
+                None,
+                "2026-06-22",
+                "F-AUDIT-4",
+            ),
+            suggestion.clone(),
+            "ambigu-sans-suggestion",
+        )
+        .await?;
+        let amb2_task = outcome.hitl_task_id.clone().expect("tâche ambiguë 2");
+        sqlx::query(
+            "DELETE FROM document_imputation_suggestions WHERE extraction_id = 'ext-audit197-ambigu-sans-suggestion'",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{amb2_task}/third-party"),
+            &format!(r#"{{"third_party_id": "{amb2_a}"}}"#),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/hitl/{amb2_task}/approve"),
+            r#"{"note": null}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // --- 6. Tâche pré-#197 : fournisseur lu sur l'extraction.
+        sqlx::query(
+            "INSERT INTO source_documents (id, tenant_id) VALUES ('doc-legacy-audit', 'tenant-b')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO extractions \
+             (id, tenant_id, document_id, model, schema_version, payload_json, created_at) \
+             VALUES ('ext-legacy-audit', 'tenant-b', 'doc-legacy-audit', 'test', '1', $1, 'now')",
+        )
+        .bind(
+            payload(
+                "Fournisseur Legacy Fictif",
+                Some("NIF-LEGACY"),
+                "2026-06-10",
+                "F-LEGACY",
+            )
+            .to_string(),
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO journal_entries \
+             (id, tenant_id, journal_code, entry_date, description, status, extraction_id, tax_context_json, created_at) \
+             VALUES ('entry-legacy-audit', 'tenant-b', 'HA', '2026-06-10', 'Legacy fictif', 'PENDING_HITL', 'ext-legacy-audit', NULL, 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO journal_lines \
+             (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role) \
+             VALUES ('line-legacy-1', 'tenant-b', 'entry-legacy-audit', 1, '622', 100000, 0, 'PRINCIPAL'), \
+                    ('line-legacy-2', 'tenant-b', 'entry-legacy-audit', 2, '401', 0, 100000, 'THIRD_PARTY')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at) \
+             VALUES ('task-legacy-audit', 'tenant-b', 'entry-legacy-audit', 'OPEN', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, detail) = fetch_json(app.clone(), &tokens.b, "/hitl/task-legacy-audit").await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["fiscal_identity"]["document_supplier_name"],
+            "Fournisseur Legacy Fictif"
+        );
+        assert_eq!(
+            detail["fiscal_identity"]["document_tax_ids"],
+            json!(["NIF-LEGACY"])
         );
         Ok(())
     }

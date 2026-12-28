@@ -592,6 +592,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/hitl/{task_id}/third-party": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rattacher la fiche tiers choisie a une tache HITL ouverte
+         * @description Exige le scope hitl. Tranche une ambiguite de fiche tiers (ou lie une fiche quand aucune n'a ete proposee) avant approbation : la proposition est recalculee avec les faits cabinet de la fiche choisie, retenue TG art. 98/99 comprise, sur le pack d'origine enregistre, lignes et contexte fiscal remplaces en transaction, audit THIRD_PARTY_ATTACHED. Approbation et correction sont refusees (409) tant qu'une ambiguite n'est pas tranchee. Jamais sur une ecriture POSTED ni un dossier BLOCKED, jamais une fiche hors candidates ambigues ni d'un autre tenant.
+         */
+        post: operations["attachThirdPartyToTask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/statement-lines": {
         parameters: {
             query?: never;
@@ -919,7 +939,7 @@ export interface paths {
         put?: never;
         /**
          * Créer une fiche tiers
-         * @description Exige le scope hitl. Audit THIRD_PARTY_CREATED. NIF déjà porté par un autre tiers du même dossier : 409 nommant le tiers en conflit (contrainte applicative, pas d'index unique dur).
+         * @description Exige le scope hitl. Audit THIRD_PARTY_CREATED. NIF déjà porté par un autre tiers du même dossier : 409 nommant le tiers en conflit (comparaison après trim, index unique 0038 en garde).
          */
         post: operations["createThirdParty"];
         delete?: never;
@@ -2186,17 +2206,43 @@ export interface components {
             /** Format: date */
             attestation_expiry?: string | null;
         };
-        /** @description Situation TVA déclarée du dossier et fiche tiers pour la revue HITL (#197). */
+        AttachThirdPartyRequest: {
+            /** @description Fiche tiers choisie par le cabinet, dans le même dossier ; parmi les candidates si la tâche est ambiguë. */
+            third_party_id: string;
+        };
+        AttachThirdPartyResponse: {
+            task_id: string;
+            entry_id: string;
+            /** @enum {string} */
+            status: "PENDING_HITL";
+            third_party_id: string;
+            third_party_file: components["schemas"]["ThirdPartyView"];
+            withholding_recomputed: boolean;
+            total_withholding_xof: string;
+            /** @description Snapshot de retenue recalculé, ou null sans retenue. */
+            withholding: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** @description Situation TVA déclarée du dossier et fiche tiers pour la revue HITL (#197) : instantané de la proposition (situation TVA à la date de la pièce, date d'effet respectée, identité et fiche telles qu'à la proposition) ; tâche pré-#197 sans instantané : fournisseur lu sur l'extraction persistée. */
         FiscalReviewDetail: {
+            tenant_name: string | null;
             tenant_vat_liable: boolean | null;
             /** @enum {string} */
             tenant_vat_liable_label: "non déclarée" | "assujetti" | "non assujetti";
+            /**
+             * Format: date
+             * @description Date d'effet de la situation TVA déclarée ; une pièce antérieure n'est pas jugée rétroactivement.
+             */
+            tenant_vat_liable_since: string | null;
             tenant_tax_id: string | null;
             tenant_legal_address: string | null;
             third_party_file: components["schemas"]["ThirdPartyView"] | null;
             /** @description NIF de la pièce absent de la fiche : proposé en revue, jamais écrit en silence. */
             proposed_tax_id: string | null;
             ambiguous_third_party_ids: string[];
+            /** @description Fiches candidates quand plusieurs correspondent à la pièce : le cabinet choisit via POST /hitl/{task_id}/third-party, approbation bloquée avant. */
+            ambiguous_third_parties: components["schemas"]["ThirdPartyView"][];
             document_tax_ids: string[];
             document_supplier_name: string | null;
         };
@@ -3402,6 +3448,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SourceCorrectionResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    attachThirdPartyToTask: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Exige uniquement sous session navigateur (cookie), avec Origin exact ; valeur renvoyee par GET /me. Ignore en mode Bearer. */
+                "X-OHADA-CSRF"?: string;
+            };
+            path: {
+                /** @description Identifiant TEXT (UUID) de la tache HITL */
+                task_id: components["parameters"]["TaskId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachThirdPartyRequest"];
+            };
+        };
+        responses: {
+            /** @description Fiche rattachee, retenue recalculee, tache toujours ouverte */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachThirdPartyResponse"];
                 };
             };
             400: components["responses"]["BadRequest"];

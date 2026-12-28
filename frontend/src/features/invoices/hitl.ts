@@ -308,6 +308,25 @@ export function approveHitlTask(
   )
 }
 
+/**
+ * POST /hitl/{task_id}/third-party (audit #197) : rattache la
+ * fiche tiers choisie par le cabinet à une tâche ouverte ambiguë ;
+ * le serveur recalcule la proposition et la retenue. Approbation
+ * et correction restent bloquées tant que ce n'est pas fait.
+ */
+export function attachThirdPartyToTask(
+  taskId: string,
+  thirdPartyId: string,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.POST("/hitl/{task_id}/third-party", {
+      params: { path: { task_id: taskId } },
+      body: { third_party_id: thirdPartyId },
+    }),
+  )
+}
+
 /** POST /hitl/{task_id}/reject : l'écriture passe à REJECTED. */
 export function rejectHitlTask(
   taskId: string,

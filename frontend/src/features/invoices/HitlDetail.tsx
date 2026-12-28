@@ -35,6 +35,7 @@ import {
 } from "./extraction"
 import {
   approveHitlTask,
+  attachThirdPartyToTask,
   correctBlockedSource,
   correctHitlTask,
   formatConfidenceBp,
@@ -393,6 +394,29 @@ function FiscalReviewPanel({
   const file = fiscal.third_party_file
   const tri = (value: boolean | null, yes: string, no: string) =>
     value === null ? "Inconnu" : value ? yes : no
+  async function attachCandidate(thirdPartyId: string) {
+    if (sending.current) return
+    sending.current = true
+    setPending(true)
+    setMessage(null)
+    try {
+      const attached = await attachThirdPartyToTask(taskId, thirdPartyId)
+      await queryClient.invalidateQueries({ queryKey: hitlTaskKey(taskId) })
+      await queryClient.invalidateQueries({ queryKey: hitlTasksKey })
+      setMessage(
+        attached.withholding_recomputed
+          ? `Fiche rattachée, retenue recalculée : ${formatXof(attached.total_withholding_xof)}. Vous pouvez approuver.`
+          : "Fiche rattachée. Vous pouvez approuver.",
+      )
+    } catch (error) {
+      setMessage(
+        error instanceof Error ? error.message : "Rattachement impossible",
+      )
+    } finally {
+      sending.current = false
+      setPending(false)
+    }
+  }
   async function applyProposedTaxId() {
     if (!file || !fiscal?.proposed_tax_id || sending.current) return
     sending.current = true
@@ -469,12 +493,58 @@ function FiscalReviewPanel({
             <dt className="text-xs text-[var(--review-dim)]">Fiche tiers</dt>
             <dd className="font-bold">
               {fiscal.ambiguous_third_party_ids.length > 1
-                ? "Plusieurs fiches correspondent : aucune proposée, tranchez dans l'écran Tiers"
+                ? "Plusieurs fiches correspondent : choisissez ci-dessous, approbation bloquée avant"
                 : "Aucune fiche liée"}
             </dd>
           </div>
         )}
       </dl>
+      {fiscal.ambiguous_third_parties.length > 1 && !file ? (
+        <div className="mt-3 space-y-2">
+          <p className="font-semibold">
+            Quelle fiche correspond à cette pièce ?
+          </p>
+          <ul className="space-y-2">
+            {fiscal.ambiguous_third_parties.map((candidate) => (
+              <li
+                key={candidate.id}
+                className="flex flex-wrap items-center gap-3 rounded-md border border-[#cbbfae] bg-white p-2"
+              >
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                  <strong>{candidate.name}</strong>
+                  {candidate.tax_id ? ` · NIF ${candidate.tax_id}` : " · sans NIF"}
+                  {" · "}
+                  {tri(candidate.is_resident, "Résident", "Non-résident")}
+                  {" · "}
+                  {tri(
+                    candidate.withholding_subject,
+                    "Assujetti retenue",
+                    "Non assujetti retenue",
+                  )}
+                  {candidate.attestation_ref
+                    ? ` · ${candidate.attestation_ref}${candidate.attestation_expiry ? ` jusqu'au ${candidate.attestation_expiry}` : ""}`
+                    : ""}
+                </span>
+                {canWrite ? (
+                  <button
+                    type="button"
+                    disabled={pending}
+                    onClick={() => void attachCandidate(candidate.id)}
+                    className="rounded-lg border border-[#cbbfae] bg-[#faf6f2] px-3 py-2 text-sm font-bold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#a77823] disabled:opacity-50"
+                  >
+                    {pending ? "Rattachement…" : "Rattacher cette fiche"}
+                  </button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-[var(--review-dim)]">
+            Le rattachement recalcule la retenue avec les marquages de la
+            fiche choisie. Sans choix, approuver perdrait la retenue et
+            l'attestation : c'est bloqué.
+          </p>
+        </div>
+      ) : null}
       {fiscal.proposed_tax_id && file && !file.tax_id ? (
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <p className="min-w-0">
@@ -629,10 +699,14 @@ export function HitlDetail({
   // manuel sans OCR (NONE) et v1/v2 complets approuvables, v2
   // incomplet bloqué, rejet toujours possible.
   const extractionState = data.extraction_state
-  const approveDisabled = actionsDisabled || !extractionState.approvable
+  const ambiguousUnresolved =
+    (data.fiscal_identity?.ambiguous_third_party_ids.length ?? 0) > 0 &&
+    !data.fiscal_identity?.third_party_file
+  const approveDisabled =
+    actionsDisabled || !extractionState.approvable || ambiguousUnresolved
   function submitResolution(action: "approve" | "reject") {
     if (resolving.current) return
-    if (action === "approve" && (actionsDisabled || !extractionState.approvable)) return
+    if (action === "approve" && approveDisabled) return
     if (action === "reject" && !isOpen && !isBlocked) return
     if (!canWrite || busy) return
     resolving.current = true
@@ -900,7 +974,7 @@ export function HitlDetail({
             <FiscalReviewPanel
               taskId={taskId}
               tenantId={tenantId}
-              canWrite={canWrite}
+              canWrite={canWrite && isOpen && !isPosted}
               fiscal={data.fiscal_identity}
             />
             {!extractionState.approvable && extractionState.kind !== "NONE" && (

@@ -14,8 +14,8 @@
 //!   (le moteur `withholding` n'est pas touché).
 
 use crate::{
-    authenticate, bad_request, not_found, require_tenant_path, write_audit, ApiError, ApiScope,
-    AppState,
+    authenticate, bad_request, is_unique_violation, not_found, require_tenant_path, write_audit,
+    ApiError, ApiScope, AppState,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -223,10 +223,18 @@ pub(crate) fn resolve_third_party(
     let matched = if !by_tax_id.is_empty() {
         by_tax_id
     } else if let Some(name) = document_name.map(normalize_name).filter(|n| !n.is_empty()) {
+        // Nom seul : fiches fournisseur uniquement. Une fiche
+        // client homonyme n'est jamais rattachée sur le seul nom
+        // (rôle différent) ; en revanche un NIF exact porté par
+        // une fiche client désigne la même personne morale et est
+        // réutilisé tel quel, sans changer son rôle ni ses champs
+        // cabinet (audit #197).
         candidates
             .iter()
             .enumerate()
-            .filter(|(_, candidate)| normalize_name(&candidate.name) == name)
+            .filter(|(_, candidate)| {
+                candidate.kind == "SUPPLIER" && normalize_name(&candidate.name) == name
+            })
             .map(|(index, _)| index)
             .collect()
     } else {
@@ -327,6 +335,51 @@ pub(crate) fn file_divergence(
 /// (montant non nul). NULL (« non déclarée ») ne produit rien.
 pub(crate) fn vat_on_non_liable_tenant(vat_liable: Option<bool>, total_vat_xof: i64) -> bool {
     vat_liable == Some(false) && total_vat_xof != 0
+}
+
+/// Situation TVA déclarée applicable à la date d'une pièce : la
+/// date d'effet (`vat_liable_since`) borne la déclaration — une
+/// pièce antérieure n'est jamais jugée rétroactivement sur une
+/// situation déclarée à effet ultérieur (avant la date d'effet,
+/// la situation est « non déclarée » pour cette pièce). Sans date
+/// d'effet, la déclaration vaut pour toutes les pièces (état
+/// antérieur à la saisie de la date). Date d'effet ou de pièce
+/// illisible : aucune application devinée.
+pub(crate) fn vat_liable_at(
+    vat_liable: Option<bool>,
+    vat_liable_since: Option<&str>,
+    issue_date: &str,
+) -> Option<bool> {
+    match vat_liable_since.map(str::trim).filter(|d| !d.is_empty()) {
+        None => vat_liable,
+        Some(since) => {
+            if valid_calendar_date(since) && valid_calendar_date(issue_date) && issue_date >= since
+            {
+                vat_liable
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Verrou de sérialisation des fiches tiers d'un dossier, pris en
+/// début de transaction avant toute lecture-résolution-création :
+/// `UPDATE` sur la ligne tenant (même patron que l'ingestion),
+/// verrou de ligne PostgreSQL et verrou d'écriture SQLite. Deux
+/// créations/ingestions concurrentes du même dossier se
+/// sérialisent donc : la seconde relit la fiche de la première au
+/// lieu d'en créer un doublon. L'index unique 0038 reste le
+/// garde-fou base, y compris hors de ce chemin.
+pub(crate) async fn lock_tenant_third_parties(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant_id: &str,
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE tenants SET id = id WHERE id = $1")
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -462,9 +515,10 @@ fn validate_expiry(value: Option<String>) -> Result<Option<String>, ApiError> {
 }
 
 /// Un NIF déjà porté par un autre tiers du même dossier est refusé
-/// en 409 en nommant le tiers en conflit (contrainte applicative,
-/// pas d'index unique dur : les fiches d'ingestion peuvent être
-/// incomplètes). Même NIF dans un autre dossier : sans effet.
+/// en 409 en nommant le tiers en conflit. Comparaison après trim
+/// des deux côtés (saisie et fiche stockée), comme l'index unique
+/// 0038 qui reste la garde en base. Même NIF dans un autre
+/// dossier : sans effet.
 async fn refuse_duplicate_tax_id(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tenant_id: &str,
@@ -476,7 +530,7 @@ async fn refuse_duplicate_tax_id(
     };
     let rows = sqlx::query(
         "SELECT id, name FROM third_parties \
-         WHERE tenant_id = $1 AND tax_id = $2 ORDER BY name, id",
+         WHERE tenant_id = $1 AND trim(tax_id) = $2 ORDER BY name, id",
     )
     .bind(tenant_id)
     .bind(tax_id)
@@ -499,6 +553,25 @@ async fn refuse_duplicate_tax_id(
     Ok(())
 }
 
+/// Violation de l'index unique 0038 (tenant, NIF) : 409 explicite,
+/// jamais un 500. Le contrôle applicatif sous verrou nomme le
+/// tiers en conflit dans le chemin normal ; ce repli couvre une
+/// écriture concurrente hors verrou.
+fn duplicate_tax_id_error(error: sqlx::Error, tax_id: Option<&str>) -> ApiError {
+    if is_unique_violation(&error) {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "NIF {} déjà porté par un tiers de ce dossier : \
+                 corrigez la fiche existante plutôt que d'en créer une seconde",
+                tax_id.map(str::trim).unwrap_or_default()
+            ),
+        )
+    } else {
+        ApiError::from(error)
+    }
+}
+
 /// `POST /tenants/{id}/third-parties` (scope hitl, audité).
 /// Double soumission avec le même NIF : la seconde est refusée
 /// en 409 nommant la première, aucun doublon créé.
@@ -519,6 +592,7 @@ pub(crate) async fn create_third_party(
     let attestation_ref = clean_optional_text(request.attestation_ref);
     let attestation_expiry = validate_expiry(request.attestation_expiry)?;
     let mut tx = state.pool.begin().await?;
+    lock_tenant_third_parties(&mut tx, &tenant_id).await?;
     refuse_duplicate_tax_id(&mut tx, &tenant_id, tax_id.as_deref(), None).await?;
     let file = ThirdPartyFile {
         id: Uuid::new_v4().to_string(),
@@ -546,7 +620,8 @@ pub(crate) async fn create_third_party(
     .bind(&file.attestation_ref)
     .bind(&file.attestation_expiry)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(|error| duplicate_tax_id_error(error, file.tax_id.as_deref()))?;
     write_audit(
         &mut tx,
         &principal,
@@ -583,6 +658,7 @@ pub(crate) async fn patch_third_party(
         return Err(bad_request("at least one third-party field is required"));
     }
     let mut tx = state.pool.begin().await?;
+    lock_tenant_third_parties(&mut tx, &tenant_id).await?;
     let before_row = sqlx::query(&format!(
         "SELECT {FILE_COLUMNS} FROM third_parties WHERE tenant_id = $1 AND id = $2"
     ))
@@ -642,7 +718,8 @@ pub(crate) async fn patch_third_party(
     .bind(&tenant_id)
     .bind(&third_party_id)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(|error| duplicate_tax_id_error(error, after.tax_id.as_deref()))?;
     if after != before {
         write_audit(
             &mut tx,
@@ -734,6 +811,52 @@ mod tests {
             resolve_third_party(&dup, Some("Un"), &["NIF-DUP".to_owned()]),
             ThirdPartyResolution::Ambiguous(_)
         ));
+    }
+
+    #[test]
+    fn resolution_reuses_customer_file_by_tax_id_not_by_name() {
+        let mut client = file("tp-client", "Client Fictif", Some("NIF-CLIENT"));
+        client.kind = "CUSTOMER".to_owned();
+        // NIF exact : la fiche client est réutilisée, rôle inchangé.
+        assert_eq!(
+            resolve_third_party(
+                std::slice::from_ref(&client),
+                Some("Fournisseur Fictif"),
+                &["NIF-CLIENT".to_owned()]
+            ),
+            ThirdPartyResolution::Unique(0)
+        );
+        // Nom seul homonyme d'un client : aucun rattachement.
+        assert_eq!(
+            resolve_third_party(&[client], Some("client fictif"), &[]),
+            ThirdPartyResolution::None
+        );
+    }
+
+    #[test]
+    fn vat_liable_at_respects_effective_date() {
+        // Avant la date d'effet : non déclarée pour cette pièce,
+        // aucun motif rétroactif. Le jour même et après : déclarée.
+        assert_eq!(
+            vat_liable_at(Some(false), Some("2026-07-01"), "2026-06-30"),
+            None
+        );
+        assert_eq!(
+            vat_liable_at(Some(false), Some("2026-07-01"), "2026-07-01"),
+            Some(false)
+        );
+        assert_eq!(
+            vat_liable_at(Some(true), Some("2026-07-01"), "2026-06-15"),
+            None
+        );
+        // Sans date d'effet : déclaration pour toutes les pièces.
+        assert_eq!(vat_liable_at(Some(false), None, "2020-01-01"), Some(false));
+        assert_eq!(vat_liable_at(None, Some("2026-07-01"), "2026-08-01"), None);
+        // Date illisible : rien de deviné.
+        assert_eq!(
+            vat_liable_at(Some(false), Some("2026-07-01"), "15/06/2026"),
+            None
+        );
     }
 
     #[test]
