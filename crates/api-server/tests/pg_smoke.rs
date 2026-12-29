@@ -6820,7 +6820,7 @@ async fn pg_smoke_notes_annexes_and_cash_flow() -> Result<()> {
          (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id) VALUES \
          ('jl-nc-o1-{s}', 'nc-opening-{s}', 1, '521', 500000, 0, 'OTHER', '{tenant}'), \
          ('jl-nc-o2-{s}', 'nc-opening-{s}', 2, '241', 200000, 0, 'OTHER', '{tenant}'), \
-         ('jl-nc-o3-{s}', 'nc-opening-{s}', 3, '2841', 0, 50000, 'OTHER', '{tenant}'), \
+         ('jl-nc-o3-{s}', 'nc-opening-{s}', 3, '284', 0, 50000, 'OTHER', '{tenant}'), \
          ('jl-nc-o4-{s}', 'nc-opening-{s}', 4, '101', 0, 650000, 'OTHER', '{tenant}'), \
          ('jl-nc-s1-{s}', 'nc-sale-{s}', 1, '411', 118000, 0, 'OTHER', '{tenant}'), \
          ('jl-nc-s2-{s}', 'nc-sale-{s}', 2, '702', 0, 100000, 'OTHER', '{tenant}'), \
