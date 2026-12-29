@@ -1244,6 +1244,418 @@
         }
       }
     },
+  "/auth/session/dossier": {
+    "post": {
+      "operationId": "switchDossier",
+      "summary": "Basculer le dossier actif de la session",
+      "description": "Session navigateur Google uniquement (démo refusée), CSRF requis, adhésion active exigée, audit DOSSIER_SWITCHED, identifiant de session renouvelé.",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "tenant_id"
+              ],
+              "properties": {
+                "tenant_id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Dossier actif basculé",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "tenant_id",
+                  "dossiers",
+                  "session_generation"
+                ],
+                "properties": {
+                  "tenant_id": {
+                    "type": "string"
+                  },
+                  "dossiers": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/DossierAccess"
+                    }
+                  },
+                  "session_generation": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "401": {
+          "$ref": "#/components/responses/Unauthorized"
+        },
+        "403": {
+          "$ref": "#/components/responses/Forbidden"
+        }
+      }
+    }
+  },
+  "/cabinet/dossiers": {
+    "get": {
+      "operationId": "listCabinetDossiers",
+      "summary": "Dossiers de l'appelant et ses rôles",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Dossiers",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "tenant_id",
+                  "active_dossier_removed",
+                  "cabinet_operator",
+                  "dossiers"
+                ],
+                "properties": {
+                  "tenant_id": {
+                    "type": "string"
+                  },
+                  "active_dossier_removed": {
+                    "type": "boolean"
+                  },
+                  "cabinet_operator": {
+                    "type": "boolean"
+                  },
+                  "dossiers": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/DossierAccess"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "401": {
+          "$ref": "#/components/responses/Unauthorized"
+        },
+        "403": {
+          "$ref": "#/components/responses/Forbidden"
+        }
+      }
+    },
+    "post": {
+      "operationId": "createCabinetDossier",
+      "summary": "Créer un dossier (opérateur cabinet)",
+      "description": "Identifiant généré par le serveur, journaux semés, créateur propriétaire, aucun compte financier ni jeton émis. Mêmes contrôles pack/régime/SN que POST /tenants.",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "name",
+                "country_code"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "country_code": {
+                  "type": "string",
+                  "enum": [
+                    "CI",
+                    "TG",
+                    "SN"
+                  ]
+                },
+                "country_pack_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "accounting_regime": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "NORMAL",
+                    "SMT",
+                    null
+                  ]
+                },
+                "hitl_amount_threshold_xof": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Seuil HITL XOF en chaîne entière"
+                }
+              }
+            }
+          }
+        }
+      },
+      "responses": {
+        "201": {
+          "description": "Dossier créé",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "dossier",
+                  "created"
+                ],
+                "properties": {
+                  "dossier": {
+                    "$ref": "#/components/schemas/DossierAccess"
+                  },
+                  "created": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "400": {
+          "description": "Requête invalide ou pack indisponible"
+        },
+        "401": {
+          "$ref": "#/components/responses/Unauthorized"
+        },
+        "403": {
+          "$ref": "#/components/responses/Forbidden"
+        }
+      }
+    }
+  },
+  "/tenants/{tenant_id}/members": {
+    "get": {
+      "operationId": "listDossierMembers",
+      "summary": "Membres du dossier (propriétaire ou opérateur cabinet)",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "parameters": [
+        {
+          "name": "tenant_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Membres",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "tenant_id",
+                  "members"
+                ],
+                "properties": {
+                  "tenant_id": {
+                    "type": "string"
+                  },
+                  "members": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/DossierMember"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "401": {
+          "$ref": "#/components/responses/Unauthorized"
+        },
+        "403": {
+          "$ref": "#/components/responses/Forbidden"
+        },
+        "404": {
+          "description": "Dossier introuvable"
+        }
+      }
+    }
+  },
+  "/tenants/{tenant_id}/members/{identity_id}": {
+    "put": {
+      "operationId": "upsertDossierMember",
+      "summary": "Ajouter ou modifier une adhésion",
+      "description": "Identité déjà préautorisée, liée par identifiant (courriel inconnu refusé 404). Dernier propriétaire protégé (409).",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "parameters": [
+        {
+          "name": "tenant_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "identity_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "requestBody": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "scopes"
+              ],
+              "properties": {
+                "scopes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "read",
+                      "hitl",
+                      "settings"
+                    ]
+                  }
+                },
+                "is_owner": {
+                  "type": "boolean"
+                },
+                "email": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Retrouver l'identité préautorisée par courriel d'affichage"
+                }
+              }
+            }
+          }
+        }
+      },
+      "responses": {
+        "200": {
+          "description": "Adhésion",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "401": {
+          "$ref": "#/components/responses/Unauthorized"
+        },
+        "403": {
+          "$ref": "#/components/responses/Forbidden"
+        },
+        "404": {
+          "description": "Identité non préautorisée, voir l'opérateur"
+        },
+        "409": {
+          "description": "Dernier propriétaire ou courriel ambigu"
+        }
+      }
+    },
+    "delete": {
+      "operationId": "removeDossierMember",
+      "summary": "Retirer une adhésion",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "parameters": [
+        {
+          "name": "tenant_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "identity_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "Retrait",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "401": {
+          "$ref": "#/components/responses/Unauthorized"
+        },
+        "403": {
+          "$ref": "#/components/responses/Forbidden"
+        },
+        "404": {
+          "description": "Membre introuvable"
+        },
+        "409": {
+          "description": "Le dernier propriétaire ne peut pas être retiré"
+        }
+      }
+    }
+  },
     "/tenants": {
       "post": {
         "operationId": "createTenant",
@@ -7509,6 +7921,92 @@
           }
         }
       },
+      "DossierAccess": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "country_code",
+          "scopes",
+          "is_owner"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Identifiant du dossier, généré par le serveur à la création cabinet"
+          },
+          "name": {
+            "type": "string"
+          },
+          "country_code": {
+            "type": "string",
+            "enum": [
+              "CI",
+              "TG",
+              "SN"
+            ]
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "hitl",
+                "settings"
+              ]
+            },
+            "description": "Droits sur ce dossier, lus sur l'adhésion"
+          },
+          "is_owner": {
+            "type": "boolean",
+            "description": "Propriétaire : gère les adhésions"
+          }
+        }
+      },
+      "DossierMember": {
+        "type": "object",
+        "required": [
+          "identity_id",
+          "actor",
+          "email",
+          "scopes",
+          "is_owner",
+          "identity_disabled"
+        ],
+        "properties": {
+          "identity_id": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Courriel d'affichage, jamais une clé d'autorisation"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "hitl",
+                "settings"
+              ]
+            }
+          },
+          "is_owner": {
+            "type": "boolean"
+          },
+          "identity_disabled": {
+            "type": "boolean"
+          }
+        }
+      },
       "MeResponse": {
         "type": "object",
         "required": [
@@ -7521,7 +8019,10 @@
           "session_expires_at",
           "vat_liable",
           "vat_liable_label",
-          "tax_id"
+          "tax_id",
+          "dossiers",
+          "cabinet_operator",
+          "active_dossier_removed"
         ],
         "properties": {
           "actor": {
@@ -7537,7 +8038,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Tenant(s) accessibles avec ce jeton (un seul aujourd'hui)"
+            "description": "Dossiers accessibles (adhésions actives ; un seul en Bearer/démo)"
           },
           "scopes": {
             "type": "array",
@@ -7592,6 +8093,21 @@
             "type": "string",
             "nullable": true,
             "description": "NIF du dossier déclaré par le cabinet (#197)."
+          },
+          "dossiers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DossierAccess"
+            },
+            "description": "Adhésions actives (#204) ; vide en Bearer"
+          },
+          "cabinet_operator": {
+            "type": "boolean",
+            "description": "Droit dédié de création de dossier (#204)"
+          },
+          "active_dossier_removed": {
+            "type": "boolean",
+            "description": "Adhésion au dossier actif retirée : choisir un autre dossier"
           }
         }
       },

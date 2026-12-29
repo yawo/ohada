@@ -30,6 +30,13 @@
     "/auth/session-config": [
       "get"
     ],
+    "/auth/session/dossier": [
+      "post"
+    ],
+    "/cabinet/dossiers": [
+      "get",
+      "post"
+    ],
     "/documents": [
       "post"
     ],
@@ -162,6 +169,13 @@
     "/tenants/{tenant_id}/match-suggestions": [
       "get"
     ],
+    "/tenants/{tenant_id}/members": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/members/{identity_id}": [
+      "delete",
+      "put"
+    ],
     "/tenants/{tenant_id}/periods": [
       "get"
     ],
@@ -280,6 +294,8 @@
     "DemoLinkRevokeResponse",
     "Document",
     "DocumentResponse",
+    "DossierAccess",
+    "DossierMember",
     "DurableDemoLink",
     "EntryInfo",
     "EntryProposal",
@@ -410,5 +426,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "46b6e694a7561851bf035bcd50946d4fdabac971540b2dc77702412f344b6ff3"
+  "sha256_canonical": "96f34d4feb879a2eb84db2840869e8fc59400d8be4044ab569b628fee28df38a"
 }

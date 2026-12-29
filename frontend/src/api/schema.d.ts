@@ -372,6 +372,85 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/session/dossier": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Basculer le dossier actif de la session
+         * @description Session navigateur Google uniquement (démo refusée), CSRF requis, adhésion active exigée, audit DOSSIER_SWITCHED, identifiant de session renouvelé.
+         */
+        post: operations["switchDossier"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/cabinet/dossiers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Dossiers de l'appelant et ses rôles */
+        get: operations["listCabinetDossiers"];
+        put?: never;
+        /**
+         * Créer un dossier (opérateur cabinet)
+         * @description Identifiant généré par le serveur, journaux semés, créateur propriétaire, aucun compte financier ni jeton émis. Mêmes contrôles pack/régime/SN que POST /tenants.
+         */
+        post: operations["createCabinetDossier"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Membres du dossier (propriétaire ou opérateur cabinet) */
+        get: operations["listDossierMembers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/members/{identity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Ajouter ou modifier une adhésion
+         * @description Identité déjà préautorisée, liée par identifiant (courriel inconnu refusé 404). Dernier propriétaire protégé (409).
+         */
+        put: operations["upsertDossierMember"];
+        post?: never;
+        /** Retirer une adhésion */
+        delete: operations["removeDossierMember"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants": {
         parameters: {
             query?: never;
@@ -2220,12 +2299,32 @@ export interface components {
         ReceivedDocumentListResponse: {
             documents: components["schemas"]["ReceivedDocument"][];
         };
+        DossierAccess: {
+            /** @description Identifiant du dossier, généré par le serveur à la création cabinet */
+            id: string;
+            name: string;
+            /** @enum {string} */
+            country_code: "CI" | "TG" | "SN";
+            /** @description Droits sur ce dossier, lus sur l'adhésion */
+            scopes: ("read" | "hitl" | "settings")[];
+            /** @description Propriétaire : gère les adhésions */
+            is_owner: boolean;
+        };
+        DossierMember: {
+            identity_id: string;
+            actor: string;
+            /** @description Courriel d'affichage, jamais une clé d'autorisation */
+            email: string | null;
+            scopes: ("read" | "hitl" | "settings")[];
+            is_owner: boolean;
+            identity_disabled: boolean;
+        };
         MeResponse: {
             /** @description Acteur resolu (jeton ou identite navigateur preautorisee) */
             actor: string;
             /** @description Tenant resolu cote serveur, jamais choisi par le navigateur */
             tenant_id: string;
-            /** @description Tenant(s) accessibles avec ce jeton (un seul aujourd'hui) */
+            /** @description Dossiers accessibles (adhésions actives ; un seul en Bearer/démo) */
             tenants: string[];
             scopes: ("read" | "hitl" | "settings" | "admin")[];
             /**
@@ -2246,6 +2345,12 @@ export interface components {
             vat_liable_label: "non déclarée" | "assujetti" | "non assujetti";
             /** @description NIF du dossier déclaré par le cabinet (#197). */
             tax_id: string | null;
+            /** @description Adhésions actives (#204) ; vide en Bearer */
+            dossiers: components["schemas"]["DossierAccess"][];
+            /** @description Droit dédié de création de dossier (#204) */
+            cabinet_operator: boolean;
+            /** @description Adhésion au dossier actif retirée : choisir un autre dossier */
+            active_dossier_removed: boolean;
         };
         TenantSettings: {
             tenant_id: string;
@@ -4331,6 +4436,232 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    switchDossier: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    tenant_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Dossier actif basculé */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        tenant_id: string;
+                        dossiers: components["schemas"]["DossierAccess"][];
+                        /** Format: int64 */
+                        session_generation: number;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    listCabinetDossiers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dossiers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        tenant_id: string;
+                        active_dossier_removed: boolean;
+                        cabinet_operator: boolean;
+                        dossiers: components["schemas"]["DossierAccess"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    createCabinetDossier: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    name: string;
+                    /** @enum {string} */
+                    country_code: "CI" | "TG" | "SN";
+                    country_pack_id?: string | null;
+                    /** @enum {string|null} */
+                    accounting_regime?: "NORMAL" | "SMT" | null;
+                    /** @description Seuil HITL XOF en chaîne entière */
+                    hitl_amount_threshold_xof?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Dossier créé */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        dossier: components["schemas"]["DossierAccess"];
+                        created: Record<string, never>;
+                    };
+                };
+            };
+            /** @description Requête invalide ou pack indisponible */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    listDossierMembers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Membres */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        tenant_id: string;
+                        members: components["schemas"]["DossierMember"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Dossier introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    upsertDossierMember: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: string;
+                identity_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    scopes: ("read" | "hitl" | "settings")[];
+                    is_owner?: boolean;
+                    /** @description Retrouver l'identité préautorisée par courriel d'affichage */
+                    email?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Adhésion */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Identité non préautorisée, voir l'opérateur */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Dernier propriétaire ou courriel ambigu */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    removeDossierMember: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: string;
+                identity_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Retrait */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Membre introuvable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Le dernier propriétaire ne peut pas être retiré */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     createTenant: {

@@ -68,7 +68,7 @@
 
 use crate::{
     audit_auth_event, audit_browser_event, audit_demo_event, decode_scopes, hash_token,
-    unix_timestamp, ApiError, ApiScope, AppState, AuthKind, TenantPrincipal,
+    unix_timestamp, ApiError, ApiScope, AppState, AuthKind, DossierAccess, TenantPrincipal,
 };
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -718,7 +718,7 @@ impl BrowserAuth {
     }
 }
 
-fn random_secret() -> String {
+pub(crate) fn random_secret() -> String {
     // 2 UUID v4 : 244 bits d'entropie, format cookie-safe.
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -759,7 +759,7 @@ pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn session_cookie(session_id: &str, max_age: i64) -> String {
+pub(crate) fn session_cookie(session_id: &str, max_age: i64) -> String {
     named_session_cookie(SESSION_COOKIE, session_id, max_age)
 }
 
@@ -846,7 +846,10 @@ fn browser_binding_hash(state: &AppState, binding: &str) -> Result<String, ApiEr
 /// transaction au début d'un échange/claim démo, comparée sous
 /// verrou : tout changement entre les deux lectures signifie
 /// qu'une bascule Google ou une déconnexion s'est intercalée.
-async fn binding_generation(state: &AppState, binding_hash: &str) -> Result<i64, ApiError> {
+pub(crate) async fn binding_generation(
+    state: &AppState,
+    binding_hash: &str,
+) -> Result<i64, ApiError> {
     let generation: Option<i64> =
         sqlx::query_scalar("SELECT generation FROM browser_binding_locks WHERE binding_hash = $1")
             .bind(binding_hash)
@@ -864,7 +867,7 @@ async fn binding_generation(state: &AppState, binding_hash: &str) -> Result<i64,
 /// premier dans la transaction, liaisons triées si plusieurs,
 /// avant toute autre écriture : ordre unique, pas d'interblocage
 /// entre transitions.
-async fn lock_binding(
+pub(crate) async fn lock_binding(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     binding_hash: &str,
     now: i64,
@@ -910,7 +913,7 @@ async fn lock_binding(
 /// Bascule définitive (callback Google, déconnexion) : incrémente
 /// la génération sous verrou, pour qu'un échange/claim démo
 /// commencé avant et débloqué après refuse au lieu de survivre.
-async fn bump_binding_generation(
+pub(crate) async fn bump_binding_generation(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     binding_hash: &str,
 ) -> Result<(), ApiError> {
@@ -1200,6 +1203,36 @@ pub(crate) async fn google_callback(
     let identity_id: String = row.try_get("id")?;
     let tenant_id: String = row.try_get("tenant_id")?;
     let actor_id: String = row.try_get("actor_id")?;
+    let identity_scopes_value: String = row.try_get("scopes")?;
+    // #204 : adhésion initiale si enrôlement sans ligne, puis
+    // dossier actif = dossier par défaut si adhésion active,
+    // sinon premier dossier actif ; aucun = refus explicite.
+    ensure_initial_membership(
+        &state.pool,
+        &identity_id,
+        &tenant_id,
+        &identity_scopes_value,
+        now,
+    )
+    .await?;
+    let dossiers = load_dossiers(&state.pool, &identity_id).await?;
+    let Some(active_tenant_id) = dossiers
+        .iter()
+        .find(|dossier| dossier.id == tenant_id)
+        .or_else(|| dossiers.first())
+        .map(|dossier| dossier.id.clone())
+    else {
+        audit_browser_event(
+            &state.pool,
+            None,
+            "anonymous",
+            "BROWSER_LOGIN_DENIED",
+            &hash_secret(&state.token_hash_key, "oidc-subject", &identity.subject)?,
+            "no_active_membership",
+        )
+        .await?;
+        return Ok(failure("non-autorise"));
+    };
     // Courriel vérifié : affichage/enrôlement seulement, mis à jour
     // sans jamais devenir une clé d'autorisation.
     sqlx::query("UPDATE browser_identities SET display_email = $1, updated_at = $2 WHERE id = $3")
@@ -1257,14 +1290,16 @@ pub(crate) async fn google_callback(
     // cookie présenté au retour.
     sqlx::query(
         "INSERT INTO browser_sessions \
-         (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at, browser_binding_hash) \
-         VALUES ($1, $2, $3, $4, NULL, $3, $5)",
+         (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at, \
+          browser_binding_hash, active_tenant_id) \
+         VALUES ($1, $2, $3, $4, NULL, $3, $5, $6)",
     )
     .bind(&session_hash)
     .bind(&identity_id)
     .bind(now)
     .bind(now + config.session_ttl_seconds)
     .bind(&tx_binding_hash)
+    .bind(&active_tenant_id)
     .execute(&mut *tx)
     .await?;
     // Bascule définitive : toutes les sessions démo de la même
@@ -1320,6 +1355,87 @@ pub(crate) async fn google_callback(
     ))
 }
 
+/// Adhésions actives d'une identité (#204), jointes au dossier,
+/// triées par nom. Droits lus ici, jamais sur l'identité.
+pub(crate) async fn load_dossiers(
+    pool: &sqlx::AnyPool,
+    identity_id: &str,
+) -> Result<Vec<DossierAccess>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT m.tenant_id, t.name, t.country_code, m.scopes, m.is_owner \
+         FROM tenant_memberships m \
+         JOIN tenants t ON t.id = m.tenant_id \
+         WHERE m.identity_id = $1 AND m.disabled_at IS NULL \
+         ORDER BY t.name, m.tenant_id",
+    )
+    .bind(identity_id)
+    .fetch_all(pool)
+    .await?;
+    let mut dossiers = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let scopes =
+            decode_scopes(&row.try_get::<String, _>("scopes")?).ok_or_else(ApiError::internal)?;
+        if scopes.contains(&ApiScope::Admin) {
+            return Err(ApiError::internal());
+        }
+        dossiers.push(DossierAccess {
+            id: row.try_get("tenant_id")?,
+            name: row.try_get("name")?,
+            country_code: row.try_get("country_code")?,
+            scopes,
+            is_owner: row.try_get::<i32, _>("is_owner")? != 0,
+        });
+    }
+    Ok(dossiers)
+}
+
+/// Enrôlement initial (#204) : une identité préautorisée sans
+/// aucune ligne d'adhésion (insertion opérateur documentée)
+/// reçoit l'adhésion propriétaire de son dossier par défaut.
+/// Une adhésion retirée (ligne désactivée) ne ressuscite jamais.
+pub(crate) async fn ensure_initial_membership(
+    pool: &sqlx::AnyPool,
+    identity_id: &str,
+    tenant_id: &str,
+    scopes: &str,
+    now: i64,
+) -> Result<(), ApiError> {
+    let existing: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tenant_memberships WHERE identity_id = $1")
+            .bind(identity_id)
+            .fetch_one(pool)
+            .await?;
+    if existing == 0 {
+        sqlx::query(
+            "INSERT INTO tenant_memberships \
+             (identity_id, tenant_id, scopes, is_owner, created_at, disabled_at) \
+             VALUES ($1, $2, $3, 1, $4, NULL) \
+             ON CONFLICT (identity_id, tenant_id) DO NOTHING",
+        )
+        .bind(identity_id)
+        .bind(tenant_id)
+        .bind(scopes)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn is_cabinet_operator(
+    pool: &sqlx::AnyPool,
+    identity_id: &str,
+) -> Result<bool, ApiError> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT identity_id FROM cabinet_operators \
+         WHERE identity_id = $1 AND disabled_at IS NULL",
+    )
+    .bind(identity_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
 /// Authentification par cookie de session (sans Bearer). Renvoie
 /// `None` si aucun cookie, une erreur si le cookie est présent mais
 /// invalide/expiré/révoqué ou Google désactivé : jamais de repli
@@ -1328,19 +1444,21 @@ pub(crate) async fn authenticate_browser_session(
     headers: &HeaderMap,
     state: &AppState,
     required_scope: ApiScope,
+    allow_removed_active: bool,
 ) -> Result<Option<TenantPrincipal>, ApiError> {
     // #166 tour 4 : aucun nettoyage au mieux ici. La démo
     // concurrente est déjà révoquée côté serveur par le callback
     // Google / la déconnexion (liaison navigateur, transaction,
     // erreurs propagées) ; cette fonction ne fait que décider
     // l'identité, priorité Google, sans repli démo.
-    authenticate_selected_session(headers, state, required_scope).await
+    authenticate_selected_session(headers, state, required_scope, allow_removed_active).await
 }
 
 async fn authenticate_selected_session(
     headers: &HeaderMap,
     state: &AppState,
     required_scope: ApiScope,
+    allow_removed_active: bool,
 ) -> Result<Option<TenantPrincipal>, ApiError> {
     // #166 tour 3 : cookies Google et démo distincts, priorité
     // Google côté serveur — cookie Google présent (mode ouvert)
@@ -1356,8 +1474,8 @@ async fn authenticate_selected_session(
     let session_hash = hash_secret(&state.token_hash_key, "browser-session", &session_id)?;
     let now = unix_timestamp()?;
     let row = sqlx::query(
-        "SELECT s.expires_at, s.revoked_at, i.id AS identity_id, i.issuer, i.tenant_id, \
-                i.actor_id, i.scopes, i.disabled_at \
+        "SELECT s.expires_at, s.revoked_at, s.active_tenant_id, i.id AS identity_id, \
+                i.issuer, i.tenant_id, i.actor_id, i.scopes, i.disabled_at \
          FROM browser_sessions s \
          JOIN browser_identities i ON i.id = s.identity_id \
          WHERE s.id_hash = $1",
@@ -1374,15 +1492,16 @@ async fn authenticate_selected_session(
     if revoked_at.is_some() || disabled_at.is_some() || expires_at <= now {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
-    let tenant_id: String = row.try_get("tenant_id")?;
+    let identity_tenant_id: String = row.try_get("tenant_id")?;
     let actor_id: String = row.try_get("actor_id")?;
     let issuer: String = row.try_get("issuer")?;
     let identity_id: String = row.try_get("identity_id")?;
     let scope_value: String = row.try_get("scopes")?;
-    let scopes = decode_scopes(&scope_value).ok_or_else(ApiError::internal)?;
+    let identity_scopes = decode_scopes(&scope_value).ok_or_else(ApiError::internal)?;
+    let active_tenant_id: Option<String> = row.try_get("active_tenant_id")?;
     // Défense en profondeur : même si la base contenait un scope
     // admin pour une identité navigateur, il ne serait jamais honoré.
-    if scopes.contains(&ApiScope::Admin) {
+    if identity_scopes.contains(&ApiScope::Admin) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
     }
     // #164 : une session démo n'authentifie que flag démo ouvert,
@@ -1400,20 +1519,80 @@ async fn authenticate_selected_session(
         let allowed = state
             .browser_auth
             .demo_config()
-            .is_some_and(|demo| demo.tenant_allowed(&tenant_id));
-        if !allowed || scopes != [ApiScope::Read] {
+            .is_some_and(|demo| demo.tenant_allowed(&identity_tenant_id));
+        if !allowed || identity_scopes != [ApiScope::Read] {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
         }
     } else if !state.browser_auth.enabled() {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
+    // #204 : dossier actif porté par la session, droits lus sur
+    // l'adhésion. Démo inchangée (mono-dossier fictif, read).
+    let (tenant_id, scopes, dossiers, cabinet_operator, active_dossier_removed) = if is_demo {
+        let tenant_row = sqlx::query("SELECT name, country_code FROM tenants WHERE id = $1")
+            .bind(&identity_tenant_id)
+            .fetch_optional(&state.pool)
+            .await?;
+        let dossiers = match tenant_row {
+            Some(tenant_row) => vec![DossierAccess {
+                id: identity_tenant_id.clone(),
+                name: tenant_row.try_get("name")?,
+                country_code: tenant_row.try_get("country_code")?,
+                scopes: identity_scopes.clone(),
+                is_owner: false,
+            }],
+            None => Vec::new(),
+        };
+        (
+            identity_tenant_id.clone(),
+            identity_scopes.clone(),
+            dossiers,
+            false,
+            false,
+        )
+    } else {
+        ensure_initial_membership(
+            &state.pool,
+            &identity_id,
+            &identity_tenant_id,
+            &scope_value,
+            now,
+        )
+        .await?;
+        let dossiers = load_dossiers(&state.pool, &identity_id).await?;
+        // Colonne nulle (session antérieure non backfillée) :
+        // dossier par défaut de l'identité, jamais un autre en
+        // silence si son adhésion a été retirée.
+        let candidate = active_tenant_id
+            .clone()
+            .unwrap_or_else(|| identity_tenant_id.clone());
+        let cabinet_operator = is_cabinet_operator(&state.pool, &identity_id).await?;
+        match dossiers.iter().find(|dossier| dossier.id == candidate) {
+            Some(dossier) => (
+                candidate,
+                dossier.scopes.clone(),
+                dossiers,
+                cabinet_operator,
+                false,
+            ),
+            None => {
+                if !allow_removed_active {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "adhésion au dossier actif retirée : choisissez un autre dossier",
+                    ));
+                }
+                (candidate, Vec::new(), dossiers, cabinet_operator, true)
+            }
+        }
+    };
     crate::enforce_rate_limit(state, &session_hash, &tenant_id, &actor_id).await?;
     sqlx::query("UPDATE browser_sessions SET last_seen_at = $1 WHERE id_hash = $2")
         .bind(now)
         .bind(&session_hash)
         .execute(&state.pool)
         .await?;
-    if !scopes.contains(&required_scope) {
+    if !active_dossier_removed && !scopes.contains(&required_scope) {
         audit_auth_event(
             &state.pool,
             Some(&tenant_id),
@@ -1438,6 +1617,9 @@ async fn authenticate_selected_session(
         identity_id: Some(identity_id),
         csrf_token: Some(csrf_token_for(&state.token_hash_key, &session_id)?),
         session_expires_at: Some(expires_at),
+        dossiers,
+        cabinet_operator,
+        active_dossier_removed,
     }))
 }
 
@@ -1835,7 +2017,8 @@ async fn authorize_demo_operator(
     if headers.get(header::AUTHORIZATION).is_some() {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "insufficient scope"));
     }
-    let Some(principal) = authenticate_browser_session(headers, state, ApiScope::Read).await?
+    let Some(principal) =
+        authenticate_browser_session(headers, state, ApiScope::Read, false).await?
     else {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"));
     };

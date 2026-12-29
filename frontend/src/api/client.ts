@@ -383,3 +383,71 @@ export async function logoutBrowserSession(): Promise<void> {
   // nouvelle génération.
   if (isCurrentSession(version)) rotateAuthSession()
 }
+
+/** POST /auth/session/dossier (#204) : bascule serveur du dossier
+ * actif, puis purge locale complète (rotation de génération :
+ * nouveau QueryClient, réponses tardives de l'ancien dossier
+ * rejetées) et rechargement complet. */
+export async function switchDossier(tenantId: string): Promise<void> {
+  const client = api()
+  await callApi(
+    client.POST("/auth/session/dossier", { body: { tenant_id: tenantId } }),
+  )
+  rotateAuthSession()
+  if (typeof window !== "undefined") {
+    try {
+      window.location.reload()
+    } catch {
+      // Rechargement impossible (test) : la rotation a déjà purgé.
+    }
+  }
+}
+
+/** POST /cabinet/dossiers (#204) : création opérateur cabinet. */
+export async function createDossier(body: {
+  name: string
+  country_code: "CI" | "TG" | "SN"
+  country_pack_id?: string | null
+  accounting_regime?: "NORMAL" | "SMT" | null
+  hitl_amount_threshold_xof?: string | null
+}) {
+  const client = api()
+  return callApi(client.POST("/cabinet/dossiers", { body }))
+}
+
+/** GET /tenants/{id}/members (#204). */
+export async function listDossierMembers(tenantId: string) {
+  const client = api()
+  return callApi(
+    client.GET("/tenants/{tenant_id}/members", {
+      params: { path: { tenant_id: tenantId } },
+    }),
+  )
+}
+
+/** PUT /tenants/{id}/members/{identity_id} (#204). L'identité est
+ * retrouvée par courriel d'affichage si l'identifiant est inconnu
+ * à l'écran ; la liaison reste par identifiant côté serveur. */
+export async function upsertDossierMember(
+  tenantId: string,
+  identityId: string,
+  body: { scopes: Array<"read" | "hitl" | "settings">; is_owner: boolean; email?: string | null },
+) {
+  const client = api()
+  return callApi(
+    client.PUT("/tenants/{tenant_id}/members/{identity_id}", {
+      params: { path: { tenant_id: tenantId, identity_id: identityId } },
+      body,
+    }),
+  )
+}
+
+/** DELETE /tenants/{id}/members/{identity_id} (#204). */
+export async function removeDossierMember(tenantId: string, identityId: string) {
+  const client = api()
+  return callApi(
+    client.DELETE("/tenants/{tenant_id}/members/{identity_id}", {
+      params: { path: { tenant_id: tenantId, identity_id: identityId } },
+    }),
+  )
+}

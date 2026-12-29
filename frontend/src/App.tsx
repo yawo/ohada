@@ -14,9 +14,10 @@ import ThirdPartiesPage from "@/features/third-parties/ThirdPartiesPage"
 import PeriodsPage from "@/features/periods/PeriodsPage"
 import FiscalYearPage from "@/features/fiscal-year/FiscalYearPage"
 import VatDeclarationPage from "@/features/vat-declaration/VatDeclarationPage"
+import DossiersPage from "@/features/dossiers/DossiersPage"
 import ConnexionPage from "@/features/auth/ConnexionPage"
 import DemoPage from "@/features/auth/DemoPage"
-import { logoutBrowserSession } from "@/api/client"
+import { logoutBrowserSession, switchDossier } from "@/api/client"
 import { activeCountryCode, countryName } from "@/features/dashboard/dashboard"
 import { loadTenantSettings, tenantSettingsKey } from "@/features/settings/settingsQuery"
 import { useTenant } from "@/api/tenant"
@@ -39,6 +40,7 @@ const navItems = [
   { to: "/cloture", label: "Clôture", end: false },
   { to: "/exercice", label: "Exercice", end: false },
   { to: "/upload", label: "Importer", end: false },
+  { to: "/dossiers", label: "Dossiers", end: false },
   { to: "/settings", label: "Réglages", end: false },
 ]
 
@@ -68,6 +70,49 @@ function CountryIndicator() {
 }
 
 /**
+ * Sélecteur de dossier (#204) : nom et pays du dossier actif,
+ * liste des adhésions ; bascule serveur + purge du cache et
+ * rechargement complet (switchDossier). Visible aussi quand
+ * l'adhésion active a été retirée (retour au sélecteur).
+ */
+function DossierSelector() {
+  const tenant = useTenant()
+  const [error, setError] = useState<string | null>(null)
+  if (tenant.authMethod !== "browser_session" || tenant.dossiers.length === 0)
+    return null
+  const active = tenant.dossiers.find((dossier) => dossier.id === tenant.tenantId)
+  return (
+    <span className="flex min-w-0 flex-wrap items-center gap-2 text-[13px]">
+      <label className="flex min-w-0 items-center gap-2">
+        <span className="sr-only">Dossier actif</span>
+        <select
+          aria-label="Dossier actif"
+          className="max-w-[220px] truncate rounded-lg border border-[#7e9a8f] bg-[#123a33] px-2 py-2 text-sm font-semibold text-[#f8f5ef]"
+          value={active?.id ?? ""}
+          onChange={(event) => {
+            const target = event.target.value
+            if (target && target !== active?.id) {
+              setError(null)
+              switchDossier(target).catch(() =>
+                setError("Bascule refusée, dossier inchangé."),
+              )
+            }
+          }}
+        >
+          {active ? null : <option value="">Choisir un dossier</option>}
+          {tenant.dossiers.map((dossier) => (
+            <option key={dossier.id} value={dossier.id}>
+              {dossier.name} ({dossier.country_code})
+            </option>
+          ))}
+        </select>
+      </label>
+      {error ? <span role="alert">{error}</span> : null}
+    </span>
+  )
+}
+
+/**
  * Compte courant (#163) : tenant confirmé par /me et déconnexion
  * en mode navigateur. En mode manuel, le jeton se gère dans
  * Réglages. Aucune identité affichée avant /me.
@@ -77,7 +122,7 @@ function AccountControl() {
   const navigate = useNavigate()
   const [loggingOut, setLoggingOut] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  if (tenant.tenantId === null) {
+  if (tenant.tenantId === null && !tenant.activeDossierRemoved) {
     return (
       <Link
         to="/connexion"
@@ -102,8 +147,12 @@ function AccountControl() {
   }
   return (
     <span className="flex shrink-0 flex-wrap items-center gap-2 text-[13px]">
-      <span aria-label={`Espace ${tenant.tenantId}`} className="text-[#edf3ef]">
-        {tenant.tenantId}
+      <span
+        aria-label={`Espace ${tenant.dossiers.find((dossier) => dossier.id === tenant.tenantId)?.name ?? tenant.tenantId}`}
+        className="max-w-[180px] truncate text-[#edf3ef]"
+      >
+        {tenant.dossiers.find((dossier) => dossier.id === tenant.tenantId)
+          ?.name ?? tenant.tenantId}
       </span>
       {tenant.authMode === "browser" ? (
         <button
@@ -127,9 +176,17 @@ function AccountControl() {
  * 401 vers /connexion, 403 sans boucle Google, réseau avec reprise.
  * Réglages reste accessible pour le jeton manuel.
  */
-function Protected({ children }: { children: ReactNode }) {
+function Protected({
+  children,
+  allowRemovedActive = false,
+}: {
+  children: ReactNode
+  allowRemovedActive?: boolean
+}) {
   const tenant = useTenant()
   if (tenant.tenantId !== null) return <>{children}</>
+  if (allowRemovedActive && tenant.activeDossierRemoved)
+    return <>{children}</>
   if (tenant.isLoading) {
     return <p role="status" aria-live="polite">Vérification de la session…</p>
   }
@@ -164,7 +221,8 @@ function Protected({ children }: { children: ReactNode }) {
 
 function AppHeader() {
   const tenant = useTenant()
-  const authenticated = tenant.tenantId !== null
+  const authenticated =
+    tenant.tenantId !== null || tenant.activeDossierRemoved
   return (
     <header className="border-b-2 border-[#d9b677] bg-[#123a33] text-[#f8f5ef]">
       <div className="mx-auto flex min-h-[69px] w-full max-w-[1280px] flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2 sm:px-6">
@@ -196,6 +254,7 @@ function AppHeader() {
           ))}
         </nav>
         ) : null}
+        {authenticated ? <DossierSelector /> : null}
         {authenticated ? <CountryIndicator /> : null}
         <AccountControl />
         {/* Copilot accessible à toute largeur, Grand livre compris :
@@ -241,6 +300,7 @@ export default function App() {
           <Route path="/exercice" element={<Protected><FiscalYearPage /></Protected>} />
           <Route path="/invoices" element={<Protected><InvoicesPage /></Protected>} />
           <Route path="/upload" element={<Protected><UploadPage /></Protected>} />
+          <Route path="/dossiers" element={<Protected allowRemovedActive><DossiersPage /></Protected>} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
