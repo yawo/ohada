@@ -39,6 +39,7 @@ use uuid::Uuid;
 pub(crate) mod auth;
 pub(crate) mod files_settings;
 pub(crate) mod fiscal_identity;
+pub(crate) mod fiscal_years;
 pub mod ingestion;
 pub(crate) mod lettrage;
 pub mod migrations;
@@ -1294,6 +1295,13 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/periods/:period/close",
     "/tenants/:tenant_id/periods/:period/reopen",
     "/tenants/:tenant_id/periods/:period/package",
+    "/tenants/:tenant_id/fiscal-years",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/controls",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/close",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/reopen",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening/preview",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening/post",
     "/tenants/:tenant_id/vat/declarations/:period",
     "/tenants/:tenant_id/vat/declarations/:period/register",
     "/tenants/:tenant_id/vat/declarations/:period/declaration.csv",
@@ -1446,6 +1454,7 @@ async fn match_statement_line(
     require_tenant_path(&principal, &tenant_id)?;
     let mut tx = state.pool.begin().await?;
     periods::ensure_statement_line_period_open(&mut tx, &tenant_id, &line_id).await?;
+    fiscal_years::ensure_statement_line_date_allowed(&mut tx, &tenant_id, &line_id).await?;
     let suggestion = sqlx::query(
         "SELECT candidate_entry_id FROM match_suggestions          WHERE tenant_id = $1 AND id = $2 AND statement_line_id = $3",
     )
@@ -1643,6 +1652,7 @@ async fn ignore_statement_line(
     require_tenant_path(&principal, &tenant_id)?;
     let mut tx = state.pool.begin().await?;
     periods::ensure_statement_line_period_open(&mut tx, &tenant_id, &line_id).await?;
+    fiscal_years::ensure_statement_line_date_allowed(&mut tx, &tenant_id, &line_id).await?;
     let status: Option<String> = sqlx::query_scalar(
         "SELECT match_status FROM statement_lines WHERE tenant_id = $1 AND id = $2",
     )
@@ -1706,6 +1716,7 @@ async fn split_statement_line(
     }
     let mut tx = state.pool.begin().await?;
     periods::ensure_statement_line_period_open(&mut tx, &tenant_id, &line_id).await?;
+    fiscal_years::ensure_statement_line_date_allowed(&mut tx, &tenant_id, &line_id).await?;
     let row = sqlx::query(
         "SELECT l.financial_account_id, l.document_id, l.value_date, l.label, l.amount_xof,          l.counterparty, l.match_status, fa.kind FROM statement_lines l          JOIN financial_accounts fa ON fa.id = l.financial_account_id AND fa.tenant_id = l.tenant_id          WHERE l.tenant_id = $1 AND l.id = $2",
     )
@@ -1879,6 +1890,7 @@ async fn allocate_statement_line(
     }
     let mut tx = state.pool.begin().await?;
     periods::ensure_statement_line_period_open(&mut tx, &tenant_id, &line_id).await?;
+    fiscal_years::ensure_statement_line_date_allowed(&mut tx, &tenant_id, &line_id).await?;
     let row = sqlx::query(
         "SELECT l.financial_account_id, l.document_id, l.value_date, l.label, l.amount_xof,          l.counterparty, l.match_status, fa.kind FROM statement_lines l          JOIN financial_accounts fa ON fa.id = l.financial_account_id AND fa.tenant_id = l.tenant_id          WHERE l.tenant_id = $1 AND l.id = $2",
     )
@@ -2473,6 +2485,34 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/periods/:period/package",
             get(periods::period_package),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years",
+            get(fiscal_years::list_fiscal_years).post(fiscal_years::open_fiscal_year),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/controls",
+            get(fiscal_years::fiscal_year_controls),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/close",
+            post(fiscal_years::close_fiscal_year),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/reopen",
+            post(fiscal_years::reopen_fiscal_year),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening/preview",
+            post(fiscal_years::preview_opening_import),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening",
+            post(fiscal_years::create_opening_import),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening/post",
+            post(fiscal_years::post_opening_import),
         )
         .route(
             "/tenants/:tenant_id/vat/declarations/:period",
@@ -3884,7 +3924,14 @@ async fn approve_task(
     let mut tx = state.pool.begin().await?;
     if let Some(task) = task_row_tx(&mut tx, &principal.tenant_id, &task_id).await? {
         // #196 : date de l'écriture produite dans un mois clos = 409.
+        // #203 : même date hors exercice ouvert / dans un exercice clos = 409.
         periods::ensure_period_open_tx(
+            &mut tx,
+            &principal.tenant_id,
+            &task.try_get::<String, _>("entry_date")?,
+        )
+        .await?;
+        fiscal_years::ensure_entry_date_allowed_tx(
             &mut tx,
             &principal.tenant_id,
             &task.try_get::<String, _>("entry_date")?,
@@ -4056,6 +4103,12 @@ async fn correct_task(
     // #196 : correction produisant une écriture datée du mois clos
     // (en attente comme POSTED, remplacement à la date d'origine) = 409.
     periods::ensure_period_open_tx(
+        &mut tx,
+        &principal.tenant_id,
+        &task.try_get::<String, _>("entry_date")?,
+    )
+    .await?;
+    fiscal_years::ensure_entry_date_allowed_tx(
         &mut tx,
         &principal.tenant_id,
         &task.try_get::<String, _>("entry_date")?,
@@ -4361,7 +4414,7 @@ struct CorrectionRequest {
     withholding: Option<withholding::WithholdingCorrection>,
 }
 
-fn validate_lines(lines: &[CorrectionLine]) -> Result<(), ApiError> {
+pub(crate) fn validate_lines(lines: &[CorrectionLine]) -> Result<(), ApiError> {
     if lines.len() < 2 {
         return Err(bad_request("at least two journal lines are required"));
     }
@@ -4397,7 +4450,7 @@ fn validate_lines(lines: &[CorrectionLine]) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn validate_accounts(
+pub(crate) async fn validate_accounts(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     lines: &[CorrectionLine],
@@ -4450,7 +4503,7 @@ async fn open_pending_entry(
     Ok(row.try_get("entry_id")?)
 }
 
-async fn load_lines(
+pub(crate) async fn load_lines(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     entry_id: &str,
@@ -4478,7 +4531,7 @@ async fn load_lines(
         .collect()
 }
 
-async fn insert_lines(
+pub(crate) async fn insert_lines(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     entry_id: &str,
@@ -4771,6 +4824,15 @@ async fn reverse_entry(
     // mois courant est clos. L'originale d'un mois clos reste
     // extournable, le mois clos garde ses chiffres.
     periods::ensure_period_open_tx(&mut tx, &principal.tenant_id, &ingestion::today_iso()).await?;
+    // #203 : l'extourne datée du jour hors exercice ouvert (ou dans
+    // un exercice clos) est refusée de même ; rouvrir l'exercice
+    // pour corriger un à-nouveau d'un exercice clos.
+    fiscal_years::ensure_entry_date_allowed_tx(
+        &mut tx,
+        &principal.tenant_id,
+        &ingestion::today_iso(),
+    )
+    .await?;
     let reversal = create_reversal(
         &mut tx,
         &principal.tenant_id,
@@ -5637,7 +5699,20 @@ async fn report_trial_balance(
     .bind(to)
     .fetch_all(&state.pool)
     .await?;
-    let mut accounts = Vec::with_capacity(rows.len());
+    // #203 : à-nouveau courant comptabilisé (le plus récent),
+    // colonnes d'ouverture ajoutées sans toucher aux totaux de
+    // période #193. Un compte seulement dans l'à-nouveau apparaît
+    // avec des mouvements de période à zéro. Le solde final =
+    // ouverture + mouvements de période, l'écriture d'à-nouveaux
+    // elle-même exclue des mouvements quand la période la contient
+    // (sinon elle serait comptée deux fois) ; les totaux de
+    // période, eux, restent exactement ceux de #193.
+    let opening = fiscal_years::current_posted_opening(&state.pool, &tenant_id).await?;
+    let opening_in_period = opening.as_ref().is_some_and(|opening| {
+        from <= opening.entry_date.as_str() && opening.entry_date.as_str() <= to
+    });
+    let mut by_account: std::collections::BTreeMap<String, (Option<String>, i64, i64)> =
+        std::collections::BTreeMap::new();
     let mut total_debit = 0i64;
     let mut total_credit = 0i64;
     for row in &rows {
@@ -5649,14 +5724,57 @@ async fn report_trial_balance(
         total_credit = total_credit
             .checked_add(credit)
             .ok_or_else(ApiError::internal)?;
+        by_account.insert(
+            row.try_get::<String, _>("account_code")?,
+            (row.try_get::<Option<String>, _>("label")?, debit, credit),
+        );
+    }
+    if let Some(opening) = &opening {
+        for code in opening.balances.keys() {
+            if !by_account.contains_key(code) {
+                let label: Option<String> =
+                    sqlx::query_scalar("SELECT label FROM accounts WHERE code = $1")
+                        .bind(code)
+                        .fetch_optional(&state.pool)
+                        .await?;
+                by_account.insert(code.clone(), (label, 0, 0));
+            }
+        }
+    }
+    let mut accounts = Vec::with_capacity(by_account.len());
+    for (account_code, (label, debit, credit)) in by_account {
         let balance = debit.checked_sub(credit).ok_or_else(ApiError::internal)?;
+        let (opening_balance, final_balance) = match &opening {
+            Some(opening) => {
+                let opening_signed = opening.balances.get(&account_code).copied().unwrap_or(0);
+                let movements = if opening_in_period {
+                    balance
+                        .checked_sub(opening_signed)
+                        .ok_or_else(ApiError::internal)?
+                } else {
+                    balance
+                };
+                (
+                    Some(opening_signed.to_string()),
+                    Some(
+                        opening_signed
+                            .checked_add(movements)
+                            .ok_or_else(ApiError::internal)?
+                            .to_string(),
+                    ),
+                )
+            }
+            None => (None, None),
+        };
         accounts.push(json!({
-            "account_code": row.try_get::<String, _>("account_code")?,
-            "label": row.try_get::<Option<String>, _>("label")?,
+            "account_code": account_code,
+            "label": label,
             "total_debit_xof": debit.to_string(),
             "total_credit_xof": credit.to_string(),
             "balance_xof": balance.to_string(),
             "balance_side": if balance > 0 { "DEBIT" } else if balance < 0 { "CREDIT" } else { "ZERO" },
+            "opening_balance_xof": opening_balance,
+            "final_balance_xof": final_balance,
         }));
     }
     let opening_count: i64 = sqlx::query_scalar(
@@ -5678,6 +5796,11 @@ async fn report_trial_balance(
         "total_debit_xof": total_debit.to_string(),
         "total_credit_xof": total_credit.to_string(),
         "has_opening_entry": opening_count > 0,
+        "opening_entry_id": opening.as_ref().map(|opening| opening.entry_id.clone()),
+        "opening_fiscal_year_id": opening.as_ref().map(|opening| opening.fiscal_year_id.clone()),
+        "opening_fiscal_year_label": opening.as_ref().map(|opening| opening.fiscal_year_label.clone()),
+        "opening_total_debit_xof": opening.as_ref().map(|opening| opening.total_debit.to_string()),
+        "opening_total_credit_xof": opening.as_ref().map(|opening| opening.total_credit.to_string()),
     })))
 }
 
@@ -6516,6 +6639,7 @@ async fn submit_journal_entry(
     // #196 : garde dans la transaction d'insertion (409 nommé si
     // mois clos), aucune clôture concurrente entre lecture et écriture.
     periods::ensure_period_open_tx(&mut tx, &tenant_id, &request.entry_date).await?;
+    fiscal_years::ensure_entry_date_allowed_tx(&mut tx, &tenant_id, &request.entry_date).await?;
     sqlx::query(
         "INSERT INTO journal_entries \
          (id, tenant_id, journal_code, entry_date, description, status, document_id, \
@@ -6900,6 +7024,15 @@ mod tests {
                  status TEXT NOT NULL DEFAULT 'OPEN', closed_at TEXT, closed_by TEXT,
                  closed_note TEXT, closed_warnings_json TEXT, reopened_at TEXT,
                  reopened_by TEXT, reopen_note TEXT, UNIQUE (tenant_id, period_key)
+             );
+             CREATE TABLE fiscal_years (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, label TEXT NOT NULL,
+                 start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'OPEN', opening_entry_id TEXT,
+                 closed_at TEXT, closed_by TEXT, closed_note TEXT,
+                 closed_warnings_json TEXT, reopened_at TEXT,
+                 reopened_by TEXT, reopen_note TEXT, created_at TEXT NOT NULL,
+                 UNIQUE (tenant_id, start_date), CHECK (start_date < end_date)
              );
              CREATE TABLE vat_filings (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, period_key TEXT NOT NULL,
@@ -17042,6 +17175,761 @@ mod tests {
                 "vat_liable={declared}"
             );
         }
+        Ok(())
+    }
+
+    /// #203 bout en bout : sans exercice rien ne change ; ouverture
+    /// déclarée, verrou de date (création, HITL, rapprochement,
+    /// extourne), import d'à-nouveaux (aperçu, écart exact, aucun
+    /// partiel, second refusé, extourne puis réimport), balance
+    /// avec colonnes d'ouverture à totaux de période identiques,
+    /// clôture refusée mois ouverts, acquittement sans
+    /// à-nouveaux, réouverture motivée, scopes, isolation, audit.
+    #[tokio::test]
+    async fn fiscal_year_opening_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        for (id, tenant, actor, token, scopes) in [
+            (
+                "tok-fy-read-b",
+                "tenant-b",
+                "reader-b",
+                "token-fy-read-b",
+                "read",
+            ),
+            (
+                "tok-fy-settings-b",
+                "tenant-b",
+                "settings-b",
+                "token-fy-settings-b",
+                "settings",
+            ),
+            (
+                "tok-fy-hitl-b",
+                "tenant-b",
+                "hitl-b",
+                "token-fy-hitl-b",
+                "hitl",
+            ),
+            (
+                "tok-fy-hitl-a",
+                "tenant-a",
+                "hitl-a",
+                "token-fy-hitl-a",
+                "hitl",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'now')",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(actor)
+            .bind(hash_token(&tokens.hash_key, token)?)
+            .bind(scopes)
+            .execute(&pool)
+            .await?;
+        }
+        // Lignes de l'écriture POSTED de janvier (extourne possible).
+        sqlx::raw_sql(
+            "INSERT INTO journal_lines (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role) \
+             VALUES ('jl-fy-a', 'tenant-b', 'posted-1-tenant-b', 1, '411', 54000, 0, 'THIRD_PARTY'), \
+                    ('jl-fy-b', 'tenant-b', 'posted-1-tenant-b', 2, '701', 0, 54000, 'PRINCIPAL');",
+        )
+        .execute(&pool)
+        .await?;
+        let sale = |date: &str| {
+            format!(
+                r#"{{"journal_code":"VE","entry_date":"{date}","description":"vente fictive","confidence_bp":10000,"lines":[{{"account_code":"411","side":"DEBIT","amount_xof":"1000","line_role":"THIRD_PARTY"}},{{"account_code":"701","side":"CREDIT","amount_xof":"1000","line_role":"PRINCIPAL"}}]}}"#
+            )
+        };
+        // Sans exercice déclaré : liste vide, écriture hors bornes
+        // futures acceptée comme avant (#196 seul maître).
+        let (status, list) = fetch_json_req(
+            app.clone(),
+            "token-fy-read-b",
+            "GET",
+            "/tenants/tenant-b/fiscal-years",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["fiscal_years"].as_array().map(Vec::len), Some(0));
+        assert!(list["open_fiscal_year"].is_null());
+        let (status, created) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            &sale("2025-12-31"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        // Isolation et scopes d'ouverture.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/tenants/tenant-b/fiscal-years",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for token in ["token-fy-read-b", "token-fy-hitl-b"] {
+            let (status, _) = fetch_json_req(
+                app.clone(),
+                token,
+                "POST",
+                "/tenants/tenant-b/fiscal-years",
+                r#"{"label":"Exercice 2026","start_date":"2026-01-01","end_date":"2026-12-31"}"#,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
+        }
+        // Bornes invalides : début avant fin strict, dates réelles.
+        for body in [
+            r#"{"label":"X","start_date":"2026-12-31","end_date":"2026-01-01"}"#,
+            r#"{"label":"X","start_date":"2026-01-01","end_date":"2026-01-01"}"#,
+            r#"{"label":"X","start_date":"2026-02-29","end_date":"2026-12-31"}"#,
+            r#"{"label":"  ","start_date":"2026-01-01","end_date":"2026-12-31"}"#,
+        ] {
+            let (status, _) = fetch_json_req(
+                app.clone(),
+                "token-fy-settings-b",
+                "POST",
+                "/tenants/tenant-b/fiscal-years",
+                body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let (status, opened) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            "/tenants/tenant-b/fiscal-years",
+            r#"{"label":"Exercice 2026","start_date":"2026-01-01","end_date":"2026-12-31"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{opened}");
+        let fy_b = opened["fiscal_year"]["id"]
+            .as_str()
+            .expect("fiscal year id")
+            .to_owned();
+        assert_eq!(opened["fiscal_year"]["status"], "OPEN");
+        assert_eq!(opened["fiscal_year"]["opening_present"], false);
+        // Un seul exercice ouvert.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            "/tenants/tenant-b/fiscal-years",
+            r#"{"label":"Exercice 2027","start_date":"2027-01-01","end_date":"2027-12-31"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "fiscal_year_already_open");
+        assert_eq!(refused["fiscal_year"]["label"], "Exercice 2026");
+        // Écritures hors bornes refusées, exercice et date nommés.
+        for date in ["2025-12-31", "2027-01-01"] {
+            let (status, refused) = fetch_json_req(
+                app.clone(),
+                &tokens.b,
+                "POST",
+                "/tenants/tenant-b/journal-entries",
+                &sale(date),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{date} {refused}");
+            assert_eq!(refused["code"], "entry_outside_fiscal_year");
+            assert_eq!(refused["entry_date"], date);
+            assert_eq!(refused["fiscal_year"]["label"], "Exercice 2026");
+        }
+        // Pièce HITL datée hors exercice : approbation et correction
+        // refusées de même.
+        sqlx::raw_sql(
+            "INSERT INTO journal_entries (id, tenant_id, journal_code, entry_date, description, status, created_at) \
+             VALUES ('entry-fy-late-b', 'tenant-b', 'OD', '2025-12-15', 'pièce hors exercice', 'PENDING_HITL', 'now'); \
+             INSERT INTO journal_lines (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role) \
+             VALUES ('jl-fy-late-a', 'tenant-b', 'entry-fy-late-b', 1, '604', 500, 0, 'PRINCIPAL'), \
+                    ('jl-fy-late-b', 'tenant-b', 'entry-fy-late-b', 2, '401', 0, 500, 'THIRD_PARTY'); \
+             INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at) \
+             VALUES ('task-fy-late-b', 'tenant-b', 'entry-fy-late-b', 'OPEN', 'now'); \
+             INSERT INTO statement_lines (id, tenant_id, financial_account_id, document_id, line_no, value_date, label, amount_xof, bank_ref, created_at) \
+             VALUES ('sl-fy-out-b', 'tenant-b', 'fa-bank-tenant-b', 'doc-tenant-b', 9, '2025-12-20', 'virement hors exercice', 7000, 'REF-FY', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        for (uri, body) in [
+            (
+                "/hitl/task-fy-late-b/approve",
+                r#"{"note":"hors exercice"}"#,
+            ),
+            (
+                "/hitl/task-fy-late-b/correct",
+                r#"{"note":"hors exercice","lines":[{"account_code":"604","debit":500,"credit":0,"line_role":"PRINCIPAL"},{"account_code":"401","debit":0,"credit":500,"line_role":"THIRD_PARTY"}]}"#,
+            ),
+            (
+                "/tenants/tenant-b/statement-lines/sl-fy-out-b/ignore",
+                r#"{"note":"hors exercice"}"#,
+            ),
+        ] {
+            let (status, refused) =
+                fetch_json_req(app.clone(), &tokens.b, "POST", uri, body).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri} {refused}");
+            assert_eq!(refused["code"], "entry_outside_fiscal_year", "{uri}");
+        }
+        // Balance de février avant à-nouveaux : référence #193.
+        let balance_uri = "/tenants/tenant-b/reports/trial-balance?from=2026-02-01&to=2026-02-28";
+        let (status, before) =
+            fetch_json_req(app.clone(), "token-fy-read-b", "GET", balance_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{before}");
+        assert_eq!(before["has_opening_entry"], false);
+        assert!(before["opening_entry_id"].is_null());
+        // Aperçu : écart exact, lignes refusées numérotées, rien écrit.
+        let opening_uri = format!("/tenants/tenant-b/fiscal-years/{fy_b}/opening");
+        let preview_uri = format!("{opening_uri}/preview");
+        let unbalanced = json!({ "csv": "compte;libelle;debit;credit\n521;Banque;100001;\n401;Fournisseurs;;100000\n" }).to_string();
+        let (status, preview) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &preview_uri,
+            &unbalanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["valid"], false);
+        assert_eq!(preview["gap_xof"], "1");
+        assert_eq!(preview["gap_abs_xof"], "1");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-fy-read-b",
+            "POST",
+            &preview_uri,
+            &unbalanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let invalid = json!({ "csv": "compte;libelle;debit;credit\n999;Inconnu;100;\n631;Parent;100;\n521;Banque;;100\n" }).to_string();
+        let (status, preview) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &preview_uri,
+            &invalid,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        let errors = preview["errors"].as_array().expect("errors");
+        assert_eq!(errors[0]["line"], 2);
+        assert_eq!(errors[0]["code"], "unknown_account");
+        assert_eq!(errors[1]["line"], 3);
+        assert_eq!(errors[1]["code"], "non_postable_account");
+        // Création déséquilibrée refusée, écart exact, aucun partiel.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &opening_uri,
+            &unbalanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "opening_import_unbalanced");
+        assert_eq!(refused["gap_xof"], "1");
+        let an_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = 'tenant-b' AND journal_code = 'AN'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(an_count, 0);
+        // Import équilibré, compte de TVA repris tel quel : brouillon
+        // daté du premier jour, journal AN.
+        let balanced = json!({ "csv": "compte;libelle;debit;credit\n521;Banque;100000;\n401;Fournisseurs;;60000\n4431;TVA facturée;;40000\n" }).to_string();
+        let (status, draft) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &opening_uri,
+            &balanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+        assert_eq!(draft["status"], "DRAFT");
+        assert_eq!(draft["journal_code"], "AN");
+        assert_eq!(draft["entry_date"], "2026-01-01");
+        let opening_id = draft["entry_id"].as_str().expect("entry id").to_owned();
+        // Second import direct refusé, écriture existante nommée.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &opening_uri,
+            &balanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "opening_entry_exists");
+        assert_eq!(refused["opening_entry"]["id"], opening_id.as_str());
+        // Comptabilisation explicite, double envoi refusé sans doublon.
+        let post_uri = format!("{opening_uri}/post");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &post_uri,
+            r#"{"entry_id":"autre"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "opening_entry_mismatch");
+        let (status, posted) =
+            fetch_json_req(app.clone(), "token-fy-hitl-b", "POST", &post_uri, "{}").await?;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        assert_eq!(posted["status"], "POSTED");
+        let (status, refused) =
+            fetch_json_req(app.clone(), "token-fy-hitl-b", "POST", &post_uri, "{}").await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "opening_already_posted");
+        // Balance après : totaux de période identiques, colonnes
+        // d'ouverture ajoutées, compte seulement en ouverture présent.
+        let (status, after) =
+            fetch_json_req(app.clone(), "token-fy-read-b", "GET", balance_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["total_debit_xof"], before["total_debit_xof"]);
+        assert_eq!(after["total_credit_xof"], before["total_credit_xof"]);
+        assert_eq!(after["has_opening_entry"], true);
+        assert_eq!(after["opening_entry_id"], opening_id.as_str());
+        assert_eq!(after["opening_total_debit_xof"], "100000");
+        let account = |value: &Value, code: &str| {
+            value["accounts"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["account_code"] == code).cloned())
+                .expect("compte présent")
+        };
+        assert_eq!(account(&after, "521")["opening_balance_xof"], "100000");
+        assert_eq!(account(&after, "521")["final_balance_xof"], "100000");
+        assert_eq!(account(&after, "521")["total_debit_xof"], "0");
+        assert_eq!(account(&after, "401")["opening_balance_xof"], "-60000");
+        assert_eq!(account(&after, "4431")["final_balance_xof"], "-40000");
+        // Période contenant le jour d'ouverture : pas de double compte.
+        let (status, january) = fetch_json_req(
+            app.clone(),
+            "token-fy-read-b",
+            "GET",
+            "/tenants/tenant-b/reports/trial-balance?from=2026-01-01&to=2026-01-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{january}");
+        assert_eq!(account(&january, "521")["final_balance_xof"], "100000");
+        // Correction par extourne (datée du jour, dans l'exercice),
+        // puis nouvel import accepté.
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/entries/{opening_id}/reverse"),
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        let (status, list) = fetch_json_req(
+            app.clone(),
+            "token-fy-read-b",
+            "GET",
+            "/tenants/tenant-b/fiscal-years",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["open_fiscal_year"]["opening_present"], false);
+        assert!(list["open_fiscal_year"]["opening_entry"].is_null());
+        // Colonnes d'ouverture retirées ; has_opening_entry (#193)
+        // reste le drapeau de référence historique.
+        let (status, after_reversal) =
+            fetch_json_req(app.clone(), "token-fy-read-b", "GET", balance_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{after_reversal}");
+        assert!(after_reversal["opening_entry_id"].is_null());
+        assert_eq!(after_reversal["has_opening_entry"], true);
+        let replacement = json!({ "csv": "compte,libelle,debit,credit\n521,Banque,90000,\n401,Fournisseurs,,90000\n" }).to_string();
+        let (status, draft) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &opening_uri,
+            &replacement,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+        let replacement_id = draft["entry_id"].as_str().expect("entry id").to_owned();
+        let (status, posted) =
+            fetch_json_req(app.clone(), "token-fy-hitl-b", "POST", &post_uri, "{}").await?;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        // Contrôles : mois ouverts bloquants, à-nouveaux présents.
+        let controls_uri = format!("/tenants/tenant-b/fiscal-years/{fy_b}/controls");
+        let (status, _) = fetch_json_req(app.clone(), &tokens.a, "GET", &controls_uri, "").await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, controls) =
+            fetch_json_req(app.clone(), "token-fy-read-b", "GET", &controls_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{controls}");
+        assert_eq!(controls["can_close"], false);
+        let find = |value: &Value, code: &str| {
+            value["controls"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["code"] == code).cloned())
+                .expect("contrôle présent")
+        };
+        assert_eq!(find(&controls, "OPEN_MONTHS")["severity"], "BLOCKING");
+        assert_eq!(find(&controls, "OPEN_MONTHS")["count"], 12);
+        assert_eq!(find(&controls, "OPEN_MONTHS")["screen"], "cloture");
+        assert_eq!(find(&controls, "NO_OPENING_ENTRY")["count"], 0);
+        assert_eq!(
+            find(&controls, "UNMATCHED_STATEMENT_LINES")["screen"],
+            "reconciliation"
+        );
+        // Clôture refusée, mois ouverts listés, aucune masse.
+        let close_uri = format!("/tenants/tenant-b/fiscal-years/{fy_b}/close");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            &close_uri,
+            r#"{"acknowledged_warnings":[]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "fiscal_year_close_blocked");
+        assert_eq!(refused["open_months"].as_array().map(Vec::len), Some(12));
+        // Lever le bloquant de janvier, fermer les douze mois.
+        let (status, approved) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/hitl/task-tenant-b/approve",
+            r#"{"note":"vérifié"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        async fn close_month(
+            app: Router,
+            read_token: &str,
+            settings_token: &str,
+            tenant: &str,
+            period: &str,
+        ) -> Result<()> {
+            let (status, controls) = fetch_json_req(
+                app.clone(),
+                read_token,
+                "GET",
+                &format!("/tenants/{tenant}/periods/{period}/controls"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{period} {controls}");
+            let warnings: Vec<String> = controls["controls"]
+                .as_array()
+                .expect("controls")
+                .iter()
+                .filter(|row| row["severity"] == "WARNING" && row["count"].as_i64() != Some(0))
+                .filter_map(|row| row["code"].as_str().map(str::to_owned))
+                .collect();
+            let body = json!({ "acknowledged_warnings": warnings }).to_string();
+            let (status, closed) = fetch_json_req(
+                app,
+                settings_token,
+                "POST",
+                &format!("/tenants/{tenant}/periods/{period}/close"),
+                &body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{period} {closed}");
+            Ok(())
+        }
+        for month in 1..=12 {
+            close_month(
+                app.clone(),
+                "token-fy-read-b",
+                "token-fy-settings-b",
+                "tenant-b",
+                &format!("2026-{month:02}"),
+            )
+            .await?;
+        }
+        let (status, closed) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            &close_uri,
+            r#"{"acknowledged_warnings":[],"note":"exercice remis"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        assert_eq!(closed["fiscal_year"]["status"], "CLOSED");
+        assert_eq!(closed["fiscal_year"]["closed_by"], "settings-b");
+        // Double clôture refusée.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            &close_uri,
+            r#"{"acknowledged_warnings":[]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "fiscal_year_already_closed");
+        // Mois rouvert : l'exercice clos refuse toujours l'écriture
+        // datée dedans (le verrou s'ajoute à #196).
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-06/reopen",
+            r#"{"note":"test verrou exercice"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            &sale("2026-06-15"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "fiscal_year_closed");
+        // Import sur exercice clos refusé ; aperçu toujours possible.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &opening_uri,
+            &balanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "fiscal_year_closed");
+        let (status, preview) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &preview_uri,
+            &balanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["fiscal_year"]["status"], "CLOSED");
+        // Extourne datée du jour dans l'exercice clos refusée
+        // (mois courant rouvert pour isoler le verrou d'exercice).
+        let current_period = &ingestion::today_iso()[0..7];
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            &format!("/tenants/tenant-b/periods/{current_period}/reopen"),
+            r#"{"note":"test verrou exercice"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/entries/{replacement_id}/reverse"),
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "fiscal_year_closed");
+        // Réouverture : hitl interdit, motif obligatoire, puis OK ;
+        // l'extourne redevient possible, nouvel import accepté.
+        let reopen_uri = format!("/tenants/tenant-b/fiscal-years/{fy_b}/reopen");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &reopen_uri,
+            r#"{"note":"correction"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            &reopen_uri,
+            r#"{"note":"  "}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, reopened) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            &reopen_uri,
+            r#"{"note":"à-nouveau à corriger"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reopened}");
+        assert_eq!(reopened["fiscal_year"]["status"], "OPEN");
+        assert_eq!(reopened["fiscal_year"]["reopened_by"], "settings-b");
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/entries/{replacement_id}/reverse"),
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        // Janvier est clos (#196) : l'import daté du 1er janvier est
+        // refusé par le verrou mensuel jusqu'à réouverture du mois.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &opening_uri,
+            &balanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "period_closed");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-fy-settings-b",
+            "POST",
+            "/tenants/tenant-b/periods/2026-01/reopen",
+            r#"{"note":"réimport à-nouveaux"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, draft) = fetch_json_req(
+            app.clone(),
+            "token-fy-hitl-b",
+            "POST",
+            &opening_uri,
+            &balanced,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+
+        // Tenant-a : clôture sans à-nouveaux = avertissement à
+        // acquitter, chevauchement nommé, réouverture bloquée si un
+        // autre exercice est ouvert.
+        let (status, opened_a) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/fiscal-years",
+            r#"{"label":"Exercice 2024","start_date":"2024-01-01","end_date":"2024-12-31"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{opened_a}");
+        let fy_a = opened_a["fiscal_year"]["id"]
+            .as_str()
+            .expect("fiscal year id")
+            .to_owned();
+        for month in 1..=12 {
+            close_month(
+                app.clone(),
+                &tokens.a,
+                &tokens.a,
+                "tenant-a",
+                &format!("2024-{month:02}"),
+            )
+            .await?;
+        }
+        let close_a_uri = format!("/tenants/tenant-a/fiscal-years/{fy_a}/close");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &close_a_uri,
+            r#"{"acknowledged_warnings":[]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "warnings_not_acknowledged");
+        assert_eq!(refused["warnings"][0], "NO_OPENING_ENTRY");
+        let (status, closed_a) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &close_a_uri,
+            r#"{"acknowledged_warnings":["NO_OPENING_ENTRY"]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{closed_a}");
+        assert_eq!(closed_a["acknowledged_warnings"][0], "NO_OPENING_ENTRY");
+        // Chevauchement avec l'exercice clos refusé et nommé.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/fiscal-years",
+            r#"{"label":"Décalé","start_date":"2024-06-01","end_date":"2025-05-31"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "fiscal_year_overlap");
+        assert_eq!(refused["fiscal_year"]["label"], "Exercice 2024");
+        // Exercice suivant ouvert : réouverture de 2024 bloquée.
+        let (status, opened_next) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/fiscal-years",
+            r#"{"label":"Exercice 2025","start_date":"2025-01-01","end_date":"2025-12-31"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{opened_next}");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            &format!("/tenants/tenant-a/fiscal-years/{fy_a}/reopen"),
+            r#"{"note":"correction"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "fiscal_year_already_open");
+        assert_eq!(refused["fiscal_year"]["label"], "Exercice 2025");
+
+        // Audit : acteur, bornes, avertissements acquittés tracés.
+        let audits: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT action, actor, detail_json FROM audit_log \
+             WHERE tenant_id = 'tenant-b' AND action LIKE 'FISCAL_YEAR%' ORDER BY action",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let actions: Vec<&str> = audits.iter().map(|row| row.0.as_str()).collect();
+        for expected in [
+            "FISCAL_YEAR_CLOSED",
+            "FISCAL_YEAR_OPENED",
+            "FISCAL_YEAR_OPENING_IMPORTED",
+            "FISCAL_YEAR_OPENING_POSTED",
+            "FISCAL_YEAR_REOPENED",
+        ] {
+            assert!(actions.contains(&expected), "{actions:?}");
+        }
+        let opened_audit = audits
+            .iter()
+            .find(|row| row.0 == "FISCAL_YEAR_OPENED")
+            .expect("audit ouverture");
+        assert_eq!(opened_audit.1, "settings-b");
+        assert!(opened_audit.2.contains("2026-01-01"), "{}", opened_audit.2);
+        let closed_a_detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_log \
+             WHERE tenant_id = 'tenant-a' AND action = 'FISCAL_YEAR_CLOSED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(
+            closed_a_detail.contains("NO_OPENING_ENTRY"),
+            "{closed_a_detail}"
+        );
         Ok(())
     }
 

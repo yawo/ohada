@@ -4374,6 +4374,470 @@
         }
       }
     },
+    "/tenants/{tenant_id}/fiscal-years": {
+      "get": {
+        "operationId": "listFiscalYears",
+        "summary": "Exercices du dossier",
+        "description": "Exige le scope read, tenant du principal seulement. Exercices déclarés (bornes inclusives, statut OPEN/CLOSED), exercice ouvert courant ou null, à-nouveau courant présent (comptabilisé, non extourné). Dossier sans exercice : liste vide, comportement inchangé.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exercices du dossier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FiscalYearList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      },
+      "post": {
+        "operationId": "openFiscalYear",
+        "summary": "Déclarer et ouvrir un exercice",
+        "description": "Exige le scope settings, tenant du principal seulement, audit FISCAL_YEAR_OPENED. Libellé et bornes déclarés (début avant fin, exercice long ou décalé accepté). 409 nommé si un exercice est déjà ouvert (fiscal_year_already_open) ou si les bornes chevauchent un exercice existant (fiscal_year_overlap).",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenFiscalYearRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Exercice ouvert",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FiscalYearResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/controls": {
+      "get": {
+        "operationId": "getFiscalYearControls",
+        "summary": "Contrôles de l'exercice",
+        "description": "Exige le scope read. Mois ouverts intersectant les bornes (bloquant, écran Clôture), absence d'à-nouveaux comptabilisés (avertissement à acquitter, écran Exercice), écritures non comptabilisées (Grand livre), lignes de relevé non rapprochées (Rapprochement).",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Contrôles de l'exercice",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FiscalYearControls"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/close": {
+      "post": {
+        "operationId": "closeFiscalYear",
+        "summary": "Clôturer l'exercice",
+        "description": "Exige le scope settings, audit FISCAL_YEAR_CLOSED. 409 listant les mois encore ouverts (fiscal_year_close_blocked, aucune clôture en masse), 400 si l'absence d'à-nouveaux n'est pas acquittée (warnings_not_acknowledged). Après clôture, toute écriture datée dans l'exercice est refusée.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloseFiscalYearRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Exercice clôturé",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FiscalYearCloseResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/reopen": {
+      "post": {
+        "operationId": "reopenFiscalYear",
+        "summary": "Rouvrir l'exercice",
+        "description": "Exige le scope settings, motif obligatoire, audit FISCAL_YEAR_REOPENED. 409 si un autre exercice est ouvert.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReopenFiscalYearRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Exercice rouvert",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FiscalYearResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/opening/preview": {
+      "post": {
+        "operationId": "previewOpeningImport",
+        "summary": "Aperçu de l'import des à-nouveaux",
+        "description": "Exige le scope hitl, n'écrit rien. CSV UTF-8, séparateur ; ou , détecté, en-tête compte/libelle/debit/credit reconnu, montants entiers XOF sans séparateur, un seul montant par ligne, une ligne par compte. Lignes mappées, totaux, écart exact et lignes refusées (numéro et motif). Aucun recalcul TVA/retenues.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpeningImportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Aperçu de l'import",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpeningImportPreview"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/opening": {
+      "post": {
+        "operationId": "createOpeningImport",
+        "summary": "Importer les à-nouveaux en brouillon",
+        "description": "Exige le scope hitl, audit FISCAL_YEAR_OPENING_IMPORTED. Même analyse que l'aperçu : import refusé en entier (400, écart exact nommé si déséquilibre), aucun import partiel. Brouillon daté du premier jour de l'exercice sur le journal OPENING. 409 si un à-nouveau courant existe déjà (opening_entry_exists) : correction par extourne puis nouvel import.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpeningImportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Brouillon d'à-nouveaux créé",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpeningImportResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/opening/post": {
+      "post": {
+        "operationId": "postOpeningImport",
+        "summary": "Comptabiliser les à-nouveaux",
+        "description": "Exige le scope hitl, audit FISCAL_YEAR_OPENING_POSTED. Comptabilisation explicite du brouillon courant selon les règles existantes. Double envoi : 409 opening_already_posted, aucun doublon.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PostOpeningRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "À-nouveaux comptabilisés",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpeningPostResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/vat/declarations/{period}": {
       "get": {
         "operationId": "getVatDeclaration",
@@ -8379,7 +8843,9 @@
           "total_debit_xof",
           "total_credit_xof",
           "balance_xof",
-          "balance_side"
+          "balance_side",
+          "opening_balance_xof",
+          "final_balance_xof"
         ],
         "properties": {
           "account_code": {
@@ -8413,6 +8879,16 @@
               "CREDIT",
               "ZERO"
             ]
+          },
+          "opening_balance_xof": {
+            "type": ["string", "null"],
+            "pattern": "^-?[0-9]+$",
+            "description": "Solde signé d'ouverture (débit - crédit) de l'à-nouveau courant comptabilisé, null sans à-nouveau"
+          },
+          "final_balance_xof": {
+            "type": ["string", "null"],
+            "pattern": "^-?[0-9]+$",
+            "description": "Solde final signé : ouverture + mouvements de période (à-nouveau exclu des mouvements s'il est dans la période), null sans à-nouveau"
           }
         }
       },
@@ -8426,7 +8902,12 @@
           "accounts",
           "total_debit_xof",
           "total_credit_xof",
-          "has_opening_entry"
+          "has_opening_entry",
+          "opening_entry_id",
+          "opening_fiscal_year_id",
+          "opening_fiscal_year_label",
+          "opening_total_debit_xof",
+          "opening_total_credit_xof"
         ],
         "properties": {
           "tenant_id": {
@@ -8466,6 +8947,19 @@
           },
           "has_opening_entry": {
             "type": "boolean"
+          },
+          "opening_entry_id": { "type": ["string", "null"] },
+          "opening_fiscal_year_id": { "type": ["string", "null"] },
+          "opening_fiscal_year_label": { "type": ["string", "null"] },
+          "opening_total_debit_xof": {
+            "type": ["string", "null"],
+            "pattern": "^-?[0-9]+$",
+            "description": "Total débit de l'à-nouveau courant, null sans à-nouveau"
+          },
+          "opening_total_credit_xof": {
+            "type": ["string", "null"],
+            "pattern": "^-?[0-9]+$",
+            "description": "Total crédit de l'à-nouveau courant, null sans à-nouveau"
           }
         }
       },
@@ -9182,6 +9676,572 @@
           },
           "third_party_id": {
             "type": "string"
+          }
+        }
+      },
+      "OpeningEntrySummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "entry_date",
+          "journal_code",
+          "total_xof"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "DRAFT",
+              "POSTED"
+            ]
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "journal_code": {
+            "type": "string"
+          },
+          "total_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          }
+        }
+      },
+      "FiscalYear": {
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "start_date",
+          "end_date",
+          "status",
+          "opening_present",
+          "opening_entry",
+          "closed_at",
+          "closed_by",
+          "closed_note",
+          "reopened_at",
+          "reopened_by",
+          "reopen_note",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "start_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "end_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "OPEN",
+              "CLOSED"
+            ]
+          },
+          "opening_present": {
+            "type": "boolean"
+          },
+          "opening_entry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpeningEntrySummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "closed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "closed_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "closed_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reopened_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reopened_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reopen_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          }
+        }
+      },
+      "FiscalYearList": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "fiscal_years",
+          "open_fiscal_year"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "fiscal_years": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FiscalYear"
+            }
+          },
+          "open_fiscal_year": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FiscalYear"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "OpenFiscalYearRequest": {
+        "type": "object",
+        "required": [
+          "label",
+          "start_date",
+          "end_date"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "start_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "end_date": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      },
+      "FiscalYearResult": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "fiscal_year"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "fiscal_year": {
+            "$ref": "#/components/schemas/FiscalYear"
+          }
+        }
+      },
+      "FiscalYearControl": {
+        "type": "object",
+        "required": [
+          "code",
+          "severity",
+          "count",
+          "screen",
+          "items",
+          "requires_acknowledgement"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "OPEN_MONTHS",
+              "NO_OPENING_ENTRY",
+              "UNPOSTED_ENTRIES",
+              "UNMATCHED_STATEMENT_LINES"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "BLOCKING",
+              "WARNING"
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "screen": {
+            "type": "string",
+            "enum": [
+              "cloture",
+              "exercice",
+              "ledger",
+              "reconciliation"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "requires_acknowledgement": {
+            "type": "boolean"
+          }
+        }
+      },
+      "FiscalYearControls": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "fiscal_year",
+          "can_close",
+          "controls"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "fiscal_year": {
+            "$ref": "#/components/schemas/FiscalYear"
+          },
+          "can_close": {
+            "type": "boolean"
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FiscalYearControl"
+            }
+          }
+        }
+      },
+      "CloseFiscalYearRequest": {
+        "type": "object",
+        "properties": {
+          "acknowledged_warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "FiscalYearCloseResult": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "fiscal_year",
+          "acknowledged_warnings"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "fiscal_year": {
+            "$ref": "#/components/schemas/FiscalYear"
+          },
+          "acknowledged_warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ReopenFiscalYearRequest": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "OpeningImportRequest": {
+        "type": "object",
+        "required": [
+          "csv"
+        ],
+        "properties": {
+          "csv": {
+            "type": "string"
+          }
+        }
+      },
+      "OpeningImportLine": {
+        "type": "object",
+        "required": [
+          "line",
+          "account_code",
+          "account_label",
+          "label",
+          "debit_xof",
+          "credit_xof"
+        ],
+        "properties": {
+          "line": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "account_code": {
+            "type": "string"
+          },
+          "account_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "debit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          }
+        }
+      },
+      "OpeningImportError": {
+        "type": "object",
+        "required": [
+          "line",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "line": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "OpeningImportPreview": {
+        "type": "object",
+        "required": [
+          "valid",
+          "balanced",
+          "lines",
+          "errors",
+          "total_debit_xof",
+          "total_credit_xof",
+          "gap_xof",
+          "gap_abs_xof",
+          "tenant_id",
+          "fiscal_year",
+          "existing_opening_entry"
+        ],
+        "properties": {
+          "valid": {
+            "type": "boolean"
+          },
+          "balanced": {
+            "type": "boolean"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpeningImportLine"
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpeningImportError"
+            }
+          },
+          "total_debit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "total_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "gap_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "gap_abs_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "fiscal_year": {
+            "$ref": "#/components/schemas/FiscalYear"
+          },
+          "existing_opening_entry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpeningEntrySummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "OpeningImportResult": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "fiscal_year_id",
+          "entry_id",
+          "status",
+          "journal_code",
+          "entry_date",
+          "total_debit_xof",
+          "total_credit_xof",
+          "line_count"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "fiscal_year_id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "DRAFT"
+            ]
+          },
+          "journal_code": {
+            "type": "string"
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "total_debit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "total_credit_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
+          },
+          "line_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "PostOpeningRequest": {
+        "type": "object",
+        "properties": {
+          "entry_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "OpeningPostResult": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "fiscal_year_id",
+          "entry_id",
+          "status",
+          "journal_code",
+          "entry_date",
+          "total_xof"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "fiscal_year_id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "POSTED"
+            ]
+          },
+          "journal_code": {
+            "type": "string"
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "total_xof": {
+            "type": "string",
+            "pattern": "^-?[0-9]+$",
+            "description": "Montant i64 XOF en string"
           }
         }
       },

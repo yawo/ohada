@@ -118,6 +118,28 @@
     "/tenants/{tenant_id}/financial-accounts/{financial_account_id}/wave-sync/batches": [
       "get"
     ],
+    "/tenants/{tenant_id}/fiscal-years": [
+      "get",
+      "post"
+    ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/close": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/controls": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/opening": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/opening/post": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/opening/preview": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/reopen": [
+      "post"
+    ],
     "/tenants/{tenant_id}/journal-entries": [
       "get",
       "post"
@@ -242,6 +264,7 @@
     "AttachThirdPartyRequest",
     "AttachThirdPartyResponse",
     "AuditEntry",
+    "CloseFiscalYearRequest",
     "ClosePeriodRequest",
     "CorrectionLineInput",
     "CorrectionRequest",
@@ -268,6 +291,12 @@
     "FinancialAccountListResponse",
     "FinancialAccountView",
     "FiscalReviewDetail",
+    "FiscalYear",
+    "FiscalYearCloseResult",
+    "FiscalYearControl",
+    "FiscalYearControls",
+    "FiscalYearList",
+    "FiscalYearResult",
     "HitlQueueCounts",
     "HitlQueueReason",
     "HitlReason",
@@ -293,6 +322,14 @@
     "MatchSuggestionListResponse",
     "MatchSuggestionView",
     "MeResponse",
+    "OpenFiscalYearRequest",
+    "OpeningEntrySummary",
+    "OpeningImportError",
+    "OpeningImportLine",
+    "OpeningImportPreview",
+    "OpeningImportRequest",
+    "OpeningImportResult",
+    "OpeningPostResult",
     "PeriodCloseResult",
     "PeriodControl",
     "PeriodControls",
@@ -300,8 +337,10 @@
     "PeriodPackage",
     "PeriodPackageExport",
     "PeriodReopenResult",
+    "PostOpeningRequest",
     "ReceivedDocument",
     "ReceivedDocumentListResponse",
+    "ReopenFiscalYearRequest",
     "ReopenPeriodRequest",
     "ReplayResponse",
     "ResolutionRequest",
@@ -371,5 +410,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "ed06d3c26476721682fd4d7996e5d7e4245d7fe9ff66ced1fbc3b859dd09cd37"
+  "sha256_canonical": "46b6e694a7561851bf035bcd50946d4fdabac971540b2dc77702412f344b6ff3"
 }
