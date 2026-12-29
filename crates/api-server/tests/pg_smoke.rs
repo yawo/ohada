@@ -6611,9 +6611,9 @@ async fn pg_smoke_balance_sheet_and_closing() -> Result<()> {
          ('jl-bs-o1-{s}', 'bs-opening-{s}', 1, '521', 500000, 0, 'OTHER', '{tenant}'), \
          ('jl-bs-o2-{s}', 'bs-opening-{s}', 2, '101', 0, 500000, 'OTHER', '{tenant}'), \
          ('jl-bs-s1-{s}', 'bs-sale-{s}', 1, '411', 118000, 0, 'OTHER', '{tenant}'), \
-         ('jl-bs-s2-{s}', 'bs-sale-{s}', 2, '701', 0, 100000, 'OTHER', '{tenant}'), \
+         ('jl-bs-s2-{s}', 'bs-sale-{s}', 2, '702', 0, 100000, 'OTHER', '{tenant}'), \
          ('jl-bs-s3-{s}', 'bs-sale-{s}', 3, '4431', 0, 18000, 'OTHER', '{tenant}'), \
-         ('jl-bs-p1-{s}', 'bs-purchase-{s}', 1, '601', 40000, 0, 'OTHER', '{tenant}'), \
+         ('jl-bs-p1-{s}', 'bs-purchase-{s}', 1, '602', 40000, 0, 'OTHER', '{tenant}'), \
          ('jl-bs-p2-{s}', 'bs-purchase-{s}', 2, '401', 0, 40000, 'OTHER', '{tenant}');"
     ))
     .execute(&pool)
@@ -6709,7 +6709,7 @@ async fn pg_smoke_balance_sheet_and_closing() -> Result<()> {
          ('bs-loss-{s}', '{tenant}', 'HA', '2027-06-06', 'achat perte PG', 'PENDING_HITL', 'now'); \
          INSERT INTO journal_lines \
          (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id) VALUES \
-         ('jl-bs-l1-{s}', 'bs-loss-{s}', 1, '601', 90000, 0, 'OTHER', '{tenant}'), \
+         ('jl-bs-l1-{s}', 'bs-loss-{s}', 1, '602', 90000, 0, 'OTHER', '{tenant}'), \
          ('jl-bs-l2-{s}', 'bs-loss-{s}', 2, '401', 0, 90000, 'OTHER', '{tenant}');"
     ))
     .execute(&pool)
