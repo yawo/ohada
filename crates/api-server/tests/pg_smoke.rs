@@ -5939,3 +5939,214 @@ async fn pg_smoke_multi_dossier() -> Result<()> {
     assert_eq!(me["active_dossier_removed"], true);
     Ok(())
 }
+
+/// #209 sur PostgreSQL 17 : registre déclaré, aperçu sans écriture,
+/// brouillon de dotation OD, comptabilisation, cession (brouillon
+/// puis comptabilisation, statut DISPOSED écrit à ce moment-là),
+/// contrôle registre/grand livre, isolation. Mêmes handlers que
+/// SQLite, vraies migrations PG (0041 comprise). Auto-seedé :
+/// passe seul sur base fraîche.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_asset_depreciation() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-assets-pg-{s}");
+    let other_tenant = format!("tenant-assets-pg-other-{s}");
+    let token = format!("token-assets-pg-{s}");
+    let other_token = format!("token-assets-pg-other-{s}");
+    let state = AppState::new(pool.clone(), vec![7u8; 32])?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "admin-assets-pg".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "admin-assets-pg-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+        ])
+        .await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1)",
+        )
+        .bind(&tenant)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&pool)
+        .await?;
+    }
+    let app = router(state);
+    // Exercice 2026 déclaré (verrous #203 actifs).
+    let (status, opened) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years"),
+        r#"{"label":"Exercice 2026","start_date":"2026-01-01","end_date":"2026-12-31"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    // Registre déclaré : machine 241/284, mise en service le
+    // 15/01/2026, 1 200 000 XOF sur 12 mois.
+    let (status, created) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/assets"),
+        r#"{"label":"Machine PG fictive","category":"Matériel","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"1200000","duration_months":12}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let asset_id = created["asset"]["id"]
+        .as_str()
+        .expect("asset id")
+        .to_owned();
+    assert_eq!(created["asset"]["status"], "IN_SERVICE");
+    // Aperçu de janvier : prorata 17/31 = 54 839, rien écrit.
+    let (status, preview) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/depreciations/2026-01"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["status"], "PREVIEW");
+    assert_eq!(preview["total_xof"], "54839");
+    let runs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM depreciation_runs WHERE tenant_id = $1")
+            .bind(&tenant)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(runs, 0);
+    // Génération du brouillon OD puis double génération refusée.
+    let (status, draft) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/depreciations/2026-01"),
+        "{}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert_eq!(draft["status"], "DRAFT");
+    assert_eq!(draft["journal_code"], "OD");
+    assert_eq!(draft["entry_date"], "2026-01-31");
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/depreciations/2026-01"),
+        "{}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "depreciation_already_generated");
+    // Comptabilisation, puis double envoi refusé.
+    let (status, posted) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/depreciations/2026-01/post"),
+        "{}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(posted["status"], "POSTED");
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/depreciations/2026-01/post"),
+        "{}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "depreciation_already_posted");
+    // Contrôle registre/grand livre : écart nommé sur 241 (aucune
+    // écriture d'acquisition comptabilisée), avertissement seul.
+    let (status, controls) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/assets/controls"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{controls}");
+    assert_eq!(controls["controls"][0]["code"], "ASSET_REGISTER_LEDGER_GAP");
+    assert_eq!(controls["controls"][0]["account_code"], "241");
+    assert_eq!(controls["controls"][0]["gap_xof"], "1200000");
+    // Cession le 16/04/2026 pour 900 000 sur 521 : cumul prorata
+    // 304 839, VNC 895 161, résultat 4 839, cinq lignes.
+    let (status, disposal) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/assets/{asset_id}/disposal"),
+        r#"{"disposed_on":"2026-04-16","price_xof":"900000","settlement_account_code":"521"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{disposal}");
+    assert_eq!(disposal["asset"]["status"], "IN_SERVICE");
+    assert_eq!(disposal["asset"]["disposed_on"], "2026-04-16");
+    assert_eq!(disposal["asset"]["disposal_net_book_value_xof"], "895161");
+    assert_eq!(disposal["asset"]["disposal_result_xof"], "4839");
+    assert_eq!(disposal["lines"].as_array().map(Vec::len), Some(5));
+    let (status, disposed) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/assets/{asset_id}/disposal/post"),
+        "{}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{disposed}");
+    assert_eq!(disposed["asset"]["status"], "DISPOSED");
+    assert_eq!(disposed["asset"]["net_book_value_xof"], "0");
+    // Plus de dotation après le mois de cession.
+    let (status, may) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/depreciations/2026-05"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{may}");
+    assert_eq!(may["total_xof"], "0");
+    assert_eq!(may["excluded"][0]["reason_code"], "DISPOSED");
+    // Isolation : l'autre dossier ne lit pas le registre.
+    let (status, _) = request(
+        app,
+        &other_token,
+        "GET",
+        &format!("/tenants/{tenant}/assets"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}

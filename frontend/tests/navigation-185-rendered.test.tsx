@@ -23,6 +23,7 @@ const EXPECTED = [
   { label: "Tiers", href: "/tiers" },
   { label: "Clôture", href: "/cloture" },
   { label: "Exercice", href: "/exercice" },
+  { label: "Immobilisations", href: "/immobilisations" },
   { label: "Importer", href: "/upload" },
   { label: "Dossiers", href: "/dossiers" },
   { label: "Réglages", href: "/settings" },

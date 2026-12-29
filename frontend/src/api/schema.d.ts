@@ -1691,6 +1691,182 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/assets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Registre des immobilisations
+         * @description Exige le scope read, tenant du principal seulement. Registre déclaré filtrable (statut effectif IN_SERVICE/DISPOSED, compte d'immobilisation, période de mise en service), pagination par curseur (dernier id servi), totaux du parc en service (valeur brute, amortissements cumulés comptabilisés, VNC). N'écrit rien.
+         */
+        get: operations["listAssets"];
+        put?: never;
+        /**
+         * Déclarer une immobilisation
+         * @description Exige le scope hitl, audit ASSET_CREATED. Saisie unitaire déclarée (jamais déduite d'une pièce) : compte d'immobilisation 2xx imputable hors 28x/29x, compte d'amortissement 28x imputable, valeur brute positive, résiduelle inférieure à la brute, durée 1 à 600 mois, justificatif facultatif du dossier. Aucune écriture comptable créée. 400 nommés sur chaque refus.
+         */
+        post: operations["createAsset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/assets.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Registre des immobilisations en CSV
+         * @description Exige le scope read. Registre complet, mêmes chiffres que l'écran (cumul comptabilisé, VNC, cession).
+         */
+        get: operations["getAssetsCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/assets/controls": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Contrôle registre / grand livre
+         * @description Exige le scope read. Par compte d'immobilisation, somme des valeurs brutes du parc en service contre solde POSTED du compte ; écart = avertissement nommé par compte, jamais un blocage.
+         */
+        get: operations["getAssetControls"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/assets/{asset_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fiche immobilisation et échéancier
+         * @description Exige le scope read. Fiche, échéancier complet mois par mois (dotation au prorata des jours en service, cumul, VNC, état de génération), cession enregistrée s'il y en a une.
+         */
+        get: operations["getAsset"];
+        put?: never;
+        post?: never;
+        /**
+         * Supprimer une immobilisation
+         * @description Exige le scope hitl, audit ASSET_DELETED. Seulement sans dotation ni cession vivante ; sinon 409 nommé (asset_has_depreciation).
+         */
+        delete: operations["deleteAsset"];
+        options?: never;
+        head?: never;
+        /**
+         * Modifier une immobilisation
+         * @description Exige le scope hitl, audit ASSET_UPDATED. Champs descriptifs toujours modifiables ; champs chiffrés refusés 409 nommé (asset_locked_by_depreciation, écritures nommées) dès qu'une dotation comptabilisée ou un brouillon vivant existe.
+         */
+        patch: operations["patchAsset"];
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/assets/{asset_id}/disposal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Déclarer une cession (brouillon)
+         * @description Exige le scope hitl, audit ASSET_DISPOSAL_DRAFTED. Brouillon OD daté du jour de cession : débit 812 VNC à la date (prorata cession exclue), débit 28x cumul, crédit 2xx brute, débit règlement (classe 4/5 choisie) et crédit 822 au prix ; aucune ligne à zéro (prix 0 = mise au rebut). 409 si déjà cédée, mois clos, hors exercice, ou dotation du mois déjà générée pour un autre montant que le prorata.
+         */
+        post: operations["createAssetDisposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/assets/{asset_id}/disposal/post": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Comptabiliser une cession
+         * @description Exige le scope hitl, audit ASSET_DISPOSED. Statut DISPOSED à la comptabilisation, verrous mois/exercice revérifiés, double envoi 409 nommé.
+         */
+        post: operations["postAssetDisposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/depreciations/{period}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * État des dotations du mois
+         * @description Exige le scope read. Aperçu calculé si le mois n'est pas généré (immobilisation par immobilisation, total, exclues et motif), brouillon ou écriture comptabilisée sinon, aperçu à nouveau après extourne. N'écrit rien.
+         */
+        get: operations["getDepreciationMonth"];
+        put?: never;
+        /**
+         * Générer le brouillon de dotation du mois
+         * @description Exige le scope hitl, audit DEPRECIATION_DRAFTED. Une seule écriture OD datée du dernier jour du mois : débit 681 du total, un crédit par compte 28x. 409 si déjà généré (écriture nommée), mois clos (period_closed), hors exercice (entry_outside_fiscal_year) ou total nul. Après extourne, nouvelle génération acceptée.
+         */
+        post: operations["createDepreciationDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/depreciations/{period}/post": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Comptabiliser la dotation du mois
+         * @description Exige le scope hitl, audit DEPRECIATION_POSTED. Verrous revérifiés, double envoi 409 nommé.
+         */
+        post: operations["postDepreciation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3555,6 +3731,215 @@ export interface components {
                 rows: components["schemas"]["AgedBalanceRow"][];
                 totals: components["schemas"]["AgedBalanceTotals"];
             };
+        };
+        Asset: {
+            id: string;
+            label: string;
+            category: string;
+            asset_account_code: string;
+            asset_account_label: string;
+            depreciation_account_code: string;
+            depreciation_account_label: string;
+            /** Format: date */
+            service_start_date: string;
+            /** @description Montant XOF entier en chaîne */
+            gross_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            residual_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            base_xof: string;
+            duration_months: number;
+            document_id: string | null;
+            /** @enum {string} */
+            status: "IN_SERVICE" | "DISPOSED";
+            /** Format: date */
+            disposed_on: string | null;
+            /** @description Montant XOF entier en chaîne ou null */
+            disposal_price_xof: string | null;
+            disposal_settlement_account_code: string | null;
+            disposal_entry_id: string | null;
+            /** @enum {string|null} */
+            disposal_entry_status: "DRAFT" | "POSTED" | null;
+            /** @description Montant XOF entier en chaîne ou null */
+            disposal_accumulated_xof: string | null;
+            /** @description Montant XOF entier en chaîne ou null */
+            disposal_net_book_value_xof: string | null;
+            /** @description Montant XOF entier en chaîne ou null */
+            disposal_result_xof: string | null;
+            /** @description Montant XOF entier en chaîne */
+            accumulated_depreciation_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            net_book_value_xof: string;
+            created_at: string;
+            updated_at: string;
+            created_by: string;
+        };
+        AssetTotals: {
+            in_service_count: number;
+            /** @description Montant XOF entier en chaîne */
+            gross_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            accumulated_depreciation_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            net_book_value_xof: string;
+        };
+        AssetList: {
+            tenant_id: string;
+            assets: components["schemas"]["Asset"][];
+            total_count: number;
+            next_cursor: string | null;
+            totals: components["schemas"]["AssetTotals"];
+        };
+        AssetResult: {
+            tenant_id: string;
+            asset: components["schemas"]["Asset"];
+        };
+        AssetScheduleLine: {
+            period: string;
+            /** Format: date */
+            entry_date: string;
+            days_in_service: number;
+            days_in_month: number;
+            /** @description Montant XOF entier en chaîne */
+            amount_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            cumulative_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            net_book_value_xof: string;
+            /** @enum {string} */
+            generation_status: "NOT_GENERATED" | "DRAFT" | "POSTED";
+            entry_id: string | null;
+            /** @description Montant XOF entier en chaîne ou null */
+            generated_amount_xof: string | null;
+        };
+        AssetDetail: {
+            tenant_id: string;
+            asset: components["schemas"]["Asset"];
+            schedule: components["schemas"]["AssetScheduleLine"][];
+        };
+        CreateAssetRequest: {
+            label: string;
+            category?: string | null;
+            asset_account_code: string;
+            depreciation_account_code: string;
+            /** Format: date */
+            service_start_date: string;
+            /** @description Montant XOF entier en chaîne */
+            gross_xof: string;
+            /** @description Montant XOF entier en chaîne ou null */
+            residual_xof?: string | null;
+            duration_months: number;
+            document_id?: string | null;
+        };
+        PatchAssetRequest: {
+            label?: string | null;
+            category?: string | null;
+            asset_account_code?: string | null;
+            depreciation_account_code?: string | null;
+            /** Format: date */
+            service_start_date?: string | null;
+            /** @description Montant XOF entier en chaîne ou null */
+            gross_xof?: string | null;
+            /** @description Montant XOF entier en chaîne ou null */
+            residual_xof?: string | null;
+            duration_months?: number | null;
+            document_id?: string | null;
+        };
+        AssetDeleted: {
+            tenant_id: string;
+            asset_id: string;
+            deleted: boolean;
+        };
+        AssetControl: {
+            /** @enum {string} */
+            code: "ASSET_REGISTER_LEDGER_GAP";
+            /** @enum {string} */
+            severity: "WARNING";
+            account_code: string;
+            /** @description Montant XOF entier en chaîne */
+            register_gross_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            ledger_balance_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            gap_xof: string;
+            screen: string;
+            message: string;
+        };
+        AssetControls: {
+            tenant_id: string;
+            controls: components["schemas"]["AssetControl"][];
+        };
+        AssetDisposalRequest: {
+            /** Format: date */
+            disposed_on: string;
+            /** @description Montant XOF entier en chaîne */
+            price_xof: string;
+            settlement_account_code: string;
+        };
+        AssetEntryLine: {
+            account_code: string;
+            /** @description Montant XOF entier en chaîne */
+            debit_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            credit_xof: string;
+            label: string | null;
+        };
+        AssetDisposalResult: {
+            tenant_id: string;
+            asset: components["schemas"]["Asset"];
+            entry_id: string;
+            /** @enum {string} */
+            entry_status: "DRAFT" | "POSTED";
+            /** @description Présent sur le brouillon */
+            journal_code?: string;
+            /**
+             * Format: date
+             * @description Présent sur le brouillon
+             */
+            entry_date?: string;
+            lines: components["schemas"]["AssetEntryLine"][];
+        };
+        DepreciationLine: {
+            asset_id: string;
+            label: string;
+            asset_account_code: string;
+            depreciation_account_code: string;
+            /** @description Montant XOF entier en chaîne */
+            amount_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            cumulative_before_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            cumulative_after_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            net_book_value_after_xof: string;
+        };
+        DepreciationExcluded: {
+            asset_id: string;
+            label: string;
+            /** @enum {string} */
+            reason_code: "NOT_YET_IN_SERVICE" | "DISPOSED" | "FULLY_DEPRECIATED";
+            reason: string;
+        };
+        DepreciationByAccount: {
+            account_code: string;
+            /** @description Montant XOF entier en chaîne */
+            total_xof: string;
+        };
+        DepreciationMonth: {
+            tenant_id: string;
+            period: string;
+            /** Format: date */
+            entry_date: string;
+            /** @enum {string} */
+            status: "PREVIEW" | "DRAFT" | "POSTED";
+            entry_id: string | null;
+            journal_code: string | null;
+            reversed_entry_id: string | null;
+            /** @description Montant XOF entier en chaîne */
+            total_xof: string;
+            lines: components["schemas"]["DepreciationLine"][];
+            excluded: components["schemas"]["DepreciationExcluded"][];
+            by_depreciation_account: components["schemas"]["DepreciationByAccount"][];
         };
     };
     responses: {
@@ -6738,6 +7123,366 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listAssets: {
+        parameters: {
+            query?: {
+                /** @description IN_SERVICE ou DISPOSED */
+                status?: string;
+                /** @description Compte d'immobilisation 2xx */
+                asset_account_code?: string;
+                /** @description Mise en service à partir de (YYYY-MM-DD) */
+                service_from?: string;
+                /** @description Mise en service jusqu'à (YYYY-MM-DD) */
+                service_to?: string;
+                /** @description Dernier id de la page précédente */
+                cursor?: string;
+                /** @description 1 à 200, défaut 50 */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registre des immobilisations */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    createAsset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAssetRequest"];
+            };
+        };
+        responses: {
+            /** @description Immobilisation déclarée */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getAssetsCsv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description CSV du registre */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getAssetControls: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Contrôles du registre */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetControls"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getAsset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Identifiant de l'immobilisation */
+                asset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Fiche immobilisation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetDetail"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteAsset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Identifiant de l'immobilisation */
+                asset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Immobilisation supprimée */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetDeleted"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    patchAsset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Identifiant de l'immobilisation */
+                asset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchAssetRequest"];
+            };
+        };
+        responses: {
+            /** @description Immobilisation modifiée */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    createAssetDisposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Identifiant de l'immobilisation */
+                asset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssetDisposalRequest"];
+            };
+        };
+        responses: {
+            /** @description Brouillon de cession */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetDisposalResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    postAssetDisposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Identifiant de l'immobilisation */
+                asset_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cession comptabilisée */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetDisposalResult"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getDepreciationMonth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dotations du mois */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DepreciationMonth"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    createDepreciationDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Brouillon de dotation */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DepreciationMonth"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    postDepreciation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                /** @description Mois YYYY-MM */
+                period: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dotation comptabilisée */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DepreciationMonth"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             409: components["responses"]["Conflict"];
         };
     };

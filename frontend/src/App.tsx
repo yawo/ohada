@@ -14,6 +14,7 @@ import ThirdPartiesPage from "@/features/third-parties/ThirdPartiesPage"
 import PeriodsPage from "@/features/periods/PeriodsPage"
 import FiscalYearPage from "@/features/fiscal-year/FiscalYearPage"
 import VatDeclarationPage from "@/features/vat-declaration/VatDeclarationPage"
+import AssetsPage from "@/features/assets/AssetsPage"
 import DossiersPage from "@/features/dossiers/DossiersPage"
 import ConnexionPage from "@/features/auth/ConnexionPage"
 import DemoPage from "@/features/auth/DemoPage"
@@ -39,6 +40,7 @@ const navItems = [
   { to: "/tiers", label: "Tiers", end: false },
   { to: "/cloture", label: "Clôture", end: false },
   { to: "/exercice", label: "Exercice", end: false },
+  { to: "/immobilisations", label: "Immobilisations", end: false },
   { to: "/upload", label: "Importer", end: false },
   { to: "/dossiers", label: "Dossiers", end: false },
   { to: "/settings", label: "Réglages", end: false },
@@ -298,6 +300,7 @@ export default function App() {
           <Route path="/tiers" element={<Protected><ThirdPartiesPage /></Protected>} />
           <Route path="/cloture" element={<Protected><PeriodsPage /></Protected>} />
           <Route path="/exercice" element={<Protected><FiscalYearPage /></Protected>} />
+          <Route path="/immobilisations" element={<Protected><AssetsPage /></Protected>} />
           <Route path="/invoices" element={<Protected><InvoicesPage /></Protected>} />
           <Route path="/upload" element={<Protected><UploadPage /></Protected>} />
           <Route path="/dossiers" element={<Protected allowRemovedActive><DossiersPage /></Protected>} />
