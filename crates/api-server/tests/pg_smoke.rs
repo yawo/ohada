@@ -6150,3 +6150,233 @@ async fn pg_smoke_asset_depreciation() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+/// #210 sur PostgreSQL 17 : caisse (compte financier CASH 571,
+/// journal CA), écriture de caisse comptabilisée, cahier CSV importé
+/// avec suggestion du moteur existant, rapprochement MATCHED, arrêté
+/// immuable (théorique grand livre), régularisation d'écart
+/// brouillon puis comptabilisation, Wave refusé en 409, isolation.
+/// Vraies migrations PG (0042 comprise). Auto-seedé.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_cash_register() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-cash-pg-{s}");
+    let other_tenant = format!("tenant-cash-pg-other-{s}");
+    let token = format!("token-cash-pg-{s}");
+    let other_token = format!("token-cash-pg-other-{s}");
+    let state = AppState::new(pool.clone(), vec![7u8; 32])?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "admin-cash-pg".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "admin-cash-pg-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+        ])
+        .await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1) ON CONFLICT DO NOTHING",
+        )
+        .bind(&tenant)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&pool)
+        .await?;
+    }
+    // Tiers avec NIF pour la politique HITL TG de l'écriture de caisse.
+    sqlx::query(
+        "INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, is_resident, created_at) \
+         VALUES ($1, $2, 'SUPPLIER', 'Fournisseur PG fictif', 'TG1234567A', 1, 'now')",
+    )
+    .bind(format!("tp-cash-pg-{s}"))
+    .bind(&tenant)
+    .execute(&pool)
+    .await?;
+    let app = router(state);
+    let (status, opened) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years"),
+        r#"{"label":"Exercice 2026","start_date":"2026-01-01","end_date":"2026-12-31"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let registers_uri = format!("/tenants/{tenant}/cash-registers");
+    let (status, created) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &registers_uri,
+        r#"{"label":"Caisse siège PG","ledger_account_code":"571","journal_code":"CA","cash_shortage_account_code":"658","cash_overage_account_code":"758"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let register_id = created["cash_register"]["id"]
+        .as_str()
+        .expect("register id")
+        .to_owned();
+    // Écriture de caisse comptabilisée sur CA / 571.
+    let entry_body = format!(
+        r#"{{"journal_code":"CA","entry_date":"2026-12-01","description":"Vente comptant PG","confidence_bp":9900,"entry_kind":"CASH_ENTRY","lines":[{{"account_code":"571","side":"DEBIT","amount_xof":"20000","line_role":"PRINCIPAL"}},{{"account_code":"702","side":"CREDIT","amount_xof":"20000","line_role":"OTHER","third_party_id":"tp-cash-pg-{s}"}}]}}"#
+    );
+    let (status, entry) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/journal-entries"),
+        &entry_body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{entry}");
+    assert_eq!(entry["status"], "POSTED", "{entry}");
+    // Cahier CSV : aperçu sans écriture puis import avec suggestion.
+    let csv_body = serde_json::json!({
+        "csv": "date;libelle;montant;reference\n2026-12-01;Vente comptant;20000;C1\n2026-12-02;Sortie;-3000;C2\n"
+    })
+    .to_string();
+    let book_uri = format!("{registers_uri}/{register_id}/book");
+    let (status, preview) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("{book_uri}/preview"),
+        &csv_body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["valid"], true);
+    let (status, imported) = request(app.clone(), &token, "POST", &book_uri, &csv_body).await?;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    assert_eq!(imported["suggestions_generated"], 1, "{imported}");
+    // Rapprochement MATCHED via la route existante.
+    let (status, book) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/financial-accounts/{register_id}/statement-lines"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{book}");
+    let line_id = book["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .find(|line| line["amount_xof"] == "20000")
+        .expect("ligne caisse")["id"]
+        .as_str()
+        .expect("line id")
+        .to_owned();
+    let (status, suggestions) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/match-suggestions?statement_line_id={line_id}"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{suggestions}");
+    let suggestion_id = suggestions["suggestions"][0]["id"]
+        .as_str()
+        .expect("suggestion id")
+        .to_owned();
+    let (status, matched) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/statement-lines/{line_id}/match"),
+        &serde_json::json!({ "suggestion_id": suggestion_id }).to_string(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{matched}");
+    // Wave sur une caisse : 409 nommé.
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/financial-accounts/{register_id}/wave-sync"),
+        r#"{"from_date":"2026-12-01","to_date":"2026-12-01"}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "cash_register_wave_sync_refused");
+    // Arrêté : théorique 20000, compté 17000, écart -3000.
+    let counts_uri = format!("{registers_uri}/{register_id}/counts");
+    let (status, count) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &counts_uri,
+        r#"{"count_date":"2026-12-02","counted_xof":"17000","acknowledge_unmatched":true}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{count}");
+    assert_eq!(count["count"]["theoretical_xof"], "20000");
+    assert_eq!(count["count"]["variance_xof"], "-3000");
+    let count_id = count["count"]["id"].as_str().expect("count id").to_owned();
+    // Garde PG : arrêté immuable en base.
+    let update = sqlx::query("UPDATE cash_counts SET counted_xof = 1 WHERE id = $1")
+        .bind(&count_id)
+        .execute(&pool)
+        .await;
+    assert!(update.is_err(), "arrêté immuable sur PostgreSQL");
+    // Régularisation brouillon puis comptabilisation, doubles refusés.
+    let variance_uri = format!("{counts_uri}/{count_id}/variance");
+    let (status, draft) = request(app.clone(), &token, "POST", &variance_uri, "").await?;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    assert_eq!(draft["status"], "DRAFT");
+    let (status, posted) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("{variance_uri}/post"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(posted["status"], "POSTED");
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("{variance_uri}/post"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    // Théorique suivant : 17000. Isolation inter-dossier.
+    let (status, list) = request(app.clone(), &token, "GET", &registers_uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(
+        list["cash_registers"][0]["theoretical_balance_xof"],
+        "17000"
+    );
+    let (status, _) = request(app, &other_token, "GET", &registers_uri, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}

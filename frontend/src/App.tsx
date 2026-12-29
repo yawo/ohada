@@ -15,6 +15,7 @@ import PeriodsPage from "@/features/periods/PeriodsPage"
 import FiscalYearPage from "@/features/fiscal-year/FiscalYearPage"
 import VatDeclarationPage from "@/features/vat-declaration/VatDeclarationPage"
 import AssetsPage from "@/features/assets/AssetsPage"
+import CashPage from "@/features/cash/CashPage"
 import DossiersPage from "@/features/dossiers/DossiersPage"
 import ConnexionPage from "@/features/auth/ConnexionPage"
 import DemoPage from "@/features/auth/DemoPage"
@@ -36,6 +37,7 @@ const navItems = [
   { to: "/etats", label: "États", end: true },
   { to: "/etats/tva", label: "TVA", end: false },
   { to: "/reconciliation", label: "Rapprochement", end: false },
+  { to: "/caisse", label: "Caisse", end: false },
   { to: "/withholdings", label: "Retenues TG", end: false },
   { to: "/tiers", label: "Tiers", end: false },
   { to: "/cloture", label: "Clôture", end: false },
@@ -296,6 +298,7 @@ export default function App() {
           <Route path="/etats" element={<Protected><ReportsPage /></Protected>} />
           <Route path="/etats/tva" element={<Protected><VatDeclarationPage /></Protected>} />
           <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />
+          <Route path="/caisse" element={<Protected><CashPage /></Protected>} />
           <Route path="/withholdings" element={<Protected><WithholdingsPage /></Protected>} />
           <Route path="/tiers" element={<Protected><ThirdPartiesPage /></Protected>} />
           <Route path="/cloture" element={<Protected><PeriodsPage /></Protected>} />

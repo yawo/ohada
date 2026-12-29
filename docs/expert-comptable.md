@@ -307,6 +307,62 @@ données, sachez que ses lignes de frais ne sont pas comptées comme des frais
 « déjà séparés » au sens ci-dessus, puisque leur montant avait déjà été déduit
 de la ligne source.
 
+## La caisse : cahier, arrêtés et rapprochement
+
+L'écran **Caisse** traite l'argent liquide comme la banque et le Mobile
+Money, avec le même moteur de rapprochement — pas un second système. Une
+caisse est un compte financier rattaché à un compte **57x postable** du
+plan (571, 572…) et au journal **CA**. Un même compte 57x ne peut porter
+qu'une seule caisse par dossier ; plusieurs caisses sont possibles sur des
+comptes 57x distincts (siège, agence…).
+
+### Écrire en caisse
+
+Les mouvements passent par le journal CA, comme les autres écritures : la
+ligne principale est portée par le compte 57x de la caisse, et la
+politique de revue humaine (HITL) s'applique sans changement. S'il
+n'existe aucune caisse rattachée au journal, l'écriture est refusée avec
+un message nommé plutôt que comptabilisée dans le vide.
+
+### Le cahier de caisse
+
+Le cahier tenu au comptoir s'importe en **CSV** (date, libellé, montant
+signé en XOF entier, référence facultative). L'aperçu ne écrit rien : il
+montre les lignes acceptées et les refus, ligne par ligne, avec le numéro
+de ligne et la raison — montant nul ou non entier, date invalide,
+référence déjà importée. L'import est tout ou rien : un seul refus bloque
+le fichier entier, aucun import partiel. Réimporter le même fichier est
+refusé par son empreinte. Les lignes importées entrent dans le
+rapprochement habituel : suggestions, confirmation, ignorance,
+répartition, recalcul après comptabilisation ou extourne. Seule
+différence avec la banque : la synchronisation Wave refuse une caisse,
+explicitement.
+
+### L'arrêté de caisse
+
+L'arrêté est la photographie du comptage physique à une date : montant
+compté, solde théorique lu dans le grand livre (lignes comptabilisées du
+compte 57x jusqu'à la date de l'arrêté incluse — jamais déduit du
+cahier), écart signé. Un arrêté est **immuable** : ni modification ni
+suppression, y compris en base. Une erreur se corrige par un nouvel
+arrêté ; les deux restent visibles. Un arrêté dans un mois clos ou hors
+exercice est refusé. Des lignes de cahier non rapprochées à la date de
+l'arrêté donnent un avertissement tracé, jamais un blocage : l'arrêté
+reste possible, l'avertissement reste visible. L'arrêté ne clôture pas
+le mois.
+
+### L'écart
+
+L'écart n'est **jamais comptabilisé automatiquement**. Si le cabinet a
+choisi ses comptes d'écart — un pour le manque, un pour l'excédent,
+postables, distincts du compte de caisse ; aucun compte n'est proposé par
+défaut — l'application peut préparer un **brouillon** d'écriture sur le
+journal CA : manque au débit du compte de manque et au crédit du 57x,
+excédent en sens inverse. La comptabilisation reste un geste explicite,
+une seule fois. Sans comptes configurés, l'écart est affiché et signalé,
+et aucun brouillon n'est proposé. Le traitement fiscal ou social de
+l'écart relève du cabinet, pas de l'application.
+
 ## 6. Régler les seuils : décider de ce qui remonte jusqu'à vous
 
 Dans **Réglages**, l'administrateur du dossier ajuste trois seuils :

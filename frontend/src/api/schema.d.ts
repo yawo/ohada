@@ -1867,6 +1867,174 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/cash-registers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Caisses du dossier
+         * @description Exige le scope read, tenant du principal seulement. Caisses (comptes financiers kind CASH, compte 57x, journal de genre CASH), solde théorique lu dans le grand livre (lignes POSTED du 57x), date et écart du dernier arrêté, nombre de lignes du cahier non rapprochées. N'écrit rien.
+         */
+        get: operations["listCashRegisters"];
+        put?: never;
+        /**
+         * Créer une caisse
+         * @description Exige le scope hitl, audit CASH_REGISTER_CREATED. Compte 57x postable, journal de genre CASH (CA par défaut), comptes d'écart facultatifs saisis par le cabinet (postables, distincts du compte de caisse, aucun compte codé en dur). 400 nommés : compte hors 57x, non postable, déjà pris par une autre caisse du dossier, journal non CASH.
+         */
+        post: operations["createCashRegister"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/cash-registers/{register_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Modifier une caisse
+         * @description Exige le scope hitl, audit CASH_REGISTER_UPDATED. Libellé, activation, comptes d'écart (null efface). Compte 57x refusé en 409 nommé dès qu'une écriture de caisse ou une ligne de cahier existe.
+         */
+        patch: operations["patchCashRegister"];
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/cash-registers/{register_id}/book/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Aperçu du cahier de caisse (CSV)
+         * @description Exige le scope hitl. Analyse le CSV (séparateurs ; et ,, BOM, en-tête reconnu, montant signé entier XOF sans séparateur de milliers, référence facultative) : lignes acceptées et refusées numérotées, total, doublons de référence. N'écrit rien.
+         */
+        post: operations["previewCashBook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/cash-registers/{register_id}/book": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Importer le cahier de caisse (CSV)
+         * @description Exige le scope hitl, audit CASH_BOOK_IMPORTED. Tout-ou-rien : document source (canal UPLOAD, doc_type nul, empreinte sha256 du fichier, même fichier refusé deux fois), lignes de relevé du compte de caisse, suggestions du moteur de rapprochement existant. Même référence sur la même caisse refusée, aucun import partiel.
+         */
+        post: operations["importCashBook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Arrêtés de caisse
+         * @description Exige le scope read. Arrêtés immuables : date, compté, théorique (grand livre POSTED du 57x jusqu'à la date incluse), écart, régularisation, justificatifs, avertissements acquittés.
+         */
+        get: operations["listCashCounts"];
+        put?: never;
+        /**
+         * Enregistrer un arrêté de caisse
+         * @description Exige le scope hitl, audit CASH_COUNT_RECORDED. Théorique figé depuis le grand livre, écart = compté - théorique. 409 si mois clos (period_closed) ou hors exercice (entry_outside_fiscal_year). Lignes du cahier non rapprochées à la date : avertissement acquittable et tracé, jamais bloquant. Justificatifs : documents déjà présents dans le dossier.
+         */
+        post: operations["createCashCount"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts/{count_id}/variance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Brouillon de régularisation d'écart
+         * @description Exige le scope hitl, audit CASH_VARIANCE_DRAFTED. Manque : débit du compte de manque, crédit du 57x ; excédent inverse, sur le journal de caisse. 400 nommé si comptes d'écart non configurés ou écart nul, 409 si déjà régularisé. Jamais comptabilisé d'office.
+         */
+        post: operations["draftCashVariance"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts/{count_id}/variance/post": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Comptabiliser la régularisation d'écart
+         * @description Exige le scope hitl, audit CASH_VARIANCE_POSTED. Geste explicite, 409 en double envoi et sur mois clos, recalcul des suggestions de rapprochement.
+         */
+        post: operations["postCashVariance"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Arrêtés de caisse en CSV
+         * @description Exige le scope read. Mêmes chiffres que l'écran.
+         */
+        get: operations["cashCountsCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3940,6 +4108,144 @@ export interface components {
             lines: components["schemas"]["DepreciationLine"][];
             excluded: components["schemas"]["DepreciationExcluded"][];
             by_depreciation_account: components["schemas"]["DepreciationByAccount"][];
+        };
+        CashRegister: {
+            id: string;
+            label: string;
+            /** @enum {string} */
+            kind: "CASH";
+            ledger_account_code: string;
+            journal_code: string;
+            is_active: boolean;
+            cash_shortage_account_code: string | null;
+            cash_overage_account_code: string | null;
+            created_at: string;
+            /** @description Montant XOF entier en chaîne */
+            theoretical_balance_xof?: string;
+            unmatched_line_count?: number;
+            last_count?: {
+                id?: string;
+                /** Format: date */
+                count_date?: string;
+                /** @description Montant XOF entier en chaîne */
+                counted_xof?: string;
+                /** @description Montant XOF entier en chaîne */
+                theoretical_xof?: string;
+                /** @description Montant XOF entier en chaîne */
+                variance_xof?: string;
+            } | null;
+        };
+        CashRegisterList: {
+            tenant_id: string;
+            cash_registers: components["schemas"]["CashRegister"][];
+        };
+        CashRegisterResult: {
+            tenant_id: string;
+            cash_register: components["schemas"]["CashRegister"];
+        };
+        CreateCashRegisterRequest: {
+            label: string;
+            ledger_account_code: string;
+            journal_code?: string;
+            cash_shortage_account_code?: string | null;
+            cash_overage_account_code?: string | null;
+        };
+        PatchCashRegisterRequest: {
+            label?: string;
+            is_active?: boolean;
+            ledger_account_code?: string;
+            cash_shortage_account_code?: string | null;
+            cash_overage_account_code?: string | null;
+        };
+        CashBookImportRequest: {
+            csv: string;
+        };
+        CashBookLine: {
+            line: number;
+            /** Format: date */
+            value_date: string;
+            label: string;
+            /** @description Montant XOF entier en chaîne */
+            amount_xof: string;
+            reference: string | null;
+            duplicate_reference: boolean;
+        };
+        CashBookError: {
+            line: number;
+            code: string;
+            message: string;
+        };
+        CashBookPreview: {
+            tenant_id?: string;
+            cash_register_id?: string;
+            valid: boolean;
+            lines: components["schemas"]["CashBookLine"][];
+            errors: components["schemas"]["CashBookError"][];
+            /** @description Montant XOF entier en chaîne */
+            total_xof: string;
+            line_count: number;
+        };
+        CashBookImported: {
+            tenant_id: string;
+            cash_register_id: string;
+            document_id: string;
+            line_count: number;
+            /** @description Montant XOF entier en chaîne */
+            total_xof: string;
+            suggestions_generated: number;
+        };
+        CashCountWarning: {
+            code: string;
+            count: number;
+            /** Format: date */
+            as_of?: string;
+            acknowledged: boolean;
+        };
+        CashCount: {
+            id: string;
+            /** Format: date */
+            count_date: string;
+            /** @description Montant XOF entier en chaîne */
+            counted_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            theoretical_xof: string;
+            /** @description Montant XOF entier en chaîne */
+            variance_xof: string;
+            note: string | null;
+            variance_entry_id: string | null;
+            variance_entry_status: string | null;
+            variance_posted_at: string | null;
+            created_at: string;
+            created_by: string;
+            warnings: components["schemas"]["CashCountWarning"][];
+            document_ids: string[];
+        };
+        CashCountList: {
+            tenant_id: string;
+            cash_register_id: string;
+            counts: components["schemas"]["CashCount"][];
+        };
+        CashCountResult: {
+            tenant_id: string;
+            cash_register_id: string;
+            count: components["schemas"]["CashCount"];
+        };
+        CreateCashCountRequest: {
+            /** Format: date */
+            count_date: string;
+            /** @description Montant XOF entier en chaîne */
+            counted_xof: string;
+            note?: string | null;
+            document_ids?: string[];
+            acknowledge_unmatched?: boolean;
+        };
+        CashVarianceResult: {
+            tenant_id: string;
+            cash_register_id: string;
+            count: components["schemas"]["CashCount"];
+            entry_id: string;
+            /** @enum {string} */
+            status: "DRAFT" | "POSTED";
         };
     };
     responses: {
@@ -7483,6 +7789,316 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listCashRegisters: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Caisses du dossier */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashRegisterList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    createCashRegister: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCashRegisterRequest"];
+            };
+        };
+        responses: {
+            /** @description Caisse créée */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashRegisterResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    patchCashRegister: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                register_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchCashRegisterRequest"];
+            };
+        };
+        responses: {
+            /** @description Caisse modifiée */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashRegisterResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    previewCashBook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                register_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CashBookImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Aperçu du cahier */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashBookPreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    importCashBook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                register_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CashBookImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Cahier importé */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashBookImported"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listCashCounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                register_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Arrêtés de la caisse */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashCountList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    createCashCount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                register_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCashCountRequest"];
+            };
+        };
+        responses: {
+            /** @description Arrêté enregistré */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashCountResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    draftCashVariance: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                register_id: string;
+                count_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Brouillon d'écart créé */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashVarianceResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    postCashVariance: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                register_id: string;
+                count_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Régularisation comptabilisée */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashVarianceResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    cashCountsCsv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                register_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Arrêtés en CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
         };
     };

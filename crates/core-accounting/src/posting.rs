@@ -16,12 +16,14 @@ pub enum EntryKind {
     SalesInvoice,
     BankStatement,
     MobileMoneyStatement,
+    CashEntry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinancialAccountKind {
     Bank,
     MobileMoney,
+    Cash,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,11 @@ pub enum JournalRoute {
         kind: FinancialAccountKind,
         journal_code: String,
         journal_kind: JournalKind,
+        ledger_account: AccountCode,
+    },
+    /// Caisse (#210) : journal de genre CASH, compte 57x du registre.
+    Cash {
+        journal_code: String,
         ledger_account: AccountCode,
     },
 }
@@ -139,6 +146,8 @@ pub enum EntryGenerationError {
     MissingMobileMoneyPrincipal,
     #[error("statement entries require a principal line on the configured financial account")]
     MissingFinancialAccountPrincipal,
+    #[error("cash entries require a principal line on the configured 57x account")]
+    MissingCashPrincipal,
     #[error("Mobile Money fees must be separate lines posted to account 6317")]
     InvalidMobileMoneyFee,
     #[error("generated artifact ID must not be empty")]
@@ -439,6 +448,25 @@ fn validate_journal_route(
                     })
                 {
                     return Err(EntryGenerationError::MissingMobileMoneyPrincipal);
+                }
+                journal_code
+            }
+            (
+                EntryKind::CashEntry,
+                JournalRoute::Cash {
+                    journal_code,
+                    ledger_account,
+                },
+            ) if ledger_account.as_str().starts_with("57") => {
+                if !catalog.is_postable(&ledger_account)
+                    || !draft.lines.iter().any(|line| {
+                        line.role == LineRole::Principal && line.account == ledger_account
+                    })
+                    || draft.lines.iter().any(|line| {
+                        line.role == LineRole::Principal && line.account != ledger_account
+                    })
+                {
+                    return Err(EntryGenerationError::MissingCashPrincipal);
                 }
                 journal_code
             }
@@ -915,6 +943,85 @@ mod tests {
             Err(EntryGenerationError::Accounting(
                 AccountingError::NonPostableAccount(account)
             )) if account == "6317"
+        ));
+        Ok(())
+    }
+    #[test]
+    fn cash_route_requires_single_principal_on_postable_57x() -> Result<(), EntryGenerationError> {
+        let ctx = context(CountryCode::Tg, EntryKind::CashEntry);
+        let route = |account: &str| {
+            Ok::<_, AccountingError>(JournalRoute::Cash {
+                journal_code: "CA".into(),
+                ledger_account: AccountCode::new(account)?,
+            })
+        };
+        let mut ok = draft(Some(9_900))?;
+        ok.lines = vec![
+            line(1, "571", crate::Side::Debit, 1_000, LineRole::Principal)?,
+            line(2, "701", crate::Side::Credit, 1_000, LineRole::Other)?,
+        ];
+        let generation = generate_entry(
+            ok,
+            route("571")?,
+            &ctx,
+            TenantHitlSettings::default(),
+            &AllAccounts,
+            &mut TestIds::default(),
+        )?;
+        assert_eq!(generation.entry.draft().journal_code, "CA");
+
+        // Ligne principale absente.
+        let mut missing = draft(Some(9_900))?;
+        missing.lines = vec![
+            line(1, "571", crate::Side::Debit, 1_000, LineRole::Other)?,
+            line(2, "701", crate::Side::Credit, 1_000, LineRole::Other)?,
+        ];
+        assert!(matches!(
+            generate_entry(
+                missing,
+                route("571")?,
+                &ctx,
+                TenantHitlSettings::default(),
+                &AllAccounts,
+                &mut TestIds::default()
+            ),
+            Err(EntryGenerationError::MissingCashPrincipal)
+        ));
+
+        // Ligne principale multiple (autre compte principal).
+        let mut multiple = draft(Some(9_900))?;
+        multiple.lines = vec![
+            line(1, "571", crate::Side::Debit, 1_000, LineRole::Principal)?,
+            line(2, "521", crate::Side::Credit, 1_000, LineRole::Principal)?,
+        ];
+        assert!(matches!(
+            generate_entry(
+                multiple,
+                route("571")?,
+                &ctx,
+                TenantHitlSettings::default(),
+                &AllAccounts,
+                &mut TestIds::default()
+            ),
+            Err(EntryGenerationError::MissingCashPrincipal)
+        ));
+
+        // Compte hors 57x.
+        let mut outside = draft(Some(9_900))?;
+        outside.lines = vec![
+            line(1, "521", crate::Side::Debit, 1_000, LineRole::Principal)?,
+            line(2, "701", crate::Side::Credit, 1_000, LineRole::Other)?,
+        ];
+        assert!(matches!(
+            generate_entry(
+                outside,
+                route("521")?,
+                &ctx,
+                TenantHitlSettings::default(),
+                &AllAccounts,
+                &mut TestIds::default()
+            ),
+            Err(EntryGenerationError::InvalidJournalRoute)
         ));
         Ok(())
     }

@@ -661,6 +661,10 @@ pub(crate) async fn validate_sync_request(
     let is_active: i32 = account
         .try_get("is_active")
         .map_err(|_| persistence_error())?;
+    if kind == "CASH" {
+        // #210 : une caisse n'a pas d'API bancaire, refus nommé 409.
+        return Err(SyncError::new("CASH_REGISTER_WAVE_SYNC_REFUSED"));
+    }
     if kind != "MOBILE_MONEY" || operator.as_deref() != Some("WAVE") {
         return Err(SyncError::new("ACCOUNT_NOT_WAVE"));
     }
@@ -1858,7 +1862,7 @@ pub(crate) struct WaveBatchesQuery {
 fn sync_request_error(error: SyncError) -> crate::ApiError {
     let status = match error.code() {
         "ACCOUNT_NOT_FOUND" | "TENANT_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "ACCOUNT_INACTIVE" => StatusCode::CONFLICT,
+        "ACCOUNT_INACTIVE" | "CASH_REGISTER_WAVE_SYNC_REFUSED" => StatusCode::CONFLICT,
         "COUNTRY_NOT_SUPPORTED" | "ACCOUNT_NOT_WAVE" => StatusCode::UNPROCESSABLE_ENTITY,
         "PERSISTENCE_ERROR" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
@@ -2036,6 +2040,21 @@ pub(crate) async fn post_wave_sync(
 ) -> Result<Json<Value>, crate::ApiError> {
     let principal = crate::authenticate(&headers, &state, crate::ApiScope::Hitl).await?;
     crate::require_tenant_path(&principal, &tenant_id)?;
+    // #210 : synchronisation Wave sur une caisse refusée en 409 nommé,
+    // avant tout contrôle de flag/configuration, aucune ligne créée.
+    let account_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM financial_accounts WHERE tenant_id = $1 AND id = $2")
+            .bind(&tenant_id)
+            .bind(&financial_account_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if account_kind.as_deref() == Some("CASH") {
+        return Err(crate::ApiError::new(
+            StatusCode::CONFLICT,
+            "CASH_REGISTER_WAVE_SYNC_REFUSED: une caisse n'a pas d'API bancaire, synchronisation Wave refusée",
+        )
+        .with_detail(serde_json::json!({ "code": "cash_register_wave_sync_refused" })));
+    }
     let config = state.wave_config();
     if !config.enabled {
         return Err(crate::ApiError::new(
