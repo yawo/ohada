@@ -6824,7 +6824,7 @@ async fn pg_smoke_notes_annexes_and_cash_flow() -> Result<()> {
          ('jl-nc-o4-{s}', 'nc-opening-{s}', 4, '101', 0, 650000, 'OTHER', '{tenant}'), \
          ('jl-nc-s1-{s}', 'nc-sale-{s}', 1, '411', 118000, 0, 'OTHER', '{tenant}'), \
          ('jl-nc-s2-{s}', 'nc-sale-{s}', 2, '702', 0, 100000, 'OTHER', '{tenant}'), \
-         ('jl-nc-s3-{s}', 'nc-sale-{s}', 3, '443', 0, 18000, 'OTHER', '{tenant}'), \
+         ('jl-nc-s3-{s}', 'nc-sale-{s}', 3, '4431', 0, 18000, 'OTHER', '{tenant}'), \
          ('jl-nc-r1-{s}', 'nc-receipt-{s}', 1, '521', 118000, 0, 'OTHER', '{tenant}'), \
          ('jl-nc-r2-{s}', 'nc-receipt-{s}', 2, '411', 0, 118000, 'OTHER', '{tenant}'), \
          ('jl-nc-a1-{s}', 'nc-asset-{s}', 1, '241', 100000, 0, 'OTHER', '{tenant}'), \
