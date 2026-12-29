@@ -43,11 +43,13 @@ pub(crate) mod cash;
 pub(crate) mod files_settings;
 pub(crate) mod fiscal_identity;
 pub(crate) mod fiscal_years;
+pub(crate) mod income_statement;
 pub mod ingestion;
 pub(crate) mod lettrage;
 pub mod migrations;
 pub(crate) mod periods;
 pub(crate) mod reconciliation;
+pub(crate) mod statements;
 mod suggestions;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -1327,6 +1329,8 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/tax-rules",
     "/tenants/:tenant_id/reports/trial-balance",
     "/tenants/:tenant_id/reports/vat",
+    "/tenants/:tenant_id/reports/income-statement",
+    "/tenants/:tenant_id/reports/income-statement.csv",
     "/tenants/:tenant_id/documents/:doc_id/file",
     "/tenants/:tenant_id/settings",
     "/tenants/:tenant_id/financial-accounts",
@@ -2476,6 +2480,14 @@ pub fn router(state: AppState) -> Router {
             get(report_trial_balance),
         )
         .route("/tenants/:tenant_id/reports/vat", get(report_vat))
+        .route(
+            "/tenants/:tenant_id/reports/income-statement",
+            get(income_statement::income_statement),
+        )
+        .route(
+            "/tenants/:tenant_id/reports/income-statement.csv",
+            get(income_statement::income_statement_csv),
+        )
         .route("/tenants/:tenant_id/journals", get(list_journals))
         .route(
             "/tenants/:tenant_id/third-parties",
@@ -16371,6 +16383,630 @@ mod tests {
         )
         .await?;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    /// #213 : compte de résultat bout en bout sur état persisté.
+    /// Dossier vide (42 postes à zéro, comparatif nul), ventes et
+    /// achats, rabais, seau non affecté inclus dans XI, à-nouveaux
+    /// exclu et contrôlé, XI recoupé avec la balance, comparatif
+    /// présent/absent/durée différente/précédent ouvert, période
+    /// libre et 29 février, régime SMT, 400 nommés, 403
+    /// inter-dossier et scope, jeton absent refusé, CSV identique
+    /// au JSON ligne à ligne, chiffres et CSV identiques avant et
+    /// après clôture des mois et de l'exercice.
+    #[tokio::test]
+    async fn income_statement_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        // Plan réel complet (283 comptes) : couverture RD/RF/TM.
+        assert_eq!(seed_accounts(&pool).await?, 283);
+        let line_of = |report: &Value, reference: &str| {
+            report["lines"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["ref"] == reference).cloned())
+                .expect("poste présent")
+        };
+        let control_of = |report: &Value, code: &str| {
+            report["controls"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["code"] == code).cloned())
+        };
+
+        // --- Dossier vide, exercice sans précédent (tenant-a, 2027).
+        sqlx::query(
+            "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) \
+             VALUES ('fy213-a-2027', 'tenant-a', 'Exercice 2027', '2027-01-01', '2027-12-31', 'OPEN', 'now')",
+        )
+        .execute(&pool)
+        .await?;
+        let uri_a = "/tenants/tenant-a/reports/income-statement?fiscal_year_id=fy213-a-2027";
+        let (status, empty) = fetch_json_req(app.clone(), &tokens.read_a, "GET", uri_a, "").await?;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["mode"], "fiscal_year");
+        assert_eq!(empty["fiscal_year"]["label"], "Exercice 2027");
+        assert!(
+            empty["comparative"].is_null(),
+            "pas de précédent : comparatif nul"
+        );
+        let empty_lines = empty["lines"].as_array().expect("lignes");
+        assert_eq!(empty_lines.len(), 42);
+        assert!(empty_lines
+            .iter()
+            .all(|row| row["net_xof"] == "0" && row["net_n1_xof"].is_null()));
+        assert_eq!(line_of(&empty, "XI")["net_xof"], "0");
+        assert!(
+            empty["controls"]
+                .as_array()
+                .expect("controls")
+                .iter()
+                .all(|control| control["severity"] != "warning"),
+            "aucun contrôle bloquant ni avertissement sur dossier vide : {empty}"
+        );
+        assert!(control_of(&empty, "COMPARATIVE_DURATION_DIFFERS").is_none());
+        let uncovered = control_of(&empty, "LINES_WITHOUT_POSTABLE_ACCOUNT")
+            .expect("contrôle couverture du plan");
+        assert_eq!(uncovered["refs"], json!(["RD", "RF", "TM"]));
+        assert!(empty["disclaimer"]
+            .as_str()
+            .expect("disclaimer")
+            .contains("structure à valider par l'expert-comptable"));
+        assert_eq!(empty["model"]["verified"], false);
+
+        // --- Tenant-a 2027 : ventes, achats, compte non affecté.
+        // XI recoupé exactement avec la balance de la même période.
+        seed_report_entry(
+            &pool,
+            "tenant-a",
+            "is213-a-sale",
+            "VE",
+            "2027-03-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 100_000, 0, "THIRD_PARTY"),
+                ("702", 0, 100_000, "PRINCIPAL"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-a",
+            "is213-a-purchase",
+            "HA",
+            "2027-03-06",
+            "POSTED",
+            None,
+            &[
+                ("604", 40_000, 0, "PRINCIPAL"),
+                ("401", 0, 40_000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-a",
+            "is213-a-unassigned",
+            "OD",
+            "2027-03-07",
+            "POSTED",
+            None,
+            &[("699", 7_000, 0, "OTHER"), ("401", 0, 7_000, "THIRD_PARTY")],
+        )
+        .await?;
+        let (status, report_a) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", uri_a, "").await?;
+        assert_eq!(status, StatusCode::OK, "{report_a}");
+        assert_eq!(line_of(&report_a, "TB")["net_xof"], "100000");
+        assert_eq!(line_of(&report_a, "RE")["net_xof"], "-40000");
+        assert_eq!(line_of(&report_a, "XI")["net_xof"], "53000");
+        assert_eq!(report_a["unassigned"]["amount_xof"], "-7000");
+        let unassigned = control_of(&report_a, "UNASSIGNED_ACCOUNTS").expect("seau signalé");
+        assert_eq!(unassigned["accounts"], json!(["699"]));
+        assert_eq!(unassigned["amount_xof"], "-7000");
+        assert_eq!(unassigned["target_screen"], "/etats");
+        let (status, balance_a) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/trial-balance?from=2027-01-01&to=2027-12-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{balance_a}");
+        let balance_result: i64 = balance_a["accounts"]
+            .as_array()
+            .expect("comptes balance")
+            .iter()
+            .filter(|row| {
+                row["account_code"]
+                    .as_str()
+                    .is_some_and(|code| matches!(code.chars().next(), Some('6' | '7' | '8')))
+            })
+            .map(|row| {
+                row["total_credit_xof"]
+                    .as_str()
+                    .expect("crédit")
+                    .parse::<i64>()
+                    .expect("i64")
+                    - row["total_debit_xof"]
+                        .as_str()
+                        .expect("débit")
+                        .parse::<i64>()
+                        .expect("i64")
+            })
+            .sum();
+        assert_eq!(
+            balance_result, 53_000,
+            "XI = résultat de la balance, seau inclus"
+        );
+
+        // --- Tenant-b : comparatif clos même durée, rabais,
+        // à-nouveaux portant un compte de résultat, brouillon exclu.
+        // Le harness sème deux écritures POSTED de janvier 2026
+        // (6317 débit 100) : RH 2026 vaut -100, XI en tient compte.
+        sqlx::raw_sql(
+            "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+             ('fy213-b-2025', 'tenant-b', 'Exercice 2025', '2025-01-01', '2025-12-31', 'CLOSED', 'now'), \
+             ('fy213-b-2026', 'tenant-b', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "is213-b-opening",
+            "AN",
+            "2026-01-01",
+            "POSTED",
+            None,
+            &[("521", 20_000, 0, "OTHER"), ("701", 0, 20_000, "OTHER")],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "is213-b-sale-2025",
+            "VE",
+            "2025-06-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 80_000, 0, "THIRD_PARTY"),
+                ("702", 0, 80_000, "PRINCIPAL"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "is213-b-purchase-2025",
+            "HA",
+            "2025-06-06",
+            "POSTED",
+            None,
+            &[
+                ("604", 30_000, 0, "PRINCIPAL"),
+                ("401", 0, 30_000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "is213-b-sale-2026",
+            "VE",
+            "2026-06-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 100_000, 0, "THIRD_PARTY"),
+                ("702", 0, 100_000, "PRINCIPAL"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "is213-b-rabais",
+            "VE",
+            "2026-06-07",
+            "POSTED",
+            None,
+            &[
+                ("7019", 5_000, 0, "OTHER"),
+                ("411", 0, 5_000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "is213-b-purchase-2026",
+            "HA",
+            "2026-06-08",
+            "POSTED",
+            None,
+            &[
+                ("604", 40_000, 0, "PRINCIPAL"),
+                ("401", 0, 40_000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-b",
+            "is213-b-draft",
+            "VE",
+            "2026-06-09",
+            "DRAFT",
+            None,
+            &[
+                ("411", 999_000, 0, "THIRD_PARTY"),
+                ("702", 0, 999_000, "PRINCIPAL"),
+            ],
+        )
+        .await?;
+        let uri_b = "/tenants/tenant-b/reports/income-statement?fiscal_year_id=fy213-b-2026";
+        let (status, report_b) = fetch_json_req(app.clone(), &tokens.b, "GET", uri_b, "").await?;
+        assert_eq!(status, StatusCode::OK, "{report_b}");
+        assert_eq!(report_b["comparative"]["fiscal_year"]["id"], "fy213-b-2025");
+        assert_eq!(report_b["comparative"]["period"]["from"], "2025-01-01");
+        assert_eq!(
+            line_of(&report_b, "TA")["net_xof"],
+            "-5000",
+            "rabais accordé, à-nouveau exclu"
+        );
+        assert_eq!(line_of(&report_b, "TB")["net_xof"], "100000");
+        assert_eq!(line_of(&report_b, "TB")["net_n1_xof"], "80000");
+        assert_eq!(line_of(&report_b, "RE")["net_n1_xof"], "-30000");
+        assert_eq!(line_of(&report_b, "RH")["net_xof"], "0");
+        assert_eq!(line_of(&report_b, "XI")["net_xof"], "55000");
+        assert_eq!(line_of(&report_b, "XI")["net_n1_xof"], "50000");
+        assert!(control_of(&report_b, "COMPARATIVE_DURATION_DIFFERS").is_none());
+        assert!(control_of(&report_b, "COMPARATIVE_NOT_CLOSED").is_none());
+        let opening = control_of(&report_b, "OPENING_RESULT_ACCOUNTS")
+            .expect("à-nouveau portant un compte de résultat signalé");
+        assert_eq!(opening["accounts"], json!(["701"]));
+        assert_eq!(opening["target_screen"], "/exercice");
+        // Note d'écart RB portée par la ligne, comptes résolus du plan.
+        assert!(line_of(&report_b, "RB")["note"]
+            .as_str()
+            .expect("note RB")
+            .contains("603"));
+        assert_eq!(line_of(&report_b, "TA")["accounts"], json!(["701", "7019"]));
+        assert_eq!(line_of(&report_b, "TA")["printed_sign"], "+");
+        assert_eq!(line_of(&report_b, "RA")["printed_sign"], "-");
+
+        // --- CSV identique au JSON, ligne à ligne.
+        let csv_response = request(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/income-statement.csv?fiscal_year_id=fy213-b-2026",
+            "",
+        )
+        .await;
+        assert_eq!(csv_response.status(), StatusCode::OK);
+        let csv_text = String::from_utf8(
+            to_bytes(csv_response.into_body(), usize::MAX)
+                .await?
+                .to_vec(),
+        )?;
+        let mut csv_lines = csv_text.lines();
+        assert_eq!(csv_lines.next(), Some("ref;libelle;net_xof;net_n1_xof"));
+        let csv_rows: Vec<&str> = csv_lines.collect();
+        assert_eq!(csv_rows.len(), 42);
+        for (row, line) in csv_rows
+            .iter()
+            .zip(report_b["lines"].as_array().expect("lignes"))
+        {
+            let cells: Vec<&str> = row.split(';').collect();
+            assert_eq!(cells[0], line["ref"].as_str().expect("ref"));
+            assert_eq!(cells[1], line["label"].as_str().expect("libellé"));
+            assert_eq!(cells[2], line["net_xof"].as_str().expect("net"));
+            assert_eq!(
+                cells[3],
+                line["net_n1_xof"].as_str().unwrap_or_default(),
+                "net N-1 CSV = JSON pour {}",
+                cells[0]
+            );
+        }
+
+        // --- Période libre : mêmes lignes bornées, comparatif un
+        // an plus tôt, note hors exercice, 29 février ramené au 28.
+        let (status, june) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/income-statement?from=2026-06-01&to=2026-06-30",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{june}");
+        assert_eq!(june["mode"], "period");
+        assert!(june["fiscal_year"].is_null());
+        assert_eq!(june["comparative"]["period"]["from"], "2025-06-01");
+        assert_eq!(line_of(&june, "XI")["net_xof"], "55000");
+        assert_eq!(line_of(&june, "XI")["net_n1_xof"], "50000");
+        assert!(
+            control_of(&june, "PERIOD_OUTSIDE_FISCAL_YEAR").is_none(),
+            "juin 2026 est dans l'exercice déclaré"
+        );
+        let (status, leap) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/income-statement?from=2028-02-29&to=2028-03-01",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{leap}");
+        assert_eq!(leap["comparative"]["period"]["from"], "2027-02-28");
+        assert_eq!(leap["comparative"]["period"]["to"], "2027-03-01");
+        assert!(control_of(&leap, "PERIOD_OUTSIDE_FISCAL_YEAR").is_some());
+
+        // --- Comparatif durée différente + précédent ouvert + SMT
+        // (tenant-c fictif, jeton read dédié).
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at, accounting_regime) \
+             VALUES ('tenant-c', 'Cabinet C fictif', 'TG', 'now', 'SMT'); \
+             INSERT INTO journal_codes (tenant_id, code, label, kind) VALUES \
+             ('tenant-c', 'OD', 'Journal des opérations diverses', 'MISC'), \
+             ('tenant-c', 'AN', 'Journal des à-nouveaux', 'OPENING'); \
+             INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+             ('fy213-c-2025', 'tenant-c', 'Exercice 2025 court', '2025-07-01', '2025-12-31', 'OPEN', 'now'), \
+             ('fy213-c-2026', 'tenant-c', 'Exercice 2026', '2026-01-01', '2026-12-31', 'CLOSED', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+             VALUES ('tok213-c-read', 'tenant-c', 'reader-c', $1, 'read', 'now')",
+        )
+        .bind(hash_token(&tokens.hash_key, "token213-c-read")?)
+        .execute(&pool)
+        .await?;
+        let (status, report_c) = fetch_json_req(
+            app.clone(),
+            "token213-c-read",
+            "GET",
+            "/tenants/tenant-c/reports/income-statement?fiscal_year_id=fy213-c-2026",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{report_c}");
+        let duration = control_of(&report_c, "COMPARATIVE_DURATION_DIFFERS")
+            .expect("durées différentes signalées");
+        let message = duration["message"].as_str().expect("message");
+        assert!(
+            message.contains("12 mois") && message.contains("6 mois"),
+            "{message}"
+        );
+        assert!(control_of(&report_c, "COMPARATIVE_NOT_CLOSED").is_some());
+        assert!(
+            control_of(&report_c, "SMT_REGIME").is_some(),
+            "SMT averti, état calculé"
+        );
+
+        // --- Paramètres refusés en 400 nommé, exercice inconnu 404.
+        for (uri, code) in [
+            ("/tenants/tenant-b/reports/income-statement", "income_statement_period_required"),
+            (
+                "/tenants/tenant-b/reports/income-statement?fiscal_year_id=fy213-b-2026&from=2026-01-01&to=2026-12-31",
+                "income_statement_period_conflict",
+            ),
+            ("/tenants/tenant-b/reports/income-statement?from=2026-01-01", "invalid_period"),
+            (
+                "/tenants/tenant-b/reports/income-statement?from=2026-12-31&to=2026-01-01",
+                "invalid_period",
+            ),
+            (
+                "/tenants/tenant-b/reports/income-statement?from=2026-02-30&to=2026-03-01",
+                "invalid_period",
+            ),
+            (
+                "/tenants/tenant-b/reports/income-statement.csv?from=decembre&to=2026-12-31",
+                "invalid_period",
+            ),
+        ] {
+            let (status, body) = fetch_json_req(app.clone(), &tokens.b, "GET", uri, "").await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
+            assert_eq!(body["code"], code, "{uri}");
+        }
+        let (status, body) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/income-statement?fiscal_year_id=inconnu",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "fiscal_year_not_found");
+
+        // --- Isolation et scopes : 403 inter-dossier, hitl seul
+        // refusé, jeton absent refusé, read ne peut pas écrire.
+        let (status, _) = fetch_json_req(app.clone(), &tokens.b, "GET", uri_a, "").await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+             VALUES ('tok213-b-hitl', 'tenant-b', 'reviewer-b', $1, 'hitl', 'now')",
+        )
+        .bind(hash_token(&tokens.hash_key, "token213-b-hitl")?)
+        .execute(&pool)
+        .await?;
+        for uri in [
+            uri_b,
+            "/tenants/tenant-b/reports/income-statement.csv?fiscal_year_id=fy213-b-2026",
+        ] {
+            let (status, _) =
+                fetch_json_req(app.clone(), "token213-b-hitl", "GET", uri, "").await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            let anonymous = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .expect("requête anonyme"),
+                )
+                .await
+                .expect("réponse routeur");
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        let write_attempt = request(
+            app.clone(),
+            &tokens.read_a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            SALES_DRAFT,
+        )
+        .await;
+        assert_eq!(
+            write_attempt.status(),
+            StatusCode::FORBIDDEN,
+            "un jeton read ne peut rien écrire"
+        );
+
+        // --- Clôture : chiffres et CSV à l'octet près avant/après
+        // clôture des douze mois puis de l'exercice (tenant-d).
+        sqlx::raw_sql(
+            "INSERT INTO tenants (id, name, country_code, created_at) \
+             VALUES ('tenant-d', 'Cabinet D fictif', 'TG', 'now'); \
+             INSERT INTO journal_codes (tenant_id, code, label, kind) VALUES \
+             ('tenant-d', 'VE', 'Journal des ventes', 'SALES'), \
+             ('tenant-d', 'HA', 'Journal des achats', 'PURCHASES'), \
+             ('tenant-d', 'AN', 'Journal des à-nouveaux', 'OPENING'); \
+             INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+             ('fy213-d-2026', 'tenant-d', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        for (id, actor, token, scopes) in [
+            ("tok213-d-read", "reader-d", "token213-d-read", "read"),
+            (
+                "tok213-d-settings",
+                "settings-d",
+                "token213-d-settings",
+                "settings",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+                 VALUES ($1, 'tenant-d', $2, $3, $4, 'now')",
+            )
+            .bind(id)
+            .bind(actor)
+            .bind(hash_token(&tokens.hash_key, token)?)
+            .bind(scopes)
+            .execute(&pool)
+            .await?;
+        }
+        seed_report_entry(
+            &pool,
+            "tenant-d",
+            "is213-d-sale",
+            "VE",
+            "2026-02-05",
+            "POSTED",
+            None,
+            &[
+                ("411", 60_000, 0, "THIRD_PARTY"),
+                ("702", 0, 60_000, "PRINCIPAL"),
+            ],
+        )
+        .await?;
+        seed_report_entry(
+            &pool,
+            "tenant-d",
+            "is213-d-purchase",
+            "HA",
+            "2026-02-06",
+            "POSTED",
+            None,
+            &[
+                ("604", 25_000, 0, "PRINCIPAL"),
+                ("401", 0, 25_000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        let uri_d = "/tenants/tenant-d/reports/income-statement?fiscal_year_id=fy213-d-2026";
+        let csv_uri_d =
+            "/tenants/tenant-d/reports/income-statement.csv?fiscal_year_id=fy213-d-2026";
+        let (status, before) =
+            fetch_json_req(app.clone(), "token213-d-read", "GET", uri_d, "").await?;
+        assert_eq!(status, StatusCode::OK, "{before}");
+        assert_eq!(line_of(&before, "XI")["net_xof"], "35000");
+        let csv_before = request(app.clone(), "token213-d-read", "GET", csv_uri_d, "").await;
+        let csv_before = to_bytes(csv_before.into_body(), usize::MAX).await?.to_vec();
+        for month in 1..=12 {
+            let period = format!("2026-{month:02}");
+            let (status, controls) = fetch_json_req(
+                app.clone(),
+                "token213-d-read",
+                "GET",
+                &format!("/tenants/tenant-d/periods/{period}/controls"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{period} {controls}");
+            let warnings: Vec<String> = controls["controls"]
+                .as_array()
+                .expect("controls")
+                .iter()
+                .filter(|row| row["severity"] == "WARNING" && row["count"].as_i64() != Some(0))
+                .filter_map(|row| row["code"].as_str().map(str::to_owned))
+                .collect();
+            let (status, closed) = fetch_json_req(
+                app.clone(),
+                "token213-d-settings",
+                "POST",
+                &format!("/tenants/tenant-d/periods/{period}/close"),
+                &json!({ "acknowledged_warnings": warnings }).to_string(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{period} {closed}");
+        }
+        let (status, controls) = fetch_json_req(
+            app.clone(),
+            "token213-d-read",
+            "GET",
+            "/tenants/tenant-d/fiscal-years/fy213-d-2026/controls",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{controls}");
+        let warnings: Vec<String> = controls["controls"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .filter(|row| row["severity"] == "WARNING" && row["count"].as_i64() != Some(0))
+            .filter_map(|row| row["code"].as_str().map(str::to_owned))
+            .collect();
+        let (status, closed) = fetch_json_req(
+            app.clone(),
+            "token213-d-settings",
+            "POST",
+            "/tenants/tenant-d/fiscal-years/fy213-d-2026/close",
+            &json!({ "acknowledged_warnings": warnings }).to_string(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        let (status, after) =
+            fetch_json_req(app.clone(), "token213-d-read", "GET", uri_d, "").await?;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["fiscal_year"]["status"], "CLOSED");
+        assert_eq!(
+            after["lines"], before["lines"],
+            "chiffres identiques avant/après clôture"
+        );
+        let csv_after = request(app.clone(), "token213-d-read", "GET", csv_uri_d, "").await;
+        let csv_after = to_bytes(csv_after.into_body(), usize::MAX).await?.to_vec();
+        assert_eq!(
+            csv_after, csv_before,
+            "CSV à l'octet près avant/après clôture"
+        );
         Ok(())
     }
 

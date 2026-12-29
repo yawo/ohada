@@ -1327,6 +1327,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/reports/income-statement": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Compte de résultat SYSCOHADA et comparatif N-1
+         * @description Exige le scope read, tenant du principal seulement. Compte de résultat SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED, jamais figé : 42 postes dans l'ordre du modèle specs/syscohada_income_statement.yaml (verified: false, structure à valider par l'expert-comptable), montant d'une ligne = crédit - débit (charges négatives, montants i64 XOF en string), soldes intermédiaires algébriques, résultat net égal au résultat de la balance (seau comptes non affectés inclus). À-nouveaux (journal OPENING) exclus des mouvements et contrôlés. Deux modes jamais mélangés : fiscal_year_id (comparatif = exercice précédent, colonne N-1 nulle s'il n'existe pas) ou from+to (comparatif un an plus tôt). Les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé. Contrôles structurés : comptes non affectés, lignes sans compte postable, à-nouveaux portant des comptes de résultat, régime SMT, durée/statut du comparatif, période hors exercice. Dossier SN flag fermé : 403, sans repli.
+         */
+        get: operations["getIncomeStatementReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/income-statement.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Compte de résultat en CSV
+         * @description Exige le scope read, tenant du principal seulement. Compte de résultat SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED, jamais figé : 42 postes dans l'ordre du modèle specs/syscohada_income_statement.yaml (verified: false, structure à valider par l'expert-comptable), montant d'une ligne = crédit - débit (charges négatives, montants i64 XOF en string), soldes intermédiaires algébriques, résultat net égal au résultat de la balance (seau comptes non affectés inclus). À-nouveaux (journal OPENING) exclus des mouvements et contrôlés. Deux modes jamais mélangés : fiscal_year_id (comparatif = exercice précédent, colonne N-1 nulle s'il n'existe pas) ou from+to (comparatif un an plus tôt). Les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé. Contrôles structurés : comptes non affectés, lignes sans compte postable, à-nouveaux portant des comptes de résultat, régime SMT, durée/statut du comparatif, période hors exercice. Dossier SN flag fermé : 403, sans repli. CSV généré depuis le même calcul, mêmes chiffres : ref;libelle;net_xof;net_n1_xof, séparateur ;, montants entiers sans séparateur de milliers, net_n1_xof vide sans comparatif.
+         */
+        get: operations["getIncomeStatementCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/periods": {
         parameters: {
             query?: never;
@@ -4247,6 +4287,69 @@ export interface components {
             /** @enum {string} */
             status: "DRAFT" | "POSTED";
         };
+        IncomeStatementPeriod: {
+            /** Format: date */
+            from: string;
+            /** Format: date */
+            to: string;
+        };
+        IncomeStatementComparative: {
+            period: components["schemas"]["IncomeStatementPeriod"];
+            fiscal_year: components["schemas"]["FiscalYear"] | null;
+            /** @enum {string} */
+            mode: "fiscal_year" | "period";
+        };
+        IncomeStatementLine: {
+            ref: string;
+            label: string;
+            /** @enum {string} */
+            kind: "LINE" | "SUBTOTAL";
+            /** @enum {string|null} */
+            printed_sign: "+" | "-" | "+/-" | null;
+            net_xof: string;
+            net_n1_xof: string | null;
+            accounts: string[];
+            note: string | null;
+        };
+        IncomeStatementControl: {
+            code: string;
+            /** @enum {string} */
+            severity: "info" | "warning";
+            count: number;
+            amount_xof: string | null;
+            accounts: string[];
+            refs: string[];
+            target_screen: string | null;
+            message: string;
+        };
+        IncomeStatementUnassignedAccount: {
+            account_code: string;
+            amount_xof: string;
+        };
+        IncomeStatementUnassigned: {
+            amount_xof: string;
+            accounts: components["schemas"]["IncomeStatementUnassignedAccount"][];
+        };
+        IncomeStatementModelInfo: {
+            framework: string;
+            source: string;
+            verified: boolean;
+            validation: string;
+        };
+        IncomeStatementReport: {
+            tenant_id: string;
+            /** @enum {string} */
+            mode: "fiscal_year" | "period";
+            period: components["schemas"]["IncomeStatementPeriod"];
+            fiscal_year: components["schemas"]["FiscalYear"] | null;
+            comparative: components["schemas"]["IncomeStatementComparative"] | null;
+            lines: components["schemas"]["IncomeStatementLine"][];
+            unassigned: components["schemas"]["IncomeStatementUnassigned"];
+            unassigned_n1: components["schemas"]["IncomeStatementUnassigned"] | null;
+            controls: components["schemas"]["IncomeStatementControl"][];
+            disclaimer: string;
+            model: components["schemas"]["IncomeStatementModelInfo"];
+        };
     };
     responses: {
         /** @description Requete invalide */
@@ -6843,6 +6946,74 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    getIncomeStatementReport: {
+        parameters: {
+            query?: {
+                /** @description Exercice affiché (mode exercice, comparatif automatique). Mutuellement exclusif avec from/to. */
+                fiscal_year_id?: string;
+                /** @description Début de période libre inclus (YYYY-MM-DD), avec to. Comparatif aux mêmes dates un an plus tôt. */
+                from?: string;
+                /** @description Fin de période libre incluse (YYYY-MM-DD), avec from. 29 février comparatif ramené au 28. */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Compte de résultat */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IncomeStatementReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getIncomeStatementCsv: {
+        parameters: {
+            query?: {
+                /** @description Exercice affiché (mode exercice, comparatif automatique). Mutuellement exclusif avec from/to. */
+                fiscal_year_id?: string;
+                /** @description Début de période libre inclus (YYYY-MM-DD), avec to. Comparatif aux mêmes dates un an plus tôt. */
+                from?: string;
+                /** @description Fin de période libre incluse (YYYY-MM-DD), avec from. 29 février comparatif ramené au 28. */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Compte de résultat CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
         };
     };
     listPeriods: {

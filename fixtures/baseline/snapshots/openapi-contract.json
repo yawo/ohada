@@ -251,6 +251,12 @@
     "/tenants/{tenant_id}/reports/aged-balance.csv": [
       "get"
     ],
+    "/tenants/{tenant_id}/reports/income-statement": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/income-statement.csv": [
+      "get"
+    ],
     "/tenants/{tenant_id}/reports/trial-balance": [
       "get"
     ],
@@ -406,6 +412,14 @@
     "HitlReasonView",
     "HitlTaskQueueSummary",
     "ImputationRunView",
+    "IncomeStatementComparative",
+    "IncomeStatementControl",
+    "IncomeStatementLine",
+    "IncomeStatementModelInfo",
+    "IncomeStatementPeriod",
+    "IncomeStatementReport",
+    "IncomeStatementUnassigned",
+    "IncomeStatementUnassignedAccount",
     "IngestionStep",
     "JournalEntryDetailResponse",
     "JournalEntryLineInput",
@@ -514,5 +528,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "7541f4550b038545e273754c0418ebd77e3dde211dc283ef2cecf44122a35a07"
+  "sha256_canonical": "dbf794efd693d79d9767fd12a41577a24f0e4e4a1f6412d033f03e3584e9bdf7"
 }

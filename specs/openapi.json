@@ -4490,6 +4490,152 @@
           }
         }
       },
+    "/tenants/{tenant_id}/reports/income-statement": {
+      "get": {
+        "operationId": "getIncomeStatementReport",
+        "summary": "Compte de résultat SYSCOHADA et comparatif N-1",
+        "description": "Exige le scope read, tenant du principal seulement. Compte de résultat SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED, jamais figé : 42 postes dans l'ordre du modèle specs/syscohada_income_statement.yaml (verified: false, structure à valider par l'expert-comptable), montant d'une ligne = crédit - débit (charges négatives, montants i64 XOF en string), soldes intermédiaires algébriques, résultat net égal au résultat de la balance (seau comptes non affectés inclus). À-nouveaux (journal OPENING) exclus des mouvements et contrôlés. Deux modes jamais mélangés : fiscal_year_id (comparatif = exercice précédent, colonne N-1 nulle s'il n'existe pas) ou from+to (comparatif un an plus tôt). Les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé. Contrôles structurés : comptes non affectés, lignes sans compte postable, à-nouveaux portant des comptes de résultat, régime SMT, durée/statut du comparatif, période hors exercice. Dossier SN flag fermé : 403, sans repli.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "query",
+            "required": false,
+            "description": "Exercice affiché (mode exercice, comparatif automatique). Mutuellement exclusif avec from/to.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Début de période libre inclus (YYYY-MM-DD), avec to. Comparatif aux mêmes dates un an plus tôt.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Fin de période libre incluse (YYYY-MM-DD), avec from. 29 février comparatif ramené au 28.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Compte de résultat",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IncomeStatementReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/reports/income-statement.csv": {
+      "get": {
+        "operationId": "getIncomeStatementCsv",
+        "summary": "Compte de résultat en CSV",
+        "description": "Exige le scope read, tenant du principal seulement. Compte de résultat SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED, jamais figé : 42 postes dans l'ordre du modèle specs/syscohada_income_statement.yaml (verified: false, structure à valider par l'expert-comptable), montant d'une ligne = crédit - débit (charges négatives, montants i64 XOF en string), soldes intermédiaires algébriques, résultat net égal au résultat de la balance (seau comptes non affectés inclus). À-nouveaux (journal OPENING) exclus des mouvements et contrôlés. Deux modes jamais mélangés : fiscal_year_id (comparatif = exercice précédent, colonne N-1 nulle s'il n'existe pas) ou from+to (comparatif un an plus tôt). Les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé. Contrôles structurés : comptes non affectés, lignes sans compte postable, à-nouveaux portant des comptes de résultat, régime SMT, durée/statut du comparatif, période hors exercice. Dossier SN flag fermé : 403, sans repli. CSV généré depuis le même calcul, mêmes chiffres : ref;libelle;net_xof;net_n1_xof, séparateur ;, montants entiers sans séparateur de milliers, net_n1_xof vide sans comparatif.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "query",
+            "required": false,
+            "description": "Exercice affiché (mode exercice, comparatif automatique). Mutuellement exclusif avec from/to.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Début de période libre inclus (YYYY-MM-DD), avec to. Comparatif aux mêmes dates un an plus tôt.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Fin de période libre incluse (YYYY-MM-DD), avec from. 29 février comparatif ramené au 28.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Compte de résultat CSV",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/periods": {
       "get": {
         "operationId": "listPeriods",
@@ -15158,7 +15304,308 @@
             "entry_id",
             "status"
           ]
+        },
+      "IncomeStatementPeriod": {
+        "type": "object",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "format": "date"
+          },
+          "to": {
+            "type": "string",
+            "format": "date"
+          }
         }
+      },
+      "IncomeStatementComparative": {
+        "type": "object",
+        "required": [
+          "period",
+          "fiscal_year",
+          "mode"
+        ],
+        "properties": {
+          "period": {
+            "$ref": "#/components/schemas/IncomeStatementPeriod"
+          },
+          "fiscal_year": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FiscalYear"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "fiscal_year",
+              "period"
+            ]
+          }
+        }
+      },
+      "IncomeStatementLine": {
+        "type": "object",
+        "required": [
+          "ref",
+          "label",
+          "kind",
+          "printed_sign",
+          "net_xof",
+          "net_n1_xof",
+          "accounts",
+          "note"
+        ],
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "LINE",
+              "SUBTOTAL"
+            ]
+          },
+          "printed_sign": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "+",
+              "-",
+              "+/-",
+              null
+            ]
+          },
+          "net_xof": {
+            "type": "string"
+          },
+          "net_n1_xof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "IncomeStatementControl": {
+        "type": "object",
+        "required": [
+          "code",
+          "severity",
+          "count",
+          "amount_xof",
+          "accounts",
+          "refs",
+          "target_screen",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warning"
+            ]
+          },
+          "count": {
+            "type": "integer"
+          },
+          "amount_xof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target_screen": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "IncomeStatementUnassignedAccount": {
+        "type": "object",
+        "required": [
+          "account_code",
+          "amount_xof"
+        ],
+        "properties": {
+          "account_code": {
+            "type": "string"
+          },
+          "amount_xof": {
+            "type": "string"
+          }
+        }
+      },
+      "IncomeStatementUnassigned": {
+        "type": "object",
+        "required": [
+          "amount_xof",
+          "accounts"
+        ],
+        "properties": {
+          "amount_xof": {
+            "type": "string"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IncomeStatementUnassignedAccount"
+            }
+          }
+        }
+      },
+      "IncomeStatementModelInfo": {
+        "type": "object",
+        "required": [
+          "framework",
+          "source",
+          "verified",
+          "validation"
+        ],
+        "properties": {
+          "framework": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "verified": {
+            "type": "boolean"
+          },
+          "validation": {
+            "type": "string"
+          }
+        }
+      },
+      "IncomeStatementReport": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "mode",
+          "period",
+          "fiscal_year",
+          "comparative",
+          "lines",
+          "unassigned",
+          "unassigned_n1",
+          "controls",
+          "disclaimer",
+          "model"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "fiscal_year",
+              "period"
+            ]
+          },
+          "period": {
+            "$ref": "#/components/schemas/IncomeStatementPeriod"
+          },
+          "fiscal_year": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FiscalYear"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "comparative": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IncomeStatementComparative"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IncomeStatementLine"
+            }
+          },
+          "unassigned": {
+            "$ref": "#/components/schemas/IncomeStatementUnassigned"
+          },
+          "unassigned_n1": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IncomeStatementUnassigned"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IncomeStatementControl"
+            }
+          },
+          "disclaimer": {
+            "type": "string"
+          },
+          "model": {
+            "$ref": "#/components/schemas/IncomeStatementModelInfo"
+          }
+        }
+      }
     }
   }
 }
