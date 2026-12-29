@@ -6380,3 +6380,166 @@ async fn pg_smoke_cash_register() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+/// #213 : compte de résultat sur PostgreSQL 17 — jeu d'écritures
+/// multi-comptes, soldes intermédiaires, comparatif N-1,
+/// à-nouveaux exclu et contrôlé, seau non affecté dans XI,
+/// agrégats CAST BIGINT relus en i64 (le piège SUM(BIGINT)).
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_income_statement() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-is-pg-{s}");
+    let other_tenant = format!("tenant-is-pg-other-{s}");
+    let token = format!("token-is-pg-{s}");
+    let other_token = format!("token-is-pg-other-{s}");
+    let state = AppState::new(pool.clone(), vec![9u8; 32])?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "admin-is-pg".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "admin-is-pg-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+        ])
+        .await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1) ON CONFLICT DO NOTHING",
+        )
+        .bind(&tenant)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&pool)
+        .await?;
+    }
+    // Exercices 2025 clos / 2026 ouvert, écritures multi-comptes :
+    // vente, rabais, achats, personnel, compte hors modèle (699),
+    // à-nouveau portant un compte de résultat (702).
+    sqlx::raw_sql(&format!(
+        "INSERT INTO accounts (code, label, class, normal_balance, is_postable)          VALUES ('699', 'Compte hors modèle fictif', 6, 'DEBIT', 1)          ON CONFLICT (code) DO NOTHING;          INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+         ('fy-is-2025-{s}', '{tenant}', 'Exercice 2025', '2025-01-01', '2025-12-31', 'CLOSED', 'now'), \
+         ('fy-is-2026-{s}', '{tenant}', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now'); \
+         INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, created_at) VALUES \
+         ('is-opening-{s}', '{tenant}', 'AN', '2026-01-01', 'a-nouveaux PG', 'PENDING_HITL', 'now'), \
+         ('is-sale-2025-{s}', '{tenant}', 'VE', '2025-06-05', 'vente 2025 PG', 'PENDING_HITL', 'now'), \
+         ('is-purchase-2025-{s}', '{tenant}', 'HA', '2025-06-06', 'achat 2025 PG', 'PENDING_HITL', 'now'), \
+         ('is-sale-2026-{s}', '{tenant}', 'VE', '2026-06-05', 'vente 2026 PG', 'PENDING_HITL', 'now'), \
+         ('is-rabais-{s}', '{tenant}', 'VE', '2026-06-07', 'rabais PG', 'PENDING_HITL', 'now'), \
+         ('is-purchase-2026-{s}', '{tenant}', 'HA', '2026-06-08', 'achat 2026 PG', 'PENDING_HITL', 'now'), \
+         ('is-payroll-{s}', '{tenant}', 'OD', '2026-06-09', 'personnel PG', 'PENDING_HITL', 'now'), \
+         ('is-unassigned-{s}', '{tenant}', 'OD', '2026-06-10', 'hors modele PG', 'PENDING_HITL', 'now'); \
+         INSERT INTO journal_lines \
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id) VALUES \
+         ('jl-is-o1-{s}', 'is-opening-{s}', 1, '521', 20000, 0, 'OTHER', '{tenant}'), \
+         ('jl-is-o2-{s}', 'is-opening-{s}', 2, '702', 0, 20000, 'OTHER', '{tenant}'), \
+         ('jl-is-s25a-{s}', 'is-sale-2025-{s}', 1, '411', 80000, 0, 'OTHER', '{tenant}'), \
+         ('jl-is-s25b-{s}', 'is-sale-2025-{s}', 2, '702', 0, 80000, 'OTHER', '{tenant}'), \
+         ('jl-is-p25a-{s}', 'is-purchase-2025-{s}', 1, '604', 30000, 0, 'OTHER', '{tenant}'), \
+         ('jl-is-p25b-{s}', 'is-purchase-2025-{s}', 2, '401', 0, 30000, 'OTHER', '{tenant}'), \
+         ('jl-is-s26a-{s}', 'is-sale-2026-{s}', 1, '411', 100000, 0, 'OTHER', '{tenant}'), \
+         ('jl-is-s26b-{s}', 'is-sale-2026-{s}', 2, '702', 0, 100000, 'OTHER', '{tenant}'), \
+         ('jl-is-r1-{s}', 'is-rabais-{s}', 1, '7019', 5000, 0, 'OTHER', '{tenant}'), \
+         ('jl-is-r2-{s}', 'is-rabais-{s}', 2, '411', 0, 5000, 'OTHER', '{tenant}'), \
+         ('jl-is-p26a-{s}', 'is-purchase-2026-{s}', 1, '604', 40000, 0, 'OTHER', '{tenant}'), \
+         ('jl-is-p26b-{s}', 'is-purchase-2026-{s}', 2, '401', 0, 40000, 'OTHER', '{tenant}'), \
+         ('jl-is-pay1-{s}', 'is-payroll-{s}', 1, '661', 15000, 0, 'OTHER', '{tenant}'), \
+         ('jl-is-pay2-{s}', 'is-payroll-{s}', 2, '422', 0, 15000, 'OTHER', '{tenant}'), \
+         ('jl-is-u1-{s}', 'is-unassigned-{s}', 1, '699', 7000, 0, 'OTHER', '{tenant}'), \
+         ('jl-is-u2-{s}', 'is-unassigned-{s}', 2, '401', 0, 7000, 'OTHER', '{tenant}');"
+    ))
+    .execute(&pool)
+    .await?;
+    // Passage POSTED un par un : les gardes PG exigent l'équilibre.
+    for entry in [
+        "is-opening",
+        "is-sale-2025",
+        "is-purchase-2025",
+        "is-sale-2026",
+        "is-rabais",
+        "is-purchase-2026",
+        "is-payroll",
+        "is-unassigned",
+    ] {
+        sqlx::query(
+            "UPDATE journal_entries SET status = 'POSTED', posted_at = entry_date \
+             WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(format!("{entry}-{s}"))
+        .bind(&tenant)
+        .execute(&pool)
+        .await?;
+    }
+    let app = router(state);
+    let uri = format!("/tenants/{tenant}/reports/income-statement?fiscal_year_id=fy-is-2026-{s}");
+    let (status, report) = request(app.clone(), &token, "GET", &uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let line_of = |reference: &str| {
+        report["lines"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["ref"] == reference).cloned())
+            .expect("poste présent")
+    };
+    assert_eq!(report["lines"].as_array().map(Vec::len), Some(42));
+    assert_eq!(line_of("TA")["net_xof"], "-5000", "rabais, à-nouveau exclu");
+    assert_eq!(line_of("TB")["net_xof"], "100000");
+    assert_eq!(line_of("TB")["net_n1_xof"], "80000");
+    assert_eq!(line_of("XB")["net_xof"], "95000");
+    assert_eq!(line_of("XC")["net_xof"], "55000");
+    assert_eq!(line_of("XD")["net_xof"], "40000");
+    assert_eq!(line_of("XI")["net_xof"], "33000", "seau 699 inclus");
+    assert_eq!(line_of("XI")["net_n1_xof"], "50000");
+    assert_eq!(
+        report["comparative"]["fiscal_year"]["id"],
+        format!("fy-is-2025-{s}")
+    );
+    let codes: Vec<&str> = report["controls"]
+        .as_array()
+        .expect("controls")
+        .iter()
+        .filter_map(|control| control["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"UNASSIGNED_ACCOUNTS"), "{codes:?}");
+    assert!(codes.contains(&"OPENING_RESULT_ACCOUNTS"), "{codes:?}");
+    assert!(
+        codes.contains(&"LINES_WITHOUT_POSTABLE_ACCOUNT"),
+        "{codes:?}"
+    );
+    // Période libre + CSV mêmes chiffres, isolation inter-dossier.
+    let (status, period) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/reports/income-statement?from=2026-06-01&to=2026-06-30"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{period}");
+    assert_eq!(period["comparative"]["period"]["from"], "2025-06-01");
+    let (status, _) = request(app, &other_token, "GET", &uri, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}

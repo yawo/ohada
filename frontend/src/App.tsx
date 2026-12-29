@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query"
 import { Landmark } from "lucide-react"
 import LedgerPage from "@/features/ledger/LedgerPage"
 import ReportsPage from "@/features/reports/ReportsPage"
+import IncomeStatementPage from "@/features/reports/IncomeStatementPage"
 import ReconciliationPage from "@/features/reconciliation/ReconciliationPage"
 import InvoicesPage from "@/features/invoices/InvoicesPage"
 import SettingsPage from "@/features/settings/SettingsPage"
@@ -36,6 +37,7 @@ const navItems = [
   { to: "/ledger", label: "Grand livre", end: false },
   { to: "/etats", label: "États", end: true },
   { to: "/etats/tva", label: "TVA", end: false },
+  { to: "/etats/compte-de-resultat", label: "Compte de résultat", end: false },
   { to: "/reconciliation", label: "Rapprochement", end: false },
   { to: "/caisse", label: "Caisse", end: false },
   { to: "/withholdings", label: "Retenues TG", end: false },
@@ -297,6 +299,7 @@ export default function App() {
           <Route path="/ledger" element={<Protected><LedgerPage /></Protected>} />
           <Route path="/etats" element={<Protected><ReportsPage /></Protected>} />
           <Route path="/etats/tva" element={<Protected><VatDeclarationPage /></Protected>} />
+          <Route path="/etats/compte-de-resultat" element={<Protected><IncomeStatementPage /></Protected>} />
           <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />
           <Route path="/caisse" element={<Protected><CashPage /></Protected>} />
           <Route path="/withholdings" element={<Protected><WithholdingsPage /></Protected>} />

@@ -1,0 +1,268 @@
+# Compte de résultat SYSCOHADA révisé, système normal (#213).
+# Le modèle est une donnée : refs, libellés, comptes couverts,
+# formules des soldes intermédiaires et signe imprimé vivent ici,
+# aucun code de compte n'apparaît dans le Rust. Changer un préfixe
+# ici change le résultat sans recompiler le calcul.
+# Convention de signe du calcul : montant d'une ligne = somme des
+# (crédit - débit) de ses comptes ; un solde = somme algébrique de
+# ses lignes. L'écran affiche la valeur absolue avec le signe
+# imprimé ci-dessous (printed_sign), jamais un signe recalculé :
+# "+" produit, "-" charge, "+/-" poste ou solde pouvant changer de
+# sens (variation de stocks, production stockée, soldes).
+# verified: false — correspondance à valider par l'expert-comptable.
+schema_version: 1
+model: income_statement
+framework: "SYSCOHADA révisé (AUDCIF 2017), système normal"
+source: "Tableau de correspondance postes/comptes du Journal officiel de l'OHADA, transcrit publiquement (opendata.altius-group.ch, page « SYSCOHADA révisé : postes des états financiers et comptes »)"
+verified: false
+validation: expert-comptable
+# Seau « comptes non affectés » (classes 6, 7, 8 hors modèle) :
+# son montant entre dans ce solde pour que XI égale toujours le
+# résultat lu directement dans la balance.
+unassigned_into: XI
+lines:
+  - ref: TA
+    label: "Ventes de marchandises"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["701"]
+  - ref: RA
+    label: "Achats de marchandises"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["601"]
+  - ref: RB
+    label: "Variation de stocks de marchandises"
+    kind: LINE
+    printed_sign: "+/-"
+    accounts:
+      codes: ["603"]
+      prefixes: ["6031"]
+      deviation: "Le plan du dépôt porte un seul compte 603 « Variations des stocks de biens achetés » ; il est rattaché à RB tant que 6031/6032/6033 n'existent pas."
+  - ref: XA
+    label: "MARGE COMMERCIALE"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+TA", "+RA", "+RB"]
+  - ref: TB
+    label: "Ventes de produits fabriqués"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["702", "703", "704"]
+  - ref: TC
+    label: "Travaux, services vendus"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["705", "706"]
+  - ref: TD
+    label: "Produits accessoires"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["707"]
+  - ref: XB
+    label: "CHIFFRE D'AFFAIRES"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+TA", "+TB", "+TC", "+TD"]
+  - ref: TE
+    label: "Production stockée (ou déstockage)"
+    kind: LINE
+    printed_sign: "+/-"
+    accounts:
+      prefixes: ["73"]
+  - ref: TF
+    label: "Production immobilisée"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["72"]
+  - ref: TG
+    label: "Subventions d'exploitation"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["71"]
+  - ref: TH
+    label: "Autres produits"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["75"]
+  - ref: TI
+    label: "Transferts de charges d'exploitation"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["781"]
+  - ref: RC
+    label: "Achats de matières premières et fournitures liées"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["602"]
+  - ref: RD
+    label: "Variation de stocks de matières premières et fournitures liées"
+    kind: LINE
+    printed_sign: "+/-"
+    accounts:
+      prefixes: ["6032"]
+  - ref: RE
+    label: "Autres achats"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["604", "605", "608"]
+  - ref: RF
+    label: "Variation de stocks d'autres approvisionnements"
+    kind: LINE
+    printed_sign: "+/-"
+    accounts:
+      prefixes: ["6033"]
+  - ref: RG
+    label: "Transports"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["61"]
+  - ref: RH
+    label: "Services extérieurs"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["62", "63"]
+  - ref: RI
+    label: "Impôts et taxes"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["64"]
+  - ref: RJ
+    label: "Autres charges"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["65"]
+  - ref: XC
+    label: "VALEUR AJOUTÉE"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+XB", "+RA", "+RB", "+TE", "+TF", "+TG", "+TH", "+TI", "+RC", "+RD", "+RE", "+RF", "+RG", "+RH", "+RI", "+RJ"]
+  - ref: RK
+    label: "Charges de personnel"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["66"]
+  - ref: XD
+    label: "EXCÉDENT BRUT D'EXPLOITATION"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+XC", "+RK"]
+  - ref: TJ
+    label: "Reprises d'amortissements, de provisions et dépréciations"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["791", "798", "799"]
+  - ref: RL
+    label: "Dotations aux amortissements, aux provisions et dépréciations"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["681", "691"]
+  - ref: XE
+    label: "RÉSULTAT D'EXPLOITATION"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+XD", "+TJ", "+RL"]
+  - ref: TK
+    label: "Revenus financiers et assimilés"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["77"]
+  - ref: TL
+    label: "Reprises de provisions et dépréciations financières"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["797"]
+  - ref: TM
+    label: "Transferts de charges financières"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["787"]
+  - ref: RM
+    label: "Frais financiers et charges assimilées"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["67"]
+  - ref: RN
+    label: "Dotations aux provisions et aux dépréciations financières"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["697"]
+  - ref: XF
+    label: "RÉSULTAT FINANCIER"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+TK", "+TL", "+TM", "+RM", "+RN"]
+  - ref: XG
+    label: "RÉSULTAT DES ACTIVITÉS ORDINAIRES"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+XE", "+XF"]
+  - ref: TN
+    label: "Produits des cessions d'immobilisations"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["82"]
+  - ref: TO
+    label: "Autres produits HAO"
+    kind: LINE
+    printed_sign: "+"
+    accounts:
+      prefixes: ["84", "86", "88"]
+  - ref: RO
+    label: "Valeurs comptables des cessions d'immobilisations"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["81"]
+  - ref: RP
+    label: "Autres charges HAO"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["83", "85"]
+  - ref: XH
+    label: "RÉSULTAT HORS ACTIVITÉS ORDINAIRES"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+TN", "+TO", "+RO", "+RP"]
+  - ref: RQ
+    label: "Participation des travailleurs"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["87"]
+  - ref: RS
+    label: "Impôts sur le résultat"
+    kind: LINE
+    printed_sign: "-"
+    accounts:
+      prefixes: ["89"]
+  - ref: XI
+    label: "RÉSULTAT NET"
+    kind: SUBTOTAL
+    printed_sign: "+/-"
+    formula: ["+XG", "+XH", "+RQ", "+RS"]

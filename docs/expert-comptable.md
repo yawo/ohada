@@ -41,6 +41,8 @@ La navigation correspond à vos gestes :
 - **Exercice** — déclarer l'exercice, importer les à-nouveaux, clôturer
   ou réouvrir l'exercice.
 - **TVA** — déclarer la TVA du mois : registre, report du crédit, dépôt.
+- **Compte de résultat** — soldes intermédiaires SYSCOHADA, comparatif N-1
+  et contrôles de couverture du plan.
 - **Réglages** — les seuils qui décident de ce qui remonte jusqu'à vous.
 
 ### Qui peut faire quoi
@@ -584,9 +586,71 @@ ouverts, sans clôture en masse. L'absence d'à-nouveaux comptabilisés
 n'empêche pas de clôturer, mais doit être **acquittée explicitement** ;
 l'acquittement, l'acteur et les contrôles du moment sont tracés dans
 l'audit. Les contrôles de l'écran mènent à Clôture, au Grand livre et au
-Rapprochement. Hors périmètre : compte de résultat, bilan, écriture de
+Rapprochement. Hors périmètre : bilan, écriture de
 clôture calculée, reprise automatique des soldes d'un exercice sur
 l'autre, import FEC ou PDF.
+
+## Le compte de résultat
+
+L'écran **Compte de résultat** (sous États) rend les **42 postes** du modèle
+SYSCOHADA révisé, système normal — 33 lignes et 9 soldes intermédiaires
+(marge commerciale, chiffre d'affaires, valeur ajoutée, excédent brut
+d'exploitation, résultat d'exploitation, résultat financier, résultat des
+activités ordinaires, résultat hors activités ordinaires, résultat net) —
+dans l'ordre du modèle, tous, même à zéro. Il est **calculé, jamais figé** :
+chaque affichage relit les écritures comptabilisées de la période, sans
+copie ni instantané. Une fois les mois et l'exercice clos, les chiffres —
+et le CSV, à l'octet près — sont donc exactement les mêmes avant et après
+la clôture.
+
+La convention de signe est unique : le montant d'une ligne est la somme des
+(crédit − débit) de ses comptes, un solde est la somme algébrique de ses
+lignes. Les ventes sortent positives, les achats négatifs, une variation de
+stocks créditrice positive, un déstockage négatif ; un rabais accordé réduit
+les ventes, un rabais obtenu réduit les achats. L'écran affiche la **valeur
+absolue avec le signe imprimé du modèle** (+ produit, − charge, +/− pour les
+postes et soldes pouvant changer de sens), jamais un signe recalculé. Le CSV
+(`ref;libelle;net_xof;net_n1_xof`) porte, lui, les montants algébriques
+signés, mêmes lignes et mêmes chiffres que l'écran.
+
+Deux modes de période, jamais mélangés. Le mode **Exercice** (défaut :
+l'exercice ouvert, sinon le plus récent) borne l'état aux dates de
+l'exercice choisi et compare automatiquement à l'exercice précédent — celui
+dont la fin précède le début affiché, le plus récent. Sans exercice
+précédent, la colonne N-1 reste **vide**, sans zéro trompeur. Deux
+avertissements nommés peuvent apparaître : durées différentes entre les deux
+exercices (avec les deux durées en mois) et exercice précédent non clos (le
+comparatif peut encore bouger). Le mode **Période libre** sert pour un état
+intermédiaire ou un dossier sans exercice déclaré : comparatif aux mêmes
+dates un an plus tôt, 29 février ramené au 28, et note explicite si la
+période sort de tout exercice déclaré.
+
+Les **à-nouveaux sont exclus** des mouvements, quel que soit le mode : ils
+reprennent des soldes de bilan, pas le résultat de la période. Si un
+à-nouveau porte malgré tout un compte de classe 6, 7 ou 8, un contrôle le
+dit, comptes listés, avec un lien vers l'écran Exercice — à corriger avec
+le cabinet, jamais absorbé en silence.
+
+Le **contrôle de couverture** est le cœur de l'état. Tout compte de classe
+6, 7 ou 8 mouvementé qui ne tombe dans aucune ligne du modèle atterrit dans
+un seau nommé « comptes non affectés », montant et comptes affichés, et ce
+seau entre dans le résultat net : le **résultat net égale donc toujours le
+résultat lu directement dans la balance** sur la même période. Un second
+contrôle liste les lignes qu'**aucun compte postable du plan ne couvre**
+aujourd'hui (par exemple les variations de stocks 6032/6033 et les
+transferts de charges financières 787, absents du plan actuel) : une ligne
+à zéro peut alors signifier « compte absent du plan », pas « aucun
+mouvement ». Le compte unique 603 du plan est rattaché à la variation de
+stocks de marchandises (RB), écart documenté sur la ligne même. Un dossier
+en régime **SMT** reçoit un avertissement nommé — le modèle est celui du
+système normal — et l'état est calculé quand même, jamais refusé.
+
+Ce qui n'est **pas** fait : bilan, tableau des flux de trésorerie, notes
+annexes, ratios, comparaison N-2, budget, PDF officiel, signature ou dépôt.
+Et surtout : la correspondance postes/comptes est reprise du tableau de
+correspondance du Journal officiel de l'OHADA, **structure à valider par
+l'expert-comptable** — l'écran porte la mention, le modèle est marqué non
+vérifié. Aucune règle fiscale n'est touchée par cet état.
 
 ## Déclarer la TVA du mois
 

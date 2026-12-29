@@ -18,6 +18,7 @@ const EXPECTED = [
   { label: "Grand livre", href: "/ledger" },
   { label: "États", href: "/etats" },
   { label: "TVA", href: "/etats/tva" },
+  { label: "Compte de résultat", href: "/etats/compte-de-resultat" },
   { label: "Rapprochement", href: "/reconciliation" },
   { label: "Caisse", href: "/caisse" },
   { label: "Retenues TG", href: "/withholdings" },
