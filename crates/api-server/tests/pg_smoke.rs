@@ -6543,3 +6543,208 @@ async fn pg_smoke_income_statement() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+/// #214 : bilan + clôture annuelle sur PostgreSQL 17 — équilibre,
+/// CJ = XI, report bénéfice sur 131 puis perte sur 139, refus
+/// nommés, agrégats CAST BIGINT relus en i64.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_balance_sheet_and_closing() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-bs-pg-{s}");
+    let other_tenant = format!("tenant-bs-pg-other-{s}");
+    let token = format!("token-bs-pg-{s}");
+    let other_token = format!("token-bs-pg-other-{s}");
+    let state = AppState::new(pool.clone(), vec![9u8; 32])?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "admin-bs-pg".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "admin-bs-pg-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+        ])
+        .await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1) ON CONFLICT DO NOTHING",
+        )
+        .bind(&tenant)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&pool)
+        .await?;
+    }
+    sqlx::raw_sql(&format!(
+        "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+         ('fy-bs-2026-{s}', '{tenant}', 'Exercice 2026', '2026-01-01', '2026-12-31', 'CLOSED', 'now'), \
+         ('fy-bs-2027-{s}', '{tenant}', 'Exercice 2027', '2027-01-01', '2027-12-31', 'OPEN', 'now'); \
+         INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, created_at) VALUES \
+         ('bs-opening-{s}', '{tenant}', 'AN', '2026-01-01', 'a-nouveaux PG', 'PENDING_HITL', 'now'), \
+         ('bs-sale-{s}', '{tenant}', 'VE', '2026-06-05', 'vente PG', 'PENDING_HITL', 'now'), \
+         ('bs-purchase-{s}', '{tenant}', 'HA', '2026-06-06', 'achat PG', 'PENDING_HITL', 'now'); \
+         INSERT INTO journal_lines \
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id) VALUES \
+         ('jl-bs-o1-{s}', 'bs-opening-{s}', 1, '521', 500000, 0, 'OTHER', '{tenant}'), \
+         ('jl-bs-o2-{s}', 'bs-opening-{s}', 2, '101', 0, 500000, 'OTHER', '{tenant}'), \
+         ('jl-bs-s1-{s}', 'bs-sale-{s}', 1, '411', 118000, 0, 'OTHER', '{tenant}'), \
+         ('jl-bs-s2-{s}', 'bs-sale-{s}', 2, '702', 0, 100000, 'OTHER', '{tenant}'), \
+         ('jl-bs-s3-{s}', 'bs-sale-{s}', 3, '4431', 0, 18000, 'OTHER', '{tenant}'), \
+         ('jl-bs-p1-{s}', 'bs-purchase-{s}', 1, '602', 40000, 0, 'OTHER', '{tenant}'), \
+         ('jl-bs-p2-{s}', 'bs-purchase-{s}', 2, '401', 0, 40000, 'OTHER', '{tenant}');"
+    ))
+    .execute(&pool)
+    .await?;
+    for entry in ["bs-opening", "bs-sale", "bs-purchase"] {
+        sqlx::query(
+            "UPDATE journal_entries SET status = 'POSTED', posted_at = entry_date \
+             WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(format!("{entry}-{s}"))
+        .bind(&tenant)
+        .execute(&pool)
+        .await?;
+    }
+    let app = router(state);
+    let uri = format!("/tenants/{tenant}/reports/balance-sheet?fiscal_year_id=fy-bs-2026-{s}");
+    let (status, report) = request(app.clone(), &token, "GET", &uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["totals"]["gap_xof"], "0", "{report}");
+    assert_eq!(report["result"]["net_xof"], "60000");
+    let (status, income) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/reports/income-statement?fiscal_year_id=fy-bs-2026-{s}"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{income}");
+    let xi = income["lines"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["ref"] == "XI").cloned())
+        .expect("XI");
+    assert_eq!(xi["net_xof"], report["result"]["net_xof"], "CJ = XI sur PG");
+    // Report bénéfice : aperçu, refus sans acquittement, brouillon,
+    // double génération, comptabilisation, CJ1 en N+1.
+    let closing_uri = format!("/tenants/{tenant}/fiscal-years/fy-bs-2026-{s}/closing");
+    let (status, preview) = request(app.clone(), &token, "GET", &closing_uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["can_draft"], true, "{preview}");
+    let draft_uri = format!("{closing_uri}/draft");
+    let (status, refused) = request(app.clone(), &token, "POST", &draft_uri, "{}").await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, drafted) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &draft_uri,
+        r#"{"acknowledged_warnings":["model_not_verified"]}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{drafted}");
+    let entry_id = drafted["entry_id"].as_str().expect("entry_id").to_owned();
+    let (status, again) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &draft_uri,
+        r#"{"acknowledged_warnings":["model_not_verified"]}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    let (status, posted) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/fiscal-years/fy-bs-2027-{s}/opening/post"),
+        &serde_json::json!({ "entry_id": entry_id }).to_string(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    let (status, report_2027) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/reports/balance-sheet?fiscal_year_id=fy-bs-2027-{s}"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{report_2027}");
+    let cj1 = report_2027["passif"]["lines"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["ref"] == "CJ1").cloned())
+        .expect("CJ1");
+    assert_eq!(cj1["net_xof"], "60000");
+    assert_eq!(report_2027["totals"]["gap_xof"], "0");
+    // Perte 2027 puis report sur 139 : achat supérieur aux ventes.
+    sqlx::raw_sql(&format!(
+        "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+         ('fy-bs-2028-{s}', '{tenant}', 'Exercice 2028', '2028-01-01', '2028-12-31', 'OPEN', 'now'); \
+         INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, created_at) VALUES \
+         ('bs-loss-{s}', '{tenant}', 'HA', '2027-06-06', 'achat perte PG', 'PENDING_HITL', 'now'); \
+         INSERT INTO journal_lines \
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id) VALUES \
+         ('jl-bs-l1-{s}', 'bs-loss-{s}', 1, '602', 90000, 0, 'OTHER', '{tenant}'), \
+         ('jl-bs-l2-{s}', 'bs-loss-{s}', 2, '401', 0, 90000, 'OTHER', '{tenant}');"
+    ))
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE journal_entries SET status = 'POSTED', posted_at = entry_date \
+         WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(format!("bs-loss-{s}"))
+    .bind(&tenant)
+    .execute(&pool)
+    .await?;
+    sqlx::query("UPDATE fiscal_years SET status = 'CLOSED' WHERE id = $1 AND tenant_id = $2")
+        .bind(format!("fy-bs-2027-{s}"))
+        .bind(&tenant)
+        .execute(&pool)
+        .await?;
+    let (status, preview) = request(
+        app.clone(),
+        &token,
+        "GET",
+        &format!("/tenants/{tenant}/fiscal-years/fy-bs-2027-{s}/closing"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["result"]["net_xof"], "-90000", "{preview}");
+    assert_eq!(preview["can_draft"], true, "{preview}");
+    let loss_line = preview["lines"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["source"] == "RESULT").cloned())
+        .expect("ligne résultat perte");
+    assert_eq!(loss_line["account_code"], "139");
+    assert_eq!(loss_line["debit_xof"], "90000");
+    let (status, _) = request(app, &other_token, "GET", &uri, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}

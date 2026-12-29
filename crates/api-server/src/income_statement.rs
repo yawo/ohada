@@ -407,7 +407,7 @@ pub(crate) struct StatementControl {
 }
 
 impl StatementControl {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({
             "code": self.code,
             "severity": self.severity,

@@ -652,6 +652,78 @@ correspondance du Journal officiel de l'OHADA, **structure à valider par
 l'expert-comptable** — l'écran porte la mention, le modèle est marqué non
 vérifié. Aucune règle fiscale n'est touchée par cet état.
 
+## Le bilan
+
+L'écran **Bilan** (dans les états) calcule le bilan SYSCOHADA à
+partir des écritures comptabilisées de l'exercice choisi, arrêté à
+la fin de l'exercice ou à une date d'arrêté dans un exercice
+déclaré. Rien n'est figé ni stocké : un exercice clôturé réaffiche
+les mêmes chiffres avant et après la clôture annuelle.
+
+- **Actif** : brut, amortissements et dépréciations, net, et net de
+  l'exercice précédent quand il est déclaré.
+- **Passif** : net et net précédent, capitaux propres, dettes
+  financières, passif circulant, trésorerie-passif.
+- **Résultat net de l'exercice (CJ)** : calculé depuis les comptes
+  de gestion de l'exercice, jamais lu sur un compte de résultat
+  porté ; il égale le résultat net du compte de résultat du même
+  exercice.
+- **Résultat de l'exercice précédent en attente d'affectation
+  (CJ1)** : le résultat reporté par l'à-nouveau d'ouverture,
+  présenté juste après CJ. Cette ligne s'ajoute au tableau
+  officiel : sans elle, le résultat serait compté deux fois ou le
+  bilan ne s'équilibrerait pas. L'affectation du résultat
+  (réserves, report à nouveau, dividendes) reste une décision
+  d'assemblée, hors de l'application.
+- **Équilibre affiché en tête** : actif net, passif net et écart
+  éventuel, nommé avec son montant. Aucune ligne d'équilibrage
+  n'est jamais inventée.
+- **Comptes non affectés** : un compte dont le solde est du côté
+  opposé à son poste (client créditeur, banque créditrice,
+  fournisseur débiteur) n'est ni forcé ni masqué : il apparaît
+  dans un encadré « comptes non affectés » du côté de son signe,
+  avec compte et montant, et un contrôle le signale.
+- Les amortissements partagés entre plusieurs postes (comptes
+  grossiers du plan) sont répartis au prorata des bruts concernés ;
+  le total reste exact.
+
+**Limite assumée** : la correspondance postes/comptes du bilan
+n'est pas encore validée par un expert-comptable — l'écran et
+l'export le disent. Le côté actif vient du tableau officiel de
+l'OHADA ; le côté passif suit la correspondance usuelle, la
+colonne des comptes étant illisible dans la transcription
+publique consultée. Ne déposez pas ce bilan tel quel.
+
+## Clôturer l'année et reporter le résultat
+
+Dans l'écran **Exercice**, le bloc **Clôture annuelle** prépare le
+report vers l'exercice suivant :
+
+1. **Aperçu** : résultat de l'année, lignes proposées pour
+   l'à-nouveau N+1 (soldes des comptes de bilan repris du grand
+   livre, résultat porté une seule fois sur le compte de bénéfice
+   ou de perte), totaux, comptes exclus avec leur raison. L'aperçu
+   n'écrit rien.
+2. **Conditions nommées** : exercice source clôturé, exercice N+1
+   déclaré, ouvert, contigu, sans à-nouveau existant, source non
+   vide. Chaque refus dit pourquoi, sans rien créer.
+3. **Avertissements à acquitter** : correspondance du bilan non
+   vérifiée, comptes non affectés, régime SMT, exercice source
+   rouvert après report… Vous cochez chaque avertissement ; la
+   génération trace vos acquittements dans l'audit.
+4. **Génération** : un brouillon d'à-nouveau daté du premier jour
+   de N+1, équilibré au franc, sans ligne à zéro. Rien n'est
+   comptabilisé à ce stade.
+5. **Comptabilisation** : le bouton habituel poste le brouillon.
+   Le bilan N+1 montre alors le résultat reporté en CJ1, et son
+   propre résultat en CJ — jamais deux fois.
+
+Aucune écriture de clôture ne solde les comptes de gestion de
+l'année N : son compte de résultat reste lisible tel quel. Si
+l'exercice source est rouvert après le report, un contrôle le
+signale ; la correction passe par l'extourne de l'à-nouveau N+1
+puis un nouveau report, jamais par une modification silencieuse.
+
 ## Déclarer la TVA du mois
 
 L'écran **TVA** (sous États) prépare la déclaration du mois choisi. Elle

@@ -186,6 +186,12 @@
     "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/close": [
       "post"
     ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/closing": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/closing/draft": [
+      "post"
+    ],
     "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/controls": [
       "get"
     ],
@@ -249,6 +255,12 @@
       "get"
     ],
     "/tenants/{tenant_id}/reports/aged-balance.csv": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/balance-sheet": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/balance-sheet.csv": [
       "get"
     ],
     "/tenants/{tenant_id}/reports/income-statement": [
@@ -335,6 +347,11 @@
     "AgedBalanceTotals",
     "AllocateRequest",
     "AllocateResponse",
+    "AnnualClosingDraftRequest",
+    "AnnualClosingDraftResult",
+    "AnnualClosingExcluded",
+    "AnnualClosingLine",
+    "AnnualClosingPreview",
     "Asset",
     "AssetControl",
     "AssetControls",
@@ -350,6 +367,16 @@
     "AttachThirdPartyRequest",
     "AttachThirdPartyResponse",
     "AuditEntry",
+    "BalanceSheetComparative",
+    "BalanceSheetControl",
+    "BalanceSheetLine",
+    "BalanceSheetReport",
+    "BalanceSheetResult",
+    "BalanceSheetSide",
+    "BalanceSheetTotals",
+    "BalanceSheetUnmapped",
+    "BalanceSheetUnmappedAccount",
+    "BalanceSheetUnmappedSide",
     "CashBookError",
     "CashBookImportRequest",
     "CashBookImported",
@@ -528,5 +555,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "dbf794efd693d79d9767fd12a41577a24f0e4e4a1f6412d033f03e3584e9bdf7"
+  "sha256_canonical": "4785d24e56983fb59c3ee10eaa2ecd6926bcee980b1a47f6a5778b56e6ecdeb1"
 }
