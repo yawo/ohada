@@ -18,9 +18,12 @@ opérateur ci-dessous et un feu vert explicite.
   (rotation de clé Google) déclenche au plus une redécouverte
   forcée par minute puis une revérification complète, sans
   redémarrage ni assouplissement.
-- Identité préautorisée pour exactement un tenant, indexée par
-  `(issuer, sub)`. Le courriel vérifié ne sert qu'à l'enrôlement et
-  à l'affichage ; jamais d'autorisation par courriel ou domaine.
+- Identité préautorisée indexée par `(issuer, sub)`, porteuse de
+  plusieurs adhésions (`tenant_memberships`, #204) : une ligne par
+  dossier, avec ses scopes et un drapeau propriétaire. Les droits
+  sont lus sur l'adhésion au dossier actif, plus jamais sur
+  l'identité. Le courriel vérifié ne sert qu'à l'enrôlement et à
+  l'affichage ; jamais d'autorisation par courriel ou domaine.
 - Session OHADA opaque, aléatoire, stockée hachée en base (SQLite
   et PostgreSQL, partagée entre instances), cookie
   `__Host-ohada_session` `Path=/; Secure; HttpOnly; SameSite=Lax`,
@@ -44,10 +47,37 @@ opérateur ci-dessous et un feu vert explicite.
   aperçus sans attendre une requête. Les réponses d'une ancienne
   génération de session (bascule, déconnexion) sont ignorées.
 - Une session navigateur ne peut jamais appeler `POST /tenants`
-  ni `POST /auth/rotate`. Droits de départ : `read`, plus `hitl`
-  et/ou `settings` seulement si explicitement attribués (le droit
-  de modifier les réglages est isolé du provisionnement et doit
-  être approuvé avant activation).
+  ni `POST /auth/rotate`. Droits de départ par dossier : `read`,
+  plus `hitl` et/ou `settings` seulement si explicitement
+  attribués sur l'adhésion (le droit de modifier les réglages est
+  isolé du provisionnement et doit être approuvé avant activation).
+- Le dossier actif est porté par la session
+  (`browser_sessions.active_tenant_id`) : toutes les routes
+  métier exigent le dossier du chemin égal au dossier actif,
+  sinon 403, même avec une adhésion sur l'autre dossier. Changer
+  de dossier est une action serveur (`POST /auth/session/dossier`,
+  CSRF, adhésion exigée, audit `DOSSIER_SWITCHED`) qui renouvelle
+  l'identifiant de session et incrémente la génération de liaison ;
+  le front purge son cache et recharge. Si l'adhésion au dossier
+  actif est retirée pendant la session, la requête métier suivante
+  est refusée explicitement et l'écran revient au sélecteur :
+  jamais de bascule silencieuse vers un autre dossier.
+- Créer un dossier depuis l'écran exige le droit dédié
+  `cabinet_operators` (distinct de `read`/`hitl`/`settings`,
+  jamais implicite, jamais `admin`) ; l'identifiant est généré
+  par le serveur, le créateur devient propriétaire, aucun jeton
+  n'est émis. Un propriétaire gère les adhésions de son dossier ;
+  le dernier propriétaire ne peut pas être retiré ; personne
+  n'attribue un droit qu'il n'a pas sur le dossier.
+- `browser_identities.tenant_id` et `browser_identities.scopes`
+  restent en place (aucune reconstruction de table) : ils servent
+  de dossier et de droits par défaut au backfill de la migration
+  0040 et à l'enrôlement initial (identité sans aucune adhésion).
+  Après migration, ils ne décident plus rien : un opérateur qui
+  les modifierait ne changerait aucun droit. La désactivation
+  d'une identité, elle, neutralise toutes ses adhésions.
+- Jetons API, sessions démo et intake WhatsApp restent
+  mono-dossier ; une session démo ne peut jamais basculer.
 
 ## Configuration serveur
 
@@ -110,10 +140,26 @@ Sur PostgreSQL, remplacer les deux `CAST(strftime(...))` par
 Droits possibles : `read`, `read,hitl`, `read,settings`,
 `read,hitl,settings`. Jamais `admin`.
 
+À la première connexion, une identité sans aucune adhésion reçoit
+l'adhésion propriétaire de son dossier par défaut avec ces droits
+(enrôlement initial) ; ensuite, les adhésions se gèrent depuis
+l'écran « Dossiers » par un propriétaire ou un opérateur cabinet,
+ou par insertion administrée dans `tenant_memberships`. Ajouter un
+collègue suppose qu'il ait déjà une identité préautorisée : l'écran
+le retrouve par son courriel d'affichage mais le lie par son
+identifiant d'identité ; un courriel inconnu est refusé
+(« identité non préautorisée, voir l'opérateur »). Aucune
+auto-inscription, aucune invitation par courriel. Le droit de
+création de dossier s'attribue par insertion administrée dans
+`cabinet_operators(identity_id, disabled_at, created_at, updated_at)`.
+
 ## Révocation et désactivation
 
-Désactiver une identité rend ses sessions inutilisables
-immédiatement ; révoquer aussi les lignes de session :
+Retirer une adhésion (écran « Dossiers » ou
+`tenant_memberships.disabled_at`) prend effet à la requête
+suivante, session en cours comprise. Désactiver une identité rend
+ses sessions inutilisables immédiatement et neutralise toutes ses
+adhésions ; révoquer aussi les lignes de session :
 
 ```sql
 UPDATE browser_identities SET disabled_at = <epoch> WHERE id = '<id>';

@@ -24,6 +24,7 @@ const EXPECTED = [
   { label: "Clôture", href: "/cloture" },
   { label: "Exercice", href: "/exercice" },
   { label: "Importer", href: "/upload" },
+  { label: "Dossiers", href: "/dossiers" },
   { label: "Réglages", href: "/settings" },
 ]
 

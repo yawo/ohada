@@ -17,8 +17,8 @@
 //! fiscale auditée `TENANT_FISCAL_IDENTITY_UPDATED` avant/après.
 
 use crate::{
-    authenticate, bad_request, require_tenant_path, write_audit_for_tenant, ApiError, ApiScope,
-    AppState,
+    authenticate, authenticate_allow_removed_active, bad_request, require_tenant_path,
+    write_audit_for_tenant, ApiError, ApiScope, AppState,
 };
 use axum::{
     extract::{Path, State},
@@ -56,7 +56,7 @@ pub(crate) async fn get_me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    let principal = authenticate_allow_removed_active(&headers, &state, ApiScope::Read).await?;
     // #197 : situation TVA déclarée et NIF du dossier pour les
     // bandeaux (NULL = non déclarée, jamais assimilée à false).
     let fiscal = sqlx::query("SELECT vat_liable, tax_id FROM tenants WHERE id = $1")
@@ -77,7 +77,15 @@ pub(crate) async fn get_me(
         "tax_id": tax_id,
         "actor": principal.actor_id,
         "tenant_id": principal.tenant_id,
-        "tenants": [principal.tenant_id],
+        "tenants": if principal.dossiers.is_empty() {
+            vec![principal.tenant_id.clone()]
+        } else {
+            principal.dossiers.iter().map(|dossier| dossier.id.clone()).collect::<Vec<_>>()
+        },
+        // #204 : adhésions actives et état du dossier actif.
+        "dossiers": principal.dossiers.iter().map(|dossier| dossier.to_json()).collect::<Vec<_>>(),
+        "cabinet_operator": principal.cabinet_operator,
+        "active_dossier_removed": principal.active_dossier_removed,
         "scopes": principal.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
         "auth_method": match principal.auth_kind {
             crate::AuthKind::Bearer => "bearer",

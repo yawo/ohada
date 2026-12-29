@@ -14,6 +14,14 @@ import {
   type AuthMode,
 } from "./config.ts"
 
+export type DossierAccess = {
+  id: string
+  name: string
+  country_code: string
+  scopes: string[]
+  is_owner: boolean
+}
+
 export type TenantContext = {
   /** Tenant résolu côté serveur (null tant que /me n'a pas répondu). */
   tenantId: string | null
@@ -33,6 +41,12 @@ export type TenantContext = {
   error: ApiError | null
   /** Revalide /me (erreur réseau, retour sur l'onglet). */
   refetch: () => void
+  /** Adhésions actives (#204), provenance /me uniquement. */
+  dossiers: DossierAccess[]
+  /** Droit dédié de création de dossier (#204). */
+  cabinetOperator: boolean
+  /** Adhésion au dossier actif retirée : retour au sélecteur. */
+  activeDossierRemoved: boolean
 }
 
 export const meQueryKey = (version: number) => ["api", "me", version] as const
@@ -62,7 +76,8 @@ export function useTenant(): TenantContext {
   const identity = configured && query.isSuccess ? query.data : undefined
 
   return {
-    tenantId: identity?.tenant_id ?? null,
+    tenantId:
+      identity && !identity.active_dossier_removed ? identity.tenant_id : null,
     actor: identity?.actor ?? null,
     scopes: identity?.scopes ?? [],
     authMode,
@@ -71,5 +86,8 @@ export function useTenant(): TenantContext {
     isLoading: configured && !expiredLocally && query.isPending,
     error,
     refetch: () => void query.refetch(),
+    dossiers: identity?.dossiers ?? [],
+    cabinetOperator: identity?.cabinet_operator ?? false,
+    activeDossierRemoved: identity?.active_dossier_removed ?? false,
   }
 }

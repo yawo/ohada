@@ -5729,3 +5729,213 @@ async fn pg_smoke_fiscal_year() -> Result<()> {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     Ok(())
 }
+
+/// #204 : cabinet multi-dossiers sur PostgreSQL 17 — backfill
+/// idempotent de la migration 0040, deux adhésions, bascule,
+/// isolation du dossier non actif, retrait pendant la session.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_multi_dossier() -> Result<()> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(database_url.starts_with("postgres"));
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant_a = format!("cabinet-a-{s}");
+    let tenant_b = format!("cabinet-b-{s}");
+    let identity = format!("identite-{s}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    for (tenant, name, country) in [
+        (&tenant_a, "Dossier A PG", "TG"),
+        (&tenant_b, "Dossier B PG", "CI"),
+    ] {
+        sqlx::query(
+            "INSERT INTO tenants (id, name, country_code, created_at) VALUES ($1, $2, $3, 'now')",
+        )
+        .bind(tenant)
+        .bind(name)
+        .bind(country)
+        .execute(&pool)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO browser_identities \
+         (id, issuer, subject, tenant_id, actor_id, display_email, scopes, \
+          disabled_at, created_at, updated_at) \
+         VALUES ($1, 'https://issuer.example.test', $2, $3, 'alice-pg', \
+                 'alice@cabinet.example', 'read', NULL, $4, $4)",
+    )
+    .bind(&identity)
+    .bind(format!("sub-{s}"))
+    .bind(&tenant_a)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    // Backfill 0040 rejoué tel quel : idempotent, un seul owner.
+    let backfill = "INSERT INTO tenant_memberships \
+        (identity_id, tenant_id, scopes, is_owner, created_at, disabled_at) \
+        SELECT i.id, i.tenant_id, i.scopes, 1, i.created_at, NULL \
+        FROM browser_identities i WHERE i.id = $1 AND NOT EXISTS ( \
+          SELECT 1 FROM tenant_memberships m \
+          WHERE m.identity_id = i.id AND m.tenant_id = i.tenant_id)";
+    for _ in 0..2 {
+        sqlx::query(backfill).bind(&identity).execute(&pool).await?;
+    }
+    // Seconde adhésion, droits différents par dossier.
+    sqlx::query(
+        "INSERT INTO tenant_memberships \
+         (identity_id, tenant_id, scopes, is_owner, created_at, disabled_at) \
+         VALUES ($1, $2, 'read,hitl', 0, $3, NULL)",
+    )
+    .bind(&identity)
+    .bind(&tenant_b)
+    .bind(now)
+    .execute(&pool)
+    .await?;
+    let memberships: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tenant_memberships WHERE identity_id = $1")
+            .bind(&identity)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(memberships, 2, "backfill sans doublon + seconde adhésion");
+
+    // Session navigateur réelle (hash HMAC comme le serveur).
+    let key = vec![9u8; 32];
+    let hash = |label: &str, value: &str| -> Result<String> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| anyhow::anyhow!("key"))?;
+        mac.update(format!("{label}:{value}").as_bytes());
+        Ok(format!("{:x}", mac.finalize().into_bytes()))
+    };
+    let session_id = format!("session-pg-{s}");
+    sqlx::query(
+        "INSERT INTO browser_sessions \
+         (id_hash, identity_id, created_at, expires_at, revoked_at, last_seen_at, \
+          browser_binding_hash, active_tenant_id) \
+         VALUES ($1, $2, $3, $4, NULL, $3, $5, $6)",
+    )
+    .bind(hash("browser-session", &session_id)?)
+    .bind(&identity)
+    .bind(now)
+    .bind(now + 3600)
+    .bind(format!("binding-{s}"))
+    .bind(&tenant_a)
+    .execute(&pool)
+    .await?;
+    let config = api_server::parse_google_auth_config(|name| match name {
+        "OHADA_GOOGLE_AUTH_ENABLED" => Some("true".to_owned()),
+        "GOOGLE_OIDC_ISSUER" => Some("https://issuer.example.test".to_owned()),
+        "GOOGLE_OIDC_CLIENT_ID" => Some("client-pg".to_owned()),
+        "GOOGLE_OIDC_CLIENT_SECRET" => Some("secret-pg".to_owned()),
+        "OHADA_PUBLIC_ORIGIN" => Some("https://app.example.test".to_owned()),
+        _ => None,
+    })?;
+    let state = AppState::new(pool.clone(), key)?.with_google_auth(config)?;
+    let app = router(state);
+    let cookie = format!("__Host-ohada_session={session_id}");
+    let call = |app: Router,
+                method: &'static str,
+                uri: String,
+                cookie: String,
+                csrf: Option<String>,
+                body: &'static str| async move {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, "https://app.example.test")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(csrf) = csrf {
+            builder = builder.header("x-ohada-csrf", csrf);
+        }
+        let response = app.oneshot(builder.body(Body::from(body))?).await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Ok::<_, anyhow::Error>((status, headers, value))
+    };
+
+    let (status, _, me) = call(app.clone(), "GET", "/me".into(), cookie.clone(), None, "").await?;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["tenant_id"], tenant_a);
+    assert_eq!(me["dossiers"].as_array().map(Vec::len), Some(2));
+    let csrf = me["csrf_token"].as_str().unwrap_or_default().to_owned();
+
+    // Isolation : dossier B non actif refusé malgré l'adhésion.
+    let (status, _, _) = call(
+        app.clone(),
+        "GET",
+        format!("/tenants/{tenant_b}/settings"),
+        cookie.clone(),
+        None,
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Bascule vers B, nouveau cookie, droits de l'adhésion B.
+    let body = Box::leak(format!(r#"{{"tenant_id":"{tenant_b}"}}"#).into_boxed_str());
+    let (status, headers, switched) = call(
+        app.clone(),
+        "POST",
+        "/auth/session/dossier".into(),
+        cookie.clone(),
+        Some(csrf),
+        body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{switched}");
+    let new_cookie = headers
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let (status, _, me) = call(
+        app.clone(),
+        "GET",
+        "/me".into(),
+        new_cookie.clone(),
+        None,
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["tenant_id"], tenant_b);
+    assert_eq!(me["scopes"], serde_json::json!(["read", "hitl"]));
+
+    // Retrait de l'adhésion active : refus explicite, /me le dit.
+    sqlx::query(
+        "UPDATE tenant_memberships SET disabled_at = $1 \
+         WHERE identity_id = $2 AND tenant_id = $3",
+    )
+    .bind(now)
+    .bind(&identity)
+    .bind(&tenant_b)
+    .execute(&pool)
+    .await?;
+    let (status, _, refused) = call(
+        app.clone(),
+        "GET",
+        format!("/tenants/{tenant_b}/settings"),
+        new_cookie.clone(),
+        None,
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, _, me) = call(app, "GET", "/me".into(), new_cookie, None, "").await?;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["active_dossier_removed"], true);
+    Ok(())
+}

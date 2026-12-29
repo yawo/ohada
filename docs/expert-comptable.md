@@ -731,6 +731,34 @@ Vous, comme avec tout outil de production comptable. L'application est conçue
 pour que les erreurs remontent jusqu'à vous plutôt que de passer en silence —
 seuils, alertes, piste d'audit — mais la validation finale vous appartient.
 
+## Un cabinet, plusieurs dossiers
+
+Une même identité peut suivre plusieurs dossiers clients sans se
+déconnecter : le sélecteur en en-tête affiche le dossier actif
+(nom et pays) et la liste de vos adhésions. Basculer purge
+l'écran et recharge sur le nouveau dossier ; aucune donnée du
+dossier précédent — listes, compteurs, aperçus — ne reste
+affichée. Chaque dossier garde ses propres droits : lecture
+seule ici, validation HITL là, réglages ailleurs, selon
+l'adhésion que le propriétaire du dossier vous a attribuée.
+
+L'écran « Dossiers » liste vos adhésions et vos rôles. Un
+propriétaire y ajoute un collègue déjà préautorisé (retrouvé par
+son courriel, lié par son identité), règle ses droits ou le
+retire ; le dernier propriétaire d'un dossier ne peut pas être
+retiré. Si votre adhésion au dossier ouvert est retirée pendant
+que vous travaillez, l'écran vous le dit et vous ramène au
+sélecteur : jamais de bascule silencieuse vers un autre client.
+
+Créer un dossier depuis l'écran exige un droit dédié d'opérateur
+cabinet, attribué par l'opérateur : l'identifiant est généré par
+le serveur, les journaux sont semés, vous devenez propriétaire.
+Un dossier créé ainsi n'a aucun compte financier : pas de
+rapprochement bancaire tant que l'écran correspondant n'existe
+pas. Un dossier ne se supprime ni ne s'archive depuis l'écran.
+Aucune auto-inscription ni invitation par courriel : un nouveau
+collègue est d'abord préautorisé par l'opérateur.
+
 ## 11. Glossaire
 
 - **HITL** (*human in the loop*) : validation humaine. La file des pièces qui

@@ -37,6 +37,7 @@ use tower_http::{
 use uuid::Uuid;
 
 pub(crate) mod auth;
+mod cabinet;
 pub(crate) mod files_settings;
 pub(crate) mod fiscal_identity;
 pub(crate) mod fiscal_years;
@@ -265,6 +266,37 @@ struct TenantPrincipal {
     /// uniquement ; `None` en mode Bearer.
     csrf_token: Option<String>,
     session_expires_at: Option<i64>,
+    /// Adhésions actives (#204) : dossiers accessibles à l'identité
+    /// navigateur, droits par dossier. Vide en Bearer (mono-dossier).
+    dossiers: Vec<DossierAccess>,
+    /// Droit dédié opérateur cabinet (#204), jamais implicite.
+    cabinet_operator: bool,
+    /// Adhésion au dossier actif retirée pendant la session (#204) :
+    /// seules /me, la bascule et les routes cabinet répondent.
+    active_dossier_removed: bool,
+}
+
+/// Un dossier accessible à une identité (#204), tel qu'exposé par
+/// `GET /me` et `GET /cabinet/dossiers`.
+#[derive(Clone)]
+pub(crate) struct DossierAccess {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) country_code: String,
+    pub(crate) scopes: Vec<ApiScope>,
+    pub(crate) is_owner: bool,
+}
+
+impl DossierAccess {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "country_code": self.country_code,
+            "scopes": self.scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
+            "is_owner": self.is_owner,
+        })
+    }
 }
 
 pub struct TenantCredential {
@@ -827,13 +859,34 @@ async fn authenticate(
     state: &AppState,
     required_scope: ApiScope,
 ) -> Result<TenantPrincipal, ApiError> {
+    authenticate_inner(headers, state, required_scope, false).await
+}
+
+/// Variante #204 pour /me, la bascule et les routes cabinet :
+/// adhésion au dossier actif retirée = principal explicite
+/// (`active_dossier_removed`), jamais une bascule silencieuse.
+pub(crate) async fn authenticate_allow_removed_active(
+    headers: &HeaderMap,
+    state: &AppState,
+    required_scope: ApiScope,
+) -> Result<TenantPrincipal, ApiError> {
+    authenticate_inner(headers, state, required_scope, true).await
+}
+
+async fn authenticate_inner(
+    headers: &HeaderMap,
+    state: &AppState,
+    required_scope: ApiScope,
+    allow_removed_active: bool,
+) -> Result<TenantPrincipal, ApiError> {
     // Modes mutuellement exclusifs (#163) : sans en-tête
     // Authorization, seule la session navigateur peut authentifier ;
     // avec un en-tête Authorization (même invalide), seul le Bearer
     // décide, le cookie n'est jamais un repli.
     if headers.get(header::AUTHORIZATION).is_none() {
         if let Some(principal) =
-            auth::authenticate_browser_session(headers, state, required_scope).await?
+            auth::authenticate_browser_session(headers, state, required_scope, allow_removed_active)
+                .await?
         {
             return Ok(principal);
         }
@@ -957,6 +1010,9 @@ async fn authenticate(
         identity_id: None,
         csrf_token: None,
         session_expires_at: None,
+        dossiers: Vec::new(),
+        cabinet_operator: false,
+        active_dossier_removed: false,
     })
 }
 
@@ -1246,6 +1302,10 @@ pub const API_ROUTES: &[&str] = &[
     "/webhooks/whatsapp",
     "/tenants/:tenant_id/documents",
     "/me",
+    "/auth/session/dossier",
+    "/cabinet/dossiers",
+    "/tenants/:tenant_id/members",
+    "/tenants/:tenant_id/members/:identity_id",
     "/hitl",
     "/hitl/count",
     "/hitl/:task_id",
@@ -2348,6 +2408,16 @@ pub fn router(state: AppState) -> Router {
             get(whatsapp_intake::list_received_documents),
         )
         .route("/me", get(files_settings::get_me))
+        .route("/auth/session/dossier", post(cabinet::switch_dossier))
+        .route(
+            "/cabinet/dossiers",
+            get(cabinet::list_dossiers).post(cabinet::create_dossier),
+        )
+        .route("/tenants/:tenant_id/members", get(cabinet::list_members))
+        .route(
+            "/tenants/:tenant_id/members/:identity_id",
+            axum::routing::put(cabinet::upsert_member).delete(cabinet::remove_member),
+        )
         .route(
             "/tenants/:tenant_id/documents/:doc_id/file",
             get(files_settings::get_document_file),
@@ -2594,6 +2664,7 @@ const API_PREFIXES: &[&str] = &[
     "/healthz",
     "/openapi.json",
     "/tenants",
+    "/cabinet",
 ];
 
 async fn serve_frontend(dist: PathBuf, request: Request) -> Response {
@@ -5044,7 +5115,9 @@ fn not_found() -> ApiError {
 
 /// Montant XOF optionnel dans un DTO : accepte string, entier ou absence
 /// (voir `de_xof` pour la convention string).
-fn de_xof_opt<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+pub(crate) fn de_xof_opt<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
     let value = Option::<Value>::deserialize(deserializer)?;
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -5074,18 +5147,18 @@ struct CreateFinancialAccountRequest {
 }
 
 #[derive(Deserialize)]
-struct CreateTenantRequest {
-    id: String,
-    name: String,
-    country_code: String,
+pub(crate) struct CreateTenantRequest {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) country_code: String,
     #[serde(default)]
-    country_pack_id: Option<String>,
+    pub(crate) country_pack_id: Option<String>,
     #[serde(default)]
-    accounting_regime: Option<String>,
+    pub(crate) accounting_regime: Option<String>,
     #[serde(default, deserialize_with = "de_xof_opt")]
-    hitl_amount_threshold_xof: Option<i64>,
+    pub(crate) hitl_amount_threshold_xof: Option<i64>,
     #[serde(default)]
-    financial_accounts: Vec<CreateFinancialAccountRequest>,
+    pub(crate) financial_accounts: Vec<CreateFinancialAccountRequest>,
 }
 
 fn validate_financial_account(account: &CreateFinancialAccountRequest) -> Result<(), ApiError> {
@@ -5146,6 +5219,23 @@ async fn create_tenant(
     Json(request): Json<CreateTenantRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let principal = authenticate_bearer_admin(&headers, &state).await?;
+    let value = create_tenant_inner(&state, &principal.actor_id, request, true, None).await?;
+    Ok((StatusCode::CREATED, Json(value)))
+}
+
+/// Création de dossier partagée (#204) : `POST /tenants` (Bearer
+/// admin, jeton émis) et `POST /cabinet/dossiers` (opérateur
+/// cabinet, identifiant généré, adhésion propriétaire, aucun
+/// jeton) passent par exactement les mêmes contrôles — pack
+/// résolu et affectable, SN selon son flag, régime, seuil — en
+/// une transaction : un refus ne crée aucun dossier partiel.
+pub(crate) async fn create_tenant_inner(
+    state: &AppState,
+    actor_id: &str,
+    request: CreateTenantRequest,
+    emit_token: bool,
+    owner_identity_id: Option<&str>,
+) -> Result<Value, ApiError> {
     let tenant_id = request.id.trim().to_owned();
     let name = request.name.trim().to_owned();
     if tenant_id.is_empty() || name.is_empty() {
@@ -5266,22 +5356,40 @@ async fn create_tenant(
         }));
     }
 
-    let token = format!("ohada_{}", Uuid::new_v4().simple());
-    let token_hash = hash_token(&state.token_hash_key, &token).map_err(|_| ApiError::internal())?;
-    let token_id = Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
-         VALUES ($1, $2, 'admin', $3, 'admin', CAST(CURRENT_TIMESTAMP AS TEXT))",
-    )
-    .bind(&token_id)
-    .bind(&tenant_id)
-    .bind(&token_hash)
-    .execute(&mut *tx)
-    .await?;
+    let (token, token_id) = if emit_token {
+        let token = format!("ohada_{}", Uuid::new_v4().simple());
+        let token_hash =
+            hash_token(&state.token_hash_key, &token).map_err(|_| ApiError::internal())?;
+        let token_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+             VALUES ($1, $2, 'admin', $3, 'admin', CAST(CURRENT_TIMESTAMP AS TEXT))",
+        )
+        .bind(&token_id)
+        .bind(&tenant_id)
+        .bind(&token_hash)
+        .execute(&mut *tx)
+        .await?;
+        (Some(token), Some(token_id))
+    } else {
+        (None, None)
+    };
+    if let Some(identity_id) = owner_identity_id {
+        sqlx::query(
+            "INSERT INTO tenant_memberships \
+             (identity_id, tenant_id, scopes, is_owner, created_at, disabled_at) \
+             VALUES ($1, $2, 'read,hitl,settings', 1, $3, NULL)",
+        )
+        .bind(identity_id)
+        .bind(&tenant_id)
+        .bind(unix_timestamp()?)
+        .execute(&mut *tx)
+        .await?;
+    }
     write_audit_for_tenant(
         &mut tx,
         &tenant_id,
-        &principal.actor_id,
+        actor_id,
         "TENANT_CREATE",
         "TENANT",
         &tenant_id,
@@ -5295,24 +5403,40 @@ async fn create_tenant(
         }),
     )
     .await?;
+    if owner_identity_id.is_some() {
+        write_audit_for_tenant(
+            &mut tx,
+            &tenant_id,
+            actor_id,
+            "DOSSIER_CREATED",
+            "TENANT",
+            &tenant_id,
+            json!({
+                "country_code": request.country_code,
+                "country_pack_id": assigned_pack.clone(),
+                "accounting_regime": accounting_regime,
+            }),
+        )
+        .await?;
+    }
     tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "id": tenant_id,
-            "name": name,
-            "country_code": request.country_code,
-            "country_pack_id": assigned_pack.clone(),
-            "accounting_regime": accounting_regime,
-            "country_pack_effective_from": "2026-01-01",
-            "expert_confirmation_status": expert_confirmation_status,
-            "hitl_amount_threshold_xof": threshold.to_string(),
-            "journals": journal_codes,
-            "financial_accounts": created_accounts,
-            "token": token,
-            "token_scopes": ["admin"],
-        })),
-    ))
+    let mut value = json!({
+        "id": tenant_id,
+        "name": name,
+        "country_code": request.country_code,
+        "country_pack_id": assigned_pack.clone(),
+        "accounting_regime": accounting_regime,
+        "country_pack_effective_from": "2026-01-01",
+        "expert_confirmation_status": expert_confirmation_status,
+        "hitl_amount_threshold_xof": threshold.to_string(),
+        "journals": journal_codes,
+        "financial_accounts": created_accounts,
+    });
+    if let Some(token) = token {
+        value["token"] = json!(token);
+        value["token_scopes"] = json!(["admin"]);
+    }
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -6806,11 +6930,11 @@ async fn submit_journal_entry(
     ))
 }
 
-fn bad_request(message: impl Into<Cow<'static, str>>) -> ApiError {
+pub(crate) fn bad_request(message: impl Into<Cow<'static, str>>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
 }
 
-fn conflict(message: &'static str) -> ApiError {
+pub(crate) fn conflict(message: &'static str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, message)
 }
 
