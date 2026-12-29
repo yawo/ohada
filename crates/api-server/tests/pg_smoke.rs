@@ -6437,7 +6437,7 @@ async fn pg_smoke_income_statement() -> Result<()> {
     }
     // Exercices 2025 clos / 2026 ouvert, écritures multi-comptes :
     // vente, rabais, achats, personnel, compte hors modèle (699),
-    // à-nouveau portant un compte de résultat (701).
+    // à-nouveau portant un compte de résultat (702).
     sqlx::raw_sql(&format!(
         "INSERT INTO accounts (code, label, class, normal_balance, is_postable)          VALUES ('699', 'Compte hors modèle fictif', 6, 'DEBIT', 1)          ON CONFLICT (code) DO NOTHING;          INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
          ('fy-is-2025-{s}', '{tenant}', 'Exercice 2025', '2025-01-01', '2025-12-31', 'CLOSED', 'now'), \
@@ -6455,7 +6455,7 @@ async fn pg_smoke_income_statement() -> Result<()> {
          INSERT INTO journal_lines \
          (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id) VALUES \
          ('jl-is-o1-{s}', 'is-opening-{s}', 1, '521', 20000, 0, 'OTHER', '{tenant}'), \
-         ('jl-is-o2-{s}', 'is-opening-{s}', 2, '701', 0, 20000, 'OTHER', '{tenant}'), \
+         ('jl-is-o2-{s}', 'is-opening-{s}', 2, '702', 0, 20000, 'OTHER', '{tenant}'), \
          ('jl-is-s25a-{s}', 'is-sale-2025-{s}', 1, '411', 80000, 0, 'OTHER', '{tenant}'), \
          ('jl-is-s25b-{s}', 'is-sale-2025-{s}', 2, '702', 0, 80000, 'OTHER', '{tenant}'), \
          ('jl-is-p25a-{s}', 'is-purchase-2025-{s}', 1, '604', 30000, 0, 'OTHER', '{tenant}'), \
