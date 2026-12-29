@@ -1,0 +1,440 @@
+# Bilan SYSCOHADA révisé, système normal (#214).
+# Le modèle est une donnée : refs, libellés, côtés, comptes,
+# amortissements et dépréciations, formules des totaux vivent ici,
+# aucun code de compte n'apparaît dans le Rust. Chargé par le
+# chargeur générique de #213 (statements.rs), consommé tel quel :
+# `side` par ligne, détails avant leurs totaux (formules vers des
+# refs antérieures), `printed_sign` "-" pour CB (capital non appelé,
+# solde débiteur en moins des capitaux propres) et "+/-" pour les
+# lignes acceptant les deux sens (CH, CJ, CJ1).
+# Routage par le sens du solde : actif = soldes débiteurs, passif =
+# soldes créditeurs ; le sens opposé va au seau « comptes non
+# affectés » du côté de son sens, inclus dans le total général.
+# CJ est calculé (classes 6, 7 et 8 de l'exercice) ; ses codes
+# déclarés sont les comptes de report bénéfice/perte. CJ1 (ligne
+# ajoutée, écart documenté) porte les soldes des comptes de
+# résultat des exercices antérieurs en attente d'affectation.
+# verified: false — correspondance à valider par l'expert-comptable.
+# Actif : tableau du Journal officiel de l'OHADA. Passif :
+# correspondance usuelle, colonne des comptes coupée dans la
+# transcription publique consultée (page 1068), note sur chaque ligne.
+schema_version: 1
+model: balance_sheet
+framework: "SYSCOHADA révisé (AUDCIF 2017), système normal"
+source: "Tableau de correspondance postes/comptes du Journal officiel de l'OHADA (actif) ; correspondance usuelle du passif, colonne des comptes coupée dans la transcription publique consultée (page 1068)"
+verified: false
+validation: expert-comptable
+lines:
+  - ref: AE
+    label: "Frais de développement et de prospection"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["211", "2181", "2191"]
+    depreciation_accounts:
+      codes: ["281", "291"]
+      prefixes: ["2811", "2818", "2911", "2918", "2919"]
+      deviation: "Comptes partagés (p) du tableau officiel et comptes génériques du plan (281, 291) : répartition au prorata des bruts des lignes concernées."
+  - ref: AF
+    label: "Brevets, licences, logiciels et droits similaires"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["212", "213", "214", "2193"]
+    depreciation_accounts:
+      prefixes: ["2812", "2813", "2814", "2912", "2913", "2914", "2919"]
+  - ref: AG
+    label: "Fonds commercial et droit au bail"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["215", "216"]
+    depreciation_accounts:
+      prefixes: ["2815", "2816", "2915", "2916"]
+  - ref: AH
+    label: "Autres immobilisations incorporelles"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["217", "218", "2198"]
+      exclude_prefixes: ["2181"]
+    depreciation_accounts:
+      prefixes: ["2817", "2818", "2917", "2918", "2919"]
+  - ref: AD
+    label: "IMMOBILISATIONS INCORPORELLES"
+    kind: SUBTOTAL
+    side: ACTIF
+    formula: ["+AE", "+AF", "+AG", "+AH"]
+  - ref: AJ
+    label: "Terrains"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["22"]
+    depreciation_accounts:
+      prefixes: ["282", "292"]
+  - ref: AK
+    label: "Bâtiments"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["231", "232", "233", "237", "2391"]
+    depreciation_accounts:
+      codes: ["283"]
+      prefixes: ["2831", "2832", "2833", "2837", "2931", "2932", "2933", "2937", "2939"]
+  - ref: AL
+    label: "Aménagements, agencements et installations"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["234", "235", "238", "2392", "2393"]
+    depreciation_accounts:
+      prefixes: ["2834", "2835", "2838", "2934", "2935", "2938", "2939"]
+  - ref: AM
+    label: "Matériel, mobilier et actifs biologiques"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["24"]
+      exclude_prefixes: ["245", "2495"]
+    depreciation_accounts:
+      prefixes: ["284", "294"]
+      exclude_prefixes: ["2845", "2945", "2949"]
+  - ref: AN
+    label: "Matériel de transport"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["245", "2495"]
+    depreciation_accounts:
+      prefixes: ["2845", "2945", "2949"]
+  - ref: AI
+    label: "IMMOBILISATIONS CORPORELLES"
+    kind: SUBTOTAL
+    side: ACTIF
+    formula: ["+AJ", "+AK", "+AL", "+AM", "+AN"]
+  - ref: AP
+    label: "AVANCES ET ACOMPTES VERSÉS SUR IMMOBILISATIONS"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["251", "252"]
+    depreciation_accounts:
+      prefixes: ["2951", "2952"]
+  - ref: AR
+    label: "Titres de participation"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["26"]
+    depreciation_accounts:
+      prefixes: ["296"]
+  - ref: AS
+    label: "Autres immobilisations financières"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["27"]
+    depreciation_accounts:
+      prefixes: ["297"]
+  - ref: AQ
+    label: "IMMOBILISATIONS FINANCIÈRES"
+    kind: SUBTOTAL
+    side: ACTIF
+    formula: ["+AR", "+AS"]
+  - ref: AZ
+    label: "TOTAL ACTIF IMMOBILISÉ"
+    kind: SUBTOTAL
+    side: ACTIF
+    formula: ["+AD", "+AI", "+AP", "+AQ"]
+  - ref: BA
+    label: "ACTIF CIRCULANT HAO"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["485", "488"]
+    depreciation_accounts:
+      prefixes: ["498"]
+  - ref: BB
+    label: "STOCKS ET ENCOURS"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["31", "32", "33", "34", "35", "36", "37", "38"]
+    depreciation_accounts:
+      prefixes: ["39"]
+  - ref: BH
+    label: "Fournisseurs, avances versées"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["409"]
+    depreciation_accounts:
+      prefixes: ["490"]
+  - ref: BI
+    label: "Clients"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["41"]
+      exclude_prefixes: ["419"]
+    depreciation_accounts:
+      prefixes: ["491"]
+  - ref: BJ
+    label: "Autres créances"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["185", "42", "43", "44", "45", "46", "47"]
+      exclude_prefixes: ["478"]
+    depreciation_accounts:
+      prefixes: ["492", "493", "494", "495", "496", "497"]
+  - ref: BG
+    label: "CRÉANCES ET EMPLOIS ASSIMILÉS"
+    kind: SUBTOTAL
+    side: ACTIF
+    formula: ["+BH", "+BI", "+BJ"]
+  - ref: BK
+    label: "TOTAL ACTIF CIRCULANT"
+    kind: SUBTOTAL
+    side: ACTIF
+    formula: ["+BA", "+BB", "+BG"]
+  - ref: BQ
+    label: "Titres de placement"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["50"]
+    depreciation_accounts:
+      prefixes: ["590"]
+  - ref: BR
+    label: "Valeurs à encaisser"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["51"]
+    depreciation_accounts:
+      prefixes: ["591"]
+  - ref: BS
+    label: "Banques, chèques postaux, caisse et assimilés"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["52", "53", "54", "55", "57", "581", "582"]
+    depreciation_accounts:
+      prefixes: ["592", "593", "594"]
+  - ref: BT
+    label: "TOTAL TRÉSORERIE-ACTIF"
+    kind: SUBTOTAL
+    side: ACTIF
+    formula: ["+BQ", "+BR", "+BS"]
+  - ref: BU
+    label: "Écart de conversion (actif)"
+    kind: LINE
+    side: ACTIF
+    accounts:
+      prefixes: ["478"]
+      deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+  - ref: BZ
+    label: "TOTAL GÉNÉRAL"
+    kind: SUBTOTAL
+    side: ACTIF
+    formula: ["+AZ", "+BK", "+BT", "+BU"]
+  - ref: CA
+    label: "Capital"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["101", "102", "103", "104"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CB
+    label: "Apporteurs, capital non appelé (−)"
+    kind: LINE
+    side: PASSIF
+    printed_sign: "-"
+    accounts:
+      prefixes: ["109"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CD
+    label: "Primes liées au capital social"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["105"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CE
+    label: "Écarts de réévaluation"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["106"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CF
+    label: "Réserves indisponibles"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["111", "112", "113"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CG
+    label: "Réserves libres"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["118"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CH
+    label: "Report à nouveau (+ ou −)"
+    kind: LINE
+    side: PASSIF
+    printed_sign: "+/-"
+    accounts:
+      prefixes: ["121", "129"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CJ
+    label: "Résultat net de l'exercice"
+    kind: LINE
+    side: PASSIF
+    printed_sign: "+/-"
+    accounts:
+      codes: ["131", "139"]
+      deviation: "Ligne calculée (classes 6, 7 et 8 de l'exercice), jamais lue dans un compte ; les codes déclarés ici sont les comptes de report du résultat (bénéfice puis perte), consommés par la clôture annuelle. Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CJ1
+    label: "Résultat de l'exercice précédent en attente d'affectation"
+    kind: LINE
+    side: PASSIF
+    printed_sign: "+/-"
+    accounts:
+      prefixes: ["13"]
+      deviation: "Ligne ajoutée au tableau officiel (écart assumé, à valider par l'expert-comptable) : sans elle, le résultat antérieur porté par les comptes de résultat serait compté deux fois ou le bilan ne balancerait plus. Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CL
+    label: "Subventions d'investissement"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["14"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CM
+    label: "Provisions réglementées"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["15"]
+      deviation: "Comptes absents du plan actuel : ligne rendue à zéro tant qu'ils n'existent pas. Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: CP
+    label: "TOTAL CAPITAUX PROPRES ET RESSOURCES ASSIMILÉES"
+    kind: SUBTOTAL
+    side: PASSIF
+    formula: ["+CA", "+CB", "+CD", "+CE", "+CF", "+CG", "+CH", "+CJ", "+CJ1", "+CL", "+CM"]
+  - ref: DA
+    label: "Emprunts et dettes financières diverses"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["16", "181", "182", "183", "184"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DB
+    label: "Dettes de location-acquisition"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["17"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DC
+    label: "Provisions pour risques et charges"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["19"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DD
+    label: "TOTAL DETTES FINANCIÈRES ET RESSOURCES ASSIMILÉES"
+    kind: SUBTOTAL
+    side: PASSIF
+    formula: ["+DA", "+DB", "+DC"]
+  - ref: DF
+    label: "TOTAL RESSOURCES STABLES"
+    kind: SUBTOTAL
+    side: PASSIF
+    formula: ["+CP", "+DD"]
+  - ref: DH
+    label: "Dettes circulantes HAO"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["481", "482", "484", "4998"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DI
+    label: "Clients, avances reçues"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["419"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DJ
+    label: "Fournisseurs d'exploitation"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["40"]
+      exclude_prefixes: ["409"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DK
+    label: "Dettes fiscales et sociales"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["42", "43", "44"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DM
+    label: "Autres dettes"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["185", "45", "46", "47"]
+      exclude_prefixes: ["479"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DN
+    label: "Provisions pour risques à court terme"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["499", "599"]
+      exclude_prefixes: ["4998"]
+      deviation: "Comptes absents du plan actuel : ligne rendue à zéro tant qu'ils n'existent pas. Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DP
+    label: "TOTAL PASSIF CIRCULANT"
+    kind: SUBTOTAL
+    side: PASSIF
+    formula: ["+DH", "+DI", "+DJ", "+DK", "+DM", "+DN"]
+  - ref: DQ
+    label: "Banques, crédits d'escompte"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["564", "565"]
+      deviation: "Comptes absents du plan actuel : ligne rendue à zéro tant qu'ils n'existent pas. Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DR
+    label: "Banques, établissements financiers et crédits de trésorerie"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["52", "53", "561", "566"]
+      deviation: "Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DT
+    label: "TOTAL TRÉSORERIE-PASSIF"
+    kind: SUBTOTAL
+    side: PASSIF
+    formula: ["+DQ", "+DR"]
+  - ref: DV
+    label: "Écart de conversion (passif)"
+    kind: LINE
+    side: PASSIF
+    accounts:
+      prefixes: ["479"]
+      deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas. Correspondance passif usuelle, colonne des comptes coupée dans la transcription publique consultée (page 1068) : à valider par l'expert-comptable."
+  - ref: DZ
+    label: "TOTAL GÉNÉRAL"
+    kind: SUBTOTAL
+    side: PASSIF
+    formula: ["+DF", "+DP", "+DT", "+DV"]

@@ -19,6 +19,7 @@ const EXPECTED = [
   { label: "États", href: "/etats" },
   { label: "TVA", href: "/etats/tva" },
   { label: "Compte de résultat", href: "/etats/compte-de-resultat" },
+  { label: "Bilan", href: "/etats/bilan" },
   { label: "Rapprochement", href: "/reconciliation" },
   { label: "Caisse", href: "/caisse" },
   { label: "Retenues TG", href: "/withholdings" },

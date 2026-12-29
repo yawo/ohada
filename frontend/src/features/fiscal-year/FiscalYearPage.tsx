@@ -39,6 +39,10 @@ import {
   type FiscalYearControl,
   type OpeningImportPreview,
 } from "./fiscalYear.ts"
+import {
+  draftAnnualClosing,
+  loadAnnualClosing,
+} from "../reports/balanceSheet.ts"
 
 function errorMessage(error: unknown): string {
   if (isApiError(error)) return error.message
@@ -86,6 +90,264 @@ function ControlRow({ control }: { control: FiscalYearControl }) {
 
 const inputClass =
   "mt-1 w-full rounded-lg border border-[var(--review-rule)] px-3 py-2 font-normal"
+
+function AnnualClosingBlock({
+  tenantId,
+  year,
+  canHitl,
+  onChanged,
+}: {
+  tenantId: string
+  year: FiscalYear
+  canHitl: boolean
+  onChanged: () => void
+}) {
+  const queryClient = useQueryClient()
+  const [acknowledged, setAcknowledged] = useState<string[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const preview = useQuery({
+    queryKey: ["annual-closing", tenantId, year.id],
+    enabled: tenantId !== "",
+    retry: false,
+    queryFn: ({ signal }) => loadAnnualClosing(tenantId, year.id, signal),
+  })
+  const invalidate = () => {
+    void queryClient.invalidateQueries({
+      queryKey: ["annual-closing", tenantId, year.id],
+    })
+    onChanged()
+  }
+  const draft = useMutation({
+    mutationKey: ["fiscal-year-mutation", tenantId, "closing-draft"],
+    mutationFn: () => draftAnnualClosing(tenantId, year.id, acknowledged),
+    onSuccess: () => {
+      setError(null)
+      invalidate()
+    },
+    onError: (mutationError: unknown) => setError(errorMessage(mutationError)),
+  })
+  const existing = preview.data?.existing_opening_entry as
+    | { id?: string; status?: string }
+    | null
+    | undefined
+  const targetId = preview.data?.target_fiscal_year?.id ?? ""
+  const post = useMutation({
+    mutationKey: ["fiscal-year-mutation", tenantId, "closing-post"],
+    mutationFn: () => postOpeningImport(tenantId, targetId, existing?.id ?? ""),
+    onSuccess: () => {
+      setError(null)
+      invalidate()
+    },
+    onError: (mutationError: unknown) => setError(errorMessage(mutationError)),
+  })
+  const data = preview.data
+  const allAcknowledged =
+    data !== undefined &&
+    data.warnings.every((code) => acknowledged.includes(code))
+  return (
+    <section
+      aria-label="Clôture annuelle"
+      className="rounded-lg bg-white p-4 shadow-sm"
+    >
+      <h2 className="text-sm font-bold uppercase tracking-wide text-[var(--review-dim)]">
+        Clôture annuelle — report du résultat et à-nouveaux N+1
+      </h2>
+      <p className="mt-1 text-sm text-[var(--review-dim)]">
+        Le résultat de {year.label} est calculé (classes 6, 7 et 8) et porté
+        une seule fois par l'à-nouveaux de l'exercice suivant, avec les soldes
+        de bilan lus au grand livre. Aucune écriture ne solde les comptes de
+        gestion dans cet exercice. Structure à valider par
+        l'expert-comptable.
+      </p>
+      {error ? (
+        <p
+          role="alert"
+          className="mt-3 rounded-lg bg-[#f7e3e0] px-3 py-2 text-sm font-semibold text-[#8c2b1d]"
+        >
+          {error}
+        </p>
+      ) : null}
+      {preview.isPending ? (
+        <p role="status" className="mt-2 text-sm">
+          Chargement de l'aperçu de clôture…
+        </p>
+      ) : preview.isError ? (
+        <p role="alert" className="mt-2 text-sm font-semibold text-[#8c2b1d]">
+          {errorMessage(preview.error)}
+        </p>
+      ) : data ? (
+        <div className="mt-3 space-y-3 text-sm">
+          <p>
+            Résultat de l'exercice :{" "}
+            <strong className="tabular-nums">
+              {formatXof(data.result.net_xof)}
+            </strong>{" "}
+            (report sur {data.result.profit_account} si bénéfice,{" "}
+            {data.result.loss_account} si perte)
+            {data.target_fiscal_year
+              ? ` — cible : ${data.target_fiscal_year.label}`
+              : " — aucun exercice suivant déclaré"}
+            .
+          </p>
+          {data.controls.length > 0 ? (
+            <ul className="space-y-1.5">
+              {data.controls.map((control, index) => (
+                <li
+                  key={`${control.code}-${index}`}
+                  className={cn(
+                    "rounded-lg px-3 py-2",
+                    control.severity === "error"
+                      ? "bg-[#f7e3e0] text-[#8c2b1d]"
+                      : "bg-[#f6ecd4] text-[#674b24]",
+                  )}
+                >
+                  <strong>
+                    {control.severity === "error" ? "Bloquant" : "À vérifier"}
+                  </strong>{" "}
+                  — {control.message}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {data.lines.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[320px] border-collapse text-[13px] sm:text-sm">
+                <thead>
+                  <tr className="border-b-2 border-[var(--review-rule)] text-left text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]">
+                    <th className="py-2 pr-3">Compte</th>
+                    <th className="hidden py-2 pr-3 sm:table-cell">Libellé</th>
+                    <th className="py-2 pr-3 text-right">Débit (XOF)</th>
+                    <th className="py-2 text-right">Crédit (XOF)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.lines.map((line) => (
+                    <tr
+                      key={line.account_code}
+                      className={cn(
+                        "border-b border-[var(--review-rule)]",
+                        line.source === "RESULT" && "font-bold",
+                      )}
+                    >
+                      <td className="py-2 pr-3 font-bold tabular-nums">
+                        {line.account_code}
+                        {line.source === "RESULT" ? " (résultat)" : ""}
+                      </td>
+                      <td className="hidden py-2 pr-3 sm:table-cell">
+                        {line.label}
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">
+                        {line.debit_xof === "0"
+                          ? "—"
+                          : formatXof(line.debit_xof).replace(" XOF", "")}
+                      </td>
+                      <td className="whitespace-nowrap py-2 text-right tabular-nums">
+                        {line.credit_xof === "0"
+                          ? "—"
+                          : formatXof(line.credit_xof).replace(" XOF", "")}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-[var(--review-rule)] font-bold">
+                    <td className="py-2 pr-3" colSpan={2}>
+                      Totaux {data.balanced ? "(équilibrés)" : "(déséquilibrés)"}
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">
+                      {formatXof(data.total_debit_xof).replace(" XOF", "")}
+                    </td>
+                    <td className="whitespace-nowrap py-2 text-right tabular-nums">
+                      {formatXof(data.total_credit_xof).replace(" XOF", "")}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          ) : null}
+          {data.excluded.length > 0 ? (
+            <p className="text-xs text-[var(--review-dim)]">
+              Comptes exclus du report :{" "}
+              {data.excluded
+                .map((row) => `${row.account_code} (${row.reason})`)
+                .join(", ")}
+              .
+            </p>
+          ) : null}
+          {data.warnings.length > 0 ? (
+            <fieldset>
+              <legend className="font-bold">Acquitter les avertissements</legend>
+              {data.warnings.map((code) => (
+                <label key={code} className="mt-1.5 flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={acknowledged.includes(code)}
+                    onChange={(event) =>
+                      setAcknowledged((previous) =>
+                        event.target.checked
+                          ? [...previous, code]
+                          : previous.filter((item) => item !== code),
+                      )
+                    }
+                  />
+                  <span>
+                    {data.controls.find((control) => control.code === code)
+                      ?.message ?? code}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              disabled={
+                !canHitl || !data.can_draft || !allAcknowledged || draft.isPending
+              }
+              onClick={() => draft.mutate()}
+            >
+              Générer l'à-nouveaux N+1 (brouillon)
+            </Button>
+            {existing?.status === "DRAFT" ? (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={!canHitl || post.isPending}
+                onClick={() => post.mutate()}
+              >
+                Comptabiliser l'à-nouveaux N+1
+              </Button>
+            ) : null}
+            <Link
+              to="/ledger"
+              className="inline-flex items-center font-semibold text-[#1d5c43] underline underline-offset-2"
+            >
+              Voir au Grand livre
+            </Link>
+            <Link
+              to="/etats/bilan"
+              className="inline-flex items-center font-semibold text-[#1d5c43] underline underline-offset-2"
+            >
+              Voir le bilan
+            </Link>
+          </div>
+          {!canHitl ? (
+            <p className="text-[var(--review-dim)]">
+              La génération exige le droit « hitl ».
+            </p>
+          ) : null}
+          {existing ? (
+            <p className="text-[var(--review-dim)]">
+              À-nouveau N+1 existant : {existing.id} ({existing.status}).
+              Correction par extourne puis nouveau report.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
+  )
+}
 
 export default function FiscalYearPage() {
   const tenant = useTenant()
@@ -728,6 +990,13 @@ export default function FiscalYearPage() {
                   </div>
                 )}
               </section>
+              <AnnualClosingBlock
+                key={selected.id}
+                tenantId={tenantId}
+                year={selected}
+                canHitl={canHitl}
+                onChanged={invalidate}
+              />
             </div>
           ) : null}
         </div>

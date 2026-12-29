@@ -36,8 +36,10 @@ use tower_http::{
 };
 use uuid::Uuid;
 
+pub(crate) mod annual_closing;
 pub(crate) mod assets;
 pub(crate) mod auth;
+pub(crate) mod balance_sheet;
 mod cabinet;
 pub(crate) mod cash;
 pub(crate) mod files_settings;
@@ -1331,6 +1333,8 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/reports/vat",
     "/tenants/:tenant_id/reports/income-statement",
     "/tenants/:tenant_id/reports/income-statement.csv",
+    "/tenants/:tenant_id/reports/balance-sheet",
+    "/tenants/:tenant_id/reports/balance-sheet.csv",
     "/tenants/:tenant_id/documents/:doc_id/file",
     "/tenants/:tenant_id/settings",
     "/tenants/:tenant_id/financial-accounts",
@@ -1368,6 +1372,8 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening/preview",
     "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening",
     "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening/post",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/closing",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/closing/draft",
     "/tenants/:tenant_id/vat/declarations/:period",
     "/tenants/:tenant_id/vat/declarations/:period/register",
     "/tenants/:tenant_id/vat/declarations/:period/declaration.csv",
@@ -2488,6 +2494,14 @@ pub fn router(state: AppState) -> Router {
             "/tenants/:tenant_id/reports/income-statement.csv",
             get(income_statement::income_statement_csv),
         )
+        .route(
+            "/tenants/:tenant_id/reports/balance-sheet",
+            get(balance_sheet::balance_sheet),
+        )
+        .route(
+            "/tenants/:tenant_id/reports/balance-sheet.csv",
+            get(balance_sheet::balance_sheet_csv),
+        )
         .route("/tenants/:tenant_id/journals", get(list_journals))
         .route(
             "/tenants/:tenant_id/third-parties",
@@ -2613,6 +2627,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening/post",
             post(fiscal_years::post_opening_import),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/closing",
+            get(annual_closing::closing_preview),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/closing/draft",
+            post(annual_closing::closing_draft),
         )
         .route(
             "/tenants/:tenant_id/vat/declarations/:period",
@@ -17014,6 +17036,357 @@ mod tests {
     /// toujours disponible. Pack CI injecté dans ce test seulement
     /// (mappings 4401-4407 non vérifiés, comme le test #111) : les
     /// comptes de l'état viennent du pack injecté, pas du code.
+    /// #214 : bilan + clôture annuelle bout en bout sur état
+    /// persisté. Équilibre exact, CJ = XI, aperçu sans écriture,
+    /// refus nommés, acquittement, brouillon OPENING daté N+1,
+    /// double génération 409, comptabilisation par la route
+    /// existante, CJ1 en N+1 sans double comptage, bilan N
+    /// inchangé, réouverture signalée, CSV, 400/403 nommés.
+    #[tokio::test]
+    async fn balance_sheet_and_annual_closing_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        assert_eq!(seed_accounts(&pool).await?, 283);
+        sqlx::raw_sql(
+            "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+             ('fy214-a-2026', 'tenant-a', 'Exercice 2026', '2026-01-01', '2026-12-31', 'CLOSED', 'now'), \
+             ('fy214-a-2027', 'tenant-a', 'Exercice 2027', '2027-01-01', '2027-12-31', 'OPEN', 'now'), \
+             ('fy214-b-2026', 'tenant-b', 'Exercice 2030', '2030-01-01', '2030-12-31', 'OPEN', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let line_of = |report: &Value, side: &str, reference: &str| {
+            report[side]["lines"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["ref"] == reference).cloned())
+                .expect("poste présent")
+        };
+        let control_codes = |report: &Value| -> Vec<String> {
+            report["controls"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row["code"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // --- Dossier vide (tenant-b) : zéros, équilibre, SMT.
+        sqlx::query("UPDATE tenants SET accounting_regime = 'SMT' WHERE id = 'tenant-b'")
+            .execute(&pool)
+            .await?;
+        let (status, empty) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/balance-sheet?fiscal_year_id=fy214-b-2026",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["totals"]["actif_xof"], "0");
+        assert_eq!(empty["totals"]["passif_xof"], "0");
+        assert_eq!(empty["totals"]["balanced"], true);
+        assert!(empty["comparative"].is_null());
+        assert!(control_codes(&empty).contains(&"SMT_REGIME".to_owned()));
+        assert!(!control_codes(&empty).contains(&"BALANCE_SHEET_GAP".to_owned()));
+
+        // --- Tenant-a 2026 : à-nouveaux, vente, achat, immo, dotation.
+        for (id, journal, date, lines) in [
+            (
+                "bs214-opening",
+                "AN",
+                "2026-01-01",
+                vec![("521", 500_000, 0, "OTHER"), ("101", 0, 500_000, "OTHER")],
+            ),
+            (
+                "bs214-sale",
+                "VE",
+                "2026-03-05",
+                vec![
+                    ("411", 118_000, 0, "THIRD_PARTY"),
+                    ("701", 0, 100_000, "PRINCIPAL"),
+                    ("4431", 0, 18_000, "VAT_OUTPUT"),
+                ],
+            ),
+            (
+                "bs214-purchase",
+                "HA",
+                "2026-03-06",
+                vec![
+                    ("601", 40_000, 0, "PRINCIPAL"),
+                    ("401", 0, 40_000, "THIRD_PARTY"),
+                ],
+            ),
+            (
+                "bs214-asset",
+                "OD",
+                "2026-04-01",
+                vec![("2442", 200_000, 0, "OTHER"), ("521", 0, 200_000, "OTHER")],
+            ),
+            (
+                "bs214-depreciation",
+                "OD",
+                "2026-12-31",
+                vec![("681", 50_000, 0, "OTHER"), ("284", 0, 50_000, "OTHER")],
+            ),
+        ] {
+            seed_report_entry(&pool, "tenant-a", id, journal, date, "POSTED", None, &lines).await?;
+        }
+        let uri_2026 = "/tenants/tenant-a/reports/balance-sheet?fiscal_year_id=fy214-a-2026";
+        let (status, report) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", uri_2026, "").await?;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["totals"]["actif_xof"], "568000");
+        assert_eq!(report["totals"]["passif_xof"], "568000");
+        assert_eq!(report["totals"]["gap_xof"], "0");
+        assert_eq!(line_of(&report, "actif", "AM")["gross_xof"], "200000");
+        assert_eq!(line_of(&report, "actif", "AM")["depreciation_xof"], "50000");
+        assert_eq!(line_of(&report, "actif", "AM")["net_xof"], "150000");
+        assert_eq!(line_of(&report, "passif", "CJ")["net_xof"], "10000");
+        assert_eq!(line_of(&report, "passif", "CJ1")["net_xof"], "0");
+        assert_eq!(report["result"]["net_xof"], "10000");
+        // CJ = XI du compte de résultat du même exercice.
+        let (status, income) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/income-statement?fiscal_year_id=fy214-a-2026",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{income}");
+        let xi = income["lines"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["ref"] == "XI").cloned())
+            .expect("XI");
+        assert_eq!(xi["net_xof"], report["result"]["net_xof"]);
+
+        // --- Aperçu de clôture : n'écrit rien, lignes équilibrées.
+        let count_entries = |pool: AnyPool| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM journal_entries WHERE tenant_id = 'tenant-a'",
+            )
+            .fetch_one(&pool)
+            .await
+        };
+        let before = count_entries(pool.clone()).await?;
+        let closing_uri = "/tenants/tenant-a/fiscal-years/fy214-a-2026/closing";
+        let (status, preview) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", closing_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(
+            count_entries(pool.clone()).await?,
+            before,
+            "aperçu sans écriture"
+        );
+        assert_eq!(preview["can_draft"], true, "{preview}");
+        assert_eq!(preview["total_debit_xof"], "618000");
+        assert_eq!(preview["total_credit_xof"], "618000");
+        assert_eq!(preview["target_fiscal_year"]["id"], "fy214-a-2027");
+        let result_line = preview["lines"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["source"] == "RESULT").cloned())
+            .expect("ligne résultat");
+        assert_eq!(result_line["account_code"], "131");
+        assert_eq!(result_line["credit_xof"], "10000");
+        assert!(preview["excluded"]
+            .as_array()
+            .expect("excluded")
+            .iter()
+            .any(|row| row["account_code"] == "701"));
+
+        // --- Génération : scope read refusé, acquittement exigé.
+        let draft_uri = "/tenants/tenant-a/fiscal-years/fy214-a-2026/closing/draft";
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "POST",
+            draft_uri,
+            r#"{"acknowledged_warnings":["model_not_verified"]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "jeton read ne génère pas");
+        let (status, refused) =
+            fetch_json_req(app.clone(), &tokens.a, "POST", draft_uri, "{}").await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(
+            refused["code"], "closing_warning_not_acknowledged",
+            "{refused}"
+        );
+        let (status, drafted) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            draft_uri,
+            r#"{"acknowledged_warnings":["model_not_verified"]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{drafted}");
+        assert_eq!(drafted["status"], "DRAFT");
+        assert_eq!(drafted["entry_date"], "2027-01-01");
+        let entry_id = drafted["entry_id"].as_str().expect("entry_id").to_owned();
+        let tax_context: Option<String> = sqlx::query_scalar(
+            "SELECT tax_context_json FROM journal_entries WHERE tenant_id = 'tenant-a' AND id = $1",
+        )
+        .bind(&entry_id)
+        .fetch_one(&pool)
+        .await?;
+        assert!(
+            tax_context
+                .as_deref()
+                .is_some_and(|context| context.contains("closing_carry_forward")
+                    && context.contains("fy214-a-2026")),
+            "{tax_context:?}"
+        );
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-a' \
+             AND action = 'FISCAL_YEAR_CARRY_FORWARD_DRAFTED'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+        // Double génération : 409 nommé.
+        let (status, again) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            draft_uri,
+            r#"{"acknowledged_warnings":["model_not_verified"]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{again}");
+        assert_eq!(again["code"], "opening_entry_exists");
+
+        // --- Comptabilisation par la route existante, CJ1 en N+1.
+        let (status, posted) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/fiscal-years/fy214-a-2027/opening/post",
+            &json!({ "entry_id": entry_id }).to_string(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        let (status, report_2027) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/balance-sheet?fiscal_year_id=fy214-a-2027",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{report_2027}");
+        assert_eq!(line_of(&report_2027, "passif", "CJ1")["net_xof"], "10000");
+        assert_eq!(line_of(&report_2027, "passif", "CJ")["net_xof"], "0");
+        assert_eq!(report_2027["totals"]["gap_xof"], "0");
+        assert_eq!(
+            report_2027["comparative"]["fiscal_year"]["id"],
+            "fy214-a-2026"
+        );
+        assert_eq!(line_of(&report_2027, "actif", "BZ")["net_n1_xof"], "568000");
+        // Bilan N inchangé après le report.
+        let (status, report_again) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", uri_2026, "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report_again["totals"], report["totals"]);
+        assert_eq!(line_of(&report_again, "passif", "CJ")["net_xof"], "10000");
+
+        // --- Réouverture de la source signalée.
+        sqlx::query(
+            "UPDATE fiscal_years SET reopened_at = 'now', reopened_by = 'test' \
+             WHERE tenant_id = 'tenant-a' AND id = 'fy214-a-2026'",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, preview) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", closing_uri, "").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(control_codes(&preview).contains(&"source_fiscal_year_reopened".to_owned()));
+
+        // --- CSV identique au JSON sur les totaux.
+        let response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/balance-sheet.csv?fiscal_year_id=fy214-a-2026",
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let csv = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await?.to_vec())?;
+        assert!(
+            csv.contains("BZ;TOTAL GÉNÉRAL;618000;50000;568000;"),
+            "{csv}"
+        );
+        assert!(csv.contains("CJ1;"), "{csv}");
+
+        // --- 400/403 nommés, refus de clôture tenant-b.
+        for (uri, code) in [
+            (
+                "/tenants/tenant-a/reports/balance-sheet",
+                "balance_sheet_period_required",
+            ),
+            (
+                "/tenants/tenant-a/reports/balance-sheet?fiscal_year_id=fy214-a-2026&as_of=2026-06-30",
+                "balance_sheet_period_conflict",
+            ),
+            (
+                "/tenants/tenant-a/reports/balance-sheet?as_of=2025-06-30",
+                "as_of_outside_fiscal_year",
+            ),
+            (
+                "/tenants/tenant-a/reports/balance-sheet?as_of=2026-02-30",
+                "invalid_as_of",
+            ),
+        ] {
+            let (status, body) =
+                fetch_json_req(app.clone(), &tokens.read_a, "GET", uri, "").await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
+            assert_eq!(body["code"], code, "{uri}");
+        }
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-a/reports/balance-sheet?fiscal_year_id=fy214-a-2026",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "inter-dossier");
+        // Source ouverte, cible absente, source vide : aperçu
+        // complet, génération refusée 409 nommée.
+        let (status, preview_b) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/fiscal-years/fy214-b-2026/closing",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{preview_b}");
+        assert_eq!(preview_b["can_draft"], false);
+        let codes = control_codes(&preview_b);
+        for code in [
+            "source_fiscal_year_not_closed",
+            "target_fiscal_year_missing",
+            "source_fiscal_year_empty",
+        ] {
+            assert!(codes.contains(&code.to_owned()), "{code} dans {codes:?}");
+        }
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/tenants/tenant-b/fiscal-years/fy214-b-2026/closing/draft",
+            r#"{"acknowledged_warnings":["model_not_verified","smt_regime"]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "source_fiscal_year_not_closed");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn reports_vat_unverified_mapping_signalled_balance_available() -> Result<()> {
         use core_accounting::country_pack::{

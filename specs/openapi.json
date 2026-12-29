@@ -4636,6 +4636,132 @@
         }
       }
     },
+    "/tenants/{tenant_id}/reports/balance-sheet": {
+      "get": {
+        "operationId": "getBalanceSheetReport",
+        "summary": "Bilan SYSCOHADA et comparatif N-1",
+        "description": "Exige le scope read, tenant du principal seulement. Bilan SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED jusqu'à la date d'arrêté, jamais figé : actif brut/amortissements/net, passif net, comparatif N-1, modèle specs/syscohada_balance_sheet.yaml (verified: false, à valider par l'expert-comptable, ligne CJ1 ajoutée au tableau officiel). Routage par le sens du solde ; comptes non affectés inclus dans le total général de leur côté et contrôlés. CJ calculé sur les classes 6, 7 et 8 de l'exercice (égal à XI du compte de résultat à la clôture), CJ1 soldes des comptes de résultat antérieurs. Écart actif-passif rendu tel quel, jamais absorbé. Montants i64 XOF en string.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "query",
+            "required": false,
+            "description": "Exercice arrêté à sa fin (comparatif = exercice précédent). Mutuellement exclusif avec as_of.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "as_of",
+            "in": "query",
+            "required": false,
+            "description": "Date d'arrêté YYYY-MM-DD, doit tomber dans un exercice déclaré sinon 400 nommé.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bilan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BalanceSheetReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/reports/balance-sheet.csv": {
+      "get": {
+        "operationId": "getBalanceSheetCsv",
+        "summary": "Bilan en CSV",
+        "description": "Exige le scope read, tenant du principal seulement. Bilan SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED jusqu'à la date d'arrêté, jamais figé : actif brut/amortissements/net, passif net, comparatif N-1, modèle specs/syscohada_balance_sheet.yaml (verified: false, à valider par l'expert-comptable, ligne CJ1 ajoutée au tableau officiel). Routage par le sens du solde ; comptes non affectés inclus dans le total général de leur côté et contrôlés. CJ calculé sur les classes 6, 7 et 8 de l'exercice (égal à XI du compte de résultat à la clôture), CJ1 soldes des comptes de résultat antérieurs. Écart actif-passif rendu tel quel, jamais absorbé. Montants i64 XOF en string. CSV même calcul : ref;libelle;brut_xof;amortissements_xof;net_xof;net_n1_xof, section ACTIF puis PASSIF, séparateur ;.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "query",
+            "required": false,
+            "description": "Exercice arrêté à sa fin (comparatif = exercice précédent). Mutuellement exclusif avec as_of.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "as_of",
+            "in": "query",
+            "required": false,
+            "description": "Date d'arrêté YYYY-MM-DD, doit tomber dans un exercice déclaré sinon 400 nommé.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bilan CSV",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/tenants/{tenant_id}/periods": {
       "get": {
         "operationId": "listPeriods",
@@ -5374,6 +5500,123 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OpeningPostResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/closing": {
+      "get": {
+        "operationId": "getAnnualClosingPreview",
+        "summary": "Aperçu de clôture annuelle et report N+1",
+        "description": "Exige le scope read, tenant du principal seulement. Aperçu du report : soldes cumulés classes 1 à 5 au dernier jour de l'exercice source lus au grand livre (jamais au bilan), ligne de résultat sur le compte déclaré au modèle, lignes proposées pour l'à-nouveaux N+1, exclusions motivées, contrôles et conditions nommées, can_draft. N'écrit rien, ne refuse rien.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aperçu de clôture annuelle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnnualClosingPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/closing/draft": {
+      "post": {
+        "operationId": "draftAnnualClosingCarryForward",
+        "summary": "Générer le brouillon d'à-nouveaux N+1 calculé",
+        "description": "Exige le scope hitl, tenant du principal seulement, audit FISCAL_YEAR_CARRY_FORWARD_DRAFTED. Crée le brouillon d'à-nouveaux de l'exercice cible contigu par le chemin existant (journal OPENING, premier jour N+1, opening_import.source=closing_carry_forward), ne comptabilise rien. Refus 409 nommés : source non clos, cible absente/non contiguë/non ouverte, à-nouveau déjà présent, source sans écriture POSTED, compte de report non imputable, report déséquilibré. Avertissement non acquitté : 400 nommé. Comptabilisation par la route opening/post existante.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "fiscal_year_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnnualClosingDraftRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Brouillon d'à-nouveaux N+1 créé",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnnualClosingDraftResult"
                 }
               }
             }
@@ -15603,6 +15846,508 @@
           },
           "model": {
             "$ref": "#/components/schemas/IncomeStatementModelInfo"
+          }
+        }
+      },
+      "BalanceSheetLine": {
+        "type": "object",
+        "required": [
+          "ref",
+          "label",
+          "kind",
+          "gross_xof",
+          "depreciation_xof",
+          "net_xof",
+          "net_n1_xof",
+          "accounts",
+          "note"
+        ],
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "LINE",
+              "SUBTOTAL"
+            ]
+          },
+          "gross_xof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "depreciation_xof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "net_xof": {
+            "type": "string"
+          },
+          "net_n1_xof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "BalanceSheetSide": {
+        "type": "object",
+        "required": [
+          "lines"
+        ],
+        "properties": {
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BalanceSheetLine"
+            }
+          }
+        }
+      },
+      "BalanceSheetComparative": {
+        "type": "object",
+        "required": [
+          "as_of",
+          "fiscal_year"
+        ],
+        "properties": {
+          "as_of": {
+            "type": "string",
+            "format": "date"
+          },
+          "fiscal_year": {
+            "$ref": "#/components/schemas/FiscalYear"
+          }
+        }
+      },
+      "BalanceSheetResult": {
+        "type": "object",
+        "required": [
+          "net_xof",
+          "profit_account",
+          "loss_account"
+        ],
+        "properties": {
+          "net_xof": {
+            "type": "string"
+          },
+          "profit_account": {
+            "type": "string"
+          },
+          "loss_account": {
+            "type": "string"
+          }
+        }
+      },
+      "BalanceSheetUnmappedAccount": {
+        "type": "object",
+        "required": [
+          "account_code",
+          "amount_xof"
+        ],
+        "properties": {
+          "account_code": {
+            "type": "string"
+          },
+          "amount_xof": {
+            "type": "string"
+          }
+        }
+      },
+      "BalanceSheetUnmappedSide": {
+        "type": "object",
+        "required": [
+          "amount_xof",
+          "accounts"
+        ],
+        "properties": {
+          "amount_xof": {
+            "type": "string"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BalanceSheetUnmappedAccount"
+            }
+          }
+        }
+      },
+      "BalanceSheetUnmapped": {
+        "type": "object",
+        "required": [
+          "actif",
+          "passif"
+        ],
+        "properties": {
+          "actif": {
+            "$ref": "#/components/schemas/BalanceSheetUnmappedSide"
+          },
+          "passif": {
+            "$ref": "#/components/schemas/BalanceSheetUnmappedSide"
+          }
+        }
+      },
+      "BalanceSheetTotals": {
+        "type": "object",
+        "required": [
+          "actif_xof",
+          "passif_xof",
+          "gap_xof",
+          "balanced"
+        ],
+        "properties": {
+          "actif_xof": {
+            "type": "string"
+          },
+          "passif_xof": {
+            "type": "string"
+          },
+          "gap_xof": {
+            "type": "string"
+          },
+          "balanced": {
+            "type": "boolean"
+          }
+        }
+      },
+      "BalanceSheetControl": {
+        "type": "object",
+        "required": [
+          "code",
+          "severity",
+          "count",
+          "amount_xof",
+          "accounts",
+          "refs",
+          "target_screen",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warning",
+              "error"
+            ]
+          },
+          "count": {
+            "type": "integer"
+          },
+          "amount_xof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target_screen": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "BalanceSheetReport": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "as_of",
+          "fiscal_year",
+          "comparative",
+          "actif",
+          "passif",
+          "result",
+          "unmapped",
+          "totals",
+          "controls",
+          "disclaimer",
+          "model"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date"
+          },
+          "fiscal_year": {
+            "$ref": "#/components/schemas/FiscalYear"
+          },
+          "comparative": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BalanceSheetComparative"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "actif": {
+            "$ref": "#/components/schemas/BalanceSheetSide"
+          },
+          "passif": {
+            "$ref": "#/components/schemas/BalanceSheetSide"
+          },
+          "result": {
+            "$ref": "#/components/schemas/BalanceSheetResult"
+          },
+          "unmapped": {
+            "$ref": "#/components/schemas/BalanceSheetUnmapped"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/BalanceSheetTotals"
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BalanceSheetControl"
+            }
+          },
+          "disclaimer": {
+            "type": "string"
+          },
+          "model": {
+            "$ref": "#/components/schemas/IncomeStatementModelInfo"
+          }
+        }
+      },
+      "AnnualClosingLine": {
+        "type": "object",
+        "required": [
+          "account_code",
+          "label",
+          "debit_xof",
+          "credit_xof",
+          "source"
+        ],
+        "properties": {
+          "account_code": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "debit_xof": {
+            "type": "string"
+          },
+          "credit_xof": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "BALANCE",
+              "RESULT"
+            ]
+          }
+        }
+      },
+      "AnnualClosingExcluded": {
+        "type": "object",
+        "required": [
+          "account_code",
+          "amount_xof",
+          "reason"
+        ],
+        "properties": {
+          "account_code": {
+            "type": "string"
+          },
+          "amount_xof": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "AnnualClosingPreview": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "source_fiscal_year",
+          "target_fiscal_year",
+          "result",
+          "lines",
+          "excluded",
+          "total_debit_xof",
+          "total_credit_xof",
+          "balanced",
+          "existing_opening_entry",
+          "controls",
+          "warnings",
+          "can_draft"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "source_fiscal_year": {
+            "$ref": "#/components/schemas/FiscalYear"
+          },
+          "target_fiscal_year": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FiscalYear"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "$ref": "#/components/schemas/BalanceSheetResult"
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnnualClosingLine"
+            }
+          },
+          "excluded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnnualClosingExcluded"
+            }
+          },
+          "total_debit_xof": {
+            "type": "string"
+          },
+          "total_credit_xof": {
+            "type": "string"
+          },
+          "balanced": {
+            "type": "boolean"
+          },
+          "existing_opening_entry": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BalanceSheetControl"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "can_draft": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AnnualClosingDraftRequest": {
+        "type": "object",
+        "required": [
+          "acknowledged_warnings"
+        ],
+        "properties": {
+          "acknowledged_warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AnnualClosingDraftResult": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "source_fiscal_year_id",
+          "target_fiscal_year_id",
+          "entry_id",
+          "status",
+          "journal_code",
+          "entry_date",
+          "result_xof",
+          "total_debit_xof",
+          "total_credit_xof",
+          "line_count"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "source_fiscal_year_id": {
+            "type": "string"
+          },
+          "target_fiscal_year_id": {
+            "type": "string"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "journal_code": {
+            "type": "string"
+          },
+          "entry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "result_xof": {
+            "type": "string"
+          },
+          "total_debit_xof": {
+            "type": "string"
+          },
+          "total_credit_xof": {
+            "type": "string"
+          },
+          "line_count": {
+            "type": "integer"
           }
         }
       }

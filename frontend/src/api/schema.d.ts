@@ -1367,6 +1367,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/reports/balance-sheet": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Bilan SYSCOHADA et comparatif N-1
+         * @description Exige le scope read, tenant du principal seulement. Bilan SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED jusqu'à la date d'arrêté, jamais figé : actif brut/amortissements/net, passif net, comparatif N-1, modèle specs/syscohada_balance_sheet.yaml (verified: false, à valider par l'expert-comptable, ligne CJ1 ajoutée au tableau officiel). Routage par le sens du solde ; comptes non affectés inclus dans le total général de leur côté et contrôlés. CJ calculé sur les classes 6, 7 et 8 de l'exercice (égal à XI du compte de résultat à la clôture), CJ1 soldes des comptes de résultat antérieurs. Écart actif-passif rendu tel quel, jamais absorbé. Montants i64 XOF en string.
+         */
+        get: operations["getBalanceSheetReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/balance-sheet.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Bilan en CSV
+         * @description Exige le scope read, tenant du principal seulement. Bilan SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED jusqu'à la date d'arrêté, jamais figé : actif brut/amortissements/net, passif net, comparatif N-1, modèle specs/syscohada_balance_sheet.yaml (verified: false, à valider par l'expert-comptable, ligne CJ1 ajoutée au tableau officiel). Routage par le sens du solde ; comptes non affectés inclus dans le total général de leur côté et contrôlés. CJ calculé sur les classes 6, 7 et 8 de l'exercice (égal à XI du compte de résultat à la clôture), CJ1 soldes des comptes de résultat antérieurs. Écart actif-passif rendu tel quel, jamais absorbé. Montants i64 XOF en string. CSV même calcul : ref;libelle;brut_xof;amortissements_xof;net_xof;net_n1_xof, section ACTIF puis PASSIF, séparateur ;.
+         */
+        get: operations["getBalanceSheetCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/periods": {
         parameters: {
             query?: never;
@@ -1605,6 +1645,46 @@ export interface paths {
          * @description Exige le scope hitl, audit FISCAL_YEAR_OPENING_POSTED. Comptabilisation explicite du brouillon courant selon les règles existantes. Double envoi : 409 opening_already_posted, aucun doublon.
          */
         post: operations["postOpeningImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/closing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Aperçu de clôture annuelle et report N+1
+         * @description Exige le scope read, tenant du principal seulement. Aperçu du report : soldes cumulés classes 1 à 5 au dernier jour de l'exercice source lus au grand livre (jamais au bilan), ligne de résultat sur le compte déclaré au modèle, lignes proposées pour l'à-nouveaux N+1, exclusions motivées, contrôles et conditions nommées, can_draft. N'écrit rien, ne refuse rien.
+         */
+        get: operations["getAnnualClosingPreview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/closing/draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Générer le brouillon d'à-nouveaux N+1 calculé
+         * @description Exige le scope hitl, tenant du principal seulement, audit FISCAL_YEAR_CARRY_FORWARD_DRAFTED. Crée le brouillon d'à-nouveaux de l'exercice cible contigu par le chemin existant (journal OPENING, premier jour N+1, opening_import.source=closing_carry_forward), ne comptabilise rien. Refus 409 nommés : source non clos, cible absente/non contiguë/non ouverte, à-nouveau déjà présent, source sans écriture POSTED, compte de report non imputable, report déséquilibré. Avertissement non acquitté : 400 nommé. Comptabilisation par la route opening/post existante.
+         */
+        post: operations["draftAnnualClosingCarryForward"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4350,6 +4430,122 @@ export interface components {
             disclaimer: string;
             model: components["schemas"]["IncomeStatementModelInfo"];
         };
+        BalanceSheetLine: {
+            ref: string;
+            label: string;
+            /** @enum {string} */
+            kind: "LINE" | "SUBTOTAL";
+            gross_xof: string | null;
+            depreciation_xof: string | null;
+            net_xof: string;
+            net_n1_xof: string | null;
+            accounts: string[];
+            note: string | null;
+        };
+        BalanceSheetSide: {
+            lines: components["schemas"]["BalanceSheetLine"][];
+        };
+        BalanceSheetComparative: {
+            /** Format: date */
+            as_of: string;
+            fiscal_year: components["schemas"]["FiscalYear"];
+        };
+        BalanceSheetResult: {
+            net_xof: string;
+            profit_account: string;
+            loss_account: string;
+        };
+        BalanceSheetUnmappedAccount: {
+            account_code: string;
+            amount_xof: string;
+        };
+        BalanceSheetUnmappedSide: {
+            amount_xof: string;
+            accounts: components["schemas"]["BalanceSheetUnmappedAccount"][];
+        };
+        BalanceSheetUnmapped: {
+            actif: components["schemas"]["BalanceSheetUnmappedSide"];
+            passif: components["schemas"]["BalanceSheetUnmappedSide"];
+        };
+        BalanceSheetTotals: {
+            actif_xof: string;
+            passif_xof: string;
+            gap_xof: string;
+            balanced: boolean;
+        };
+        BalanceSheetControl: {
+            code: string;
+            /** @enum {string} */
+            severity: "info" | "warning" | "error";
+            count: number;
+            amount_xof: string | null;
+            accounts: string[];
+            refs: string[];
+            target_screen: string | null;
+            message: string;
+        };
+        BalanceSheetReport: {
+            tenant_id: string;
+            /** Format: date */
+            as_of: string;
+            fiscal_year: components["schemas"]["FiscalYear"];
+            comparative: components["schemas"]["BalanceSheetComparative"] | null;
+            actif: components["schemas"]["BalanceSheetSide"];
+            passif: components["schemas"]["BalanceSheetSide"];
+            result: components["schemas"]["BalanceSheetResult"];
+            unmapped: components["schemas"]["BalanceSheetUnmapped"];
+            totals: components["schemas"]["BalanceSheetTotals"];
+            controls: components["schemas"]["BalanceSheetControl"][];
+            disclaimer: string;
+            model: components["schemas"]["IncomeStatementModelInfo"];
+        };
+        AnnualClosingLine: {
+            account_code: string;
+            label: string;
+            debit_xof: string;
+            credit_xof: string;
+            /** @enum {string} */
+            source: "BALANCE" | "RESULT";
+        };
+        AnnualClosingExcluded: {
+            account_code: string;
+            amount_xof: string;
+            reason: string;
+        };
+        AnnualClosingPreview: {
+            tenant_id: string;
+            source_fiscal_year: components["schemas"]["FiscalYear"];
+            target_fiscal_year: components["schemas"]["FiscalYear"] | null;
+            result: components["schemas"]["BalanceSheetResult"];
+            lines: components["schemas"]["AnnualClosingLine"][];
+            excluded: components["schemas"]["AnnualClosingExcluded"][];
+            total_debit_xof: string;
+            total_credit_xof: string;
+            balanced: boolean;
+            existing_opening_entry: {
+                [key: string]: unknown;
+            } | null;
+            controls: components["schemas"]["BalanceSheetControl"][];
+            warnings: string[];
+            can_draft: boolean;
+        };
+        AnnualClosingDraftRequest: {
+            acknowledged_warnings: string[];
+        };
+        AnnualClosingDraftResult: {
+            tenant_id: string;
+            source_fiscal_year_id: string;
+            target_fiscal_year_id: string;
+            entry_id: string;
+            status: string;
+            journal_code: string;
+            /** Format: date */
+            entry_date: string;
+            result_xof: string;
+            total_debit_xof: string;
+            total_credit_xof: string;
+            line_count: number;
+        };
     };
     responses: {
         /** @description Requete invalide */
@@ -7016,6 +7212,70 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    getBalanceSheetReport: {
+        parameters: {
+            query?: {
+                /** @description Exercice arrêté à sa fin (comparatif = exercice précédent). Mutuellement exclusif avec as_of. */
+                fiscal_year_id?: string;
+                /** @description Date d'arrêté YYYY-MM-DD, doit tomber dans un exercice déclaré sinon 400 nommé. */
+                as_of?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bilan */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BalanceSheetReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getBalanceSheetCsv: {
+        parameters: {
+            query?: {
+                /** @description Exercice arrêté à sa fin (comparatif = exercice précédent). Mutuellement exclusif avec as_of. */
+                fiscal_year_id?: string;
+                /** @description Date d'arrêté YYYY-MM-DD, doit tomber dans un exercice déclaré sinon 400 nommé. */
+                as_of?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bilan CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     listPeriods: {
         parameters: {
             query?: {
@@ -7409,6 +7669,67 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OpeningPostResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getAnnualClosingPreview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                fiscal_year_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Aperçu de clôture annuelle */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnnualClosingPreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    draftAnnualClosingCarryForward: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                fiscal_year_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnnualClosingDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Brouillon d'à-nouveaux N+1 créé */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnnualClosingDraftResult"];
                 };
             };
             400: components["responses"]["BadRequest"];
