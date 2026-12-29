@@ -6295,6 +6295,602 @@
           }
         }
       }
+    },
+    "/tenants/{tenant_id}/cash-registers": {
+      "get": {
+        "operationId": "listCashRegisters",
+        "summary": "Caisses du dossier",
+        "description": "Exige le scope read, tenant du principal seulement. Caisses (comptes financiers kind CASH, compte 57x, journal de genre CASH), solde théorique lu dans le grand livre (lignes POSTED du 57x), date et écart du dernier arrêté, nombre de lignes du cahier non rapprochées. N'écrit rien.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Caisses du dossier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashRegisterList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createCashRegister",
+        "summary": "Créer une caisse",
+        "description": "Exige le scope hitl, audit CASH_REGISTER_CREATED. Compte 57x postable, journal de genre CASH (CA par défaut), comptes d'écart facultatifs saisis par le cabinet (postables, distincts du compte de caisse, aucun compte codé en dur). 400 nommés : compte hors 57x, non postable, déjà pris par une autre caisse du dossier, journal non CASH.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCashRegisterRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Caisse créée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashRegisterResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/cash-registers/{register_id}": {
+      "patch": {
+        "operationId": "patchCashRegister",
+        "summary": "Modifier une caisse",
+        "description": "Exige le scope hitl, audit CASH_REGISTER_UPDATED. Libellé, activation, comptes d'écart (null efface). Compte 57x refusé en 409 nommé dès qu'une écriture de caisse ou une ligne de cahier existe.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "register_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchCashRegisterRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Caisse modifiée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashRegisterResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/cash-registers/{register_id}/book/preview": {
+      "post": {
+        "operationId": "previewCashBook",
+        "summary": "Aperçu du cahier de caisse (CSV)",
+        "description": "Exige le scope hitl. Analyse le CSV (séparateurs ; et ,, BOM, en-tête reconnu, montant signé entier XOF sans séparateur de milliers, référence facultative) : lignes acceptées et refusées numérotées, total, doublons de référence. N'écrit rien.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "register_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CashBookImportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Aperçu du cahier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashBookPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/cash-registers/{register_id}/book": {
+      "post": {
+        "operationId": "importCashBook",
+        "summary": "Importer le cahier de caisse (CSV)",
+        "description": "Exige le scope hitl, audit CASH_BOOK_IMPORTED. Tout-ou-rien : document source (canal UPLOAD, doc_type nul, empreinte sha256 du fichier, même fichier refusé deux fois), lignes de relevé du compte de caisse, suggestions du moteur de rapprochement existant. Même référence sur la même caisse refusée, aucun import partiel.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "register_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CashBookImportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Cahier importé",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashBookImported"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts": {
+      "get": {
+        "operationId": "listCashCounts",
+        "summary": "Arrêtés de caisse",
+        "description": "Exige le scope read. Arrêtés immuables : date, compté, théorique (grand livre POSTED du 57x jusqu'à la date incluse), écart, régularisation, justificatifs, avertissements acquittés.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "register_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Arrêtés de la caisse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashCountList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createCashCount",
+        "summary": "Enregistrer un arrêté de caisse",
+        "description": "Exige le scope hitl, audit CASH_COUNT_RECORDED. Théorique figé depuis le grand livre, écart = compté - théorique. 409 si mois clos (period_closed) ou hors exercice (entry_outside_fiscal_year). Lignes du cahier non rapprochées à la date : avertissement acquittable et tracé, jamais bloquant. Justificatifs : documents déjà présents dans le dossier.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "register_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCashCountRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Arrêté enregistré",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashCountResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts/{count_id}/variance": {
+      "post": {
+        "operationId": "draftCashVariance",
+        "summary": "Brouillon de régularisation d'écart",
+        "description": "Exige le scope hitl, audit CASH_VARIANCE_DRAFTED. Manque : débit du compte de manque, crédit du 57x ; excédent inverse, sur le journal de caisse. 400 nommé si comptes d'écart non configurés ou écart nul, 409 si déjà régularisé. Jamais comptabilisé d'office.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "register_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "count_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Brouillon d'écart créé",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashVarianceResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts/{count_id}/variance/post": {
+      "post": {
+        "operationId": "postCashVariance",
+        "summary": "Comptabiliser la régularisation d'écart",
+        "description": "Exige le scope hitl, audit CASH_VARIANCE_POSTED. Geste explicite, 409 en double envoi et sur mois clos, recalcul des suggestions de rapprochement.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "register_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "count_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Régularisation comptabilisée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CashVarianceResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts.csv": {
+      "get": {
+        "operationId": "cashCountsCsv",
+        "summary": "Arrêtés de caisse en CSV",
+        "description": "Exige le scope read. Mêmes chiffres que l'écran.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "register_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Arrêtés en CSV",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -14067,6 +14663,501 @@
               }
             }
           }
+        },
+        "CashRegister": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "CASH"
+              ]
+            },
+            "ledger_account_code": {
+              "type": "string"
+            },
+            "journal_code": {
+              "type": "string"
+            },
+            "is_active": {
+              "type": "boolean"
+            },
+            "cash_shortage_account_code": {
+              "type": "string",
+              "nullable": true
+            },
+            "cash_overage_account_code": {
+              "type": "string",
+              "nullable": true
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "theoretical_balance_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "unmatched_line_count": {
+              "type": "integer"
+            },
+            "last_count": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "count_date": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "counted_xof": {
+                  "type": "string",
+                  "description": "Montant XOF entier en chaîne"
+                },
+                "theoretical_xof": {
+                  "type": "string",
+                  "description": "Montant XOF entier en chaîne"
+                },
+                "variance_xof": {
+                  "type": "string",
+                  "description": "Montant XOF entier en chaîne"
+                }
+              },
+              "nullable": true
+            }
+          },
+          "required": [
+            "id",
+            "label",
+            "kind",
+            "ledger_account_code",
+            "journal_code",
+            "is_active",
+            "cash_shortage_account_code",
+            "cash_overage_account_code",
+            "created_at"
+          ]
+        },
+        "CashRegisterList": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "cash_registers": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/CashRegister"
+              }
+            }
+          },
+          "required": [
+            "tenant_id",
+            "cash_registers"
+          ]
+        },
+        "CashRegisterResult": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "cash_register": {
+              "$ref": "#/components/schemas/CashRegister"
+            }
+          },
+          "required": [
+            "tenant_id",
+            "cash_register"
+          ]
+        },
+        "CreateCashRegisterRequest": {
+          "type": "object",
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "ledger_account_code": {
+              "type": "string"
+            },
+            "journal_code": {
+              "type": "string"
+            },
+            "cash_shortage_account_code": {
+              "type": "string",
+              "nullable": true
+            },
+            "cash_overage_account_code": {
+              "type": "string",
+              "nullable": true
+            }
+          },
+          "required": [
+            "label",
+            "ledger_account_code"
+          ]
+        },
+        "PatchCashRegisterRequest": {
+          "type": "object",
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "is_active": {
+              "type": "boolean"
+            },
+            "ledger_account_code": {
+              "type": "string"
+            },
+            "cash_shortage_account_code": {
+              "type": "string",
+              "nullable": true
+            },
+            "cash_overage_account_code": {
+              "type": "string",
+              "nullable": true
+            }
+          }
+        },
+        "CashBookImportRequest": {
+          "type": "object",
+          "properties": {
+            "csv": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "csv"
+          ]
+        },
+        "CashBookLine": {
+          "type": "object",
+          "properties": {
+            "line": {
+              "type": "integer"
+            },
+            "value_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "label": {
+              "type": "string"
+            },
+            "amount_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "reference": {
+              "type": "string",
+              "nullable": true
+            },
+            "duplicate_reference": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "line",
+            "value_date",
+            "label",
+            "amount_xof",
+            "reference",
+            "duplicate_reference"
+          ]
+        },
+        "CashBookError": {
+          "type": "object",
+          "properties": {
+            "line": {
+              "type": "integer"
+            },
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "line",
+            "code",
+            "message"
+          ]
+        },
+        "CashBookPreview": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "cash_register_id": {
+              "type": "string"
+            },
+            "valid": {
+              "type": "boolean"
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/CashBookLine"
+              }
+            },
+            "errors": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/CashBookError"
+              }
+            },
+            "total_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "line_count": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "valid",
+            "lines",
+            "errors",
+            "total_xof",
+            "line_count"
+          ]
+        },
+        "CashBookImported": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "cash_register_id": {
+              "type": "string"
+            },
+            "document_id": {
+              "type": "string"
+            },
+            "line_count": {
+              "type": "integer"
+            },
+            "total_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "suggestions_generated": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "tenant_id",
+            "cash_register_id",
+            "document_id",
+            "line_count",
+            "total_xof",
+            "suggestions_generated"
+          ]
+        },
+        "CashCountWarning": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "count": {
+              "type": "integer"
+            },
+            "as_of": {
+              "type": "string",
+              "format": "date"
+            },
+            "acknowledged": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "code",
+            "count",
+            "acknowledged"
+          ]
+        },
+        "CashCount": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "count_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "counted_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "theoretical_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "variance_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "note": {
+              "type": "string",
+              "nullable": true
+            },
+            "variance_entry_id": {
+              "type": "string",
+              "nullable": true
+            },
+            "variance_entry_status": {
+              "type": "string",
+              "nullable": true
+            },
+            "variance_posted_at": {
+              "type": "string",
+              "nullable": true
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "created_by": {
+              "type": "string"
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/CashCountWarning"
+              }
+            },
+            "document_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "count_date",
+            "counted_xof",
+            "theoretical_xof",
+            "variance_xof",
+            "note",
+            "variance_entry_id",
+            "variance_entry_status",
+            "variance_posted_at",
+            "created_at",
+            "created_by",
+            "warnings",
+            "document_ids"
+          ]
+        },
+        "CashCountList": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "cash_register_id": {
+              "type": "string"
+            },
+            "counts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/CashCount"
+              }
+            }
+          },
+          "required": [
+            "tenant_id",
+            "cash_register_id",
+            "counts"
+          ]
+        },
+        "CashCountResult": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "cash_register_id": {
+              "type": "string"
+            },
+            "count": {
+              "$ref": "#/components/schemas/CashCount"
+            }
+          },
+          "required": [
+            "tenant_id",
+            "cash_register_id",
+            "count"
+          ]
+        },
+        "CreateCashCountRequest": {
+          "type": "object",
+          "properties": {
+            "count_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "counted_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "note": {
+              "type": "string",
+              "nullable": true
+            },
+            "document_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "acknowledge_unmatched": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "count_date",
+            "counted_xof"
+          ]
+        },
+        "CashVarianceResult": {
+          "type": "object",
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "cash_register_id": {
+              "type": "string"
+            },
+            "count": {
+              "$ref": "#/components/schemas/CashCount"
+            },
+            "entry_id": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "DRAFT",
+                "POSTED"
+              ]
+            }
+          },
+          "required": [
+            "tenant_id",
+            "cash_register_id",
+            "count",
+            "entry_id",
+            "status"
+          ]
         }
     }
   }

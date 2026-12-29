@@ -53,6 +53,7 @@ MIGRATIONS = {
         ROOT / "migrations/0039_fiscal_years.sql",
         ROOT / "migrations/0040_tenant_memberships.sql",
         ROOT / "migrations/0041_assets.sql",
+        ROOT / "migrations/sqlite/0042_cash_registers.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -97,6 +98,7 @@ MIGRATIONS = {
         ROOT / "migrations/0039_fiscal_years.sql",
         ROOT / "migrations/0040_tenant_memberships.sql",
         ROOT / "migrations/0041_assets.sql",
+        ROOT / "migrations/pg/0042_cash_registers.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
@@ -157,6 +159,7 @@ def apply_sqlite(database_url):
                 "0009_authentication.sql",
                 "0021_senegal_draft_tenant_config.sql",
                 "0028_demo_link_operator_targets_cascade.sql",
+                "0042_cash_registers.sql",
             )
             try:
                 if rebuilds_tables:
@@ -301,6 +304,7 @@ def check_schema(database_url):
                 "0009_authentication.sql",
                 "0021_senegal_draft_tenant_config.sql",
                 "0028_demo_link_operator_targets_cascade.sql",
+                "0042_cash_registers.sql",
             )
             if rebuilds_tables:
                 sqlite_connection.execute("PRAGMA foreign_keys = OFF")

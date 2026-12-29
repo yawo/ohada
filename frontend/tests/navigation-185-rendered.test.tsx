@@ -19,6 +19,7 @@ const EXPECTED = [
   { label: "États", href: "/etats" },
   { label: "TVA", href: "/etats/tva" },
   { label: "Rapprochement", href: "/reconciliation" },
+  { label: "Caisse", href: "/caisse" },
   { label: "Retenues TG", href: "/withholdings" },
   { label: "Tiers", href: "/tiers" },
   { label: "Clôture", href: "/cloture" },
@@ -53,6 +54,8 @@ function mockApi(route: string) {
       return Response.json({ tasks: [], counts: { open: 0, blocked: 0, total: 0 } })
     if (path === `/tenants/${TENANT}/financial-accounts`)
       return Response.json({ financial_accounts: [] })
+    if (path === `/tenants/${TENANT}/cash-registers`)
+      return Response.json({ tenant_id: TENANT, cash_registers: [] })
     if (path === `/tenants/${TENANT}/journal-entries`)
       return Response.json({ entries: [] })
     if (path === `/tenants/${TENANT}/reports/trial-balance`)

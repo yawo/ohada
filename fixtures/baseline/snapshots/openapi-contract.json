@@ -128,6 +128,32 @@
     "/tenants/{tenant_id}/assets/{asset_id}/disposal/post": [
       "post"
     ],
+    "/tenants/{tenant_id}/cash-registers": [
+      "get",
+      "post"
+    ],
+    "/tenants/{tenant_id}/cash-registers/{register_id}": [
+      "patch"
+    ],
+    "/tenants/{tenant_id}/cash-registers/{register_id}/book": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/cash-registers/{register_id}/book/preview": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts": [
+      "get",
+      "post"
+    ],
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts.csv": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts/{count_id}/variance": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/cash-registers/{register_id}/counts/{count_id}/variance/post": [
+      "post"
+    ],
     "/tenants/{tenant_id}/depreciations/{period}": [
       "get",
       "post"
@@ -318,6 +344,19 @@
     "AttachThirdPartyRequest",
     "AttachThirdPartyResponse",
     "AuditEntry",
+    "CashBookError",
+    "CashBookImportRequest",
+    "CashBookImported",
+    "CashBookLine",
+    "CashBookPreview",
+    "CashCount",
+    "CashCountList",
+    "CashCountResult",
+    "CashCountWarning",
+    "CashRegister",
+    "CashRegisterList",
+    "CashRegisterResult",
+    "CashVarianceResult",
     "CloseFiscalYearRequest",
     "ClosePeriodRequest",
     "CorrectionLineInput",
@@ -325,6 +364,8 @@
     "CorrectionResponse",
     "CountResponse",
     "CreateAssetRequest",
+    "CreateCashCountRequest",
+    "CreateCashRegisterRequest",
     "CreateFinancialAccountRequest",
     "CreateTenantRequest",
     "CreateTenantResponse",
@@ -392,6 +433,7 @@
     "OpeningImportResult",
     "OpeningPostResult",
     "PatchAssetRequest",
+    "PatchCashRegisterRequest",
     "PeriodCloseResult",
     "PeriodControl",
     "PeriodControls",
@@ -472,5 +514,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "8f8b80c386a2e6bc8d6f9cc206269be8a6f8bcdc52f59f627d3b1e977277f2b7"
+  "sha256_canonical": "7541f4550b038545e273754c0418ebd77e3dde211dc283ef2cecf44122a35a07"
 }

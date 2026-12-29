@@ -39,6 +39,7 @@ use uuid::Uuid;
 pub(crate) mod assets;
 pub(crate) mod auth;
 mod cabinet;
+pub(crate) mod cash;
 pub(crate) mod files_settings;
 pub(crate) mod fiscal_identity;
 pub(crate) mod fiscal_years;
@@ -1377,6 +1378,14 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/assets/:asset_id/disposal/post",
     "/tenants/:tenant_id/depreciations/:period",
     "/tenants/:tenant_id/depreciations/:period/post",
+    "/tenants/:tenant_id/cash-registers",
+    "/tenants/:tenant_id/cash-registers/:register_id",
+    "/tenants/:tenant_id/cash-registers/:register_id/book/preview",
+    "/tenants/:tenant_id/cash-registers/:register_id/book",
+    "/tenants/:tenant_id/cash-registers/:register_id/counts",
+    "/tenants/:tenant_id/cash-registers/:register_id/counts/:count_id/variance",
+    "/tenants/:tenant_id/cash-registers/:register_id/counts/:count_id/variance/post",
+    "/tenants/:tenant_id/cash-registers/:register_id/counts.csv",
 ];
 
 async fn openapi_spec() -> impl IntoResponse {
@@ -2647,6 +2656,38 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/depreciations/:period/post",
             post(assets::post_depreciation),
+        )
+        .route(
+            "/tenants/:tenant_id/cash-registers",
+            get(cash::list_cash_registers).post(cash::create_cash_register),
+        )
+        .route(
+            "/tenants/:tenant_id/cash-registers/:register_id",
+            patch(cash::patch_cash_register),
+        )
+        .route(
+            "/tenants/:tenant_id/cash-registers/:register_id/book/preview",
+            post(cash::preview_cash_book),
+        )
+        .route(
+            "/tenants/:tenant_id/cash-registers/:register_id/book",
+            post(cash::import_cash_book),
+        )
+        .route(
+            "/tenants/:tenant_id/cash-registers/:register_id/counts",
+            get(cash::list_cash_counts).post(cash::create_cash_count),
+        )
+        .route(
+            "/tenants/:tenant_id/cash-registers/:register_id/counts/:count_id/variance",
+            post(cash::draft_cash_variance),
+        )
+        .route(
+            "/tenants/:tenant_id/cash-registers/:register_id/counts/:count_id/variance/post",
+            post(cash::post_cash_variance),
+        )
+        .route(
+            "/tenants/:tenant_id/cash-registers/:register_id/counts.csv",
+            get(cash::cash_counts_csv),
         )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
@@ -4473,6 +4514,7 @@ async fn attach_third_party_task(
 
 #[derive(Deserialize)]
 struct ResolutionRequest {
+    #[serde(default)]
     note: Option<String>,
 }
 
@@ -5184,6 +5226,10 @@ struct CreateFinancialAccountRequest {
     external_ref: Option<String>,
     ledger_account_code: String,
     journal_code: String,
+    #[serde(default)]
+    cash_shortage_account_code: Option<String>,
+    #[serde(default)]
+    cash_overage_account_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -5238,11 +5284,41 @@ fn validate_financial_account(account: &CreateFinancialAccountRequest) -> Result
                 }
             }
         }
+        "CASH" => {
+            if !ledger_code.starts_with("57") {
+                return Err(bad_request(
+                    "cash financial account requires a 57x ledger account",
+                ));
+            }
+            if account.mm_operator.is_some() {
+                return Err(bad_request(
+                    "cash financial account must not carry a mobile money operator",
+                ));
+            }
+            for code in [
+                account.cash_shortage_account_code.as_deref(),
+                account.cash_overage_account_code.as_deref(),
+            ] {
+                if code == Some(ledger_code) {
+                    return Err(bad_request(
+                        "cash variance account must differ from the cash ledger account",
+                    ));
+                }
+            }
+        }
         _ => {
             return Err(bad_request(
-                "financial account kind must be BANK or MOBILE_MONEY",
+                "financial account kind must be BANK, MOBILE_MONEY or CASH",
             ))
         }
+    }
+    if account.kind != "CASH"
+        && (account.cash_shortage_account_code.is_some()
+            || account.cash_overage_account_code.is_some())
+    {
+        return Err(bad_request(
+            "cash variance accounts are only for CASH financial accounts",
+        ));
     }
     Ok(())
 }
@@ -5375,8 +5451,9 @@ pub(crate) async fn create_tenant_inner(
         sqlx::query(
             "INSERT INTO financial_accounts \
              (id, tenant_id, kind, label, mm_operator, external_ref, \
-              ledger_account_code, journal_code, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CAST(CURRENT_TIMESTAMP AS TEXT))",
+              ledger_account_code, journal_code, created_at, \
+              cash_shortage_account_code, cash_overage_account_code) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CAST(CURRENT_TIMESTAMP AS TEXT), $9, $10)",
         )
         .bind(&account_id)
         .bind(&tenant_id)
@@ -5386,6 +5463,8 @@ pub(crate) async fn create_tenant_inner(
         .bind(&account.external_ref)
         .bind(&account.ledger_account_code)
         .bind(&account.journal_code)
+        .bind(&account.cash_shortage_account_code)
+        .bind(&account.cash_overage_account_code)
         .execute(&mut *tx)
         .await?;
         created_accounts.push(json!({
@@ -6365,6 +6444,7 @@ fn parse_entry_kind(value: &str) -> Option<EntryKind> {
         "SALES_INVOICE" => Some(EntryKind::SalesInvoice),
         "BANK_STATEMENT" => Some(EntryKind::BankStatement),
         "MOBILE_MONEY_STATEMENT" => Some(EntryKind::MobileMoneyStatement),
+        "CASH_ENTRY" => Some(EntryKind::CashEntry),
         _ => None,
     }
 }
@@ -6429,6 +6509,9 @@ fn entry_generation_error(error: EntryGenerationError) -> ApiError {
         ),
         EntryGenerationError::MissingFinancialAccountPrincipal => bad_request(
             "statement entries require a principal line on the configured financial account",
+        ),
+        EntryGenerationError::MissingCashPrincipal => bad_request(
+            "cash entries require a principal line on the configured 57x account",
         ),
         EntryGenerationError::InvalidMobileMoneyFee => {
             bad_request("mobile money fees must be separate lines posted to account 6317")
@@ -6685,6 +6768,42 @@ async fn submit_journal_entry(
                 },
             )
         }
+        "CASH" => {
+            // Plusieurs caisses peuvent partager le journal CA sur des
+            // comptes 57x distincts : la caisse visée est celle dont le
+            // compte porte la ligne principale de l'écriture.
+            let principal_accounts: Vec<&str> = draft_lines
+                .iter()
+                .filter(|line| line.role == LineRole::Principal)
+                .map(|line| line.account.as_str())
+                .collect();
+            let registers: Vec<String> = sqlx::query_scalar(
+                "SELECT ledger_account_code FROM financial_accounts \
+                 WHERE tenant_id = $1 AND journal_code = $2 AND kind = 'CASH' \
+                 ORDER BY ledger_account_code",
+            )
+            .bind(&tenant_id)
+            .bind(&journal_code)
+            .fetch_all(&state.pool)
+            .await?;
+            if registers.is_empty() {
+                return Err(bad_request("journal has no linked financial account"));
+            }
+            let ledger_account = registers
+                .iter()
+                .find(|code| principal_accounts.contains(&code.as_str()))
+                .cloned()
+                .unwrap_or_else(|| registers[0].clone());
+            let ledger_account =
+                AccountCode::new(&ledger_account).map_err(|_| ApiError::internal())?;
+            (
+                EntryKind::CashEntry,
+                JournalRoute::Cash {
+                    journal_code: journal_code.clone(),
+                    ledger_account,
+                },
+            )
+        }
         _ => {
             return Err(bad_request("journal kind cannot receive submitted entries"));
         }
@@ -6794,6 +6913,7 @@ async fn submit_journal_entry(
             EntryKind::SalesInvoice => "SALES_INVOICE",
             EntryKind::BankStatement => "BANK_STATEMENT",
             EntryKind::MobileMoneyStatement => "MOBILE_MONEY_STATEMENT",
+            EntryKind::CashEntry => "CASH_ENTRY",
         },
         "unverified_tax_rule_ids": context.unverified_tax_rule_ids,
         "decision_amount_xof": decision_amount.to_string(),
@@ -7148,7 +7268,23 @@ mod tests {
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, kind TEXT NOT NULL,
                  label TEXT NOT NULL, mm_operator TEXT, external_ref TEXT,
                  ledger_account_code TEXT NOT NULL, journal_code TEXT NOT NULL,
-                 is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+                 is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
+                 cash_shortage_account_code TEXT, cash_overage_account_code TEXT
+             );
+             CREATE UNIQUE INDEX uq_cash_register_ledger
+               ON financial_accounts (tenant_id, ledger_account_code) WHERE kind = 'CASH';
+             CREATE TABLE cash_counts (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+                 financial_account_id TEXT NOT NULL, count_date TEXT NOT NULL,
+                 counted_xof INTEGER NOT NULL, theoretical_xof INTEGER NOT NULL,
+                 variance_xof INTEGER NOT NULL, note TEXT,
+                 variance_entry_id TEXT, variance_posted_at TEXT,
+                 created_at TEXT NOT NULL, created_by TEXT NOT NULL,
+                 created_note_json TEXT NOT NULL DEFAULT '{}'
+             );
+             CREATE TABLE cash_count_documents (
+                 count_id TEXT NOT NULL, document_id TEXT NOT NULL,
+                 position INTEGER NOT NULL, PRIMARY KEY (count_id, document_id)
              );
              CREATE TABLE statement_lines (
                  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
@@ -7257,7 +7393,12 @@ mod tests {
              ('28', 'Amortissements', 2, 'CREDIT', 0),
              ('283', 'Amortissements des bâtiments', 2, 'CREDIT', 1),
              ('284', 'Amortissements du matériel', 2, 'CREDIT', 1),
+             ('57', 'Caisse', 5, 'DEBIT', 0),
              ('571', 'Caisse siège social', 5, 'DEBIT', 1),
+             ('572', 'Caisse agence', 5, 'DEBIT', 1),
+             ('658', 'Charges diverses', 6, 'DEBIT', 1),
+             ('702', 'Ventes de produits finis', 7, 'CREDIT', 1),
+             ('758', 'Produits divers', 7, 'CREDIT', 1),
              ('681', 'Dotations aux amortissements d''exploitation', 6, 'DEBIT', 1),
              ('812', 'Valeurs comptables des cessions', 8, 'DEBIT', 1),
              ('822', 'Produits des cessions', 8, 'CREDIT', 1)",
@@ -16377,6 +16518,667 @@ mod tests {
     /// régénération, cession cinq lignes, prorata du mois de
     /// cession, extourne de cession puis mise au rebut, contrôle
     /// registre/grand livre, CSV, scopes et isolation.
+    #[tokio::test]
+    async fn cash_register_book_count_variance_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        for (id, tenant, actor, token, scopes) in [
+            (
+                "tok-cash-read-b",
+                "tenant-b",
+                "reader-b",
+                "token-cash-read-b",
+                "read",
+            ),
+            (
+                "tok-cash-hitl-b",
+                "tenant-b",
+                "hitl-b",
+                "token-cash-hitl-b",
+                "hitl",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'now')",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(actor)
+            .bind(hash_token(&tokens.hash_key, token)?)
+            .bind(scopes)
+            .execute(&pool)
+            .await?;
+        }
+        sqlx::raw_sql(
+            "INSERT INTO fiscal_years \
+             (id, tenant_id, label, start_date, end_date, status, created_at) \
+             VALUES ('fy-cash-b', 'tenant-b', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now');",
+        ).execute(&pool).await?;
+        let registers_uri = "/tenants/tenant-b/cash-registers";
+        // Isolation et scope.
+        let (status, _) = fetch_json_req(app.clone(), &tokens.a, "GET", registers_uri, "").await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let create_body = r#"{"label":"Caisse siège","ledger_account_code":"571","journal_code":"CA","cash_shortage_account_code":"658","cash_overage_account_code":"758"}"#;
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-cash-read-b",
+            "POST",
+            registers_uri,
+            create_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Refus de création nommés.
+        for (body, code) in [
+            (
+                r#"{"label":"X","ledger_account_code":"521"}"#,
+                "cash_ledger_account_not_57x",
+            ),
+            (
+                r#"{"label":"X","ledger_account_code":"57"}"#,
+                "cash_ledger_account_not_postable",
+            ),
+            (
+                r#"{"label":"X","ledger_account_code":"571","journal_code":"BQ"}"#,
+                "cash_journal_not_cash_kind",
+            ),
+            (
+                r#"{"label":"X","ledger_account_code":"571","cash_shortage_account_code":"571"}"#,
+                "cash_variance_account_is_ledger",
+            ),
+        ] {
+            let (status, refused) = fetch_json_req(
+                app.clone(),
+                "token-cash-hitl-b",
+                "POST",
+                registers_uri,
+                body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {refused}");
+            assert_eq!(refused["code"], code, "{body}");
+        }
+        // Journal CA sans caisse rattachée (tenant-a) : 400 nommé.
+        let cash_entry = r#"{"journal_code":"CA","entry_date":"2026-12-01","description":"Vente comptant","confidence_bp":9900,"entry_kind":"CASH_ENTRY","lines":[{"account_code":"571","side":"DEBIT","amount_xof":"20000","line_role":"PRINCIPAL"},{"account_code":"702","side":"CREDIT","amount_xof":"20000","line_role":"OTHER","third_party_id":"tp-supplier-tenant-b"}]}"#;
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/tenants/tenant-a/journal-entries",
+            cash_entry,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no linked financial account"),
+            "{refused}"
+        );
+        // Création + doublon de compte.
+        let (status, created) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            registers_uri,
+            create_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let register_id = created["cash_register"]["id"]
+            .as_str()
+            .expect("register id")
+            .to_owned();
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            registers_uri,
+            create_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "cash_ledger_account_taken");
+        // Écriture de caisse acceptée et comptabilisée ; sans ligne
+        // principale au 57x, refusée.
+        let (status, entry) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            cash_entry,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{entry}");
+        assert_eq!(entry["status"], "POSTED", "{entry}");
+        // Lendemain comptabilisé et écriture en attente : tous deux
+        // exclus du théorique de l'arrêté du 2026-12-02.
+        for (body, expected) in [
+            (
+                r#"{"journal_code":"CA","entry_date":"2026-12-03","description":"Vente lendemain","confidence_bp":9900,"entry_kind":"CASH_ENTRY","lines":[{"account_code":"571","side":"DEBIT","amount_xof":"5000","line_role":"PRINCIPAL"},{"account_code":"702","side":"CREDIT","amount_xof":"5000","line_role":"OTHER","third_party_id":"tp-supplier-tenant-b"}]}"#,
+                "POSTED",
+            ),
+            (
+                r#"{"journal_code":"CA","entry_date":"2026-12-02","description":"Vente à valider","confidence_bp":1000,"entry_kind":"CASH_ENTRY","lines":[{"account_code":"571","side":"DEBIT","amount_xof":"7000","line_role":"PRINCIPAL"},{"account_code":"702","side":"CREDIT","amount_xof":"7000","line_role":"OTHER","third_party_id":"tp-supplier-tenant-b"}]}"#,
+                "PENDING_HITL",
+            ),
+        ] {
+            let (status, entry) = fetch_json_req(
+                app.clone(),
+                "token-cash-hitl-b",
+                "POST",
+                "/tenants/tenant-b/journal-entries",
+                body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{entry}");
+            assert_eq!(entry["status"], expected, "{entry}");
+        }
+        let no_principal = r#"{"journal_code":"CA","entry_date":"2026-12-01","description":"Sans principal","confidence_bp":9900,"lines":[{"account_code":"571","side":"DEBIT","amount_xof":"1000","line_role":"OTHER"},{"account_code":"702","side":"CREDIT","amount_xof":"1000","line_role":"OTHER","third_party_id":"tp-supplier-tenant-b"}]}"#;
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            no_principal,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        // Cahier : aperçu sans écriture, import, doublons refusés.
+        let book_uri = format!("{registers_uri}/{register_id}/book");
+        let csv = "date;libelle;montant;reference\n2026-12-01;Vente comptant;20000;C1\n2026-12-02;Sortie caisse;-3000;C2\n";
+        let csv_body = json!({ "csv": csv }).to_string();
+        let (status, preview) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("{book_uri}/preview"),
+            &csv_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["valid"], true);
+        assert_eq!(preview["total_xof"], "17000");
+        let lines_before: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM statement_lines WHERE financial_account_id = $1",
+        )
+        .bind(&register_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(lines_before, 0, "l'aperçu n'écrit rien");
+        let (status, imported) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &book_uri,
+            &csv_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+        assert_eq!(imported["line_count"], 2);
+        assert_eq!(imported["suggestions_generated"], 1, "{imported}");
+        // Même fichier : 409 ; même référence, autre fichier : 400.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &book_uri,
+            &csv_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "cash_book_already_imported");
+        let dup_body = json!({ "csv": "2026-12-03;Autre;1000;C1\n" }).to_string();
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &book_uri,
+            &dup_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "cash_book_duplicate_reference");
+        // Rapprochement : suggestion puis MATCHED via la route existante.
+        let (status, book) = fetch_json_req(
+            app.clone(),
+            "token-cash-read-b",
+            "GET",
+            &format!("/tenants/tenant-b/financial-accounts/{register_id}/statement-lines"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{book}");
+        let line_id = book["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .find(|l| l["amount_xof"] == "20000")
+            .expect("ligne caisse")["id"]
+            .as_str()
+            .expect("line id")
+            .to_owned();
+        let (status, suggestions) = fetch_json_req(
+            app.clone(),
+            "token-cash-read-b",
+            "GET",
+            &format!("/tenants/tenant-b/match-suggestions?statement_line_id={line_id}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{suggestions}");
+        let suggestion = suggestions["suggestions"][0].clone();
+        let suggestion_id = suggestion["id"].as_str().expect("suggestion id").to_owned();
+        let (status, matched) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("/tenants/tenant-b/statement-lines/{line_id}/match"),
+            &json!({ "suggestion_id": suggestion_id }).to_string(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{matched}");
+        // Recalcul après comptabilisation : la sortie du lendemain
+        // crée une suggestion pour la ligne C2 ; son extourne la retire.
+        let sortie_id = book["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .find(|l| l["amount_xof"] == "-3000")
+            .expect("ligne sortie")["id"]
+            .as_str()
+            .expect("sortie id")
+            .to_owned();
+        let (status, sortie) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            "/tenants/tenant-b/journal-entries",
+            r#"{"journal_code":"CA","entry_date":"2026-12-03","description":"Sortie caisse","confidence_bp":9900,"entry_kind":"CASH_ENTRY","lines":[{"account_code":"658","side":"DEBIT","amount_xof":"3000","line_role":"OTHER","third_party_id":"tp-supplier-tenant-b"},{"account_code":"571","side":"CREDIT","amount_xof":"3000","line_role":"PRINCIPAL"}]}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{sortie}");
+        assert_eq!(sortie["status"], "POSTED", "{sortie}");
+        let sortie_entry_id = sortie["id"].as_str().expect("sortie entry").to_owned();
+        let (status, suggestions) = fetch_json_req(
+            app.clone(),
+            "token-cash-read-b",
+            "GET",
+            &format!("/tenants/tenant-b/match-suggestions?statement_line_id={sortie_id}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{suggestions}");
+        assert!(
+            suggestions["suggestions"]
+                .as_array()
+                .expect("suggestions")
+                .iter()
+                .any(|s| s["candidate_entry_id"] == sortie_entry_id),
+            "{suggestions}"
+        );
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("/entries/{sortie_entry_id}/reverse"),
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        let (status, suggestions) = fetch_json_req(
+            app.clone(),
+            "token-cash-read-b",
+            "GET",
+            &format!("/tenants/tenant-b/match-suggestions?statement_line_id={sortie_id}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{suggestions}");
+        assert!(
+            suggestions["suggestions"]
+                .as_array()
+                .expect("suggestions")
+                .iter()
+                .all(|s| s["candidate_entry_id"] != sortie_entry_id),
+            "{suggestions}"
+        );
+        // Wave sur une caisse : 409 nommé, aucune ligne créée.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("/tenants/tenant-b/financial-accounts/{register_id}/wave-sync"),
+            r#"{"from_date":"2026-12-01","to_date":"2026-12-01"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "cash_register_wave_sync_refused");
+        // Arrêté : théorique grand livre 20000 (brouillon et lendemain
+        // exclus), compté 17000, écart -3000, avertissement tracé.
+        let counts_uri = format!("{registers_uri}/{register_id}/counts");
+        let (status, count) = fetch_json_req(app.clone(), "token-cash-hitl-b", "POST", &counts_uri,
+            r#"{"count_date":"2026-12-02","counted_xof":"17000","note":"Comptage du soir","document_ids":["doc-tenant-b"],"acknowledge_unmatched":true}"#).await?;
+        assert_eq!(status, StatusCode::CREATED, "{count}");
+        assert_eq!(count["count"]["theoretical_xof"], "20000");
+        assert_eq!(count["count"]["variance_xof"], "-3000");
+        assert_eq!(
+            count["count"]["warnings"][0]["code"],
+            "unmatched_cash_book_lines"
+        );
+        assert_eq!(count["count"]["warnings"][0]["acknowledged"], true);
+        let count_id = count["count"]["id"].as_str().expect("count id").to_owned();
+        // Second arrêté à la même date accepté, les deux visibles.
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &counts_uri,
+            r#"{"count_date":"2026-12-02","counted_xof":"20000"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, counts) =
+            fetch_json_req(app.clone(), "token-cash-read-b", "GET", &counts_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{counts}");
+        assert_eq!(counts["counts"].as_array().map(Vec::len), Some(2));
+        // Régularisation : brouillon équilibré, double brouillon 409,
+        // comptabilisation, double comptabilisation 409.
+        let variance_uri = format!("{counts_uri}/{count_id}/variance");
+        let (status, draft) =
+            fetch_json_req(app.clone(), "token-cash-hitl-b", "POST", &variance_uri, "").await?;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+        assert_eq!(draft["status"], "DRAFT");
+        let (status, refused) =
+            fetch_json_req(app.clone(), "token-cash-hitl-b", "POST", &variance_uri, "").await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        let (status, posted) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("{variance_uri}/post"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        assert_eq!(posted["status"], "POSTED");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("{variance_uri}/post"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        // Théorique suivant intègre la régularisation : 20000
+        // + 5000 (lendemain) - 3000 (sortie) + 3000 (extourne)
+        // - 3000 (régularisation) = 22000 ; l'attente de 7000 exclue.
+        let (status, list) =
+            fetch_json_req(app.clone(), "token-cash-read-b", "GET", registers_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(
+            list["cash_registers"][0]["theoretical_balance_xof"],
+            "22000"
+        );
+        assert_eq!(
+            list["cash_registers"][0]["last_count"]["count_date"],
+            "2026-12-02"
+        );
+        // Mois clos : arrêté refusé 409 period_closed.
+        sqlx::raw_sql(
+            "INSERT INTO accounting_periods \
+             (id, tenant_id, period_key, period_start, period_end, status, closed_at, closed_by) \
+             VALUES ('per-cash-b', 'tenant-b', '2026-11', '2026-11-01', '2026-11-30', 'CLOSED', 'now', 'test');",
+        ).execute(&pool).await?;
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &counts_uri,
+            r#"{"count_date":"2026-11-15","counted_xof":"0"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "period_closed");
+        // Hors exercice : 409 entry_outside_fiscal_year.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &counts_uri,
+            r#"{"count_date":"2027-01-15","counted_xof":"0"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "entry_outside_fiscal_year");
+        // Écriture de caisse sur mois clos / hors exercice : 409 nommés.
+        for (date, code) in [
+            ("2026-11-15", "period_closed"),
+            ("2027-01-15", "entry_outside_fiscal_year"),
+        ] {
+            let body = cash_entry.replace("2026-12-01", date);
+            let (status, refused) = fetch_json_req(
+                app.clone(),
+                "token-cash-hitl-b",
+                "POST",
+                "/tenants/tenant-b/journal-entries",
+                &body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{date} {refused}");
+            assert_eq!(refused["code"], code, "{date}");
+        }
+        // Journaux OD et AN toujours refusés en saisie directe.
+        for journal in ["OD", "AN"] {
+            let body = cash_entry.replace("\"CA\"", &format!("\"{journal}\""));
+            let (status, refused) = fetch_json_req(
+                app.clone(),
+                "token-cash-hitl-b",
+                "POST",
+                "/tenants/tenant-b/journal-entries",
+                &body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{journal} {refused}");
+        }
+        // Ignore, split (refusé comme pour la banque : frais Mobile
+        // Money seulement) et allocations sur des lignes de cahier.
+        let extra_body = json!({
+            "csv": "2026-12-04;Encaissement ventile;4000;C3\n2026-12-04;Petite sortie;-1000;C4\n"
+        })
+        .to_string();
+        let (status, imported) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &book_uri,
+            &extra_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{imported}");
+        let mut alloc_entry_ids = Vec::new();
+        for amount in ["4000", "2500", "1500"] {
+            let body = format!(
+                r#"{{"journal_code":"CA","entry_date":"2026-12-04","description":"Encaissement {amount}","confidence_bp":9900,"entry_kind":"CASH_ENTRY","lines":[{{"account_code":"571","side":"DEBIT","amount_xof":"{amount}","line_role":"PRINCIPAL"}},{{"account_code":"702","side":"CREDIT","amount_xof":"{amount}","line_role":"OTHER","third_party_id":"tp-supplier-tenant-b"}}]}}"#
+            );
+            let (status, entry) = fetch_json_req(
+                app.clone(),
+                "token-cash-hitl-b",
+                "POST",
+                "/tenants/tenant-b/journal-entries",
+                &body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{entry}");
+            assert_eq!(entry["status"], "POSTED", "{entry}");
+            alloc_entry_ids.push(entry["id"].as_str().expect("entry id").to_owned());
+        }
+        let (status, book) = fetch_json_req(
+            app.clone(),
+            "token-cash-read-b",
+            "GET",
+            &format!("/tenants/tenant-b/financial-accounts/{register_id}/statement-lines"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{book}");
+        let line_by_ref = |reference: &str| {
+            book["lines"]
+                .as_array()
+                .expect("lines")
+                .iter()
+                .find(|l| l["bank_ref"] == reference)
+                .expect("ligne par référence")["id"]
+                .as_str()
+                .expect("line id")
+                .to_owned()
+        };
+        let alloc_line_id = line_by_ref("C3");
+        let ignore_line_id = line_by_ref("C4");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("/tenants/tenant-b/statement-lines/{alloc_line_id}/split"),
+            r#"{"fee_amount":"100"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        let (status, allocated) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("/tenants/tenant-b/statement-lines/{alloc_line_id}/allocations"),
+            &json!({
+                "allocations": [
+                    { "entry_id": alloc_entry_ids[1], "amount_xof": "2500" },
+                    { "entry_id": alloc_entry_ids[2], "amount_xof": "1500" }
+                ]
+            })
+            .to_string(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{allocated}");
+        assert_eq!(allocated["match_status"], "MATCHED");
+        assert_eq!(allocated["allocations"].as_array().map(Vec::len), Some(2));
+        let (status, ignored) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("/tenants/tenant-b/statement-lines/{ignore_line_id}/ignore"),
+            "{}",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{ignored}");
+        assert_eq!(ignored["match_status"], "IGNORED");
+        // Sans comptes d'écart configurés : écart affiché, aucun
+        // brouillon proposé (400 nommé).
+        let (status, created) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            registers_uri,
+            r#"{"label":"Caisse agence","ledger_account_code":"572","journal_code":"CA"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let agency_id = created["cash_register"]["id"]
+            .as_str()
+            .expect("agency id")
+            .to_owned();
+        let agency_counts = format!("{registers_uri}/{agency_id}/counts");
+        let (status, count) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &agency_counts,
+            r#"{"count_date":"2026-12-04","counted_xof":"1000"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{count}");
+        assert_eq!(count["count"]["variance_xof"], "1000");
+        let agency_count_id = count["count"]["id"]
+            .as_str()
+            .expect("agency count id")
+            .to_owned();
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "POST",
+            &format!("{agency_counts}/{agency_count_id}/variance"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "cash_variance_accounts_not_configured");
+        // Scopes sur les dix routes : read ne gesticule pas, hitl ne
+        // lit pas ; isolation inter-dossier sur les dix routes.
+        let read_routes = [
+            registers_uri.to_owned(),
+            counts_uri.clone(),
+            format!("{registers_uri}/{register_id}/counts.csv"),
+        ];
+        let hitl_routes: Vec<(&str, String, &str)> = vec![
+            ("POST", registers_uri.to_owned(), create_body),
+            (
+                "PATCH",
+                format!("{registers_uri}/{register_id}"),
+                r#"{"label":"Caisse siège"}"#,
+            ),
+            ("POST", format!("{book_uri}/preview"), &csv_body),
+            ("POST", book_uri.clone(), &csv_body),
+            (
+                "POST",
+                counts_uri.clone(),
+                r#"{"count_date":"2026-12-04","counted_xof":"0"}"#,
+            ),
+            ("POST", variance_uri.clone(), ""),
+            ("POST", format!("{variance_uri}/post"), ""),
+        ];
+        for uri in &read_routes {
+            let (status, _) =
+                fetch_json_req(app.clone(), "token-cash-hitl-b", "GET", uri, "").await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "hitl GET {uri}");
+            let (status, _) = fetch_json_req(app.clone(), &tokens.a, "GET", uri, "").await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "autre dossier GET {uri}");
+        }
+        for (method, uri, body) in &hitl_routes {
+            let (status, _) =
+                fetch_json_req(app.clone(), "token-cash-read-b", method, uri, body).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "read {method} {uri}");
+            let (status, _) = fetch_json_req(app.clone(), &tokens.a, method, uri, body).await?;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "autre dossier {method} {uri}"
+            );
+        }
+        // PATCH compte 57x : même compte accepté, changement refusé
+        // en 409 nommé (cahier + écritures existent).
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "PATCH",
+            &format!("{registers_uri}/{register_id}"),
+            r#"{"ledger_account_code":"571"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "même compte : {refused}");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-cash-hitl-b",
+            "PATCH",
+            &format!("{registers_uri}/{register_id}"),
+            r#"{"ledger_account_code":"572"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "cash_ledger_account_locked");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn assets_depreciation_disposal_full_cycle() -> Result<()> {
         let (app, pool, tokens) = test_app().await?;
