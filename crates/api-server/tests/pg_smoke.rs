@@ -6439,7 +6439,7 @@ async fn pg_smoke_income_statement() -> Result<()> {
     // vente, rabais, achats, personnel, compte hors modèle (699),
     // à-nouveau portant un compte de résultat (701).
     sqlx::raw_sql(&format!(
-        "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+        "INSERT INTO accounts (code, label, class, normal_balance, is_postable)          VALUES ('699', 'Compte hors modèle fictif', 6, 'DEBIT', 1)          ON CONFLICT (code) DO NOTHING;          INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
          ('fy-is-2025-{s}', '{tenant}', 'Exercice 2025', '2025-01-01', '2025-12-31', 'CLOSED', 'now'), \
          ('fy-is-2026-{s}', '{tenant}', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now'); \
          INSERT INTO journal_entries \
