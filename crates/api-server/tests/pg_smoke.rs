@@ -6748,3 +6748,163 @@ async fn pg_smoke_balance_sheet_and_closing() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+/// #217 : notes annexes + flux de trésorerie sur PostgreSQL 17 —
+/// note calculée, note « Néant », trésorerie d'ouverture depuis
+/// l'à-nouveau, bouclage bilan, isolation inter-dossier,
+/// agrégats CAST BIGINT relus en i64.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_notes_annexes_and_cash_flow() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-nc-pg-{s}");
+    let other_tenant = format!("tenant-nc-pg-other-{s}");
+    let token = format!("token-nc-pg-{s}");
+    let other_token = format!("token-nc-pg-other-{s}");
+    let state = AppState::new(pool.clone(), vec![9u8; 32])?;
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "admin-nc-pg".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "admin-nc-pg-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: Some(core_accounting::CountryCode::Tg),
+            },
+        ])
+        .await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query(
+            "INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) \
+             VALUES ($1, $2, $3, $4, 1) ON CONFLICT DO NOTHING",
+        )
+        .bind(&tenant)
+        .bind(&journal.code)
+        .bind(&journal.label)
+        .bind(journal.kind.as_db_str())
+        .execute(&pool)
+        .await?;
+    }
+    // À-nouveau (banque 500 000, immobilisation 200 000,
+    // amortissement 50 000, capital 650 000), vente, encaissement,
+    // acquisition, emprunt : mêmes chiffres que le scénario e2e.
+    sqlx::raw_sql(&format!(
+        "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+         ('fy-nc-2026-{s}', '{tenant}', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now'); \
+         INSERT INTO journal_entries \
+         (id, tenant_id, journal_code, entry_date, description, status, created_at) VALUES \
+         ('nc-opening-{s}', '{tenant}', 'AN', '2026-01-01', 'a-nouveaux PG', 'PENDING_HITL', 'now'), \
+         ('nc-sale-{s}', '{tenant}', 'VE', '2026-03-05', 'vente PG', 'PENDING_HITL', 'now'), \
+         ('nc-receipt-{s}', '{tenant}', 'BQ', '2026-03-10', 'encaissement PG', 'PENDING_HITL', 'now'), \
+         ('nc-asset-{s}', '{tenant}', 'HA', '2026-04-01', 'acquisition PG', 'PENDING_HITL', 'now'), \
+         ('nc-loan-{s}', '{tenant}', 'BQ', '2026-05-01', 'emprunt PG', 'PENDING_HITL', 'now'); \
+         INSERT INTO journal_lines \
+         (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id) VALUES \
+         ('jl-nc-o1-{s}', 'nc-opening-{s}', 1, '521', 500000, 0, 'OTHER', '{tenant}'), \
+         ('jl-nc-o2-{s}', 'nc-opening-{s}', 2, '241', 200000, 0, 'OTHER', '{tenant}'), \
+         ('jl-nc-o3-{s}', 'nc-opening-{s}', 3, '2841', 0, 50000, 'OTHER', '{tenant}'), \
+         ('jl-nc-o4-{s}', 'nc-opening-{s}', 4, '101', 0, 650000, 'OTHER', '{tenant}'), \
+         ('jl-nc-s1-{s}', 'nc-sale-{s}', 1, '411', 118000, 0, 'OTHER', '{tenant}'), \
+         ('jl-nc-s2-{s}', 'nc-sale-{s}', 2, '702', 0, 100000, 'OTHER', '{tenant}'), \
+         ('jl-nc-s3-{s}', 'nc-sale-{s}', 3, '443', 0, 18000, 'OTHER', '{tenant}'), \
+         ('jl-nc-r1-{s}', 'nc-receipt-{s}', 1, '521', 118000, 0, 'OTHER', '{tenant}'), \
+         ('jl-nc-r2-{s}', 'nc-receipt-{s}', 2, '411', 0, 118000, 'OTHER', '{tenant}'), \
+         ('jl-nc-a1-{s}', 'nc-asset-{s}', 1, '241', 100000, 0, 'OTHER', '{tenant}'), \
+         ('jl-nc-a2-{s}', 'nc-asset-{s}', 2, '521', 0, 100000, 'OTHER', '{tenant}'), \
+         ('jl-nc-l1-{s}', 'nc-loan-{s}', 1, '521', 100000, 0, 'OTHER', '{tenant}'), \
+         ('jl-nc-l2-{s}', 'nc-loan-{s}', 2, '162', 0, 100000, 'OTHER', '{tenant}');"
+    ))
+    .execute(&pool)
+    .await?;
+    for entry in ["nc-opening", "nc-sale", "nc-receipt", "nc-asset", "nc-loan"] {
+        sqlx::query(
+            "UPDATE journal_entries SET status = 'POSTED', posted_at = entry_date \
+             WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(format!("{entry}-{s}"))
+        .bind(&tenant)
+        .execute(&pool)
+        .await?;
+    }
+    let app = router(state);
+    let notes_uri =
+        format!("/tenants/{tenant}/reports/notes-annexes?fiscal_year_id=fy-nc-2026-{s}");
+    let (status, notes) = request(app.clone(), &token, "GET", &notes_uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{notes}");
+    assert_eq!(notes["notes"].as_array().map(Vec::len), Some(36));
+    let note_of = |numero: u64| {
+        notes["notes"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["numero"] == numero).cloned())
+            .expect("note présente")
+    };
+    assert_eq!(note_of(3)["statut"], "CALCULE");
+    let net = note_of(3)["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["ref"] == "NET").cloned())
+        .expect("ligne NET note 3");
+    assert_eq!(net["montant_xof"], "250000", "300 000 - 50 000");
+    assert_eq!(note_of(7)["statut"], "NEANT");
+    assert_eq!(note_of(1)["statut"], "A_COMPLETER");
+    let codes: Vec<&str> = notes["controls"]
+        .as_array()
+        .expect("controls")
+        .iter()
+        .filter_map(|control| control["code"].as_str())
+        .collect();
+    assert!(!codes.contains(&"NOTE_DIVERGENCE"), "{codes:?}");
+
+    let cash_uri = format!("/tenants/{tenant}/reports/cash-flow?fiscal_year_id=fy-nc-2026-{s}");
+    let (status, cash) = request(app.clone(), &token, "GET", &cash_uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{cash}");
+    assert_eq!(cash["treasury"]["opening_xof"], "500000");
+    assert_eq!(cash["treasury"]["closing_xof"], "618000");
+    assert_eq!(cash["treasury"]["variation_xof"], "118000");
+    let line_of = |reference: &str| {
+        cash["lines"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["ref"] == reference).cloned())
+            .expect("poste présent")
+    };
+    assert_eq!(line_of("ZA")["montant_xof"], "118000");
+    assert_eq!(line_of("ZB")["montant_xof"], "-100000");
+    assert_eq!(line_of("ZC")["montant_xof"], "100000");
+    assert_eq!(line_of("ZD")["montant_xof"], "118000");
+    let cash_codes: Vec<&str> = cash["controls"]
+        .as_array()
+        .expect("controls")
+        .iter()
+        .filter_map(|control| control["code"].as_str())
+        .collect();
+    for code in [
+        "CASH_FLOW_UNRECONCILED",
+        "CASH_FLOW_VS_BALANCE_SHEET",
+        "CASH_FLOW_RESULT_MISMATCH",
+    ] {
+        assert!(!cash_codes.contains(&code), "{cash_codes:?}");
+    }
+    // Isolation inter-dossier sur les deux écrans.
+    let (status, _) = request(app.clone(), &other_token, "GET", &notes_uri, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = request(app, &other_token, "GET", &cash_uri, "").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}

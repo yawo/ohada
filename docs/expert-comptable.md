@@ -645,8 +645,8 @@ stocks de marchandises (RB), écart documenté sur la ligne même. Un dossier
 en régime **SMT** reçoit un avertissement nommé — le modèle est celui du
 système normal — et l'état est calculé quand même, jamais refusé.
 
-Ce qui n'est **pas** fait : bilan, tableau des flux de trésorerie, notes
-annexes, ratios, comparaison N-2, budget, PDF officiel, signature ou dépôt.
+Ce qui n'est **pas** fait : ratios, comparaison N-2, budget, PDF officiel,
+signature ou dépôt.
 Et surtout : la correspondance postes/comptes est reprise du tableau de
 correspondance du Journal officiel de l'OHADA, **structure à valider par
 l'expert-comptable** — l'écran porte la mention, le modèle est marqué non
@@ -693,6 +693,68 @@ l'export le disent. Le côté actif vient du tableau officiel de
 l'OHADA ; le côté passif suit la correspondance usuelle, la
 colonne des comptes étant illisible dans la transcription
 publique consultée. Ne déposez pas ce bilan tel quel.
+
+## Les notes annexes
+
+L'écran **Notes annexes** (dans les états) présente les 36 notes du
+système normal dans l'ordre officiel, calculées depuis les écritures
+comptabilisées de l'exercice choisi (ou d'une période libre). Rien n'est
+figé : un exercice clôturé réaffiche les mêmes chiffres, et l'export CSV
+porte les mêmes lignes que l'écran.
+
+Chaque note a un statut, jamais un blanc :
+
+- **Calculée** : au moins une ligne non nulle, tableau affiché. Certaines
+  lignes sont recoupées avec le bilan ou le compte de résultat du même
+  exercice ; si le recoupement diverge, un contrôle nommé
+  `NOTE_DIVERGENCE` donne la note, le poste et les deux montants. Rien
+  n'est corrigé en silence.
+- **« Néant »** : toutes les lignes à zéro. Le mot « Néant » est écrit en
+  toutes lettres à l'écran et dans le CSV, jamais un blanc ni un zéro nu.
+- **À compléter par le cabinet** : le contenu n'est pas porté par
+  l'application (dettes garanties, informations obligatoires, répartition
+  du résultat, indicateurs financiers, informations sociales et
+  environnementales, tables des codes). Aucun texte n'est inventé ; le
+  contrôle `NOTES_A_COMPLETER` liste ces notes.
+
+Un contrôle de couverture liste aussi les lignes qu'aucun compte postable
+du plan ne couvre aujourd'hui : une ligne à zéro peut alors signifier
+« compte absent du plan », pas « aucun mouvement ». Un dossier en régime
+SMT reçoit l'avertissement nommé et les notes sont calculées quand même.
+
+**Limite assumée** : structure à valider par l'expert-comptable, modèle
+non vérifié. Les sous-notes officielles (3A–3E, 8A, 15A/15B, 16A–16C,
+27A/27B) sont regroupées sous leur numéro principal pour garder une
+numérotation continue de 1 à 36.
+
+## Le tableau des flux de trésorerie
+
+L'écran **Flux de trésorerie** (dans les états) calcule le tableau des
+flux du système normal sur l'exercice choisi (ou une période libre) :
+trésorerie nette à l'ouverture, flux opérationnels, d'investissement et
+de financement, variation, trésorerie nette à la clôture. Rien n'est
+figé, et l'export CSV porte les mêmes lignes que l'écran.
+
+- **Convention** : débit moins crédit. Un encaissement est positif, un
+  décaissement négatif. Le résultat net du tableau est donc l'opposé du
+  résultat du compte de résultat, et un contrôle le vérifie.
+- **Ouverture** : les à-nouveaux de l'exercice forment la trésorerie
+  d'ouverture et ne sont jamais un flux ; sans à-nouveau, ce sont les
+  soldes avant la période. Quand un à-nouveau existe, il remplace les
+  soldes antérieurs (comme au bilan) pour ne jamais compter deux fois.
+- **Bouclages nommés** : la trésorerie de clôture égale la trésorerie
+  nette du bilan à la même date, et les trois blocs égalent la variation.
+  Tout écart produit un contrôle nommé avec son montant ; aucune ligne
+  d'équilibrage n'est jamais inventée. Sans aucun flux, l'écran dit
+  « Aucun flux sur l'exercice. »
+- **Présentation** : les postes regroupent chaque compte hors trésorerie
+  dans exactement un bloc, en variation nette ; la capacité
+  d'autofinancement n'est pas isolée en ligne officielle séparée.
+  Un dossier SMT reçoit l'avertissement nommé, tableau calculé quand
+  même.
+
+**Limite assumée** : structure à valider par l'expert-comptable, modèle
+non vérifié. Ne déposez pas ce tableau tel quel.
 
 ## Clôturer l'année et reporter le résultat
 

@@ -42,6 +42,7 @@ pub(crate) mod auth;
 pub(crate) mod balance_sheet;
 mod cabinet;
 pub(crate) mod cash;
+pub(crate) mod cash_flow;
 pub(crate) mod files_settings;
 pub(crate) mod fiscal_identity;
 pub(crate) mod fiscal_years;
@@ -49,6 +50,7 @@ pub(crate) mod income_statement;
 pub mod ingestion;
 pub(crate) mod lettrage;
 pub mod migrations;
+pub(crate) mod notes_annexes;
 pub(crate) mod periods;
 pub(crate) mod reconciliation;
 pub(crate) mod statements;
@@ -1335,6 +1337,10 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/reports/income-statement.csv",
     "/tenants/:tenant_id/reports/balance-sheet",
     "/tenants/:tenant_id/reports/balance-sheet.csv",
+    "/tenants/:tenant_id/reports/notes-annexes",
+    "/tenants/:tenant_id/reports/notes-annexes.csv",
+    "/tenants/:tenant_id/reports/cash-flow",
+    "/tenants/:tenant_id/reports/cash-flow.csv",
     "/tenants/:tenant_id/documents/:doc_id/file",
     "/tenants/:tenant_id/settings",
     "/tenants/:tenant_id/financial-accounts",
@@ -2501,6 +2507,22 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/reports/balance-sheet.csv",
             get(balance_sheet::balance_sheet_csv),
+        )
+        .route(
+            "/tenants/:tenant_id/reports/notes-annexes",
+            get(notes_annexes::notes_annexes),
+        )
+        .route(
+            "/tenants/:tenant_id/reports/notes-annexes.csv",
+            get(notes_annexes::notes_annexes_csv),
+        )
+        .route(
+            "/tenants/:tenant_id/reports/cash-flow",
+            get(cash_flow::cash_flow),
+        )
+        .route(
+            "/tenants/:tenant_id/reports/cash-flow.csv",
+            get(cash_flow::cash_flow_csv),
         )
         .route("/tenants/:tenant_id/journals", get(list_journals))
         .route(
@@ -17036,6 +17058,440 @@ mod tests {
     /// toujours disponible. Pack CI injecté dans ce test seulement
     /// (mappings 4401-4407 non vérifiés, comme le test #111) : les
     /// comptes de l'état viennent du pack injecté, pas du code.
+    /// #217 : notes annexes et tableau des flux bout en bout sur
+    /// état persisté. Dossier vide (notes NEANT et A_COMPLETER,
+    /// aucun flux), dossier avec à-nouveaux, ventes, achats,
+    /// encaissement, paiement, acquisition, dotation, emprunt et
+    /// remboursement : bouclages trésorerie et bilan, résultat
+    /// contre XI, notes recoupées avec bilan et compte de
+    /// résultat, période libre, 400/401/403/404 nommés, CSV
+    /// identiques au JSON, chiffres et CSV identiques avant et
+    /// après clôture, régime SMT calculé avec avertissement.
+    #[tokio::test]
+    async fn notes_annexes_and_cash_flow_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        assert_eq!(seed_accounts(&pool).await?, 283);
+        sqlx::raw_sql(
+            "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+             ('fy217-a-2026', 'tenant-a', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now'), \
+             ('fy217-b-2026', 'tenant-b', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let control_codes = |report: &Value| -> Vec<String> {
+            report["controls"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| row["code"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let note_of = |report: &Value, numero: i64| {
+            report["notes"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["numero"] == numero).cloned())
+                .expect("note présente")
+        };
+        let row_of = |report: &Value, numero: i64, reference: &str| {
+            note_of(report, numero)["rows"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["ref"] == reference).cloned())
+                .expect("ligne de note présente")
+        };
+        let line_of = |report: &Value, reference: &str| {
+            report["lines"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["ref"] == reference).cloned())
+                .expect("poste présent")
+        };
+
+        // --- Dossier vide SMT (tenant-b) : Néant explicites.
+        sqlx::query("UPDATE tenants SET accounting_regime = 'SMT' WHERE id = 'tenant-b'")
+            .execute(&pool)
+            .await?;
+        let (status, empty_notes) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/notes-annexes?fiscal_year_id=fy217-b-2026",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{empty_notes}");
+        let notes = empty_notes["notes"].as_array().expect("notes");
+        assert_eq!(notes.len(), 36);
+        for (index, note) in notes.iter().enumerate() {
+            assert_eq!(note["numero"], index as i64 + 1, "ordre officiel continu");
+            assert!(
+                ["NEANT", "A_COMPLETER"].contains(&note["statut"].as_str().expect("statut")),
+                "{note}"
+            );
+        }
+        assert_eq!(note_of(&empty_notes, 3)["statut"], "NEANT");
+        assert_eq!(note_of(&empty_notes, 2)["statut"], "A_COMPLETER");
+        assert_eq!(
+            note_of(&empty_notes, 2)["rows"].as_array().map(Vec::len),
+            Some(0),
+            "aucun texte inventé"
+        );
+        assert!(control_codes(&empty_notes).contains(&"NOTES_A_COMPLETER".to_owned()));
+        assert!(control_codes(&empty_notes).contains(&"SMT_REGIME".to_owned()));
+        assert!(
+            empty_notes["controls"]
+                .as_array()
+                .expect("controls")
+                .iter()
+                .all(|control| control["code"] == "SMT_REGIME" || control["severity"] != "warning"),
+            "aucun contrôle bloquant sur dossier vide : {empty_notes}"
+        );
+        let (status, empty_cash) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/reports/cash-flow?fiscal_year_id=fy217-b-2026",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{empty_cash}");
+        assert_eq!(empty_cash["treasury"]["opening_xof"], "0");
+        assert_eq!(empty_cash["treasury"]["closing_xof"], "0");
+        assert_eq!(empty_cash["treasury"]["variation_xof"], "0");
+        assert!(empty_cash["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .all(|line| line["montant_xof"] == "0"));
+        assert!(control_codes(&empty_cash).contains(&"NO_CASH_FLOW".to_owned()));
+        assert!(empty_cash["controls"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .any(|control| control["message"] == "Aucun flux sur l'exercice."));
+
+        // --- Tenant-a 2026 : à-nouveaux et mouvements complets.
+        for (id, journal, date, lines) in [
+            (
+                "n217-opening",
+                "AN",
+                "2026-01-01",
+                vec![
+                    ("521", 500_000, 0, "OTHER"),
+                    ("241", 200_000, 0, "OTHER"),
+                    ("284", 0, 50_000, "OTHER"),
+                    ("101", 0, 650_000, "OTHER"),
+                ],
+            ),
+            (
+                "n217-sale",
+                "VE",
+                "2026-03-05",
+                vec![
+                    ("411", 118_000, 0, "THIRD_PARTY"),
+                    ("701", 0, 100_000, "PRINCIPAL"),
+                    ("4431", 0, 18_000, "VAT_OUTPUT"),
+                ],
+            ),
+            (
+                "n217-purchase",
+                "HA",
+                "2026-03-06",
+                vec![
+                    ("601", 40_000, 0, "PRINCIPAL"),
+                    ("401", 0, 40_000, "THIRD_PARTY"),
+                ],
+            ),
+            (
+                "n217-encaissement",
+                "BQ",
+                "2026-03-10",
+                vec![
+                    ("521", 118_000, 0, "OTHER"),
+                    ("411", 0, 118_000, "THIRD_PARTY"),
+                ],
+            ),
+            (
+                "n217-paiement",
+                "BQ",
+                "2026-03-11",
+                vec![
+                    ("401", 40_000, 0, "THIRD_PARTY"),
+                    ("521", 0, 40_000, "OTHER"),
+                ],
+            ),
+            (
+                "n217-asset",
+                "OD",
+                "2026-04-01",
+                vec![("241", 100_000, 0, "OTHER"), ("521", 0, 100_000, "OTHER")],
+            ),
+            (
+                "n217-depreciation",
+                "OD",
+                "2026-12-31",
+                vec![("681", 30_000, 0, "OTHER"), ("284", 0, 30_000, "OTHER")],
+            ),
+            (
+                "n217-emprunt",
+                "BQ",
+                "2026-05-01",
+                vec![("521", 100_000, 0, "OTHER"), ("162", 0, 100_000, "OTHER")],
+            ),
+            (
+                "n217-remboursement",
+                "BQ",
+                "2026-06-01",
+                vec![("162", 25_000, 0, "OTHER"), ("521", 0, 25_000, "OTHER")],
+            ),
+        ] {
+            seed_report_entry(&pool, "tenant-a", id, journal, date, "POSTED", None, &lines).await?;
+        }
+
+        let notes_uri = "/tenants/tenant-a/reports/notes-annexes?fiscal_year_id=fy217-a-2026";
+        let cash_uri = "/tenants/tenant-a/reports/cash-flow?fiscal_year_id=fy217-a-2026";
+        let (status, notes_report) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", notes_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{notes_report}");
+        assert_eq!(note_of(&notes_report, 3)["statut"], "CALCULE");
+        assert_eq!(row_of(&notes_report, 3, "OUV")["montant_xof"], "200000");
+        assert_eq!(row_of(&notes_report, 3, "AUG")["montant_xof"], "100000");
+        assert_eq!(row_of(&notes_report, 3, "CLOT")["montant_xof"], "300000");
+        assert_eq!(row_of(&notes_report, 3, "AMORT")["montant_xof"], "80000");
+        assert_eq!(row_of(&notes_report, 3, "NET")["montant_xof"], "220000");
+        assert_eq!(row_of(&notes_report, 3, "NET")["restates"]["ref"], "AZ");
+        assert_eq!(
+            note_of(&notes_report, 7)["statut"],
+            "NEANT",
+            "clients soldés"
+        );
+        assert_eq!(row_of(&notes_report, 11, "NET")["montant_xof"], "553000");
+        assert_eq!(
+            row_of(&notes_report, 14, "RESULTAT")["montant_xof"],
+            "30000"
+        );
+        assert_eq!(row_of(&notes_report, 21, "CA")["montant_xof"], "100000");
+        assert_eq!(
+            row_of(&notes_report, 22, "ACHATS_MARCH")["montant_xof"],
+            "-40000"
+        );
+        assert!(
+            !control_codes(&notes_report).contains(&"NOTE_DIVERGENCE".to_owned()),
+            "notes recoupées avec bilan et compte de résultat : {notes_report}"
+        );
+        assert!(notes_report["disclaimer"]
+            .as_str()
+            .expect("disclaimer")
+            .contains("structure à valider par l'expert-comptable"));
+        assert_eq!(notes_report["model"]["verified"], false);
+
+        let (status, cash_report) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", cash_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{cash_report}");
+        assert_eq!(cash_report["treasury"]["opening_xof"], "500000");
+        assert_eq!(cash_report["treasury"]["closing_xof"], "553000");
+        assert_eq!(cash_report["treasury"]["variation_xof"], "53000");
+        assert_eq!(line_of(&cash_report, "TREO")["montant_xof"], "500000");
+        assert_eq!(
+            line_of(&cash_report, "RES")["montant_xof"],
+            "-30000",
+            "opposé de XI"
+        );
+        assert_eq!(line_of(&cash_report, "ZA")["montant_xof"], "48000");
+        assert_eq!(line_of(&cash_report, "ZB")["montant_xof"], "-70000");
+        assert_eq!(line_of(&cash_report, "ZC")["montant_xof"], "75000");
+        assert_eq!(line_of(&cash_report, "ZD")["montant_xof"], "53000");
+        assert_eq!(line_of(&cash_report, "TREC")["montant_xof"], "553000");
+        for code in [
+            "CASH_FLOW_UNRECONCILED",
+            "CASH_FLOW_VS_BALANCE_SHEET",
+            "CASH_FLOW_RESULT_MISMATCH",
+        ] {
+            assert!(
+                !control_codes(&cash_report).contains(&code.to_owned()),
+                "bouclage {code} : {cash_report}"
+            );
+        }
+        // Recoupement bilan : BT - DT = trésorerie de clôture.
+        let (status, balance) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/balance-sheet?fiscal_year_id=fy217-a-2026",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{balance}");
+        let bilan_line = |side: &str, reference: &str| -> i64 {
+            balance[side]["lines"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["ref"] == reference).cloned())
+                .and_then(|row| row["net_xof"].as_str().map(str::to_owned))
+                .and_then(|value| value.parse::<i64>().ok())
+                .expect("poste bilan")
+        };
+        assert_eq!(
+            bilan_line("actif", "BT") - bilan_line("passif", "DT"),
+            553_000
+        );
+
+        // --- CSV identiques au JSON, Néant en toutes lettres.
+        let notes_csv_uri =
+            "/tenants/tenant-a/reports/notes-annexes.csv?fiscal_year_id=fy217-a-2026";
+        let cash_csv_uri = "/tenants/tenant-a/reports/cash-flow.csv?fiscal_year_id=fy217-a-2026";
+        let notes_csv_before = request(app.clone(), &tokens.read_a, "GET", notes_csv_uri, "").await;
+        assert_eq!(notes_csv_before.status(), StatusCode::OK);
+        let notes_csv_before = String::from_utf8(
+            to_bytes(notes_csv_before.into_body(), usize::MAX)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(notes_csv_before.starts_with("note;titre;ref;libelle;montant_xof;statut\n"));
+        assert!(
+            notes_csv_before.contains(";Néant;Néant;NEANT\n"),
+            "Néant en toutes lettres : {notes_csv_before}"
+        );
+        assert!(notes_csv_before.contains("À compléter par le cabinet;;A_COMPLETER"));
+        for note in notes_report["notes"].as_array().expect("notes") {
+            if note["statut"] == "CALCULE" {
+                for row in note["rows"].as_array().expect("rows") {
+                    let expected = format!(
+                        ";{};{};{};CALCULE\n",
+                        row["ref"].as_str().expect("ref"),
+                        row["label"].as_str().expect("label"),
+                        row["montant_xof"].as_str().expect("montant")
+                    );
+                    assert!(notes_csv_before.contains(&expected), "CSV notes {expected}");
+                }
+            }
+        }
+        let cash_csv_before = request(app.clone(), &tokens.read_a, "GET", cash_csv_uri, "").await;
+        assert_eq!(cash_csv_before.status(), StatusCode::OK);
+        let cash_csv_before = String::from_utf8(
+            to_bytes(cash_csv_before.into_body(), usize::MAX)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(cash_csv_before.starts_with("ref;libelle;montant_xof\n"));
+        for line in cash_report["lines"].as_array().expect("lines") {
+            let expected = format!(
+                "{};{};{}\n",
+                line["ref"].as_str().expect("ref"),
+                line["label"].as_str().expect("label"),
+                line["montant_xof"].as_str().expect("montant")
+            );
+            assert!(cash_csv_before.contains(&expected), "CSV flux {expected}");
+        }
+
+        // --- Période libre, paramètres refusés nommément.
+        let (status, period_cash) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/cash-flow?from=2026-03-01&to=2026-03-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{period_cash}");
+        assert_eq!(period_cash["mode"], "period");
+        assert_eq!(period_cash["treasury"]["opening_xof"], "500000");
+        assert_eq!(period_cash["treasury"]["closing_xof"], "578000");
+        for (uri, code) in [
+            ("/tenants/tenant-a/reports/notes-annexes", "period_required"),
+            (
+                "/tenants/tenant-a/reports/notes-annexes?fiscal_year_id=fy217-a-2026&from=2026-01-01&to=2026-12-31",
+                "period_conflict",
+            ),
+            (
+                "/tenants/tenant-a/reports/cash-flow?from=2026-12-31&to=2026-01-01",
+                "invalid_period",
+            ),
+            (
+                "/tenants/tenant-a/reports/cash-flow.csv?from=2026-02-30&to=2026-03-01",
+                "invalid_period",
+            ),
+        ] {
+            let (status, body) =
+                fetch_json_req(app.clone(), &tokens.read_a, "GET", uri, "").await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
+            assert_eq!(body["code"], code, "{uri} {body}");
+        }
+        let (status, body) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/notes-annexes?fiscal_year_id=inconnu",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "fiscal_year_not_found");
+
+        // --- Scope read, jeton absent, isolation inter-dossier.
+        let anonymous = request(app.clone(), "", "GET", notes_uri, "").await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-b/reports/cash-flow?fiscal_year_id=fy217-b-2026",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "inter-dossier");
+        let write_attempt = request(
+            app.clone(),
+            &tokens.read_a,
+            "POST",
+            "/tenants/tenant-a/reports/cash-flow?fiscal_year_id=fy217-a-2026",
+            "{}",
+        )
+        .await;
+        let status = write_attempt.status();
+        assert!(
+            status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::FORBIDDEN,
+            "jeton read ne peut rien écrire : {status}"
+        );
+
+        // --- Clôture : chiffres et CSV identiques à l'octet près.
+        sqlx::query(
+            "UPDATE fiscal_years SET status = 'CLOSED', closed_at = 'now', closed_by = 'admin' \
+             WHERE id = 'fy217-a-2026'",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, notes_after) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", notes_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{notes_after}");
+        assert_eq!(notes_after["notes"], notes_report["notes"]);
+        let (status, cash_after) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", cash_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{cash_after}");
+        assert_eq!(cash_after["lines"], cash_report["lines"]);
+        assert_eq!(cash_after["treasury"], cash_report["treasury"]);
+        let notes_csv_after = request(app.clone(), &tokens.read_a, "GET", notes_csv_uri, "").await;
+        let notes_csv_after = String::from_utf8(
+            to_bytes(notes_csv_after.into_body(), usize::MAX)
+                .await?
+                .to_vec(),
+        )?;
+        assert_eq!(
+            notes_csv_after, notes_csv_before,
+            "CSV notes avant/après clôture"
+        );
+        let cash_csv_after = request(app.clone(), &tokens.read_a, "GET", cash_csv_uri, "").await;
+        let cash_csv_after = String::from_utf8(
+            to_bytes(cash_csv_after.into_body(), usize::MAX)
+                .await?
+                .to_vec(),
+        )?;
+        assert_eq!(
+            cash_csv_after, cash_csv_before,
+            "CSV flux avant/après clôture"
+        );
+        Ok(())
+    }
+
     /// #214 : bilan + clôture annuelle bout en bout sur état
     /// persisté. Équilibre exact, CJ = XI, aperçu sans écriture,
     /// refus nommés, acquittement, brouillon OPENING daté N+1,

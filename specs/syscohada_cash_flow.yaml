@@ -1,0 +1,126 @@
+# Tableau des flux de trésorerie SYSCOHADA révisé, système
+# normal (#217).
+# Le modèle est une donnée : refs, libellés, comptes, formules et
+# préfixes de trésorerie vivent ici, aucun code de compte
+# n'apparaît dans le Rust. Chargé par le chargeur générique de
+# #213 (statements.rs, extension additive : lignes
+# OPENING_BALANCE / CLOSING_BALANCE et bloc treasury).
+# Convention : montant d'une ligne = somme des (débit - crédit)
+# des mouvements POSTED de l'exercice, journal OPENING exclu.
+# Encaissement positif, décaissement négatif — l'inverse du
+# compte de résultat, et c'est voulu : un flux se lit dans le
+# sens de la trésorerie. Les formules des blocs appliquent le
+# signe de flux : le résultat (débit - crédit, opposé du résultat
+# net du compte de résultat) et les variations de comptes de
+# bilan entrent en négatif, car une augmentation d'actif ou une
+# charge consomme la trésorerie et une augmentation de dette ou
+# un produit l'alimente. Chaque compte hors trésorerie tombe
+# dans exactement une ligne : la somme des trois blocs égale
+# donc la variation de trésorerie, sauf écart nommé par un
+# contrôle (jamais de ligne d'équilibrage).
+# Les préfixes de treasury sont exactement ceux des lignes
+# BQ, BR, BS (actif) et DQ, DR (passif) du modèle de bilan :
+# un test lit les deux fichiers et échoue si l'un dérive.
+# verified: false — structure à valider par l'expert-comptable.
+schema_version: 1
+model: cash_flow
+framework: "SYSCOHADA révisé (AUDCIF 2017), système normal"
+source: "Tableau officiel du tableau des flux de trésorerie du système normal (transcription publique), postes regroupés en blocs opérationnel, investissement et financement ; refs internes au fichier"
+verified: false
+validation: expert-comptable
+treasury:
+  actif:
+    prefixes: ["50", "51", "52", "53", "54", "55", "57", "581", "582"]
+  passif:
+    prefixes: ["564", "565", "52", "53", "561", "566"]
+  opening_ref: "TREO"
+  closing_ref: "TREC"
+lines:
+  - ref: TREO
+    label: "Trésorerie nette à l'ouverture"
+    kind: OPENING_BALANCE
+  - ref: RES
+    label: "Résultat net de l'exercice (débit - crédit)"
+    kind: LINE
+    accounts:
+      prefixes: ["6", "7", "8"]
+      deviation: "Convention débit - crédit du tableau : ce montant vaut l'opposé du résultat net du compte de résultat, contrôlé à chaque calcul."
+  - ref: VAR_HAO
+    label: "Variation de l'actif et des dettes circulantes HAO"
+    kind: LINE
+    accounts:
+      prefixes: ["485", "488", "498", "481", "482", "484", "4998"]
+  - ref: VAR_STOCKS
+    label: "Variation des stocks"
+    kind: LINE
+    accounts:
+      prefixes: ["3"]
+  - ref: VAR_CREANCES
+    label: "Variation des créances"
+    kind: LINE
+    accounts:
+      prefixes: ["409", "41", "478", "49"]
+      exclude_prefixes: ["419", "498", "499"]
+  - ref: VAR_PASSIF
+    label: "Variation du passif circulant"
+    kind: LINE
+    accounts:
+      codes: ["185"]
+      prefixes: ["40", "419", "42", "43", "44", "45", "46", "47", "48", "499", "599"]
+      exclude_prefixes: ["409", "478", "481", "482", "484", "485", "488", "4998"]
+  - ref: VAR_AUTRES_OP
+    label: "Autres variations opérationnelles"
+    kind: LINE
+    accounts:
+      prefixes: ["0", "56", "58", "59", "9"]
+      exclude_prefixes: ["561", "564", "565", "566", "581", "582", "599"]
+      deviation: "Virements internes, dépréciations de la trésorerie, crédits de trésorerie hors lignes du bilan et engagements : regroupés pour que chaque compte hors trésorerie tombe dans exactement une ligne et que les blocs bouclent sur la variation."
+  - ref: ZA
+    label: "Flux de trésorerie provenant des activités opérationnelles"
+    kind: SUBTOTAL
+    formula: ["-RES", "-VAR_HAO", "-VAR_STOCKS", "-VAR_CREANCES", "-VAR_PASSIF", "-VAR_AUTRES_OP"]
+  - ref: ACQ_INCORP
+    label: "Immobilisations incorporelles, avances et amortissements (variation nette)"
+    kind: LINE
+    accounts:
+      prefixes: ["21", "251", "252", "281", "291"]
+  - ref: ACQ_CORP
+    label: "Immobilisations corporelles et amortissements (variation nette)"
+    kind: LINE
+    accounts:
+      prefixes: ["22", "23", "24", "28", "29"]
+      exclude_prefixes: ["281", "291", "295", "296", "297"]
+  - ref: ACQ_FIN
+    label: "Immobilisations financières et dépréciations (variation nette)"
+    kind: LINE
+    accounts:
+      prefixes: ["25", "26", "27", "295", "296", "297"]
+      exclude_prefixes: ["251", "252"]
+  - ref: ZB
+    label: "Flux de trésorerie provenant des activités d'investissement"
+    kind: SUBTOTAL
+    formula: ["-ACQ_INCORP", "-ACQ_CORP", "-ACQ_FIN"]
+  - ref: CAP
+    label: "Capitaux propres et ressources assimilées (variation nette)"
+    kind: LINE
+    accounts:
+      prefixes: ["10", "11", "12", "13", "14", "15"]
+      deviation: "Augmentations de capital, subventions reçues, prélèvements et dividendes portés par les capitaux propres sont lus en variation nette des comptes, faute de flux séparés dans le grand livre."
+  - ref: EMP
+    label: "Dettes financières, location-acquisition et provisions pour risques (variation nette)"
+    kind: LINE
+    accounts:
+      prefixes: ["16", "17", "18", "19"]
+      exclude_prefixes: ["185"]
+      deviation: "Emprunts, autres dettes financières et remboursements sont lus en variation nette des comptes, faute de flux séparés dans le grand livre."
+  - ref: ZC
+    label: "Flux de trésorerie provenant des activités de financement"
+    kind: SUBTOTAL
+    formula: ["-CAP", "-EMP"]
+  - ref: ZD
+    label: "Variation de la trésorerie nette"
+    kind: SUBTOTAL
+    formula: ["+ZA", "+ZB", "+ZC"]
+  - ref: TREC
+    label: "Trésorerie nette à la clôture"
+    kind: CLOSING_BALANCE

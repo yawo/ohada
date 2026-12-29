@@ -4762,6 +4762,298 @@
         }
       }
     },
+      "/tenants/{tenant_id}/reports/notes-annexes": {
+        "get": {
+          "operationId": "getNotesAnnexesReport",
+          "summary": "Notes annexes SYSCOHADA",
+          "description": "Exige le scope read, tenant du principal seulement. Notes annexes SYSCOHADA révisé (système normal) calculées depuis les écritures POSTED, jamais figées : les 36 notes du modèle specs/syscohada_notes_annexes.yaml dans l'ordre officiel (verified: false, structure à valider par l'expert-comptable), montants i64 XOF en string. Statuts CALCULE, NEANT (mot Néant en toutes lettres) et A_COMPLETER (contenu non porté par l'application, aucun texte inventé). Cohérence restates avec bilan et compte de résultat contrôlée (NOTE_DIVERGENCE), couverture du plan nommée. Deux modes jamais mélangés : fiscal_year_id ou from+to ; les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé ; exercice inconnu : 404 nommé. Régime SMT : avertissement nommé, état calculé.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "fiscal_year_id",
+              "in": "query",
+              "required": false,
+              "description": "Exercice affiché. Mutuellement exclusif avec from/to.",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "from",
+              "in": "query",
+              "required": false,
+              "description": "Début de période libre inclus (YYYY-MM-DD), avec to.",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "to",
+              "in": "query",
+              "required": false,
+              "description": "Fin de période libre incluse (YYYY-MM-DD), avec from.",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Notes annexes SYSCOHADA",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/NotesAnnexesReport"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/reports/notes-annexes.csv": {
+        "get": {
+          "operationId": "getNotesAnnexesCsv",
+          "summary": "Notes annexes en CSV",
+          "description": "Exige le scope read, tenant du principal seulement. Notes annexes SYSCOHADA révisé (système normal) calculées depuis les écritures POSTED, jamais figées : les 36 notes du modèle specs/syscohada_notes_annexes.yaml dans l'ordre officiel (verified: false, structure à valider par l'expert-comptable), montants i64 XOF en string. Statuts CALCULE, NEANT (mot Néant en toutes lettres) et A_COMPLETER (contenu non porté par l'application, aucun texte inventé). Cohérence restates avec bilan et compte de résultat contrôlée (NOTE_DIVERGENCE), couverture du plan nommée. Deux modes jamais mélangés : fiscal_year_id ou from+to ; les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé ; exercice inconnu : 404 nommé. Régime SMT : avertissement nommé, état calculé. CSV même calcul : note;titre;ref;libelle;montant_xof;statut, séparateur ;, une note NEANT porte une ligne unique au montant Néant, une note A_COMPLETER le libellé À compléter par le cabinet.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "fiscal_year_id",
+              "in": "query",
+              "required": false,
+              "description": "Exercice affiché. Mutuellement exclusif avec from/to.",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "from",
+              "in": "query",
+              "required": false,
+              "description": "Début de période libre inclus (YYYY-MM-DD), avec to.",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "to",
+              "in": "query",
+              "required": false,
+              "description": "Fin de période libre incluse (YYYY-MM-DD), avec from.",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Notes annexes en CSV",
+              "content": {
+                "text/csv": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/reports/cash-flow": {
+        "get": {
+          "operationId": "getCashFlowReport",
+          "summary": "Tableau des flux de trésorerie SYSCOHADA",
+          "description": "Exige le scope read, tenant du principal seulement. Tableau des flux de trésorerie SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED, jamais figé : modèle specs/syscohada_cash_flow.yaml (verified: false, structure à valider par l'expert-comptable), montants i64 XOF en string, convention débit - crédit (encaissement positif), à-nouveaux exclus des mouvements et repris dans la trésorerie d'ouverture. Blocs opérationnel, investissement et financement, trésorerie d'ouverture, variation et clôture. Bouclages contrôlés : somme des blocs contre variation, clôture contre bilan arrêté au dernier jour, résultat contre l'opposé du résultat net du compte de résultat ; tout écart est nommé avec son montant, aucune ligne d'équilibrage. Deux modes jamais mélangés : fiscal_year_id ou from+to ; les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé ; exercice inconnu : 404 nommé. Régime SMT : avertissement nommé, état calculé.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "fiscal_year_id",
+              "in": "query",
+              "required": false,
+              "description": "Exercice affiché. Mutuellement exclusif avec from/to.",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "from",
+              "in": "query",
+              "required": false,
+              "description": "Début de période libre inclus (YYYY-MM-DD), avec to.",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "to",
+              "in": "query",
+              "required": false,
+              "description": "Fin de période libre incluse (YYYY-MM-DD), avec from.",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Tableau des flux de trésorerie SYSCOHADA",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/CashFlowReport"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/reports/cash-flow.csv": {
+        "get": {
+          "operationId": "getCashFlowCsv",
+          "summary": "Tableau des flux de trésorerie en CSV",
+          "description": "Exige le scope read, tenant du principal seulement. Tableau des flux de trésorerie SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED, jamais figé : modèle specs/syscohada_cash_flow.yaml (verified: false, structure à valider par l'expert-comptable), montants i64 XOF en string, convention débit - crédit (encaissement positif), à-nouveaux exclus des mouvements et repris dans la trésorerie d'ouverture. Blocs opérationnel, investissement et financement, trésorerie d'ouverture, variation et clôture. Bouclages contrôlés : somme des blocs contre variation, clôture contre bilan arrêté au dernier jour, résultat contre l'opposé du résultat net du compte de résultat ; tout écart est nommé avec son montant, aucune ligne d'équilibrage. Deux modes jamais mélangés : fiscal_year_id ou from+to ; les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé ; exercice inconnu : 404 nommé. Régime SMT : avertissement nommé, état calculé. CSV même calcul : ref;libelle;montant_xof, séparateur ;, montants entiers signés sans séparateur de milliers.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "fiscal_year_id",
+              "in": "query",
+              "required": false,
+              "description": "Exercice affiché. Mutuellement exclusif avec from/to.",
+              "schema": {
+                "type": "string"
+              }
+            },
+            {
+              "name": "from",
+              "in": "query",
+              "required": false,
+              "description": "Début de période libre inclus (YYYY-MM-DD), avec to.",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "to",
+              "in": "query",
+              "required": false,
+              "description": "Fin de période libre incluse (YYYY-MM-DD), avec from.",
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Tableau des flux de trésorerie en CSV",
+              "content": {
+                "text/csv": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            }
+          }
+        }
+      },
     "/tenants/{tenant_id}/periods": {
       "get": {
         "operationId": "listPeriods",
@@ -16153,6 +16445,285 @@
           }
         }
       },
+        "NotesAnnexesRestates": {
+          "type": "object",
+          "required": [
+            "statement",
+            "ref"
+          ],
+          "properties": {
+            "statement": {
+              "type": "string",
+              "enum": [
+                "balance_sheet",
+                "income_statement"
+              ]
+            },
+            "ref": {
+              "type": "string"
+            }
+          }
+        },
+        "NotesAnnexesRow": {
+          "type": "object",
+          "required": [
+            "ref",
+            "label",
+            "montant_xof",
+            "accounts",
+            "restates",
+            "note"
+          ],
+          "properties": {
+            "ref": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "montant_xof": {
+              "type": "string"
+            },
+            "accounts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "restates": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/NotesAnnexesRestates"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "NotesAnnexesNote": {
+          "type": "object",
+          "required": [
+            "numero",
+            "titre",
+            "statut",
+            "rows",
+            "note"
+          ],
+          "properties": {
+            "numero": {
+              "type": "integer"
+            },
+            "titre": {
+              "type": "string"
+            },
+            "statut": {
+              "type": "string",
+              "enum": [
+                "CALCULE",
+                "NEANT",
+                "A_COMPLETER"
+              ]
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/NotesAnnexesRow"
+              }
+            },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "NotesAnnexesReport": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "mode",
+            "period",
+            "fiscal_year",
+            "notes",
+            "controls",
+            "disclaimer",
+            "model"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "fiscal_year",
+                "period"
+              ]
+            },
+            "period": {
+              "$ref": "#/components/schemas/IncomeStatementPeriod"
+            },
+            "fiscal_year": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FiscalYear"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "notes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/NotesAnnexesNote"
+              }
+            },
+            "controls": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/IncomeStatementControl"
+              }
+            },
+            "disclaimer": {
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/components/schemas/IncomeStatementModelInfo"
+            }
+          }
+        },
+        "CashFlowLine": {
+          "type": "object",
+          "required": [
+            "ref",
+            "label",
+            "kind",
+            "montant_xof",
+            "accounts",
+            "note"
+          ],
+          "properties": {
+            "ref": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "LINE",
+                "SUBTOTAL",
+                "OPENING_BALANCE",
+                "CLOSING_BALANCE"
+              ]
+            },
+            "montant_xof": {
+              "type": "string"
+            },
+            "accounts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "CashFlowTreasury": {
+          "type": "object",
+          "required": [
+            "opening_xof",
+            "closing_xof",
+            "variation_xof"
+          ],
+          "properties": {
+            "opening_xof": {
+              "type": "string"
+            },
+            "closing_xof": {
+              "type": "string"
+            },
+            "variation_xof": {
+              "type": "string"
+            }
+          }
+        },
+        "CashFlowReport": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "mode",
+            "period",
+            "fiscal_year",
+            "treasury",
+            "lines",
+            "controls",
+            "disclaimer",
+            "model"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "fiscal_year",
+                "period"
+              ]
+            },
+            "period": {
+              "$ref": "#/components/schemas/IncomeStatementPeriod"
+            },
+            "fiscal_year": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FiscalYear"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "treasury": {
+              "$ref": "#/components/schemas/CashFlowTreasury"
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/CashFlowLine"
+              }
+            },
+            "controls": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/IncomeStatementControl"
+              }
+            },
+            "disclaimer": {
+              "type": "string"
+            },
+            "model": {
+              "$ref": "#/components/schemas/IncomeStatementModelInfo"
+            }
+          }
+        },
       "AnnualClosingLine": {
         "type": "object",
         "required": [
