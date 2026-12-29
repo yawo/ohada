@@ -36,6 +36,7 @@ use tower_http::{
 };
 use uuid::Uuid;
 
+pub(crate) mod assets;
 pub(crate) mod auth;
 mod cabinet;
 pub(crate) mod files_settings;
@@ -1368,6 +1369,14 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/vat/declarations/:period/register.csv",
     "/tenants/:tenant_id/vat/declarations/:period/filing",
     "/tenants/:tenant_id/vat/declarations/:period/filing/:filing_id",
+    "/tenants/:tenant_id/assets",
+    "/tenants/:tenant_id/assets.csv",
+    "/tenants/:tenant_id/assets/controls",
+    "/tenants/:tenant_id/assets/:asset_id",
+    "/tenants/:tenant_id/assets/:asset_id/disposal",
+    "/tenants/:tenant_id/assets/:asset_id/disposal/post",
+    "/tenants/:tenant_id/depreciations/:period",
+    "/tenants/:tenant_id/depreciations/:period/post",
 ];
 
 async fn openapi_spec() -> impl IntoResponse {
@@ -2607,6 +2616,37 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/vat/declarations/:period/filing/:filing_id",
             delete(vat_declaration::delete_filing),
+        )
+        .route(
+            "/tenants/:tenant_id/assets",
+            get(assets::list_assets).post(assets::create_asset),
+        )
+        .route("/tenants/:tenant_id/assets.csv", get(assets::assets_csv))
+        .route(
+            "/tenants/:tenant_id/assets/controls",
+            get(assets::asset_controls),
+        )
+        .route(
+            "/tenants/:tenant_id/assets/:asset_id",
+            get(assets::get_asset)
+                .patch(assets::patch_asset)
+                .delete(assets::delete_asset),
+        )
+        .route(
+            "/tenants/:tenant_id/assets/:asset_id/disposal",
+            post(assets::create_disposal_draft),
+        )
+        .route(
+            "/tenants/:tenant_id/assets/:asset_id/disposal/post",
+            post(assets::post_disposal),
+        )
+        .route(
+            "/tenants/:tenant_id/depreciations/:period",
+            get(assets::get_depreciation_month).post(assets::create_depreciation_draft),
+        )
+        .route(
+            "/tenants/:tenant_id/depreciations/:period/post",
+            post(assets::post_depreciation),
         )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
@@ -7210,7 +7250,17 @@ mod tests {
              ('551', 'Instruments de monnaie électronique', 5, 'DEBIT', 1),
              ('601', 'Achats de marchandises', 6, 'DEBIT', 1),
              ('604', 'Achats fictifs', 6, 'DEBIT', 1),
-             ('701', 'Ventes de marchandises', 7, 'CREDIT', 1)",
+             ('701', 'Ventes de marchandises', 7, 'CREDIT', 1),
+             ('24', 'Matériel et mobilier', 2, 'DEBIT', 0),
+             ('241', 'Matériel et outillage industriel et commercial', 2, 'DEBIT', 1),
+             ('2442', 'Matériel informatique', 2, 'DEBIT', 1),
+             ('28', 'Amortissements', 2, 'CREDIT', 0),
+             ('283', 'Amortissements des bâtiments', 2, 'CREDIT', 1),
+             ('284', 'Amortissements du matériel', 2, 'CREDIT', 1),
+             ('571', 'Caisse siège social', 5, 'DEBIT', 1),
+             ('681', 'Dotations aux amortissements d''exploitation', 6, 'DEBIT', 1),
+             ('812', 'Valeurs comptables des cessions', 8, 'DEBIT', 1),
+             ('822', 'Produits des cessions', 8, 'CREDIT', 1)",
         )
         .execute(&pool)
         .await?;
@@ -7276,6 +7326,11 @@ mod tests {
         ))
         .execute(&pool)
         .await?;
+        // #209 : vraie migration 0041 sur le schéma de test (les
+        // contraintes CHECK/FK du registre sont celles de prod).
+        sqlx::raw_sql(include_str!("../../../migrations/0041_assets.sql"))
+            .execute(&pool)
+            .await?;
         for tenant_id in ["tenant-a", "tenant-b"] {
             sqlx::query(
                 "INSERT INTO journal_entries
@@ -16312,6 +16367,686 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{balance}");
         assert_eq!(balance["total_debit_xof"], "11800");
         assert_eq!(balance["total_credit_xof"], "11800");
+        Ok(())
+    }
+
+    /// #209 bout en bout sur état persisté (dossier TG fictif) :
+    /// registre déclaré, refus nommés, aperçu sans écriture,
+    /// dotation OD brouillon/comptabilisation, double geste,
+    /// verrous mois clos et hors exercice, extourne puis
+    /// régénération, cession cinq lignes, prorata du mois de
+    /// cession, extourne de cession puis mise au rebut, contrôle
+    /// registre/grand livre, CSV, scopes et isolation.
+    #[tokio::test]
+    async fn assets_depreciation_disposal_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        for (id, tenant, actor, token, scopes) in [
+            (
+                "tok-assets-read-b",
+                "tenant-b",
+                "reader-b",
+                "token-assets-read-b",
+                "read",
+            ),
+            (
+                "tok-assets-hitl-b",
+                "tenant-b",
+                "hitl-b",
+                "token-assets-hitl-b",
+                "hitl",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO api_tokens (id, tenant_id, actor, token_hash, scopes, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'now')",
+            )
+            .bind(id)
+            .bind(tenant)
+            .bind(actor)
+            .bind(hash_token(&tokens.hash_key, token)?)
+            .bind(scopes)
+            .execute(&pool)
+            .await?;
+        }
+        // Exercice 2026 déclaré (verrou #203) pour tenant-b.
+        sqlx::raw_sql(
+            "INSERT INTO fiscal_years \
+             (id, tenant_id, label, start_date, end_date, status, created_at) \
+             VALUES ('fy-assets-b', 'tenant-b', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now');",
+        )
+        .execute(&pool)
+        .await?;
+        let assets_uri = "/tenants/tenant-b/assets";
+        // Dossier sans immobilisation : registre vide, totaux zéro.
+        let (status, list) =
+            fetch_json_req(app.clone(), "token-assets-read-b", "GET", assets_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["total_count"], 0);
+        assert_eq!(list["totals"]["gross_xof"], "0");
+        // Isolation et scope de création.
+        let (status, _) = fetch_json_req(app.clone(), &tokens.a, "GET", assets_uri, "").await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let create_body = r#"{"label":"Machine fictive","category":"Production","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"1200000","residual_xof":"0","duration_months":12,"document_id":"doc-tenant-b"}"#;
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-assets-read-b",
+            "POST",
+            assets_uri,
+            create_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Refus de création nommés en 400.
+        for (body, code) in [
+            (
+                r#"{"label":"X","asset_account_code":"24","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"1000","duration_months":12}"#,
+                "non_postable_asset_account",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"601","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"1000","duration_months":12}"#,
+                "invalid_asset_account",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"284","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"1000","duration_months":12}"#,
+                "invalid_asset_account",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"241","depreciation_account_code":"681","service_start_date":"2026-01-15","gross_xof":"1000","duration_months":12}"#,
+                "invalid_depreciation_account",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"241","depreciation_account_code":"28","service_start_date":"2026-01-15","gross_xof":"1000","duration_months":12}"#,
+                "non_postable_depreciation_account",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"0","duration_months":12}"#,
+                "invalid_gross_xof",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"1000","residual_xof":"1000","duration_months":12}"#,
+                "invalid_residual_xof",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"1000","duration_months":0}"#,
+                "invalid_duration_months",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-02-29","gross_xof":"1000","duration_months":12}"#,
+                "invalid_service_start_date",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"9223372036854775807","duration_months":12}"#,
+                "gross_xof_too_large",
+            ),
+            (
+                r#"{"label":"X","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-01-15","gross_xof":"1000","duration_months":12,"document_id":"doc-tenant-a"}"#,
+                "unknown_document",
+            ),
+        ] {
+            let (status, refused) =
+                fetch_json_req(app.clone(), "token-assets-hitl-b", "POST", assets_uri, body)
+                    .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {refused}");
+            assert_eq!(refused["code"], code, "{body}");
+        }
+        let (status, created) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            assets_uri,
+            create_body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let asset1 = created["asset"]["id"]
+            .as_str()
+            .expect("asset id")
+            .to_owned();
+        assert_eq!(created["asset"]["status"], "IN_SERVICE");
+        assert_eq!(created["asset"]["base_xof"], "1200000");
+        let (status, created2) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            assets_uri,
+            r#"{"label":"Ordinateur fictif","category":"Informatique","asset_account_code":"2442","depreciation_account_code":"284","service_start_date":"2026-03-01","gross_xof":"600000","residual_xof":"60000","duration_months":10}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created2}");
+        let asset2 = created2["asset"]["id"]
+            .as_str()
+            .expect("asset id")
+            .to_owned();
+        // Fiche : échéancier 13 mois (prorata janvier), total exact.
+        let detail_uri = format!("{assets_uri}/{asset1}");
+        let (status, detail) =
+            fetch_json_req(app.clone(), "token-assets-read-b", "GET", &detail_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let schedule = detail["schedule"].as_array().expect("schedule");
+        assert_eq!(schedule.len(), 13);
+        assert_eq!(schedule[0]["amount_xof"], "54839");
+        assert_eq!(schedule[0]["days_in_service"], 17);
+        assert_eq!(schedule[12]["cumulative_xof"], "1200000");
+        assert_eq!(schedule[12]["net_book_value_xof"], "0");
+        // Pagination par curseur et filtre compte.
+        let (status, page) = fetch_json_req(
+            app.clone(),
+            "token-assets-read-b",
+            "GET",
+            &format!("{assets_uri}?limit=1"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["assets"].as_array().map(Vec::len), Some(1));
+        assert_eq!(page["next_cursor"], asset1.as_str());
+        assert_eq!(page["totals"]["gross_xof"], "1800000");
+        let (status, filtered) = fetch_json_req(
+            app.clone(),
+            "token-assets-read-b",
+            "GET",
+            &format!("{assets_uri}?asset_account_code=2442"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        assert_eq!(filtered["total_count"], 1);
+        assert_eq!(filtered["assets"][0]["id"], asset2.as_str());
+        // Contrôle registre / grand livre : écarts nommés, puis le
+        // compte 241 couvert par une écriture POSTED disparaît.
+        let (status, controls) = fetch_json_req(
+            app.clone(),
+            "token-assets-read-b",
+            "GET",
+            &format!("{assets_uri}/controls"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{controls}");
+        assert_eq!(controls["controls"].as_array().map(Vec::len), Some(2));
+        sqlx::raw_sql(
+            "INSERT INTO journal_entries \
+             (id, tenant_id, journal_code, entry_date, description, status, created_at, posted_at) \
+             VALUES ('entry-assets-241', 'tenant-b', 'OD', '2026-01-15', 'acquisition fictive', 'POSTED', 'now', 'now'); \
+             INSERT INTO journal_lines \
+             (id, tenant_id, entry_id, line_no, account_code, debit, credit, line_role) \
+             VALUES ('jl-assets-241-a', 'tenant-b', 'entry-assets-241', 1, '241', 1200000, 0, 'OTHER'), \
+                    ('jl-assets-241-b', 'tenant-b', 'entry-assets-241', 2, '401', 0, 1200000, 'THIRD_PARTY');",
+        )
+        .execute(&pool)
+        .await?;
+        let (status, controls) = fetch_json_req(
+            app.clone(),
+            "token-assets-read-b",
+            "GET",
+            &format!("{assets_uri}/controls"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{controls}");
+        let controls = controls["controls"].as_array().expect("controls");
+        assert_eq!(controls.len(), 1);
+        assert_eq!(controls[0]["account_code"], "2442");
+        assert_eq!(controls[0]["gap_xof"], "600000");
+        assert_eq!(controls[0]["severity"], "WARNING");
+        // Aperçu janvier : prorata, exclue nommée, rien écrit.
+        let jan_uri = "/tenants/tenant-b/depreciations/2026-01";
+        let (status, preview) =
+            fetch_json_req(app.clone(), "token-assets-read-b", "GET", jan_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["status"], "PREVIEW");
+        assert_eq!(preview["total_xof"], "54839");
+        assert_eq!(preview["excluded"][0]["asset_id"], asset2.as_str());
+        assert_eq!(preview["excluded"][0]["reason_code"], "NOT_YET_IN_SERVICE");
+        let run_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM depreciation_runs WHERE tenant_id = 'tenant-b'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(run_count, 0, "l'aperçu n'écrit rien");
+        // Hors exercice : génération refusée nommée.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            "/tenants/tenant-b/depreciations/2027-01",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "entry_outside_fiscal_year");
+        // Génération janvier : brouillon OD daté du dernier jour.
+        let (status, draft) =
+            fetch_json_req(app.clone(), "token-assets-hitl-b", "POST", jan_uri, "").await?;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+        assert_eq!(draft["status"], "DRAFT");
+        assert_eq!(draft["journal_code"], "OD");
+        assert_eq!(draft["entry_date"], "2026-01-31");
+        let jan_entry = draft["entry_id"].as_str().expect("entry id").to_owned();
+        let jan_lines: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT account_code, debit, credit FROM journal_lines \
+             WHERE tenant_id = 'tenant-b' AND entry_id = $1 ORDER BY line_no",
+        )
+        .bind(&jan_entry)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            jan_lines,
+            vec![("681".to_owned(), 54839, 0), ("284".to_owned(), 0, 54839),]
+        );
+        // Second geste : 409 nommant l'écriture existante.
+        let (status, refused) =
+            fetch_json_req(app.clone(), "token-assets-hitl-b", "POST", jan_uri, "").await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "depreciation_already_generated");
+        assert_eq!(refused["entry_id"], jan_entry.as_str());
+        // Champs chiffrés verrouillés par le brouillon vivant,
+        // descriptif modifiable, suppression refusée.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "PATCH",
+            &detail_uri,
+            r#"{"gross_xof":"1300000"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "asset_locked_by_depreciation");
+        let (status, patched) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "PATCH",
+            &detail_uri,
+            r#"{"label":"Machine fictive renommée"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["asset"]["label"], "Machine fictive renommée");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "DELETE",
+            &detail_uri,
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "asset_has_depreciation");
+        // Comptabilisation, double envoi refusé, balance reflète.
+        let (status, posted) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &format!("{jan_uri}/post"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        assert_eq!(posted["status"], "POSTED");
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &format!("{jan_uri}/post"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "depreciation_already_posted");
+        let (status, balance) = fetch_json_req(
+            app.clone(),
+            "token-assets-read-b",
+            "GET",
+            "/tenants/tenant-b/reports/trial-balance?from=2026-01-01&to=2026-01-31",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{balance}");
+        let account = |code: &str| {
+            balance["accounts"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["account_code"] == code).cloned())
+                .expect("compte présent")
+        };
+        assert_eq!(account("681")["total_debit_xof"], "54839");
+        assert_eq!(account("284")["total_credit_xof"], "54839");
+        // Mois clos : génération février refusée, puis rouvert.
+        sqlx::raw_sql(
+            "INSERT INTO accounting_periods \
+             (id, tenant_id, period_key, period_start, period_end, status, closed_at, closed_by) \
+             VALUES ('period-assets-2026-02', 'tenant-b', '2026-02', '2026-02-01', '2026-02-28', 'CLOSED', 'now', 'test');",
+        )
+        .execute(&pool)
+        .await?;
+        let feb_uri = "/tenants/tenant-b/depreciations/2026-02";
+        let (status, refused) =
+            fetch_json_req(app.clone(), "token-assets-hitl-b", "POST", feb_uri, "").await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "period_closed");
+        sqlx::query("DELETE FROM accounting_periods WHERE id = 'period-assets-2026-02'")
+            .execute(&pool)
+            .await?;
+        for (period, total) in [("2026-02", "100000"), ("2026-03", "154000")] {
+            let uri = format!("/tenants/tenant-b/depreciations/{period}");
+            let (status, draft) =
+                fetch_json_req(app.clone(), "token-assets-hitl-b", "POST", &uri, "").await?;
+            assert_eq!(status, StatusCode::CREATED, "{period} {draft}");
+            assert_eq!(draft["total_xof"], total);
+            let (status, posted) = fetch_json_req(
+                app.clone(),
+                "token-assets-hitl-b",
+                "POST",
+                &format!("{uri}/post"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{period} {posted}");
+        }
+        // Cession avril : compte de règlement hors 4/5 et non
+        // imputable refusés, puis brouillon cinq lignes équilibrées.
+        let disposal_uri = format!("{detail_uri}/disposal");
+        for (body, code) in [
+            (
+                r#"{"disposed_on":"2026-04-16","price_xof":"900000","settlement_account_code":"681"}"#,
+                "invalid_settlement_account",
+            ),
+            (
+                r#"{"disposed_on":"2026-04-16","price_xof":"900000","settlement_account_code":"631"}"#,
+                "invalid_settlement_account",
+            ),
+            (
+                r#"{"disposed_on":"2026-01-01","price_xof":"900000","settlement_account_code":"521"}"#,
+                "disposal_before_service_start",
+            ),
+        ] {
+            let (status, refused) = fetch_json_req(
+                app.clone(),
+                "token-assets-hitl-b",
+                "POST",
+                &disposal_uri,
+                body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {refused}");
+            assert_eq!(refused["code"], code, "{body}");
+        }
+        let (status, disposal) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &disposal_uri,
+            r#"{"disposed_on":"2026-04-16","price_xof":"900000","settlement_account_code":"521"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{disposal}");
+        assert_eq!(disposal["asset"]["status"], "IN_SERVICE");
+        assert_eq!(disposal["asset"]["disposal_accumulated_xof"], "304839");
+        assert_eq!(disposal["asset"]["disposal_net_book_value_xof"], "895161");
+        assert_eq!(disposal["asset"]["disposal_result_xof"], "4839");
+        let disposal_entry = disposal["entry_id"].as_str().expect("entry id").to_owned();
+        let disposal_lines: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT account_code, debit, credit FROM journal_lines \
+             WHERE tenant_id = 'tenant-b' AND entry_id = $1 ORDER BY line_no",
+        )
+        .bind(&disposal_entry)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            disposal_lines,
+            vec![
+                ("812".to_owned(), 895161, 0),
+                ("284".to_owned(), 304839, 0),
+                ("241".to_owned(), 0, 1200000),
+                ("521".to_owned(), 900000, 0),
+                ("822".to_owned(), 0, 900000),
+            ]
+        );
+        // Seconde cession refusée dès le brouillon.
+        let (status, refused) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &disposal_uri,
+            r#"{"disposed_on":"2026-04-20","price_xof":"1","settlement_account_code":"521"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "asset_already_disposed");
+        let (status, posted) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &format!("{disposal_uri}/post"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        assert_eq!(posted["asset"]["status"], "DISPOSED");
+        assert_eq!(posted["asset"]["net_book_value_xof"], "0");
+        // Dotation d'avril après cession : prorata cédée + ordinateur.
+        let apr_uri = "/tenants/tenant-b/depreciations/2026-04";
+        let (status, preview) =
+            fetch_json_req(app.clone(), "token-assets-read-b", "GET", apr_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["total_xof"], "104000");
+        let (status, draft) =
+            fetch_json_req(app.clone(), "token-assets-hitl-b", "POST", apr_uri, "").await?;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+        let apr_entry = draft["entry_id"].as_str().expect("entry id").to_owned();
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &format!("{apr_uri}/post"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        // Mai : cédée exclue nommée.
+        let (status, preview) = fetch_json_req(
+            app.clone(),
+            "token-assets-read-b",
+            "GET",
+            "/tenants/tenant-b/depreciations/2026-05",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["total_xof"], "54000");
+        assert!(preview["excluded"]
+            .as_array()
+            .expect("excluded")
+            .iter()
+            .any(|row| row["asset_id"] == asset1.as_str() && row["reason_code"] == "DISPOSED"));
+        // Extourne de la dotation d'avril puis régénération acceptée.
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/entries/{apr_entry}/reverse"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        let (status, preview) =
+            fetch_json_req(app.clone(), "token-assets-read-b", "GET", apr_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["status"], "PREVIEW");
+        assert_eq!(preview["reversed_entry_id"], apr_entry.as_str());
+        let (status, draft) =
+            fetch_json_req(app.clone(), "token-assets-hitl-b", "POST", apr_uri, "").await?;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+        assert_eq!(draft["total_xof"], "104000");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &format!("{apr_uri}/post"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        // Extourne de la cession : retour en service, puis mise au
+        // rebut prix 0 en trois lignes.
+        let (status, reversed) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            &format!("/entries/{disposal_entry}/reverse"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reversed}");
+        let (status, detail) =
+            fetch_json_req(app.clone(), "token-assets-read-b", "GET", &detail_uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["asset"]["status"], "IN_SERVICE");
+        assert!(detail["asset"]["disposal_entry_id"].is_null());
+        let (status, disposal) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &disposal_uri,
+            r#"{"disposed_on":"2026-04-16","price_xof":"0","settlement_account_code":"571"}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{disposal}");
+        assert_eq!(disposal["lines"].as_array().map(Vec::len), Some(3));
+        let (status, posted) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            &format!("{disposal_uri}/post"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{posted}");
+        assert_eq!(posted["asset"]["status"], "DISPOSED");
+        // CSV mêmes chiffres, suppression d'une fiche sans dotation.
+        let response = request(
+            app.clone(),
+            "token-assets-read-b",
+            "GET",
+            &format!("{assets_uri}.csv"),
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let csv = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await?.to_vec())?;
+        assert!(csv.contains("Machine fictive renommée"), "{csv}");
+        assert!(csv.contains("1200000"), "{csv}");
+        let (status, temp) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "POST",
+            assets_uri,
+            r#"{"label":"Temporaire fictive","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"2026-05-01","gross_xof":"10000","duration_months":12}"#,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{temp}");
+        let temp_id = temp["asset"]["id"].as_str().expect("asset id").to_owned();
+        let (status, deleted) = fetch_json_req(
+            app.clone(),
+            "token-assets-hitl-b",
+            "DELETE",
+            &format!("{assets_uri}/{temp_id}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{deleted}");
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            "token-assets-read-b",
+            "GET",
+            &format!("{assets_uri}/{temp_id}"),
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Audits du parcours.
+        for action in [
+            "ASSET_CREATED",
+            "ASSET_UPDATED",
+            "ASSET_DELETED",
+            "DEPRECIATION_DRAFTED",
+            "DEPRECIATION_POSTED",
+            "ASSET_DISPOSAL_DRAFTED",
+            "ASSET_DISPOSED",
+        ] {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log WHERE tenant_id = 'tenant-b' AND action = $1",
+            )
+            .bind(action)
+            .fetch_one(&pool)
+            .await?;
+            assert!(count >= 1, "audit {action}");
+        }
+        Ok(())
+    }
+
+    /// #209 cessions limites (dossier A fictif, sans dotation
+    /// générée) : entièrement amortie prix 0 = deux lignes, prix 0
+    /// avec amortissements = trois lignes, aucune ligne à zéro.
+    #[tokio::test]
+    async fn assets_disposal_edge_lines() -> Result<()> {
+        let (app, _pool, tokens) = test_app().await?;
+        for (label, start, gross, duration, disposed_on, expected_lines) in [
+            (
+                "Amortie fictive",
+                "2025-01-01",
+                "120000",
+                12,
+                "2026-06-01",
+                2usize,
+            ),
+            (
+                "Rebut fictif",
+                "2026-01-01",
+                "120000",
+                12,
+                "2026-03-16",
+                3usize,
+            ),
+        ] {
+            let body = format!(
+                r#"{{"label":"{label}","asset_account_code":"241","depreciation_account_code":"284","service_start_date":"{start}","gross_xof":"{gross}","duration_months":{duration}}}"#
+            );
+            let (status, created) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                "/tenants/tenant-a/assets",
+                &body,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let asset_id = created["asset"]["id"]
+                .as_str()
+                .expect("asset id")
+                .to_owned();
+            let disposal_uri = format!("/tenants/tenant-a/assets/{asset_id}/disposal");
+            let body = format!(
+                r#"{{"disposed_on":"{disposed_on}","price_xof":"0","settlement_account_code":"571"}}"#
+            );
+            let (status, disposal) =
+                fetch_json_req(app.clone(), &tokens.a, "POST", &disposal_uri, &body).await?;
+            assert_eq!(status, StatusCode::CREATED, "{disposal}");
+            let lines = disposal["lines"].as_array().expect("lines");
+            assert_eq!(lines.len(), expected_lines, "{disposal}");
+            assert!(lines
+                .iter()
+                .all(|line| { line["debit_xof"] != "0" || line["credit_xof"] != "0" }));
+            let (status, posted) = fetch_json_req(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                &format!("{disposal_uri}/post"),
+                "",
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{posted}");
+            assert_eq!(posted["asset"]["status"], "DISPOSED");
+        }
         Ok(())
     }
 

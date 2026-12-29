@@ -5631,6 +5631,670 @@
           }
         }
       }
+    },
+    "/tenants/{tenant_id}/assets": {
+      "get": {
+        "operationId": "listAssets",
+        "summary": "Registre des immobilisations",
+        "description": "Exige le scope read, tenant du principal seulement. Registre déclaré filtrable (statut effectif IN_SERVICE/DISPOSED, compte d'immobilisation, période de mise en service), pagination par curseur (dernier id servi), totaux du parc en service (valeur brute, amortissements cumulés comptabilisés, VNC). N'écrit rien.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "IN_SERVICE ou DISPOSED"
+          },
+          {
+            "name": "asset_account_code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Compte d'immobilisation 2xx"
+          },
+          {
+            "name": "service_from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Mise en service à partir de (YYYY-MM-DD)"
+          },
+          {
+            "name": "service_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Mise en service jusqu'à (YYYY-MM-DD)"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Dernier id de la page précédente"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "1 à 200, défaut 50"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Registre des immobilisations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createAsset",
+        "summary": "Déclarer une immobilisation",
+        "description": "Exige le scope hitl, audit ASSET_CREATED. Saisie unitaire déclarée (jamais déduite d'une pièce) : compte d'immobilisation 2xx imputable hors 28x/29x, compte d'amortissement 28x imputable, valeur brute positive, résiduelle inférieure à la brute, durée 1 à 600 mois, justificatif facultatif du dossier. Aucune écriture comptable créée. 400 nommés sur chaque refus.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAssetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Immobilisation déclarée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/assets.csv": {
+      "get": {
+        "operationId": "getAssetsCsv",
+        "summary": "Registre des immobilisations en CSV",
+        "description": "Exige le scope read. Registre complet, mêmes chiffres que l'écran (cumul comptabilisé, VNC, cession).",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CSV du registre",
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/assets/controls": {
+      "get": {
+        "operationId": "getAssetControls",
+        "summary": "Contrôle registre / grand livre",
+        "description": "Exige le scope read. Par compte d'immobilisation, somme des valeurs brutes du parc en service contre solde POSTED du compte ; écart = avertissement nommé par compte, jamais un blocage.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Contrôles du registre",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetControls"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/assets/{asset_id}": {
+      "get": {
+        "operationId": "getAsset",
+        "summary": "Fiche immobilisation et échéancier",
+        "description": "Exige le scope read. Fiche, échéancier complet mois par mois (dotation au prorata des jours en service, cumul, VNC, état de génération), cession enregistrée s'il y en a une.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "asset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant de l'immobilisation"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fiche immobilisation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchAsset",
+        "summary": "Modifier une immobilisation",
+        "description": "Exige le scope hitl, audit ASSET_UPDATED. Champs descriptifs toujours modifiables ; champs chiffrés refusés 409 nommé (asset_locked_by_depreciation, écritures nommées) dès qu'une dotation comptabilisée ou un brouillon vivant existe.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "asset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant de l'immobilisation"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchAssetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Immobilisation modifiée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteAsset",
+        "summary": "Supprimer une immobilisation",
+        "description": "Exige le scope hitl, audit ASSET_DELETED. Seulement sans dotation ni cession vivante ; sinon 409 nommé (asset_has_depreciation).",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "asset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant de l'immobilisation"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Immobilisation supprimée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetDeleted"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/assets/{asset_id}/disposal": {
+      "post": {
+        "operationId": "createAssetDisposal",
+        "summary": "Déclarer une cession (brouillon)",
+        "description": "Exige le scope hitl, audit ASSET_DISPOSAL_DRAFTED. Brouillon OD daté du jour de cession : débit 812 VNC à la date (prorata cession exclue), débit 28x cumul, crédit 2xx brute, débit règlement (classe 4/5 choisie) et crédit 822 au prix ; aucune ligne à zéro (prix 0 = mise au rebut). 409 si déjà cédée, mois clos, hors exercice, ou dotation du mois déjà générée pour un autre montant que le prorata.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "asset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant de l'immobilisation"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssetDisposalRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Brouillon de cession",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetDisposalResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/assets/{asset_id}/disposal/post": {
+      "post": {
+        "operationId": "postAssetDisposal",
+        "summary": "Comptabiliser une cession",
+        "description": "Exige le scope hitl, audit ASSET_DISPOSED. Statut DISPOSED à la comptabilisation, verrous mois/exercice revérifiés, double envoi 409 nommé.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "asset_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identifiant de l'immobilisation"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cession comptabilisée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetDisposalResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/depreciations/{period}": {
+      "get": {
+        "operationId": "getDepreciationMonth",
+        "summary": "État des dotations du mois",
+        "description": "Exige le scope read. Aperçu calculé si le mois n'est pas généré (immobilisation par immobilisation, total, exclues et motif), brouillon ou écriture comptabilisée sinon, aperçu à nouveau après extourne. N'écrit rien.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            },
+            "description": "Mois YYYY-MM"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dotations du mois",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepreciationMonth"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createDepreciationDraft",
+        "summary": "Générer le brouillon de dotation du mois",
+        "description": "Exige le scope hitl, audit DEPRECIATION_DRAFTED. Une seule écriture OD datée du dernier jour du mois : débit 681 du total, un crédit par compte 28x. 409 si déjà généré (écriture nommée), mois clos (period_closed), hors exercice (entry_outside_fiscal_year) ou total nul. Après extourne, nouvelle génération acceptée.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            },
+            "description": "Mois YYYY-MM"
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Brouillon de dotation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepreciationMonth"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/depreciations/{period}/post": {
+      "post": {
+        "operationId": "postDepreciation",
+        "summary": "Comptabiliser la dotation du mois",
+        "description": "Exige le scope hitl, audit DEPRECIATION_POSTED. Verrous revérifiés, double envoi 409 nommé.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          },
+          {
+            "name": "period",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}$"
+            },
+            "description": "Mois YYYY-MM"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dotation comptabilisée",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DepreciationMonth"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -12627,6 +13291,782 @@
             "totals",
             "without_third_party"
           ]
+        },
+        "Asset": {
+          "type": "object",
+          "required": [
+            "id",
+            "label",
+            "category",
+            "asset_account_code",
+            "asset_account_label",
+            "depreciation_account_code",
+            "depreciation_account_label",
+            "service_start_date",
+            "gross_xof",
+            "residual_xof",
+            "base_xof",
+            "duration_months",
+            "document_id",
+            "status",
+            "disposed_on",
+            "disposal_price_xof",
+            "disposal_settlement_account_code",
+            "disposal_entry_id",
+            "disposal_entry_status",
+            "disposal_accumulated_xof",
+            "disposal_net_book_value_xof",
+            "disposal_result_xof",
+            "accumulated_depreciation_xof",
+            "net_book_value_xof",
+            "created_at",
+            "updated_at",
+            "created_by"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "category": {
+              "type": "string"
+            },
+            "asset_account_code": {
+              "type": "string"
+            },
+            "asset_account_label": {
+              "type": "string"
+            },
+            "depreciation_account_code": {
+              "type": "string"
+            },
+            "depreciation_account_label": {
+              "type": "string"
+            },
+            "service_start_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "gross_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "residual_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "base_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "duration_months": {
+              "type": "integer"
+            },
+            "document_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "IN_SERVICE",
+                "DISPOSED"
+              ]
+            },
+            "disposed_on": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date"
+            },
+            "disposal_price_xof": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Montant XOF entier en chaîne ou null"
+            },
+            "disposal_settlement_account_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disposal_entry_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disposal_entry_status": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "DRAFT",
+                "POSTED",
+                null
+              ]
+            },
+            "disposal_accumulated_xof": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Montant XOF entier en chaîne ou null"
+            },
+            "disposal_net_book_value_xof": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Montant XOF entier en chaîne ou null"
+            },
+            "disposal_result_xof": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Montant XOF entier en chaîne ou null"
+            },
+            "accumulated_depreciation_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "net_book_value_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "created_at": {
+              "type": "string"
+            },
+            "updated_at": {
+              "type": "string"
+            },
+            "created_by": {
+              "type": "string"
+            }
+          }
+        },
+        "AssetTotals": {
+          "type": "object",
+          "required": [
+            "in_service_count",
+            "gross_xof",
+            "accumulated_depreciation_xof",
+            "net_book_value_xof"
+          ],
+          "properties": {
+            "in_service_count": {
+              "type": "integer"
+            },
+            "gross_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "accumulated_depreciation_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "net_book_value_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            }
+          }
+        },
+        "AssetList": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "assets",
+            "total_count",
+            "next_cursor",
+            "totals"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "assets": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Asset"
+              }
+            },
+            "total_count": {
+              "type": "integer"
+            },
+            "next_cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "totals": {
+              "$ref": "#/components/schemas/AssetTotals"
+            }
+          }
+        },
+        "AssetResult": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "asset"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "asset": {
+              "$ref": "#/components/schemas/Asset"
+            }
+          }
+        },
+        "AssetScheduleLine": {
+          "type": "object",
+          "required": [
+            "period",
+            "entry_date",
+            "days_in_service",
+            "days_in_month",
+            "amount_xof",
+            "cumulative_xof",
+            "net_book_value_xof",
+            "generation_status",
+            "entry_id",
+            "generated_amount_xof"
+          ],
+          "properties": {
+            "period": {
+              "type": "string"
+            },
+            "entry_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "days_in_service": {
+              "type": "integer"
+            },
+            "days_in_month": {
+              "type": "integer"
+            },
+            "amount_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "cumulative_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "net_book_value_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "generation_status": {
+              "type": "string",
+              "enum": [
+                "NOT_GENERATED",
+                "DRAFT",
+                "POSTED"
+              ]
+            },
+            "entry_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "generated_amount_xof": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Montant XOF entier en chaîne ou null"
+            }
+          }
+        },
+        "AssetDetail": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "asset",
+            "schedule"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "asset": {
+              "$ref": "#/components/schemas/Asset"
+            },
+            "schedule": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/AssetScheduleLine"
+              }
+            }
+          }
+        },
+        "CreateAssetRequest": {
+          "type": "object",
+          "required": [
+            "label",
+            "asset_account_code",
+            "depreciation_account_code",
+            "service_start_date",
+            "gross_xof",
+            "duration_months"
+          ],
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asset_account_code": {
+              "type": "string"
+            },
+            "depreciation_account_code": {
+              "type": "string"
+            },
+            "service_start_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "gross_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "residual_xof": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Montant XOF entier en chaîne ou null"
+            },
+            "duration_months": {
+              "type": "integer"
+            },
+            "document_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "PatchAssetRequest": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asset_account_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "depreciation_account_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "service_start_date": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date"
+            },
+            "gross_xof": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Montant XOF entier en chaîne ou null"
+            },
+            "residual_xof": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Montant XOF entier en chaîne ou null"
+            },
+            "duration_months": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "document_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "AssetDeleted": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "asset_id",
+            "deleted"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "asset_id": {
+              "type": "string"
+            },
+            "deleted": {
+              "type": "boolean"
+            }
+          }
+        },
+        "AssetControl": {
+          "type": "object",
+          "required": [
+            "code",
+            "severity",
+            "account_code",
+            "register_gross_xof",
+            "ledger_balance_xof",
+            "gap_xof",
+            "screen",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "ASSET_REGISTER_LEDGER_GAP"
+              ]
+            },
+            "severity": {
+              "type": "string",
+              "enum": [
+                "WARNING"
+              ]
+            },
+            "account_code": {
+              "type": "string"
+            },
+            "register_gross_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "ledger_balance_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "gap_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "screen": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        "AssetControls": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "controls"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "controls": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/AssetControl"
+              }
+            }
+          }
+        },
+        "AssetDisposalRequest": {
+          "type": "object",
+          "required": [
+            "disposed_on",
+            "price_xof",
+            "settlement_account_code"
+          ],
+          "properties": {
+            "disposed_on": {
+              "type": "string",
+              "format": "date"
+            },
+            "price_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "settlement_account_code": {
+              "type": "string"
+            }
+          }
+        },
+        "AssetEntryLine": {
+          "type": "object",
+          "required": [
+            "account_code",
+            "debit_xof",
+            "credit_xof",
+            "label"
+          ],
+          "properties": {
+            "account_code": {
+              "type": "string"
+            },
+            "debit_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "credit_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "AssetDisposalResult": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "asset",
+            "entry_id",
+            "entry_status",
+            "lines"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "asset": {
+              "$ref": "#/components/schemas/Asset"
+            },
+            "entry_id": {
+              "type": "string"
+            },
+            "entry_status": {
+              "type": "string",
+              "enum": [
+                "DRAFT",
+                "POSTED"
+              ]
+            },
+            "journal_code": {
+              "type": "string",
+              "description": "Présent sur le brouillon"
+            },
+            "entry_date": {
+              "type": "string",
+              "format": "date",
+              "description": "Présent sur le brouillon"
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/AssetEntryLine"
+              }
+            }
+          }
+        },
+        "DepreciationLine": {
+          "type": "object",
+          "required": [
+            "asset_id",
+            "label",
+            "asset_account_code",
+            "depreciation_account_code",
+            "amount_xof",
+            "cumulative_before_xof",
+            "cumulative_after_xof",
+            "net_book_value_after_xof"
+          ],
+          "properties": {
+            "asset_id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "asset_account_code": {
+              "type": "string"
+            },
+            "depreciation_account_code": {
+              "type": "string"
+            },
+            "amount_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "cumulative_before_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "cumulative_after_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "net_book_value_after_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            }
+          }
+        },
+        "DepreciationExcluded": {
+          "type": "object",
+          "required": [
+            "asset_id",
+            "label",
+            "reason_code",
+            "reason"
+          ],
+          "properties": {
+            "asset_id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "reason_code": {
+              "type": "string",
+              "enum": [
+                "NOT_YET_IN_SERVICE",
+                "DISPOSED",
+                "FULLY_DEPRECIATED"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        "DepreciationByAccount": {
+          "type": "object",
+          "required": [
+            "account_code",
+            "total_xof"
+          ],
+          "properties": {
+            "account_code": {
+              "type": "string"
+            },
+            "total_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            }
+          }
+        },
+        "DepreciationMonth": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "period",
+            "entry_date",
+            "status",
+            "entry_id",
+            "journal_code",
+            "reversed_entry_id",
+            "total_xof",
+            "lines",
+            "excluded",
+            "by_depreciation_account"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "period": {
+              "type": "string"
+            },
+            "entry_date": {
+              "type": "string",
+              "format": "date"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "PREVIEW",
+                "DRAFT",
+                "POSTED"
+              ]
+            },
+            "entry_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "journal_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reversed_entry_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "total_xof": {
+              "type": "string",
+              "description": "Montant XOF entier en chaîne"
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/DepreciationLine"
+              }
+            },
+            "excluded": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/DepreciationExcluded"
+              }
+            },
+            "by_depreciation_account": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/DepreciationByAccount"
+              }
+            }
+          }
         }
     }
   }

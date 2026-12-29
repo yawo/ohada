@@ -574,6 +574,89 @@ l'écran — et la page imprimable reprend totaux et ventilation par taux.
 Hors périmètre : télédéclaration, format officiel du portail, crédit
 remboursable (report seulement) et déclaration annuelle.
 
+## Immobilisations : registre, dotation et cession
+
+L'écran **Immobilisations** tient le registre du parc, **déclaré par le
+cabinet** : chaque immobilisation est saisie unitairement (libellé,
+catégorie libre, compte d'immobilisation 2xx et compte d'amortissement
+28x choisis au plan comptable, date de mise en service, valeur brute,
+valeur résiduelle éventuelle, durée en mois, justificatif du dossier si
+vous en avez un). Rien n'est déduit d'une pièce : une facture d'achat
+reste un document ordinaire de la file HITL et ne crée jamais
+d'immobilisation toute seule — c'est vous qui décidez qu'un achat entre
+au registre, et à quelle date il entre en service.
+
+L'amortissement est **linéaire**, sur la durée que vous déclarez pour
+chaque immobilisation : aucune durée par catégorie, aucun taux imposé.
+La base amortissable est la valeur brute moins la valeur résiduelle.
+Le premier et le dernier mois sont calculés **au prorata des jours en
+service** dans le mois — jour de mise en service inclus, jour de
+cession exclu — arrondis au franc le plus proche, le dernier mois
+absorbant le reste pour que le cumul égale exactement la base, au
+franc près, sans jamais la dépasser. Cette convention de prorata est
+un choix d'implémentation : **elle reste à valider avec votre
+expert-comptable avant un pilote sur dossier réel**, comme les durées
+elles-mêmes. La fiche de chaque immobilisation montre l'échéancier
+complet, mois par mois (jours en service, dotation, cumul, valeur
+nette comptable), avant toute comptabilisation.
+
+La dotation du mois se fait en **trois gestes**, jamais
+automatiquement : l'**aperçu** du mois, qui n'écrit rien et liste
+aussi les immobilisations exclues avec leur motif (pas encore en
+service, cédée, entièrement amortie) ; la **génération du brouillon**,
+une seule écriture sur le journal OD datée du dernier jour du mois —
+débit 681 du total, un crédit par compte 28x concerné, le détail par
+immobilisation conservé et relu tel quel ; puis la
+**comptabilisation**, explicite. Un seul jeu de dotations par mois et
+par dossier : un second geste est refusé en nommant l'écriture
+existante. Pour corriger, extournez l'écriture dans le Grand livre,
+puis régénérez : l'originale, l'extourne et le nouveau jeu restent
+lisibles. Les verrous s'appliquent aux deux gestes d'écriture : mois
+clôturé dans **Clôture** ou date hors de l'exercice ouvert, la
+génération comme la comptabilisation sont refusées, mois ou exercice
+nommé.
+
+La **cession** se déclare de la même façon : date, prix (0 pour une
+mise au rebut) et compte de règlement de classe 4 ou 5 que vous
+choisissez. Avant le geste, l'écran montre la valeur nette comptable
+à la date — prorata jusqu'à la veille — et le résultat de cession. Le
+brouillon OD, daté du jour de cession, sort l'immobilisation du
+bilan : débit 812 de la valeur nette, débit 28x du cumul, crédit 2xx
+de la valeur brute, débit du compte de règlement et crédit 822 du
+prix, exactement équilibré, sans ligne à zéro (trois lignes pour une
+mise au rebut amortie, deux si elle est entièrement amortie). Le
+statut « Cédée » n'est posé qu'à la comptabilisation ; une cession
+extournée rend l'immobilisation au parc. Après la cession, plus
+aucune dotation n'est générée pour elle — le mois de cession garde
+son prorata. **La TVA sur cession n'est pas traitée** : si elle
+s'applique à votre dossier, elle se saisit hors de cet écran.
+
+Le registre se contrôle contre le grand livre : pour chaque compte
+d'immobilisation, la somme des valeurs brutes du parc en service est
+comparée au solde comptabilisé du compte. Un écart est un
+**avertissement nommé par compte, jamais un blocage** — il signale par
+exemple une reprise d'à-nouveaux sans registre détaillé, ou une
+acquisition comptabilisée non encore déclarée ; à vous d'arbitrer.
+Les à-nouveaux portent les soldes, le registre porte le parc, et
+l'application ne les réconcilie pas à votre place. Le registre
+s'exporte en CSV, mêmes chiffres que l'écran.
+
+Une fiche sans dotation se corrige ou se supprime librement. Dès
+qu'une dotation est comptabilisée — ou qu'un brouillon vivant fige
+les montants — les champs chiffrés (valeurs, durée, mise en service,
+comptes) sont refusés en nommant les écritures : la correction passe
+alors par une cession et une nouvelle fiche, jamais par une
+réécriture de l'historique. Libellé et catégorie restent modifiables.
+Chaque déclaration, génération, comptabilisation et cession est
+auditée (acteur, montants, écriture).
+
+Hors périmètre : amortissement dégressif, amortissement HAO (852),
+amortissements dérogatoires, provisions et dépréciations 29x,
+réévaluations, import CSV du registre, création depuis une facture
+HITL, TVA et facture de cession, plus-value fiscale, cession
+partielle, échange ou apport, rattrapage des dotations des exercices
+antérieurs.
+
 ## 8. Justifier : la piste d'audit
 
 Chaque action significative est consignée dans un **journal d'audit** :

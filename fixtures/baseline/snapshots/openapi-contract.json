@@ -107,6 +107,34 @@
     "/tenants/{tenant_id}/accounts": [
       "get"
     ],
+    "/tenants/{tenant_id}/assets": [
+      "get",
+      "post"
+    ],
+    "/tenants/{tenant_id}/assets.csv": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/assets/controls": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/assets/{asset_id}": [
+      "delete",
+      "get",
+      "patch"
+    ],
+    "/tenants/{tenant_id}/assets/{asset_id}/disposal": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/assets/{asset_id}/disposal/post": [
+      "post"
+    ],
+    "/tenants/{tenant_id}/depreciations/{period}": [
+      "get",
+      "post"
+    ],
+    "/tenants/{tenant_id}/depreciations/{period}/post": [
+      "post"
+    ],
     "/tenants/{tenant_id}/documents": [
       "get"
     ],
@@ -275,6 +303,18 @@
     "AgedBalanceTotals",
     "AllocateRequest",
     "AllocateResponse",
+    "Asset",
+    "AssetControl",
+    "AssetControls",
+    "AssetDeleted",
+    "AssetDetail",
+    "AssetDisposalRequest",
+    "AssetDisposalResult",
+    "AssetEntryLine",
+    "AssetList",
+    "AssetResult",
+    "AssetScheduleLine",
+    "AssetTotals",
     "AttachThirdPartyRequest",
     "AttachThirdPartyResponse",
     "AuditEntry",
@@ -284,6 +324,7 @@
     "CorrectionRequest",
     "CorrectionResponse",
     "CountResponse",
+    "CreateAssetRequest",
     "CreateFinancialAccountRequest",
     "CreateTenantRequest",
     "CreateTenantResponse",
@@ -292,6 +333,10 @@
     "DemoLinkKind",
     "DemoLinkListResponse",
     "DemoLinkRevokeResponse",
+    "DepreciationByAccount",
+    "DepreciationExcluded",
+    "DepreciationLine",
+    "DepreciationMonth",
     "Document",
     "DocumentResponse",
     "DossierAccess",
@@ -346,6 +391,7 @@
     "OpeningImportRequest",
     "OpeningImportResult",
     "OpeningPostResult",
+    "PatchAssetRequest",
     "PeriodCloseResult",
     "PeriodControl",
     "PeriodControls",
@@ -426,5 +472,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "96f34d4feb879a2eb84db2840869e8fc59400d8be4044ab569b628fee28df38a"
+  "sha256_canonical": "8f8b80c386a2e6bc8d6f9cc206269be8a6f8bcdc52f59f627d3b1e977277f2b7"
 }
