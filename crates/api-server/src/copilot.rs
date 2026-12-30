@@ -19,6 +19,9 @@
 //! refusées, paramètres de période normalisés avant validation
 //! et portés par les refus) : second appel borné, lectures
 //! exécutées, réponse synthétisée serveur, deux appels au plus.
+//! Une lecture `balance`/`etats` sans bornes est complétée
+//! depuis la période de l'écran validée (#231, audit marqué
+//! `params_completed_from_context`) avant la même validation.
 //! Une ligne d'audit
 //! `COPILOT_QUERY` par question traitée, sans contexte complet,
 //! sans jeton, sans secret.
@@ -31,7 +34,8 @@ use crate::{
 };
 use ai_pipeline::clients::HttpGeminiClient;
 use ai_pipeline::copilot::{
-    forced_reads_reason, needs_forced_reads, needs_forced_reads_after_refusals, parse_model_answer,
+    complete_period_params, forced_reads_reason, needs_forced_reads,
+    needs_forced_reads_after_refusals, parse_model_answer, screen_period_bounds,
     synthesized_answer, valid_history, valid_month, valid_question, validate_final_answer,
     validate_reads, ActionProposal, ModelAnswer, ReadRequest, RefusedRead, SourcePayload,
     ValidatedAnswer, MAX_CONTEXT_BYTES, MAX_ROWS_PER_READER,
@@ -834,7 +838,7 @@ async fn execute_reader(
 /// ni l'étendre ni le modifier.
 fn readers_catalog() -> Value {
     json!([
-        {"reader": "balance", "params": {"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}, "description": "Balance générale de la période ; from/to uniquement, aucun account_code (les comptes sont dans la charge), period YYYY-MM toléré"},
+        {"reader": "balance", "params": {"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}, "description": "Balance générale de la période ; from et to toujours présents, par exemple {\"from\": \"2026-12-01\", \"to\": \"2026-12-31\"} pour décembre 2026 ; from/to uniquement, aucun account_code (les comptes sont dans la charge), period YYYY-MM toléré"},
         {"reader": "etats", "params": {"fiscal_year_id": "id OU from/to"}, "description": "Bilan, compte de résultat, notes annexes et flux de trésorerie"},
         {"reader": "tva", "params": {"month": "YYYY-MM"}, "description": "État TVA du mois"},
         {"reader": "ecritures", "params": {"from": "optionnel", "to": "optionnel", "account_code": "optionnel", "third_party_id": "optionnel", "status": "DRAFT|PENDING_HITL|POSTED|REJECTED optionnel"}, "description": "Écritures du journal, 50 au plus, plus récentes d'abord"},
@@ -857,6 +861,53 @@ const FORCED_READS_INSTRUCTION: &str = "RELANCE LECTURE OBLIGATOIRE : ta répons
 /// demandés) : le modèle corrige ses paramètres, le serveur
 /// exécute puis synthétise — aucun troisième appel.
 const REFUSED_READS_INSTRUCTION: &str = "RELANCE CORRECTION DE PARAMÈTRES : toutes les lectures que tu as demandées ont été refusées, aucune n'a été exécutée. reads_refused donne pour chacune le lecteur, le motif et les paramètres demandés : corrige-les et rends next_reads non vide (1 à 3 lecteurs du catalogue, uniquement les clés du catalogue pour chaque lecteur — balance n'accepte que from et to en YYYY-MM-DD avec from <= to, aucun account_code, aucune clé period en texte libre ; tva n'accepte que month en YYYY-MM). figures et citations vides, answer_markdown vide ou phrase neutre sans aucun montant, ne cite aucune source src-N. Si aucune lecture du catalogue ne peut répondre, mets insufficient_data=true et next_reads vide. Le serveur exécutera les lectures validées et joindra les figures sourcées.";
+
+/// Complétion des lectures demandées depuis la période de
+/// l'écran (#231), avant `validate_reads` au tour 1 comme au
+/// tour de relance : `balance`/`etats` sans bornes reçoivent
+/// le mois de l'écran, le reste est inchangé. Rend les lectures
+/// à valider et vrai si au moins une complétion a eu lieu
+/// (marqueur d'audit `params_completed_from_context`). Les
+/// paramètres demandés par le modèle restent ceux audités dans
+/// `readers_requested` : la complétion serveur se distingue.
+fn complete_reads(
+    requests: &[ReadRequest],
+    screen_period: Option<&str>,
+) -> (Vec<ReadRequest>, bool) {
+    let mut completed_any = false;
+    let reads = requests
+        .iter()
+        .map(|request| {
+            match complete_period_params(&request.reader, &request.params, screen_period) {
+                Some(params) => {
+                    completed_any = true;
+                    ReadRequest {
+                        reader: request.reader.clone(),
+                        params,
+                    }
+                }
+                None => request.clone(),
+            }
+        })
+        .collect();
+    (reads, completed_any)
+}
+
+/// Consigne de relance (#224/#228) nommant la période de
+/// l'écran quand elle est connue (#231) : le modèle corrigé
+/// voit les bornes exactes à demander, par exemple « période
+/// de l'écran : 2026-12 → from 2026-12-01, to 2026-12-31 ».
+/// Sans période exploitable, la consigne est inchangée.
+fn relaunch_instruction(base: &str, screen_period: Option<&str>) -> String {
+    match screen_period.and_then(|period| {
+        screen_period_bounds(period).map(|bounds| (period.trim(), bounds))
+    }) {
+        Some((period, (from, to))) => format!(
+            "{base} Période de l'écran : {period} → from {from}, to {to} : une lecture balance sur cette période porte exactement ces bornes."
+        ),
+        None => base.to_owned(),
+    }
+}
 
 /// Contexte sérialisé envoyé au modèle : question, historique et
 /// écran étiquetés non fiables, sources délimitées. Borné à
@@ -1026,6 +1077,7 @@ async fn write_copilot_audit(
     relaunched: bool,
     refusal_reason: Option<&str>,
     readers_requested: &[Value],
+    params_completed_from_context: bool,
 ) -> Result<(), ApiError> {
     let question: String = request.question.trim().chars().take(500).collect();
     let detail = json!({
@@ -1044,6 +1096,7 @@ async fn write_copilot_audit(
         "reads_refused": refused,
         "readers_requested": readers_requested,
         "relaunched": relaunched,
+        "params_completed_from_context": params_completed_from_context,
         "refusal_reason": refusal_reason,
         "context_bytes": context_bytes,
         "citations": citations,
@@ -1499,6 +1552,7 @@ pub(crate) async fn copilot_query(
             false,
             Some("copilot_daily_cap"),
             &[],
+            false,
         )
         .await?;
         return Err(
@@ -1543,6 +1597,7 @@ pub(crate) async fn copilot_query(
                 false,
                 Some("copilot_model_failed"),
                 &[],
+                false,
             )
             .await?;
             return Err(error);
@@ -1550,7 +1605,12 @@ pub(crate) async fn copilot_query(
     };
     let mut readers_requested = readers_requested_json(&first.next_reads);
     let requested = first.next_reads.len();
-    let (accepted, mut refused) = validate_reads(&first.next_reads);
+    // Complétion depuis la période de l'écran (#231) avant la
+    // même validation : balance/etats sans bornes reçoivent le
+    // mois de l'écran ; sans période, comportement #228.
+    let (completed_reads, mut params_completed) =
+        complete_reads(&first.next_reads, request.context.period.as_deref());
+    let (accepted, mut refused) = validate_reads(&completed_reads);
     let accepted_count = accepted.len();
     let mut sources: Vec<ExecutedSource> = Vec::new();
     // Lectures acceptées exécutées d'abord (paramètres normalisés
@@ -1593,12 +1653,16 @@ pub(crate) async fn copilot_query(
     let relaunched =
         relaunch_reason.is_some() && (needs_forced_reads(&first, 1) || refused_relaunch);
     let (final_answer, context_bytes) = if relaunched {
-        let instruction = if forced_reason.is_some() {
-            FORCED_READS_INSTRUCTION
-        } else {
-            REFUSED_READS_INSTRUCTION
-        };
-        let context_forced = model_context(&request, &country, &[], &refused, 1, Some(instruction));
+        let instruction = relaunch_instruction(
+            if forced_reason.is_some() {
+                FORCED_READS_INSTRUCTION
+            } else {
+                REFUSED_READS_INSTRUCTION
+            },
+            request.context.period.as_deref(),
+        );
+        let context_forced =
+            model_context(&request, &country, &[], &refused, 1, Some(&instruction));
         let context_bytes = context_forced.len();
         let second = match call_model(client.clone(), context_forced).await {
             Ok(answer) => answer,
@@ -1618,13 +1682,17 @@ pub(crate) async fn copilot_query(
                     true,
                     relaunch_reason,
                     &readers_requested,
+                    params_completed,
                 )
                 .await?;
                 return Err(error);
             }
         };
         readers_requested.extend(readers_requested_json(&second.next_reads));
-        let (accepted, refused_second) = validate_reads(&second.next_reads);
+        let (completed_second, completed_second_any) =
+            complete_reads(&second.next_reads, request.context.period.as_deref());
+        params_completed = params_completed || completed_second_any;
+        let (accepted, refused_second) = validate_reads(&completed_second);
         refused.extend(refused_second);
         if accepted.is_empty() {
             // Relance sans lecture exploitable : la réponse du
@@ -1672,6 +1740,7 @@ pub(crate) async fn copilot_query(
                     false,
                     Some("copilot_model_failed"),
                     &readers_requested,
+                    params_completed,
                 )
                 .await?;
                 return Err(error);
@@ -1737,6 +1806,7 @@ pub(crate) async fn copilot_query(
                 relaunched,
                 relaunch_reason,
                 &readers_requested,
+                params_completed,
             )
             .await?;
             let citations_json: Vec<Value> = citations
@@ -1795,6 +1865,7 @@ pub(crate) async fn copilot_query(
                 relaunched,
                 relaunch_reason.or(Some(reason)),
                 &readers_requested,
+                params_completed,
             )
             .await?;
             let suggested_route = sources
@@ -2509,6 +2580,304 @@ mod tests {
         assert!(audits[1].1.contains("décembre 2026"), "{}", audits[1].1);
         assert!(audits[1].1.contains("account_code"), "{}", audits[1].1);
         assert!(!audits[1].1.contains("token-a"));
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn empty_balance_params_completed_from_screen_period() {
+        // #231, le cas réel préprod : le modèle demande balance
+        // avec params {} au tour 1 et après relance. Avec la
+        // période de l'écran, la lecture est exécutée sans
+        // relance ; sans période, relance puis refus nommé,
+        // jamais une lecture inventée.
+        let reads = |next_reads: Value| {
+            model_json(json!({
+                "answer_markdown": "",
+                "figures": [], "citations": [],
+                "next_reads": next_reads,
+                "insufficient_data": false
+            }))
+        };
+        let final_figure = |label: &str, value: &str| {
+            model_json(json!({
+                "answer_markdown": "Le montant demandé est dans les figures.",
+                "figures": [{"label": label, "value_xof": value, "source_id": "src-1"}],
+                "citations": [{"source_id": "src-1", "label": "Balance générale"}],
+                "next_reads": [], "insufficient_data": false
+            }))
+        };
+        let empty_balance = || reads(json!([{"reader": "balance", "params": {}}]));
+        let fake = FakeGemini::scripted(vec![
+            // (a) Trois questions balance, params {} à chaque fois.
+            empty_balance(),
+            final_figure("Total débit", "265500"),
+            empty_balance(),
+            final_figure("Compte 401 — débit", "88500"),
+            empty_balance(),
+            model_json(json!({
+                "answer_markdown": "Les totaux sont dans les figures.",
+                "figures": [
+                    {"label": "Total débit", "value_xof": "265500", "source_id": "src-1"},
+                    {"label": "Total crédit", "value_xof": "265500", "source_id": "src-1"}
+                ],
+                "citations": [{"source_id": "src-1", "label": "Balance générale"}],
+                "next_reads": [], "insufficient_data": false
+            })),
+            // (a2) Période d'écran changée : novembre exécuté.
+            empty_balance(),
+            final_figure("Total débit", "0"),
+            // (b) Sans période : params {} aux deux tours.
+            empty_balance(),
+            empty_balance(),
+            // (c) Sans période, relance aux paramètres remplis.
+            empty_balance(),
+            reads(json!([{
+                "reader": "balance",
+                "params": {"from": "2026-12-01", "to": "2026-12-31"}
+            }])),
+            // (c2) Avec période, relance balance params {} complétée.
+            reads(json!([{"reader": "sql", "params": {"query": "SELECT 1"}}])),
+            empty_balance(),
+            // (d) etats exercice explicite, ecritures sans dates.
+            reads(json!([{"reader": "etats", "params": {"fiscal_year_id": "fy-2026"}}])),
+            model_json(json!({
+                "answer_markdown": "Les états de l'exercice sont cités.",
+                "figures": [],
+                "citations": [{"source_id": "src-1", "label": "États financiers"}],
+                "next_reads": [], "insufficient_data": false
+            })),
+            reads(json!([{"reader": "ecritures", "params": {}}])),
+            model_json(json!({
+                "answer_markdown": "Les écritures récentes sont citées.",
+                "figures": [],
+                "citations": [{"source_id": "src-1", "label": "Écritures du journal"}],
+                "next_reads": [], "insufficient_data": false
+            })),
+        ]);
+        let test = test_app(fake.clone(), 100).await;
+        // Achat et règlement POSTED fictifs : balance de décembre
+        // équilibrée, compte 401 débité du règlement.
+        sqlx::raw_sql(
+            "INSERT INTO journal_entries
+               (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('achat-231', 'tenant-a', 'HA', '2026-12-10', 'achat fictif', 'PENDING_HITL', 'now'),
+                    ('reglement-231', 'tenant-a', 'HA', '2026-12-12', 'règlement fictif', 'PENDING_HITL', 'now');
+             INSERT INTO journal_lines
+               (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id, third_party_id)
+             VALUES ('achat-231-a', 'achat-231', 1, '604', 100000, 0, 'PRINCIPAL', 'tenant-a', NULL),
+                    ('achat-231-b', 'achat-231', 2, '4452', 18000, 0, 'VAT_INPUT', 'tenant-a', NULL),
+                    ('achat-231-c', 'achat-231', 3, '401', 0, 118000, 'THIRD_PARTY', 'tenant-a', NULL),
+                    ('reglement-231-a', 'reglement-231', 1, '401', 88500, 0, 'THIRD_PARTY', 'tenant-a', NULL),
+                    ('reglement-231-b', 'reglement-231', 2, '521', 0, 88500, 'PRINCIPAL', 'tenant-a', NULL);
+             UPDATE journal_entries SET status = 'POSTED', posted_at = entry_date
+             WHERE id IN ('achat-231', 'reglement-231');",
+        )
+        .execute(&test.pool)
+        .await
+        .expect("seed 231");
+        let body_period = |question: &str| {
+            json!({
+                "question": question,
+                "history": [],
+                "context": {"route": "/etats", "period": "2026-12"}
+            })
+        };
+        // (a) Les trois questions du critère, réponses sourcées.
+        for (question, expected) in [
+            (
+                "Avec le lecteur balance du 2026-12-01 au 2026-12-31, quel est le total débit ?",
+                vec!["265500"],
+            ),
+            (
+                "Quel est le total débit du compte 401 dans la balance de décembre 2026 ?",
+                vec!["88500"],
+            ),
+            (
+                "Quel est le total débit et le total crédit de la balance générale de décembre 2026 ?",
+                vec!["265500", "265500"],
+            ),
+        ] {
+            let calls_before = fake.calls();
+            let (status, body) =
+                post_query(&test.app, "token-a", "tenant-a", body_period(question)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(fake.calls(), calls_before + 2, "deux appels au plus");
+            assert_eq!(body["relaunched"], false, "{body}");
+            assert!(body["refusal"].is_null(), "{body}");
+            assert_eq!(
+                body["sources"][0]["params"],
+                json!({"from": "2026-12-01", "to": "2026-12-31"}),
+                "paramètres complétés exécutés"
+            );
+            let figures: Vec<&str> = body["answer"]["figures"]
+                .as_array()
+                .expect("figures")
+                .iter()
+                .filter_map(|figure| figure["value_xof"].as_str())
+                .collect();
+            assert_eq!(figures, expected, "{body}");
+            assert_eq!(body["reads_refused"].as_array().map(Vec::len), Some(0));
+        }
+        // Changer la période de l'écran change les paramètres
+        // exécutés : novembre, sans écriture POSTED, total nul.
+        let (_, body) = post_query(
+            &test.app,
+            "token-a",
+            "tenant-a",
+            json!({
+                "question": "Quel est le total débit de la balance ?",
+                "history": [],
+                "context": {"route": "/etats", "period": "2026-11"}
+            }),
+        )
+        .await;
+        assert_eq!(fake.calls(), 8);
+        assert_eq!(
+            body["sources"][0]["params"],
+            json!({"from": "2026-11-01", "to": "2026-11-30"}),
+            "{body}"
+        );
+
+        // (b) Sans période : relance, refus nommé, aucune source.
+        let body_no_period = json!({
+            "question": "Quel est le total débit de la balance de décembre 2026 ?",
+            "history": [],
+            "context": {"route": "/etats"}
+        });
+        let (status, body) =
+            post_query(&test.app, "token-a", "tenant-a", body_no_period.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fake.calls(), 10);
+        assert_eq!(body["relaunched"], true, "{body}");
+        assert_eq!(body["refusal"]["reason"], "COPILOT_UNCITED", "{body}");
+        assert_eq!(body["sources"].as_array().map(Vec::len), Some(0));
+        assert_eq!(body["reads_refused"].as_array().map(Vec::len), Some(2));
+        for refused in body["reads_refused"].as_array().expect("refus") {
+            assert_eq!(refused["reader"], "balance");
+            assert_eq!(refused["reason"], "invalid_params");
+            assert_eq!(refused["params"], json!({}));
+        }
+
+        // (c) Relance aux paramètres remplis : synthétisée sourcée.
+        let (_, body) = post_query(&test.app, "token-a", "tenant-a", body_no_period).await;
+        assert_eq!(fake.calls(), 12);
+        assert_eq!(body["relaunched"], true, "{body}");
+        assert!(body["refusal"].is_null(), "{body}");
+        assert_eq!(
+            body["sources"][0]["params"],
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+
+        // (c2) Relance balance params {} complétée depuis l'écran,
+        // consigne nommant la période et ses bornes.
+        let (_, body) = post_query(
+            &test.app,
+            "token-a",
+            "tenant-a",
+            body_period("Quel est le total débit de la balance ?"),
+        )
+        .await;
+        assert_eq!(fake.calls(), 14);
+        assert_eq!(body["relaunched"], true, "{body}");
+        assert!(body["refusal"].is_null(), "{body}");
+        assert_eq!(
+            body["sources"][0]["params"],
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+        {
+            let prompts = fake.prompts.lock().expect("prompts");
+            assert!(
+                prompts[13]
+                    .contains("Période de l'écran : 2026-12 → from 2026-12-01, to 2026-12-31"),
+                "{}",
+                prompts[11]
+            );
+        }
+
+        // (d) etats avec exercice jamais complété ; ecritures
+        // sans dates inchangé malgré la période de l'écran.
+        let (_, body) = post_query(
+            &test.app,
+            "token-a",
+            "tenant-a",
+            body_period("Quels sont les états de l'exercice ?"),
+        )
+        .await;
+        assert_eq!(fake.calls(), 16);
+        assert_eq!(
+            body["sources"][0]["params"],
+            json!({"fiscal_year_id": "fy-2026"}),
+            "{body}"
+        );
+        let (_, body) = post_query(
+            &test.app,
+            "token-a",
+            "tenant-a",
+            body_period("Quelles sont les dernières écritures ?"),
+        )
+        .await;
+        assert_eq!(fake.calls(), 18);
+        assert_eq!(body["sources"][0]["reader"], "ecritures", "{body}");
+        assert_eq!(body["sources"][0]["params"], json!({}), "{body}");
+
+        // Période d'écran invalide : 400, aucun appel modèle.
+        let (status, body) = post_query(
+            &test.app,
+            "token-a",
+            "tenant-a",
+            json!({
+                "question": "Total débit ?",
+                "history": [],
+                "context": {"route": "/etats", "period": "décembre 2026"}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "copilot_invalid_context");
+        assert_eq!(fake.calls(), 18);
+
+        // Audit : marqueur de complétion, paramètres demandés
+        // d'origine conservés ({} du modèle ≠ bornes exécutées).
+        let audits = audit_rows(&test.pool).await;
+        assert_eq!(audits.len(), 9);
+        assert!(
+            audits[0]
+                .1
+                .contains("\"params_completed_from_context\":true"),
+            "{}",
+            audits[0].1
+        );
+        assert!(
+            audits[0]
+                .1
+                .contains("\"readers_requested\":[{\"params\":{},\"reader\":\"balance\"}]")
+                || audits[0]
+                    .1
+                    .contains("\"readers_requested\":[{\"reader\":\"balance\",\"params\":{}}]"),
+            "{}",
+            audits[0].1
+        );
+        assert!(
+            audits[4]
+                .1
+                .contains("\"params_completed_from_context\":false"),
+            "{}",
+            audits[4].1
+        );
+        assert!(
+            audits[6]
+                .1
+                .contains("\"params_completed_from_context\":true"),
+            "{}",
+            audits[6].1
+        );
+        assert!(
+            audits[7]
+                .1
+                .contains("\"params_completed_from_context\":false"),
+            "{}",
+            audits[7].1
+        );
         let _ = std::fs::remove_file(&test.db_path);
     }
 

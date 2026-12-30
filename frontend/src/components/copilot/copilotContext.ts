@@ -63,11 +63,61 @@ export function clearCopilotSelection(): void {
   published = null
 }
 
+// Période de travail publiée par l'écran courant (#231) : mois
+// `YYYY-MM` ou date `YYYY-MM-DD`, les formes que le serveur
+// valide déjà dans `context.period`. Le serveur complète une
+// lecture balance/etats sans bornes depuis cette période.
+// Mémoire du navigateur uniquement, purgée au démontage de
+// l'écran et à la bascule de session/dossier.
+let publishedPeriod: string | null = null
+
+export function publishCopilotPeriod(period: string | null): void {
+  publishedPeriod = period
+}
+
+export function clearCopilotPeriod(): void {
+  publishedPeriod = null
+}
+
+/**
+ * Période publiable d'un intervalle d'écran (#231) : le mois
+ * `YYYY-MM` quand l'intervalle est exactement le mois complet,
+ * la date quand les deux bornes sont le même jour, sinon
+ * `null` — un intervalle partiel ou à cheval n'est jamais
+ * arrondi au mois, le serveur ne compléterait pas la période
+ * affichée. Bornes invalides : `null`.
+ */
+export function screenPeriodValue(from: string, to: string): string | null {
+  const date = /^(\d{4})-(\d{2})-(\d{2})$/
+  const fromMatch = date.exec(from)
+  const toMatch = date.exec(to)
+  if (!fromMatch || !toMatch || from > to) return null
+  const validDay = (match: RegExpExecArray) => {
+    const month = Number(match[2])
+    const day = Number(match[3])
+    return (
+      month >= 1 &&
+      month <= 12 &&
+      day >= 1 &&
+      day <= new Date(Number(match[1]), month, 0).getDate()
+    )
+  }
+  if (!validDay(fromMatch) || !validDay(toMatch)) return null
+  if (from === to) return from
+  const [, year, month] = fromMatch
+  if (toMatch[1] !== year || toMatch[2] !== month) return null
+  if (fromMatch[3] !== "01") return null
+  const lastDay = new Date(Number(year), Number(month), 0).getDate()
+  if (Number(toMatch[3]) !== lastDay) return null
+  return `${year}-${month}`
+}
+
 /**
  * Contexte envoyé avec chaque question. L'entité vient de l'URL
  * quand l'écran la porte (`?task=` HITL, `?tiers=` tiers), sinon
  * de la sélection publiée par l'écran ; la période vient de
- * `?period=` quand l'écran en a une.
+ * `?period=` quand l'écran la porte dans l'URL, sinon de la
+ * période publiée par l'écran (#231).
  */
 export function buildCopilotContext(
   pathname: string,
@@ -92,6 +142,7 @@ export function buildCopilotContext(
     context.selected_ids = published.selectedIds.slice(0, 50)
   }
   if (period) context.period = period
+  else if (publishedPeriod) context.period = publishedPeriod
   return context
 }
 
