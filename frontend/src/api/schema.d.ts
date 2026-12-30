@@ -1407,6 +1407,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/reports/notes-annexes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Notes annexes SYSCOHADA
+         * @description Exige le scope read, tenant du principal seulement. Notes annexes SYSCOHADA révisé (système normal) calculées depuis les écritures POSTED, jamais figées : les 36 notes du modèle specs/syscohada_notes_annexes.yaml dans l'ordre officiel (verified: false, structure à valider par l'expert-comptable), montants i64 XOF en string. Statuts CALCULE, NEANT (mot Néant en toutes lettres) et A_COMPLETER (contenu non porté par l'application, aucun texte inventé). Cohérence restates avec bilan et compte de résultat contrôlée (NOTE_DIVERGENCE), couverture du plan nommée. Deux modes jamais mélangés : fiscal_year_id ou from+to ; les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé ; exercice inconnu : 404 nommé. Régime SMT : avertissement nommé, état calculé.
+         */
+        get: operations["getNotesAnnexesReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/notes-annexes.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Notes annexes en CSV
+         * @description Exige le scope read, tenant du principal seulement. Notes annexes SYSCOHADA révisé (système normal) calculées depuis les écritures POSTED, jamais figées : les 36 notes du modèle specs/syscohada_notes_annexes.yaml dans l'ordre officiel (verified: false, structure à valider par l'expert-comptable), montants i64 XOF en string. Statuts CALCULE, NEANT (mot Néant en toutes lettres) et A_COMPLETER (contenu non porté par l'application, aucun texte inventé). Cohérence restates avec bilan et compte de résultat contrôlée (NOTE_DIVERGENCE), couverture du plan nommée. Deux modes jamais mélangés : fiscal_year_id ou from+to ; les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé ; exercice inconnu : 404 nommé. Régime SMT : avertissement nommé, état calculé. CSV même calcul : note;titre;ref;libelle;montant_xof;statut, séparateur ;, une note NEANT porte une ligne unique au montant Néant, une note A_COMPLETER le libellé À compléter par le cabinet.
+         */
+        get: operations["getNotesAnnexesCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/cash-flow": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tableau des flux de trésorerie SYSCOHADA
+         * @description Exige le scope read, tenant du principal seulement. Tableau des flux de trésorerie SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED, jamais figé : modèle specs/syscohada_cash_flow.yaml (verified: false, structure à valider par l'expert-comptable), montants i64 XOF en string, convention débit - crédit (encaissement positif), à-nouveaux exclus des mouvements et repris dans la trésorerie d'ouverture. Blocs opérationnel, investissement et financement, trésorerie d'ouverture, variation et clôture. Bouclages contrôlés : somme des blocs contre variation, clôture contre bilan arrêté au dernier jour, résultat contre l'opposé du résultat net du compte de résultat ; tout écart est nommé avec son montant, aucune ligne d'équilibrage. Deux modes jamais mélangés : fiscal_year_id ou from+to ; les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé ; exercice inconnu : 404 nommé. Régime SMT : avertissement nommé, état calculé.
+         */
+        get: operations["getCashFlowReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/cash-flow.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tableau des flux de trésorerie en CSV
+         * @description Exige le scope read, tenant du principal seulement. Tableau des flux de trésorerie SYSCOHADA révisé (système normal) calculé depuis les écritures POSTED, jamais figé : modèle specs/syscohada_cash_flow.yaml (verified: false, structure à valider par l'expert-comptable), montants i64 XOF en string, convention débit - crédit (encaissement positif), à-nouveaux exclus des mouvements et repris dans la trésorerie d'ouverture. Blocs opérationnel, investissement et financement, trésorerie d'ouverture, variation et clôture. Bouclages contrôlés : somme des blocs contre variation, clôture contre bilan arrêté au dernier jour, résultat contre l'opposé du résultat net du compte de résultat ; tout écart est nommé avec son montant, aucune ligne d'équilibrage. Deux modes jamais mélangés : fiscal_year_id ou from+to ; les deux ou aucun : 400 nommé ; dates invalides ou inversées : 400 nommé ; exercice inconnu : 404 nommé. Régime SMT : avertissement nommé, état calculé. CSV même calcul : ref;libelle;montant_xof, séparateur ;, montants entiers signés sans séparateur de milliers.
+         */
+        get: operations["getCashFlowCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/periods": {
         parameters: {
             query?: never;
@@ -4499,6 +4579,64 @@ export interface components {
             disclaimer: string;
             model: components["schemas"]["IncomeStatementModelInfo"];
         };
+        NotesAnnexesRestates: {
+            /** @enum {string} */
+            statement: "balance_sheet" | "income_statement";
+            ref: string;
+        };
+        NotesAnnexesRow: {
+            ref: string;
+            label: string;
+            montant_xof: string;
+            accounts: string[];
+            restates: components["schemas"]["NotesAnnexesRestates"] | null;
+            note: string | null;
+        };
+        NotesAnnexesNote: {
+            numero: number;
+            titre: string;
+            /** @enum {string} */
+            statut: "CALCULE" | "NEANT" | "A_COMPLETER";
+            rows: components["schemas"]["NotesAnnexesRow"][];
+            note: string | null;
+        };
+        NotesAnnexesReport: {
+            tenant_id: string;
+            /** @enum {string} */
+            mode: "fiscal_year" | "period";
+            period: components["schemas"]["IncomeStatementPeriod"];
+            fiscal_year: components["schemas"]["FiscalYear"] | null;
+            notes: components["schemas"]["NotesAnnexesNote"][];
+            controls: components["schemas"]["IncomeStatementControl"][];
+            disclaimer: string;
+            model: components["schemas"]["IncomeStatementModelInfo"];
+        };
+        CashFlowLine: {
+            ref: string;
+            label: string;
+            /** @enum {string} */
+            kind: "LINE" | "SUBTOTAL" | "OPENING_BALANCE" | "CLOSING_BALANCE";
+            montant_xof: string;
+            accounts: string[];
+            note: string | null;
+        };
+        CashFlowTreasury: {
+            opening_xof: string;
+            closing_xof: string;
+            variation_xof: string;
+        };
+        CashFlowReport: {
+            tenant_id: string;
+            /** @enum {string} */
+            mode: "fiscal_year" | "period";
+            period: components["schemas"]["IncomeStatementPeriod"];
+            fiscal_year: components["schemas"]["FiscalYear"] | null;
+            treasury: components["schemas"]["CashFlowTreasury"];
+            lines: components["schemas"]["CashFlowLine"][];
+            controls: components["schemas"]["IncomeStatementControl"][];
+            disclaimer: string;
+            model: components["schemas"]["IncomeStatementModelInfo"];
+        };
         AnnualClosingLine: {
             account_code: string;
             label: string;
@@ -7262,6 +7400,142 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Bilan CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getNotesAnnexesReport: {
+        parameters: {
+            query?: {
+                /** @description Exercice affiché. Mutuellement exclusif avec from/to. */
+                fiscal_year_id?: string;
+                /** @description Début de période libre inclus (YYYY-MM-DD), avec to. */
+                from?: string;
+                /** @description Fin de période libre incluse (YYYY-MM-DD), avec from. */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Notes annexes SYSCOHADA */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotesAnnexesReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getNotesAnnexesCsv: {
+        parameters: {
+            query?: {
+                /** @description Exercice affiché. Mutuellement exclusif avec from/to. */
+                fiscal_year_id?: string;
+                /** @description Début de période libre inclus (YYYY-MM-DD), avec to. */
+                from?: string;
+                /** @description Fin de période libre incluse (YYYY-MM-DD), avec from. */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Notes annexes en CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getCashFlowReport: {
+        parameters: {
+            query?: {
+                /** @description Exercice affiché. Mutuellement exclusif avec from/to. */
+                fiscal_year_id?: string;
+                /** @description Début de période libre inclus (YYYY-MM-DD), avec to. */
+                from?: string;
+                /** @description Fin de période libre incluse (YYYY-MM-DD), avec from. */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tableau des flux de trésorerie SYSCOHADA */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CashFlowReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getCashFlowCsv: {
+        parameters: {
+            query?: {
+                /** @description Exercice affiché. Mutuellement exclusif avec from/to. */
+                fiscal_year_id?: string;
+                /** @description Début de période libre inclus (YYYY-MM-DD), avec to. */
+                from?: string;
+                /** @description Fin de période libre incluse (YYYY-MM-DD), avec from. */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tableau des flux de trésorerie en CSV */
             200: {
                 headers: {
                     [name: string]: unknown;

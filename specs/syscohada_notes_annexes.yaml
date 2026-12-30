@@ -1,0 +1,951 @@
+# Notes annexes SYSCOHADA révisé, système normal (#217).
+# Le modèle est une donnée : numéros, intitulés, lignes, comptes,
+# bases (ouverture / mouvements / clôture), signes, formules et
+# rattachements aux états (restates) vivent ici, aucun code de
+# compte n'apparaît dans le Rust. Les 36 notes du tableau officiel
+# sont présentes dans l'ordre, sous-notes regroupées sous leur
+# numéro (3, 8, 15, 16, 27) pour une numérotation continue 1 à 36.
+# Une note TEXTE n'a aucune ligne : son contenu n'est pas porté par
+# l'application, elle sort « À compléter par le cabinet », aucun
+# texte n'est inventé. Une note TABLE dont toutes les lignes sont
+# à zéro sort « Néant » en toutes lettres.
+# verified: false — structure à valider par l'expert-comptable.
+schema_version: 1
+model: notes_annexes
+framework: "SYSCOHADA révisé (AUDCIF 2017), système normal"
+source: "Tableau officiel des notes annexes du système normal (fiche récapitulative des notes annexes présentées, transcription publique), intitulés repris dans l'ordre ; sous-notes regroupées sous leur numéro"
+verified: false
+validation: expert-comptable
+notes:
+  - numero: 1
+    titre: "Dettes garanties par des sûretés réelles"
+    kind: TEXTE
+    deviation: "Sûretés et engagements non portés par l'application : à compléter par le cabinet, aucun texte inventé."
+  - numero: 2
+    titre: "Informations obligatoires"
+    kind: TEXTE
+    deviation: "Déclaration de conformité, règles et méthodes comptables non portées par l'application."
+  - numero: 3
+    titre: "Immobilisations (brut, location-acquisition, amortissements, plus-values et moins-values de cession, réévaluations)"
+    kind: TABLE
+    deviation: "Biens en location-acquisition et réévaluations : détail non porté, à compléter par le cabinet."
+    rows:
+      - ref: OUV
+        label: "Valeur brute à l'ouverture"
+        basis: OPENING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["21", "22", "23", "24", "251", "252", "26", "27"]
+      - ref: AUG
+        label: "Augmentations nettes de l'exercice (mouvements)"
+        basis: MOVEMENT
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["21", "22", "23", "24", "251", "252", "26", "27"]
+      - ref: CLOT
+        label: "Valeur brute à la clôture"
+        formula: ["+OUV", "+AUG"]
+      - ref: AMORT
+        label: "Amortissements et dépréciations à la clôture"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["28", "29"]
+      - ref: NET
+        label: "Valeur nette à la clôture"
+        formula: ["+CLOT", "-AMORT"]
+        restates: { statement: balance_sheet, ref: "AZ" }
+      - ref: PVC
+        label: "Produits des cessions d'immobilisations"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["82"]
+        restates: { statement: income_statement, ref: "TN" }
+      - ref: VNC
+        label: "Valeurs comptables des cessions d'immobilisations"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["81"]
+        restates: { statement: income_statement, ref: "RO" }
+  - numero: 4
+    titre: "Immobilisations financières"
+    kind: TABLE
+    deviation: "Liste des filiales et participations non portée par l'application."
+    rows:
+      - ref: TITRES_BRUT
+        label: "Titres de participation (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["26"]
+      - ref: TITRES_DEPREC
+        label: "Dépréciations des titres de participation"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["296"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+      - ref: TITRES_NET
+        label: "Titres de participation (net)"
+        formula: ["+TITRES_BRUT", "-TITRES_DEPREC"]
+        restates: { statement: balance_sheet, ref: "AR" }
+      - ref: AUTRES_BRUT
+        label: "Autres immobilisations financières (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["27"]
+      - ref: AUTRES_DEPREC
+        label: "Dépréciations des autres immobilisations financières"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["297"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+      - ref: AUTRES_NET
+        label: "Autres immobilisations financières (net)"
+        formula: ["+AUTRES_BRUT", "-AUTRES_DEPREC"]
+        restates: { statement: balance_sheet, ref: "AS" }
+      - ref: TOTAL
+        label: "Total des immobilisations financières (net)"
+        formula: ["+TITRES_NET", "+AUTRES_NET"]
+        restates: { statement: balance_sheet, ref: "AQ" }
+  - numero: 5
+    titre: "Actif circulant et dettes circulantes HAO"
+    kind: TABLE
+    rows:
+      - ref: ACTIF_BRUT
+        label: "Actif circulant HAO (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["485", "488"]
+      - ref: ACTIF_DEPREC
+        label: "Dépréciations de l'actif circulant HAO"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["498"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+      - ref: ACTIF_NET
+        label: "Actif circulant HAO (net)"
+        formula: ["+ACTIF_BRUT", "-ACTIF_DEPREC"]
+        restates: { statement: balance_sheet, ref: "BA" }
+      - ref: DETTES
+        label: "Dettes circulantes HAO"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["481", "482", "484", "4998"]
+        restates: { statement: balance_sheet, ref: "DH" }
+  - numero: 6
+    titre: "Stocks et en-cours"
+    kind: TABLE
+    rows:
+      - ref: BRUT
+        label: "Stocks et en-cours (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["31", "32", "33", "34", "35", "36", "37", "38"]
+      - ref: DEPREC
+        label: "Dépréciations des stocks"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["39"]
+      - ref: NET
+        label: "Stocks et en-cours (net)"
+        formula: ["+BRUT", "-DEPREC"]
+        restates: { statement: balance_sheet, ref: "BB" }
+      - ref: VARIATION
+        label: "Variation des stocks de biens achetés"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["603"]
+          deviation: "Le plan porte un seul compte de variation des stocks de biens achetés, sans les sous-comptes par nature : écart documenté, comme au compte de résultat."
+  - numero: 7
+    titre: "Clients, produits à recevoir"
+    kind: TABLE
+    rows:
+      - ref: BRUT
+        label: "Clients (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["41"]
+          exclude_prefixes: ["419"]
+      - ref: DEPREC
+        label: "Dépréciations des comptes clients"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["491"]
+      - ref: NET
+        label: "Clients (net)"
+        formula: ["+BRUT", "-DEPREC"]
+        restates: { statement: balance_sheet, ref: "BI" }
+      - ref: AVANCES_RECUES
+        label: "Clients, avances reçues"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["419"]
+        restates: { statement: balance_sheet, ref: "DI" }
+  - numero: 8
+    titre: "Autres créances et tableau d'étalement des charges immobilisées"
+    kind: TABLE
+    rows:
+      - ref: FOURN_AVANCES_BRUT
+        label: "Fournisseurs, avances versées (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["409"]
+      - ref: FOURN_AVANCES_DEPREC
+        label: "Dépréciations des avances fournisseurs"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["490"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+      - ref: FOURN_AVANCES_NET
+        label: "Fournisseurs, avances versées (net)"
+        formula: ["+FOURN_AVANCES_BRUT", "-FOURN_AVANCES_DEPREC"]
+        restates: { statement: balance_sheet, ref: "BH" }
+      - ref: AUTRES_BRUT
+        label: "Autres créances (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["185", "42", "43", "44", "45", "46", "47"]
+          exclude_prefixes: ["478"]
+      - ref: AUTRES_DEPREC
+        label: "Dépréciations des autres créances"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["492", "493", "494", "495", "496", "497"]
+          deviation: "Comptes absents du plan actuel : ligne rendue à zéro tant qu'ils n'existent pas."
+      - ref: AUTRES_NET
+        label: "Autres créances (net)"
+        formula: ["+AUTRES_BRUT", "-AUTRES_DEPREC"]
+        restates: { statement: balance_sheet, ref: "BJ" }
+      - ref: CHARGES_IMMOB
+        label: "Charges immobilisées à étaler"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["475"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas ; l'étalement reste à compléter par le cabinet."
+  - numero: 9
+    titre: "Titres de placement"
+    kind: TABLE
+    rows:
+      - ref: BRUT
+        label: "Titres de placement (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["50"]
+      - ref: DEPREC
+        label: "Dépréciations des titres de placement"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["590"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+      - ref: NET
+        label: "Titres de placement (net)"
+        formula: ["+BRUT", "-DEPREC"]
+        restates: { statement: balance_sheet, ref: "BQ" }
+  - numero: 10
+    titre: "Valeurs à encaisser"
+    kind: TABLE
+    rows:
+      - ref: BRUT
+        label: "Valeurs à encaisser (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["51"]
+      - ref: DEPREC
+        label: "Dépréciations des valeurs à encaisser"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["591"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+      - ref: NET
+        label: "Valeurs à encaisser (net)"
+        formula: ["+BRUT", "-DEPREC"]
+        restates: { statement: balance_sheet, ref: "BR" }
+  - numero: 11
+    titre: "Disponibilités"
+    kind: TABLE
+    rows:
+      - ref: BRUT
+        label: "Banques, chèques postaux, caisse et assimilés (brut)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["52", "53", "54", "55", "57", "581", "582"]
+      - ref: DEPREC
+        label: "Dépréciations des disponibilités"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["592", "593", "594"]
+      - ref: NET
+        label: "Disponibilités (net)"
+        formula: ["+BRUT", "-DEPREC"]
+        restates: { statement: balance_sheet, ref: "BS" }
+  - numero: 12
+    titre: "Écarts de conversion et transferts de charges"
+    kind: TABLE
+    rows:
+      - ref: ECART_ACTIF
+        label: "Écart de conversion (actif)"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["478"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+        restates: { statement: balance_sheet, ref: "BU" }
+      - ref: ECART_PASSIF
+        label: "Écart de conversion (passif)"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["479"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+        restates: { statement: balance_sheet, ref: "DV" }
+      - ref: TRANSFERTS_EXP
+        label: "Transferts de charges d'exploitation"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["781"]
+        restates: { statement: income_statement, ref: "TI" }
+      - ref: TRANSFERTS_FIN
+        label: "Transferts de charges financières"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["787"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+        restates: { statement: income_statement, ref: "TM" }
+  - numero: 13
+    titre: "Capital : valeur nominale des actions ou parts"
+    kind: TABLE
+    deviation: "Valeur nominale, nombre et catégories d'actions ou parts non portés par l'application."
+    rows:
+      - ref: CAPITAL
+        label: "Capital"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["101", "102", "103", "104"]
+        restates: { statement: balance_sheet, ref: "CA" }
+      - ref: NON_APPELE
+        label: "Apporteurs, capital non appelé"
+        basis: CLOSING_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["109"]
+        restates: { statement: balance_sheet, ref: "CB" }
+  - numero: 14
+    titre: "Primes et réserves"
+    kind: TABLE
+    rows:
+      - ref: PRIMES
+        label: "Primes liées au capital social"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["105"]
+        restates: { statement: balance_sheet, ref: "CD" }
+      - ref: ECARTS
+        label: "Écarts de réévaluation"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["106"]
+        restates: { statement: balance_sheet, ref: "CE" }
+      - ref: RESERVES_INDISP
+        label: "Réserves indisponibles"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["111", "112", "113"]
+        restates: { statement: balance_sheet, ref: "CF" }
+      - ref: RESERVES_LIBRES
+        label: "Réserves libres"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["118"]
+        restates: { statement: balance_sheet, ref: "CG" }
+      - ref: REPORT
+        label: "Report à nouveau"
+        basis: CLOSING_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["121", "129"]
+        restates: { statement: balance_sheet, ref: "CH" }
+      - ref: RESULTAT
+        label: "Résultat net de l'exercice"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["6", "7", "8"]
+        restates: { statement: income_statement, ref: "XI" }
+  - numero: 15
+    titre: "Subventions et provisions réglementées, autres fonds propres"
+    kind: TABLE
+    rows:
+      - ref: SUBVENTIONS
+        label: "Subventions d'investissement"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["14"]
+        restates: { statement: balance_sheet, ref: "CL" }
+      - ref: PROV_REG
+        label: "Provisions réglementées"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["15"]
+          deviation: "Comptes absents du plan actuel : ligne rendue à zéro tant qu'ils n'existent pas."
+        restates: { statement: balance_sheet, ref: "CM" }
+      - ref: AUTRES_FONDS
+        label: "Autres fonds propres"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["161"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+  - numero: 16
+    titre: "Dettes financières et ressources assimilées, engagements de retraite, actifs et passifs éventuels"
+    kind: TABLE
+    deviation: "Engagements de retraite et actifs/passifs éventuels non portés par l'application."
+    rows:
+      - ref: EMPRUNTS
+        label: "Emprunts et dettes financières diverses"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["16", "181", "182", "183", "184"]
+        restates: { statement: balance_sheet, ref: "DA" }
+      - ref: LOCATION
+        label: "Dettes de location-acquisition"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["17"]
+        restates: { statement: balance_sheet, ref: "DB" }
+      - ref: PROVISIONS
+        label: "Provisions pour risques et charges"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["19"]
+        restates: { statement: balance_sheet, ref: "DC" }
+      - ref: TOTAL
+        label: "Total des dettes financières et ressources assimilées"
+        formula: ["+EMPRUNTS", "+LOCATION", "+PROVISIONS"]
+        restates: { statement: balance_sheet, ref: "DD" }
+  - numero: 17
+    titre: "Fournisseurs d'exploitation"
+    kind: TABLE
+    rows:
+      - ref: FOURNISSEURS
+        label: "Fournisseurs d'exploitation"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["40"]
+          exclude_prefixes: ["409"]
+        restates: { statement: balance_sheet, ref: "DJ" }
+      - ref: AVANCES
+        label: "Fournisseurs, avances versées"
+        basis: CLOSING_DEBIT_BALANCE
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["409"]
+  - numero: 18
+    titre: "Dettes fiscales et sociales"
+    kind: TABLE
+    rows:
+      - ref: PERSONNEL
+        label: "Personnel et comptes rattachés"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["42"]
+      - ref: ORGANISMES
+        label: "Organismes sociaux"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["43"]
+      - ref: ETAT
+        label: "État et collectivités publiques"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["44"]
+      - ref: TOTAL
+        label: "Total des dettes fiscales et sociales"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["42", "43", "44"]
+        restates: { statement: balance_sheet, ref: "DK" }
+  - numero: 19
+    titre: "Autres dettes et provisions pour risques à court terme"
+    kind: TABLE
+    rows:
+      - ref: AUTRES_DETTES
+        label: "Autres dettes"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["185", "45", "46", "47"]
+          exclude_prefixes: ["479"]
+        restates: { statement: balance_sheet, ref: "DM" }
+      - ref: PROV_CT
+        label: "Provisions pour risques à court terme"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["499", "599"]
+          exclude_prefixes: ["4998"]
+          deviation: "Comptes absents du plan actuel : ligne rendue à zéro tant qu'ils n'existent pas."
+        restates: { statement: balance_sheet, ref: "DN" }
+  - numero: 20
+    titre: "Banques, crédits d'escompte et de trésorerie"
+    kind: TABLE
+    rows:
+      - ref: ESCOMPTE
+        label: "Banques, crédits d'escompte"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["564", "565"]
+          deviation: "Comptes absents du plan actuel : ligne rendue à zéro tant qu'ils n'existent pas."
+        restates: { statement: balance_sheet, ref: "DQ" }
+      - ref: TRESORERIE
+        label: "Banques, établissements financiers et crédits de trésorerie"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["52", "53", "561", "566"]
+        restates: { statement: balance_sheet, ref: "DR" }
+      - ref: TOTAL
+        label: "Total trésorerie-passif"
+        formula: ["+ESCOMPTE", "+TRESORERIE"]
+        restates: { statement: balance_sheet, ref: "DT" }
+  - numero: 21
+    titre: "Chiffre d'affaires et autres produits"
+    kind: TABLE
+    rows:
+      - ref: VENTES_MARCH
+        label: "Ventes de marchandises"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["701"]
+        restates: { statement: income_statement, ref: "TA" }
+      - ref: VENTES_PRODUITS
+        label: "Ventes de produits fabriqués"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["702", "703", "704"]
+        restates: { statement: income_statement, ref: "TB" }
+      - ref: TRAVAUX
+        label: "Travaux, services vendus"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["705", "706"]
+        restates: { statement: income_statement, ref: "TC" }
+      - ref: ACCESSOIRES
+        label: "Produits accessoires"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["707"]
+        restates: { statement: income_statement, ref: "TD" }
+      - ref: CA
+        label: "Chiffre d'affaires"
+        formula: ["+VENTES_MARCH", "+VENTES_PRODUITS", "+TRAVAUX", "+ACCESSOIRES"]
+        restates: { statement: income_statement, ref: "XB" }
+      - ref: PROD_STOCKEE
+        label: "Production stockée (ou déstockage)"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["73"]
+        restates: { statement: income_statement, ref: "TE" }
+      - ref: PROD_IMMOB
+        label: "Production immobilisée"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["72"]
+        restates: { statement: income_statement, ref: "TF" }
+      - ref: SUBV_EXP
+        label: "Subventions d'exploitation"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["71"]
+        restates: { statement: income_statement, ref: "TG" }
+      - ref: AUTRES_PRODUITS
+        label: "Autres produits"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["75"]
+        restates: { statement: income_statement, ref: "TH" }
+      - ref: TRANSFERTS
+        label: "Transferts de charges d'exploitation"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["781"]
+        restates: { statement: income_statement, ref: "TI" }
+  - numero: 22
+    titre: "Achats"
+    kind: TABLE
+    rows:
+      - ref: ACHATS_MARCH
+        label: "Achats de marchandises"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["601"]
+        restates: { statement: income_statement, ref: "RA" }
+      - ref: VAR_MARCH
+        label: "Variation de stocks de marchandises"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["603", "6031"]
+          deviation: "Le plan porte un seul compte de variation des stocks de biens achetés, rattaché à cette ligne tant que les sous-comptes par nature n'existent pas."
+        restates: { statement: income_statement, ref: "RB" }
+      - ref: MATIERES
+        label: "Achats de matières premières et fournitures liées"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["602"]
+        restates: { statement: income_statement, ref: "RC" }
+      - ref: VAR_MATIERES
+        label: "Variation de stocks de matières premières et fournitures liées"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["6032"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+        restates: { statement: income_statement, ref: "RD" }
+      - ref: AUTRES_ACHATS
+        label: "Autres achats"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["604", "605", "608"]
+        restates: { statement: income_statement, ref: "RE" }
+      - ref: VAR_AUTRES
+        label: "Variation de stocks d'autres approvisionnements"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["6033"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+        restates: { statement: income_statement, ref: "RF" }
+  - numero: 23
+    titre: "Transports"
+    kind: TABLE
+    rows:
+      - ref: TRANSPORTS
+        label: "Transports"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["61"]
+        restates: { statement: income_statement, ref: "RG" }
+  - numero: 24
+    titre: "Services extérieurs"
+    kind: TABLE
+    rows:
+      - ref: SERVICES
+        label: "Services extérieurs"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["62", "63"]
+        restates: { statement: income_statement, ref: "RH" }
+  - numero: 25
+    titre: "Impôts et taxes"
+    kind: TABLE
+    rows:
+      - ref: IMPOTS
+        label: "Impôts et taxes"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["64"]
+        restates: { statement: income_statement, ref: "RI" }
+  - numero: 26
+    titre: "Autres charges"
+    kind: TABLE
+    rows:
+      - ref: AUTRES
+        label: "Autres charges"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["65"]
+        restates: { statement: income_statement, ref: "RJ" }
+  - numero: 27
+    titre: "Charges de personnel, effectifs, masse salariale et personnel extérieur"
+    kind: TABLE
+    deviation: "Effectifs et personnel extérieur non portés par l'application."
+    rows:
+      - ref: PERSONNEL
+        label: "Charges de personnel"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["66"]
+        restates: { statement: income_statement, ref: "RK" }
+  - numero: 28
+    titre: "Provisions et dépréciations inscrites au bilan"
+    kind: TABLE
+    rows:
+      - ref: AMORT
+        label: "Amortissements des immobilisations"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["28"]
+      - ref: DEPREC_IMMOB
+        label: "Dépréciations des immobilisations"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["29"]
+      - ref: DEPREC_STOCKS
+        label: "Dépréciations des stocks"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["39"]
+      - ref: DEPREC_CREANCES
+        label: "Dépréciations des créances"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["49"]
+          exclude_prefixes: ["498", "499"]
+      - ref: DEPREC_TRESO
+        label: "Dépréciations de la trésorerie"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["59"]
+          exclude_prefixes: ["599"]
+      - ref: PROV_RISQUES
+        label: "Provisions pour risques et charges"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["19"]
+      - ref: PROV_CT
+        label: "Provisions pour risques à court terme"
+        basis: CLOSING_CREDIT_BALANCE
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["499", "599"]
+          exclude_prefixes: ["4998"]
+          deviation: "Comptes absents du plan actuel : ligne rendue à zéro tant qu'ils n'existent pas."
+      - ref: DOTATIONS
+        label: "Dotations aux amortissements, provisions et dépréciations"
+        basis: MOVEMENT
+        sign: DEBIT_CREDIT
+        accounts:
+          prefixes: ["681", "691", "687", "697"]
+      - ref: REPRISES
+        label: "Reprises d'amortissements, provisions et dépréciations"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["791", "797", "798", "799"]
+          deviation: "Un compte de reprises est absent du plan actuel : sa part reste à zéro tant qu'il n'existe pas."
+  - numero: 29
+    titre: "Charges et revenus financiers"
+    kind: TABLE
+    rows:
+      - ref: REVENUS
+        label: "Revenus financiers et assimilés"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["77"]
+        restates: { statement: income_statement, ref: "TK" }
+      - ref: REPRISES
+        label: "Reprises de provisions et dépréciations financières"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["797"]
+        restates: { statement: income_statement, ref: "TL" }
+      - ref: TRANSFERTS
+        label: "Transferts de charges financières"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["787"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+        restates: { statement: income_statement, ref: "TM" }
+      - ref: FRAIS
+        label: "Frais financiers et charges assimilées"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["67"]
+        restates: { statement: income_statement, ref: "RM" }
+      - ref: DOTATIONS
+        label: "Dotations aux provisions et dépréciations financières"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["697"]
+        restates: { statement: income_statement, ref: "RN" }
+  - numero: 30
+    titre: "Autres charges et produits HAO"
+    kind: TABLE
+    rows:
+      - ref: PRODUITS_CESSION
+        label: "Produits des cessions d'immobilisations"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["82"]
+        restates: { statement: income_statement, ref: "TN" }
+      - ref: AUTRES_PRODUITS
+        label: "Autres produits HAO"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["84", "86", "88"]
+        restates: { statement: income_statement, ref: "TO" }
+      - ref: VNC
+        label: "Valeurs comptables des cessions d'immobilisations"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["81"]
+        restates: { statement: income_statement, ref: "RO" }
+      - ref: AUTRES_CHARGES
+        label: "Autres charges HAO"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["83", "85"]
+        restates: { statement: income_statement, ref: "RP" }
+      - ref: PARTICIPATION
+        label: "Participation des travailleurs"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["87"]
+        restates: { statement: income_statement, ref: "RQ" }
+      - ref: IMPOT
+        label: "Impôts sur le résultat"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["89"]
+        restates: { statement: income_statement, ref: "RS" }
+  - numero: 31
+    titre: "Répartition du résultat et autres éléments caractéristiques des cinq derniers exercices"
+    kind: TEXTE
+    deviation: "Historique sur cinq exercices et répartition non portés par l'application."
+  - numero: 32
+    titre: "Production de l'exercice"
+    kind: TABLE
+    rows:
+      - ref: VENDUE
+        label: "Production vendue"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["702", "703", "704", "705", "706"]
+      - ref: STOCKEE
+        label: "Production stockée (ou déstockage)"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["73"]
+      - ref: IMMOBILISEE
+        label: "Production immobilisée"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["72"]
+      - ref: TOTAL
+        label: "Production de l'exercice"
+        formula: ["+VENDUE", "+STOCKEE", "+IMMOBILISEE"]
+  - numero: 33
+    titre: "Achats destinés à la production"
+    kind: TABLE
+    rows:
+      - ref: MATIERES
+        label: "Achats de matières premières et fournitures liées"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["602"]
+      - ref: VAR_MATIERES
+        label: "Variation de stocks de matières premières et fournitures liées"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["6032"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+      - ref: AUTRES
+        label: "Autres achats"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["604", "605", "608"]
+      - ref: VAR_AUTRES
+        label: "Variation de stocks d'autres approvisionnements"
+        basis: MOVEMENT
+        sign: CREDIT_DEBIT
+        accounts:
+          prefixes: ["6033"]
+          deviation: "Compte absent du plan actuel : ligne rendue à zéro tant qu'il n'existe pas."
+      - ref: TOTAL
+        label: "Achats destinés à la production"
+        formula: ["+MATIERES", "+VAR_MATIERES", "+AUTRES", "+VAR_AUTRES"]
+  - numero: 34
+    titre: "Fiche de synthèse des principaux indicateurs financiers"
+    kind: TEXTE
+    deviation: "Ratios et indicateurs hors périmètre de cette vague, non portés par l'application."
+  - numero: 35
+    titre: "Liste des informations sociales, environnementales et sociétales à fournir"
+    kind: TEXTE
+    deviation: "Informations sociales, environnementales et sociétales non portées par l'application."
+  - numero: 36
+    titre: "Tables des codes"
+    kind: TEXTE
+    deviation: "Tables des codes de référence non portées par l'application."

@@ -45,6 +45,12 @@ fn invalid(message: impl Into<String>) -> StatementModelError {
 pub(crate) enum StatementLineKind {
     Line,
     Subtotal,
+    /// Solde de trésorerie à l'ouverture (#217) : ni comptes ni
+    /// formule, rempli par le module consommateur depuis le bloc
+    /// `treasury` du modèle.
+    OpeningBalance,
+    /// Solde de trésorerie à la clôture (#217), même règle.
+    ClosingBalance,
 }
 
 impl StatementLineKind {
@@ -52,6 +58,8 @@ impl StatementLineKind {
         match self {
             Self::Line => "LINE",
             Self::Subtotal => "SUBTOTAL",
+            Self::OpeningBalance => "OPENING_BALANCE",
+            Self::ClosingBalance => "CLOSING_BALANCE",
         }
     }
 }
@@ -91,7 +99,7 @@ impl StatementAccounts {
         !excluded
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.codes.is_empty() && self.prefixes.is_empty()
     }
 
@@ -146,6 +154,19 @@ pub(crate) struct StatementLine {
     pub formula: Option<Vec<String>>,
 }
 
+/// Bloc trésorerie d'un modèle de flux (#217) : préfixes de la
+/// trésorerie-actif et de la trésorerie-passif (repris du modèle
+/// de bilan) et refs des deux lignes de solde qui les reçoivent.
+/// Champ additif ; absent des modèles existants.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatementTreasury {
+    pub actif: StatementAccounts,
+    pub passif: StatementAccounts,
+    pub opening_ref: String,
+    pub closing_ref: String,
+}
+
 /// Modèle d'état complet, tel que lu dans `specs/`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +182,10 @@ pub(crate) struct StatementModel {
     /// aucun seau rattaché.
     #[serde(default)]
     pub unassigned_into: Option<String>,
+    /// Bloc trésorerie (#217), facultatif : absent = aucun solde
+    /// de trésorerie dans le modèle.
+    #[serde(default)]
+    pub treasury: Option<StatementTreasury>,
     pub lines: Vec<StatementLine>,
 }
 
@@ -330,6 +355,80 @@ fn validate_statement_model(model: &StatementModel) -> Result<(), StatementModel
                             "line {reference}: formula references {target} twice"
                         )));
                     }
+                }
+            }
+            StatementLineKind::OpeningBalance | StatementLineKind::ClosingBalance => {
+                if line.accounts.is_some() {
+                    return Err(invalid(format!(
+                        "line {reference}: {} must not carry accounts",
+                        line.kind.as_str()
+                    )));
+                }
+                if line.formula.is_some() {
+                    return Err(invalid(format!(
+                        "line {reference}: {} must not carry a formula",
+                        line.kind.as_str()
+                    )));
+                }
+                if line.depreciation_accounts.is_some() {
+                    return Err(invalid(format!(
+                        "line {reference}: {} must not carry depreciation_accounts",
+                        line.kind.as_str()
+                    )));
+                }
+            }
+        }
+    }
+    // Lignes de solde de trésorerie : au plus une de chaque nature,
+    // et le bloc treasury les désigne exactement (#217).
+    let opening_lines: Vec<&StatementLine> = model
+        .lines
+        .iter()
+        .filter(|line| line.kind == StatementLineKind::OpeningBalance)
+        .collect();
+    let closing_lines: Vec<&StatementLine> = model
+        .lines
+        .iter()
+        .filter(|line| line.kind == StatementLineKind::ClosingBalance)
+        .collect();
+    if opening_lines.len() > 1 {
+        return Err(invalid("more than one OPENING_BALANCE line"));
+    }
+    if closing_lines.len() > 1 {
+        return Err(invalid("more than one CLOSING_BALANCE line"));
+    }
+    match &model.treasury {
+        None => {
+            if !opening_lines.is_empty() || !closing_lines.is_empty() {
+                return Err(invalid("treasury balance line without a treasury block"));
+            }
+        }
+        Some(treasury) => {
+            for (field, accounts) in [
+                ("treasury.actif", &treasury.actif),
+                ("treasury.passif", &treasury.passif),
+            ] {
+                if accounts.is_empty() || !accounts.has_surviving_inclusion() {
+                    return Err(invalid(format!("{field} without surviving accounts")));
+                }
+                validate_accounts(field, field, accounts)?;
+            }
+            match opening_lines.as_slice() {
+                [line] if line.reference == treasury.opening_ref => {}
+                _ => {
+                    return Err(invalid(format!(
+                        "treasury.opening_ref {} does not designate the OPENING_BALANCE line",
+                        treasury.opening_ref
+                    )));
+                }
+            }
+            match closing_lines.as_slice() {
+                [line] if line.reference == treasury.closing_ref => {}
+                _ => {
+                    return Err(invalid(format!(
+                        "treasury.closing_ref {} does not designate the CLOSING_BALANCE line",
+                        treasury.closing_ref
+                    )));
                 }
             }
         }
@@ -526,5 +625,111 @@ lines:
         let error = load_statement_model(Path::new("/nonexistent/model.yaml"))
             .expect_err("fichier absent refusé");
         assert!(error.0.contains("cannot read statement model"), "{error}");
+    }
+
+    const CASH_FLOW: &str = r#"
+schema_version: 1
+model: cash_flow_test
+framework: "Cadre fictif"
+source: "Source fictive"
+verified: false
+validation: expert-comptable
+treasury:
+  actif: { prefixes: ["52"] }
+  passif: { prefixes: ["56"] }
+  opening_ref: "TREO"
+  closing_ref: "TREC"
+lines:
+  - ref: TREO
+    label: Ouverture
+    kind: OPENING_BALANCE
+  - ref: RES
+    label: Résultat
+    kind: LINE
+    accounts:
+      prefixes: ["6", "7"]
+  - ref: ZA
+    label: Bloc
+    kind: SUBTOTAL
+    formula: ["-RES"]
+  - ref: TREC
+    label: Clôture
+    kind: CLOSING_BALANCE
+"#;
+
+    #[test]
+    fn treasury_model_parses_and_absent_treasury_is_tolerated() {
+        let model = parse_statement_model(CASH_FLOW).expect("modèle flux valide");
+        let treasury = model.treasury.as_ref().expect("bloc treasury");
+        assert_eq!(treasury.opening_ref, "TREO");
+        assert_eq!(treasury.closing_ref, "TREC");
+        assert!(treasury.actif.covers("521"));
+        // Les modèles existants, sans treasury, restent valides.
+        let plain = parse_statement_model(VALID).expect("modèle sans treasury");
+        assert!(plain.treasury.is_none());
+    }
+
+    #[test]
+    fn opening_balance_with_accounts_or_formula_is_named_error() {
+        let yaml = CASH_FLOW.replace(
+            "    kind: OPENING_BALANCE\n",
+            "    kind: OPENING_BALANCE\n    accounts:\n      prefixes: [\"52\"]\n",
+        );
+        assert_ne!(yaml, CASH_FLOW);
+        let error = parse_statement_model(&yaml).expect_err("comptes refusés");
+        assert!(
+            error.0.contains("OPENING_BALANCE must not carry accounts"),
+            "{error}"
+        );
+        let yaml = CASH_FLOW.replace(
+            "    kind: CLOSING_BALANCE\n",
+            "    kind: CLOSING_BALANCE\n    formula: [\"+ZA\"]\n",
+        );
+        let error = parse_statement_model(&yaml).expect_err("formule refusée");
+        assert!(
+            error.0.contains("CLOSING_BALANCE must not carry a formula"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn closing_balance_must_be_unique_and_designated() {
+        let yaml = CASH_FLOW
+            .replace("ref: TREO", "ref: TREX")
+            .replace("kind: OPENING_BALANCE", "kind: CLOSING_BALANCE");
+        let error = parse_statement_model(&yaml).expect_err("deux clôtures refusées");
+        assert!(error.0.contains("more than one CLOSING_BALANCE"), "{error}");
+        let yaml = CASH_FLOW.replace("opening_ref: \"TREO\"", "opening_ref: \"ZA\"");
+        let error = parse_statement_model(&yaml).expect_err("ref mal désignée refusée");
+        assert!(error.0.contains("treasury.opening_ref ZA"), "{error}");
+        // Ligne de solde sans bloc treasury : refusée nommément.
+        let yaml = CASH_FLOW.replace(
+            "treasury:\n  actif: { prefixes: [\"52\"] }\n  passif: { prefixes: [\"56\"] }\n  opening_ref: \"TREO\"\n  closing_ref: \"TREC\"\n",
+            "",
+        );
+        assert_ne!(yaml, CASH_FLOW);
+        let error = parse_statement_model(&yaml).expect_err("solde sans treasury refusé");
+        assert!(error.0.contains("without a treasury block"), "{error}");
+    }
+
+    #[test]
+    fn merged_models_still_parse_unchanged() {
+        // Non-régression #217 : les deux modèles fusionnés se
+        // chargent tels quels après l'extension additive.
+        let income = parse_statement_model(include_str!(
+            "../../../specs/syscohada_income_statement.yaml"
+        ))
+        .expect("compte de résultat inchangé");
+        assert_eq!(income.lines.len(), 42);
+        assert!(income.treasury.is_none());
+        let balance =
+            parse_statement_model(include_str!("../../../specs/syscohada_balance_sheet.yaml"))
+                .expect("bilan inchangé");
+        assert_eq!(balance.lines.len(), 58);
+        assert!(balance.treasury.is_none());
+        assert!(balance.lines.iter().all(|line| matches!(
+            line.kind,
+            StatementLineKind::Line | StatementLineKind::Subtotal
+        )));
     }
 }

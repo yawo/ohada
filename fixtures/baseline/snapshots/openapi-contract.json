@@ -263,10 +263,22 @@
     "/tenants/{tenant_id}/reports/balance-sheet.csv": [
       "get"
     ],
+    "/tenants/{tenant_id}/reports/cash-flow": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/cash-flow.csv": [
+      "get"
+    ],
     "/tenants/{tenant_id}/reports/income-statement": [
       "get"
     ],
     "/tenants/{tenant_id}/reports/income-statement.csv": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/notes-annexes": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/notes-annexes.csv": [
       "get"
     ],
     "/tenants/{tenant_id}/reports/trial-balance": [
@@ -386,6 +398,9 @@
     "CashCountList",
     "CashCountResult",
     "CashCountWarning",
+    "CashFlowLine",
+    "CashFlowReport",
+    "CashFlowTreasury",
     "CashRegister",
     "CashRegisterList",
     "CashRegisterResult",
@@ -465,6 +480,10 @@
     "MatchSuggestionListResponse",
     "MatchSuggestionView",
     "MeResponse",
+    "NotesAnnexesNote",
+    "NotesAnnexesReport",
+    "NotesAnnexesRestates",
+    "NotesAnnexesRow",
     "OpenFiscalYearRequest",
     "OpeningEntrySummary",
     "OpeningImportError",
@@ -555,5 +574,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "4785d24e56983fb59c3ee10eaa2ecd6926bcee980b1a47f6a5778b56e6ecdeb1"
+  "sha256_canonical": "ea8ff9e09935e3a823dd7cb9ccdb411a8dca9711e6fb4958a478ffe58b814041"
 }

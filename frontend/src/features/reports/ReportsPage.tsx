@@ -6,6 +6,7 @@
 // l'absence d'écriture d'ouverture, sans inventer de valeur.
 
 import { useRef, useState } from "react"
+import { Link } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import { Download } from "lucide-react"
 import { Button } from "@/components/ui/button.tsx"
@@ -359,6 +360,33 @@ export default function ReportsPage() {
           Balance générale, état TVA et balance âgée des postes ouverts
           clients et fournisseurs, sur les écritures comptabilisées.
         </p>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Link
+          to="/etats/notes-annexes"
+          className="rounded-xl bg-[var(--review-panel)] p-4 shadow-sm"
+        >
+          <span className="font-bold text-[var(--review-ink)]">
+            Notes annexes
+          </span>
+          <span className="mt-1 block text-sm text-[var(--review-dim)]">
+            Les notes du système normal dans l'ordre, « Néant » explicites
+            et notes à compléter par le cabinet.
+          </span>
+        </Link>
+        <Link
+          to="/etats/flux-de-tresorerie"
+          className="rounded-xl bg-[var(--review-panel)] p-4 shadow-sm"
+        >
+          <span className="font-bold text-[var(--review-ink)]">
+            Flux de trésorerie
+          </span>
+          <span className="mt-1 block text-sm text-[var(--review-dim)]">
+            Blocs opérationnel, investissement et financement, bouclés sur
+            la trésorerie du bilan.
+          </span>
+        </Link>
       </div>
 
       <div className="flex flex-wrap items-start gap-3">

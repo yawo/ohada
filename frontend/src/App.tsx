@@ -6,6 +6,8 @@ import LedgerPage from "@/features/ledger/LedgerPage"
 import ReportsPage from "@/features/reports/ReportsPage"
 import IncomeStatementPage from "@/features/reports/IncomeStatementPage"
 import BalanceSheetPage from "@/features/reports/BalanceSheetPage"
+import NotesAnnexesPage from "@/features/reports/NotesAnnexesPage"
+import CashFlowPage from "@/features/reports/CashFlowPage"
 import ReconciliationPage from "@/features/reconciliation/ReconciliationPage"
 import InvoicesPage from "@/features/invoices/InvoicesPage"
 import SettingsPage from "@/features/settings/SettingsPage"
@@ -40,6 +42,8 @@ const navItems = [
   { to: "/etats/tva", label: "TVA", end: false },
   { to: "/etats/compte-de-resultat", label: "Compte de résultat", end: false },
   { to: "/etats/bilan", label: "Bilan", end: false },
+  { to: "/etats/notes-annexes", label: "Notes annexes", end: false },
+  { to: "/etats/flux-de-tresorerie", label: "Flux de trésorerie", end: false },
   { to: "/reconciliation", label: "Rapprochement", end: false },
   { to: "/caisse", label: "Caisse", end: false },
   { to: "/withholdings", label: "Retenues TG", end: false },
@@ -303,6 +307,8 @@ export default function App() {
           <Route path="/etats/tva" element={<Protected><VatDeclarationPage /></Protected>} />
           <Route path="/etats/compte-de-resultat" element={<Protected><IncomeStatementPage /></Protected>} />
           <Route path="/etats/bilan" element={<Protected><BalanceSheetPage /></Protected>} />
+          <Route path="/etats/notes-annexes" element={<Protected><NotesAnnexesPage /></Protected>} />
+          <Route path="/etats/flux-de-tresorerie" element={<Protected><CashFlowPage /></Protected>} />
           <Route path="/reconciliation" element={<Protected><ReconciliationPage /></Protected>} />
           <Route path="/caisse" element={<Protected><CashPage /></Protected>} />
           <Route path="/withholdings" element={<Protected><WithholdingsPage /></Protected>} />
