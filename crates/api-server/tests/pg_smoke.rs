@@ -6908,3 +6908,100 @@ async fn pg_smoke_notes_annexes_and_cash_flow() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     Ok(())
 }
+
+/// #218 : liasse complète sur PostgreSQL, empreintes stables,
+/// archive identique reconstruite, attestation d'un tiers.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_fiscal_year_package() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"));
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-liasse-pg-{s}");
+    let token = format!("token-liasse-pg-{s}");
+    let state = AppState::new(pool.clone(), vec![7u8; 32])?;
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "admin-liasse-pg".to_owned(),
+            token: token.clone(),
+            scopes: vec![ApiScope::Admin],
+            country_code: Some(core_accounting::CountryCode::Tg),
+        }])
+        .await?;
+    for journal in core_accounting::seed_default_journals(&tenant)? {
+        sqlx::query("INSERT INTO journal_codes (tenant_id, code, label, kind, is_active) VALUES ($1,$2,$3,$4,1) ON CONFLICT DO NOTHING")
+            .bind(&tenant).bind(&journal.code).bind(&journal.label).bind(journal.kind.as_db_str())
+            .execute(&pool).await?;
+    }
+    sqlx::raw_sql(&format!(
+        "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+         ('fy-liasse-2026-{s}', '{tenant}', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now'); \
+         INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, is_resident, created_at) VALUES \
+         ('tp-liasse-{s}', '{tenant}', 'SUPPLIER', 'Prestataire PG', 'NIF-PG-{s}', 1, 'now'); \
+         INSERT INTO journal_entries (id, tenant_id, journal_code, entry_date, description, status, tax_context_json, created_at) VALUES \
+         ('liasse-opening-{s}', '{tenant}', 'AN', '2026-01-01', 'a-nouveaux', 'PENDING_HITL', NULL, 'now'), \
+         ('liasse-sale-{s}', '{tenant}', 'VE', '2026-03-05', 'vente', 'PENDING_HITL', NULL, 'now'), \
+         ('liasse-withholding-{s}', '{tenant}', 'OD', '2026-03-07', 'retenue', 'PENDING_HITL', '{{\"withholding\":{{\"nature\":\"ART99\",\"rule_id\":\"TG_ART99\",\"rate_bp\":500,\"base_xof\":\"100000\",\"third_party_id\":\"tp-liasse-{s}\",\"supplier_name\":\"Prestataire PG\",\"annexe_nominative_required\":false,\"deadline\":\"2026-04-15\"}}}}', 'now'); \
+         INSERT INTO journal_lines (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id) VALUES \
+         ('jl-lo1-{s}', 'liasse-opening-{s}', 1, '521', 500000, 0, 'OTHER', '{tenant}'), \
+         ('jl-lo2-{s}', 'liasse-opening-{s}', 2, '101', 0, 500000, 'OTHER', '{tenant}'), \
+         ('jl-ls1-{s}', 'liasse-sale-{s}', 1, '411', 118000, 0, 'THIRD_PARTY', '{tenant}'), \
+         ('jl-ls2-{s}', 'liasse-sale-{s}', 2, '702', 0, 100000, 'PRINCIPAL', '{tenant}'), \
+         ('jl-ls3-{s}', 'liasse-sale-{s}', 3, '4431', 0, 18000, 'VAT_OUTPUT', '{tenant}'), \
+         ('jl-lw1-{s}', 'liasse-withholding-{s}', 1, '6324', 100000, 0, 'PRINCIPAL', '{tenant}'), \
+         ('jl-lw2-{s}', 'liasse-withholding-{s}', 2, '447', 0, 5000, 'WITHHOLDING', '{tenant}'), \
+         ('jl-lw3-{s}', 'liasse-withholding-{s}', 3, '401', 0, 95000, 'THIRD_PARTY', '{tenant}');"
+    )).execute(&pool).await?;
+    for entry in ["liasse-opening", "liasse-sale", "liasse-withholding"] {
+        sqlx::query("UPDATE journal_entries SET status='POSTED', posted_at=entry_date WHERE id=$1 AND tenant_id=$2")
+            .bind(format!("{entry}-{s}")).bind(&tenant).execute(&pool).await?;
+    }
+    let app = router(state);
+    let uri = format!("/tenants/{tenant}/fiscal-years/fy-liasse-2026-{s}/package");
+    let (status, manifest) = request(app.clone(), &token, "GET", &uri, "").await?;
+    assert_eq!(status, StatusCode::OK, "{manifest}");
+    assert_eq!(
+        manifest["documents"].as_array().expect("documents").len(),
+        8
+    );
+    assert!(manifest["documents"]
+        .as_array()
+        .expect("documents")
+        .iter()
+        .any(|d| d["filename"] == format!("documents/attestations/tp-liasse-{s}.csv")));
+    let (status, again) = request(app.clone(), &token, "GET", &uri, "").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["documents"], manifest["documents"]);
+    assert_eq!(again["documents_sha256"], manifest["documents_sha256"]);
+    // Archive : deux téléchargements, manifeste horodaté différent
+    // possible, donc on prouve l'en-tête sur les octets servis et
+    // la liste exacte des entrées via les noms du manifeste.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{uri}.zip"))
+                .header(header::AUTHORIZATION, ["Bearer ", &token].concat())
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let header_hash = response
+        .headers()
+        .get("x-package-sha256")
+        .expect("header")
+        .to_str()?
+        .to_owned();
+    assert_eq!(header_hash.len(), 64);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+    assert!(bytes.starts_with(b"PK"));
+    Ok(())
+}

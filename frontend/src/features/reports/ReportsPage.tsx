@@ -19,8 +19,8 @@ import {
   currentMonthPeriod,
   loadTrialBalance,
   loadVatReport,
-  trialBalanceCsv,
-  vatReportCsv,
+  downloadTrialBalanceCsv,
+  downloadVatReportCsv,
   vatRoleLabel,
   type ReportPeriod,
   type TrialBalanceReport,
@@ -59,16 +59,6 @@ function periodLabel(period: ReportPeriod): string {
     return `du ${period.from} au ${period.to}`
   }
   return `du ${dateFormatter.format(from)} au ${dateFormatter.format(to)}`
-}
-
-function downloadCsv(filename: string, content: string) {
-  const blob = new Blob(["\uFEFF" + content], { type: "text/csv;charset=utf-8" })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement("a")
-  link.href = url
-  link.download = filename
-  link.click()
-  URL.revokeObjectURL(url)
 }
 
 const SIDE_LABELS = { DEBIT: "Débit", CREDIT: "Crédit", ZERO: "Soldé" } as const
@@ -489,17 +479,18 @@ export default function ReportsPage() {
                   : vat.data === undefined
               }
               onClick={() => {
-                if (tab === "balance" && balance.data) {
-                  downloadCsv(
-                    `balance-${period.from}-${period.to}.csv`,
-                    trialBalanceCsv(balance.data),
-                  )
-                } else if (tab === "vat" && vat.data) {
-                  downloadCsv(
-                    `tva-${period.from}-${period.to}.csv`,
-                    vatReportCsv(vat.data),
-                  )
-                }
+                const snapshot = { ...period }
+                const run =
+                  tab === "balance"
+                    ? downloadTrialBalanceCsv(tenantId, snapshot)
+                    : downloadVatReportCsv(tenantId, snapshot)
+                void run.catch((error: unknown) =>
+                  setCsvError(
+                    error instanceof Error
+                      ? error.message
+                      : "Export CSV impossible",
+                  ),
+                )
               }}
             >
               <Download aria-hidden className="size-4" />
@@ -509,7 +500,7 @@ export default function ReportsPage() {
         )}
       </div>
 
-      {csvError && tab === "aged" ? (
+      {csvError ? (
         <p role="alert" className="rounded-lg bg-[var(--review-red-bg)] px-4 py-3 text-sm font-bold text-[var(--review-red)]">
           {csvError}
         </p>

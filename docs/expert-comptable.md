@@ -786,6 +786,47 @@ l'exercice source est rouvert après le report, un contrôle le
 signale ; la correction passe par l'extourne de l'à-nouveau N+1
 puis un nouveau report, jamais par une modification silencieuse.
 
+## La liasse de fin d'exercice
+
+Dans l'écran **Exercice**, sous la clôture annuelle, le bloc
+**Liasse de fin d'exercice** rassemble sept documents calculés par le
+serveur : bilan, compte de résultat, notes annexes, tableau des flux
+de trésorerie, balance générale, état TVA et récapitulatif des
+retenues — plus une attestation de retenue par tiers quand il y en a.
+Chaque document est, à l'octet près, le CSV de l'écran correspondant ;
+la balance et l'état TVA sont désormais produits par le serveur, plus
+par le navigateur.
+
+La liasse est **calculée à chaque appel, jamais stockée** : aucun
+instantané en base, aucun historique. Elle se génère toujours, même
+exercice ouvert — un avertissement le dit, car les chiffres peuvent
+encore bouger — et reprend les contrôles de l'exercice sans en faire
+des blocages. Un document impossible à produire rend une erreur
+nommée, jamais une archive partielle.
+
+Le téléchargement rend une archive `.zip` déterministe (entrées
+triées, horodatage figé, sans compression) contenant `manifeste.json`
+et les documents sous `documents/`. Le manifeste dit le dossier, le
+pays, le régime, l'exercice, la période, le pack pays et son empreinte
+de contenu, les seuils du dossier, l'acteur et l'horodatage de
+production, la liste des documents avec taille et empreinte SHA-256,
+les contrôles et les avertissements. Il ne contient aucun jeton ni
+secret.
+
+**Vérifier une empreinte** : `sha256sum documents/bilan.csv` doit
+rendre l'empreinte du manifeste pour ce document ; l'empreinte de
+l'archive est rendue dans l'en-tête `X-Package-Sha256` au
+téléchargement et se vérifie de la même façon sur le fichier `.zip`.
+Les empreintes portent le contenu, jamais l'acteur ni l'horodatage :
+deux productions du même exercice inchangé donnent les mêmes
+empreintes de documents.
+
+Ce que la liasse **n'est pas** : ni PDF officiel, ni DSF, ni format de
+dépôt ou de télédéclaration d'un pays, ni signature ou horodatage
+qualifié. Le journal des écritures, les immobilisations, la caisse et
+les déclarations TVA mensuelles n'y figurent pas. Structure à valider
+par l'expert-comptable.
+
 ## Déclarer la TVA du mois
 
 L'écran **TVA** (sous États) prépare la déclaration du mois choisi. Elle

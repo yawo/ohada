@@ -1167,6 +1167,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/reports/trial-balance.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Balance générale en CSV
+         * @description CSV serveur identique à l’ancien export front.
+         */
+        get: operations["getTrialBalanceCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/tenants/{tenant_id}/reports/vat": {
         parameters: {
             query?: never;
@@ -1319,6 +1339,26 @@ export interface paths {
          * @description Exige le scope read. Restes de factures POSTED THIRD_PARTY à as_of (requis) par tiers et compte, tranches d'échéance exactes : non échu, 1-30, 31-60, 61-90, plus de 90 jours de retard. Échéance absente : date de pièce et missing_due_date signalé (nombre et montant). Règlements non lettrés à part, jamais compensés dans les tranches ; solde net = factures ouvertes moins règlements non lettrés. Affectations lues à as_of. Lignes sans tiers en section séparée par compte. kind filtre le type de tiers (la section sans tiers reste séparée). CSV généré depuis le même calcul, mêmes chiffres, sections tiers, total_tiers, sans_tiers, total_sans_tiers.
          */
         get: operations["getAgedBalanceCsv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/reports/vat.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * État TVA en CSV
+         * @description CSV serveur identique à l’ancien export front.
+         */
+        get: operations["getVatReportCsv"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1765,6 +1805,46 @@ export interface paths {
          * @description Exige le scope hitl, tenant du principal seulement, audit FISCAL_YEAR_CARRY_FORWARD_DRAFTED. Crée le brouillon d'à-nouveaux de l'exercice cible contigu par le chemin existant (journal OPENING, premier jour N+1, opening_import.source=closing_carry_forward), ne comptabilise rien. Refus 409 nommés : source non clos, cible absente/non contiguë/non ouverte, à-nouveau déjà présent, source sans écriture POSTED, compte de report non imputable, report déséquilibré. Avertissement non acquitté : 400 nommé. Comptabilisation par la route opening/post existante.
          */
         post: operations["draftAnnualClosingCarryForward"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/package": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Manifeste de la liasse de fin d’exercice
+         * @description Scope read. Liasse calculée jamais stockée, sept documents identiques aux écrans, empreintes indépendantes acteur/horodatage, contrôles, FISCAL_YEAR_OPEN, aucun secret.
+         */
+        get: operations["getFiscalYearPackage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/package.zip": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Archive de la liasse de fin d’exercice
+         * @description Scope read. ZIP déterministe stored, entrées triées, 1980-01-01, X-Package-Sha256.
+         */
+        get: operations["getFiscalYearPackageZip"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4684,6 +4764,74 @@ export interface components {
             total_credit_xof: string;
             line_count: number;
         };
+        FiscalYearPackageDocument: {
+            /** @enum {string} */
+            kind: "balance_sheet" | "income_statement" | "notes_annexes" | "cash_flow" | "trial_balance" | "vat" | "withholdings" | "withholding_attestation";
+            label: string;
+            filename: string;
+            media_type: string;
+            sha256: string;
+            byte_size: number;
+        };
+        FiscalYearPackageControl: {
+            code: string;
+            severity: string;
+            count: number;
+        } & {
+            [key: string]: unknown;
+        };
+        FiscalYearPackageWarning: {
+            /** @enum {string} */
+            code: "FISCAL_YEAR_OPEN";
+            message: string;
+        };
+        FiscalYearPackageYear: {
+            id: string;
+            label: string;
+            start_date: string;
+            end_date: string;
+            status: string;
+            closed_at: string | null;
+            closed_by: string | null;
+        };
+        FiscalYearPackagePeriod: {
+            from: string;
+            to: string;
+        };
+        FiscalYearPackagePack: {
+            pack_id: string;
+            pack_version: string;
+            content_hash: string;
+        };
+        FiscalYearPackageThresholds: {
+            hitl_amount_threshold_xof: components["schemas"]["XofAmount"];
+            hitl_confidence_threshold_bp: number;
+            reconciliation_date_window_days: number;
+        };
+        FiscalYearPackageActor: {
+            actor_id: string;
+            /** @enum {string} */
+            authentication_type: "bearer" | "browser_session" | "demo_session";
+            scopes: string[];
+        };
+        FiscalYearPackage: {
+            tenant_id: string;
+            tenant_name: string;
+            country_code: string;
+            accounting_regime: string | null;
+            fiscal_year: components["schemas"]["FiscalYearPackageYear"];
+            period: components["schemas"]["FiscalYearPackagePeriod"];
+            pack: components["schemas"]["FiscalYearPackagePack"];
+            thresholds: components["schemas"]["FiscalYearPackageThresholds"];
+            actor: components["schemas"]["FiscalYearPackageActor"];
+            /** Format: date-time */
+            generated_at: string;
+            documents: components["schemas"]["FiscalYearPackageDocument"][];
+            documents_sha256: string;
+            controls: components["schemas"]["FiscalYearPackageControl"][];
+            warnings: components["schemas"]["FiscalYearPackageWarning"][];
+            disclaimer: string;
+        };
     };
     responses: {
         /** @description Requete invalide */
@@ -7029,6 +7177,35 @@ export interface operations {
             403: components["responses"]["Forbidden"];
         };
     };
+    getTrialBalanceCsv: {
+        parameters: {
+            query: {
+                from: string;
+                to: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Balance générale en CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
     getVatReport: {
         parameters: {
             query: {
@@ -7269,6 +7446,35 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Balance âgée CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getVatReportCsv: {
+        parameters: {
+            query: {
+                from: string;
+                to: string;
+            };
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description État TVA en CSV */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -8011,6 +8217,69 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+        };
+    };
+    getFiscalYearPackage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                fiscal_year_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Manifeste */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FiscalYearPackage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description package_document_failed avec kind */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getFiscalYearPackageZip: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+                fiscal_year_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Archive ZIP */
+            200: {
+                headers: {
+                    /** @description SHA-256 archive */
+                    "X-Package-Sha256"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
         };
     };
     getVatDeclaration: {

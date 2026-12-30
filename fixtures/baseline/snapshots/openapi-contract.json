@@ -204,6 +204,12 @@
     "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/opening/preview": [
       "post"
     ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/package": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/package.zip": [
+      "get"
+    ],
     "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/reopen": [
       "post"
     ],
@@ -284,7 +290,13 @@
     "/tenants/{tenant_id}/reports/trial-balance": [
       "get"
     ],
+    "/tenants/{tenant_id}/reports/trial-balance.csv": [
+      "get"
+    ],
     "/tenants/{tenant_id}/reports/vat": [
+      "get"
+    ],
+    "/tenants/{tenant_id}/reports/vat.csv": [
       "get"
     ],
     "/tenants/{tenant_id}/settings": [
@@ -446,6 +458,15 @@
     "FiscalYearControl",
     "FiscalYearControls",
     "FiscalYearList",
+    "FiscalYearPackage",
+    "FiscalYearPackageActor",
+    "FiscalYearPackageControl",
+    "FiscalYearPackageDocument",
+    "FiscalYearPackagePack",
+    "FiscalYearPackagePeriod",
+    "FiscalYearPackageThresholds",
+    "FiscalYearPackageWarning",
+    "FiscalYearPackageYear",
     "FiscalYearResult",
     "HitlQueueCounts",
     "HitlQueueReason",
@@ -574,5 +595,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "ea8ff9e09935e3a823dd7cb9ccdb411a8dca9711e6fb4958a478ffe58b814041"
+  "sha256_canonical": "9bad44cd67065259bc542b0f37193066083871e9e2942246eafe75f03476fd51"
 }

@@ -4,13 +4,15 @@
 // verrou de date, équilibre exact, lignes refusées) ; l'écran
 // affiche et fait acquitter. Aucun montant en flottant.
 
-import { api, callApi, type ApiClient } from "../../api/client.ts"
+import { api, authFetchInit, callApi, type ApiClient } from "../../api/client.ts"
+import { getBaseUrl } from "../../api/config.ts"
 import type { components } from "../../api/schema.d.ts"
 
 export type FiscalYear = components["schemas"]["FiscalYear"]
 export type FiscalYearList = components["schemas"]["FiscalYearList"]
 export type FiscalYearControl = components["schemas"]["FiscalYearControl"]
 export type FiscalYearControls = components["schemas"]["FiscalYearControls"]
+export type FiscalYearPackage = components["schemas"]["FiscalYearPackage"]
 export type OpeningImportPreview =
   components["schemas"]["OpeningImportPreview"]
 
@@ -204,4 +206,44 @@ export function proposedFiscalYear(now: Date = new Date()): {
     startDate: `${year}-01-01`,
     endDate: `${year}-12-31`,
   }
+}
+
+export function loadFiscalYearPackage(
+  tenantId: string,
+  fiscalYearId: string,
+  signal?: AbortSignal,
+  client: ApiClient = api(),
+) {
+  return callApi(
+    client.GET("/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/package", {
+      params: { path: { tenant_id: tenantId, fiscal_year_id: fiscalYearId } as never },
+      signal,
+    }),
+  )
+}
+
+export function fiscalYearPackageZipUrl(
+  tenantId: string,
+  fiscalYearId: string,
+  baseUrl: string = getBaseUrl(),
+) {
+  return `${baseUrl}/tenants/${encodeURIComponent(tenantId)}/fiscal-years/${encodeURIComponent(fiscalYearId)}/package.zip`
+}
+
+export async function downloadFiscalYearPackage(
+  tenantId: string,
+  fiscalYearId: string,
+  filename: string,
+): Promise<void> {
+  const response = await fetch(
+    fiscalYearPackageZipUrl(tenantId, fiscalYearId),
+    authFetchInit("GET"),
+  )
+  if (!response.ok) throw new Error(`Téléchargement de la liasse impossible (${response.status})`)
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement("a")
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
 }

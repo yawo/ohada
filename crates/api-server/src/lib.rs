@@ -49,6 +49,7 @@ pub(crate) mod fiscal_years;
 pub(crate) mod income_statement;
 pub mod ingestion;
 pub(crate) mod lettrage;
+pub(crate) mod liasse;
 pub mod migrations;
 pub(crate) mod notes_annexes;
 pub(crate) mod periods;
@@ -1332,7 +1333,9 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/accounts",
     "/tenants/:tenant_id/tax-rules",
     "/tenants/:tenant_id/reports/trial-balance",
+    "/tenants/:tenant_id/reports/trial-balance.csv",
     "/tenants/:tenant_id/reports/vat",
+    "/tenants/:tenant_id/reports/vat.csv",
     "/tenants/:tenant_id/reports/income-statement",
     "/tenants/:tenant_id/reports/income-statement.csv",
     "/tenants/:tenant_id/reports/balance-sheet",
@@ -1380,6 +1383,8 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/opening/post",
     "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/closing",
     "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/closing/draft",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/package",
+    "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/package.zip",
     "/tenants/:tenant_id/vat/declarations/:period",
     "/tenants/:tenant_id/vat/declarations/:period/register",
     "/tenants/:tenant_id/vat/declarations/:period/declaration.csv",
@@ -2491,7 +2496,12 @@ pub fn router(state: AppState) -> Router {
             "/tenants/:tenant_id/reports/trial-balance",
             get(report_trial_balance),
         )
+        .route(
+            "/tenants/:tenant_id/reports/trial-balance.csv",
+            get(report_trial_balance_csv),
+        )
         .route("/tenants/:tenant_id/reports/vat", get(report_vat))
+        .route("/tenants/:tenant_id/reports/vat.csv", get(report_vat_csv))
         .route(
             "/tenants/:tenant_id/reports/income-statement",
             get(income_statement::income_statement),
@@ -2657,6 +2667,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/closing/draft",
             post(annual_closing::closing_draft),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/package",
+            get(liasse::package_manifest),
+        )
+        .route(
+            "/tenants/:tenant_id/fiscal-years/:fiscal_year_id/package.zip",
+            get(liasse::package_zip),
         )
         .route(
             "/tenants/:tenant_id/vat/declarations/:period",
@@ -5962,21 +5980,18 @@ fn country_code_label(country: CountryCode) -> &'static str {
 /// `has_opening_entry` dit si le dossier porte une écriture POSTED
 /// sur un journal d'à-nouveaux (kind OPENING), à quelque date que
 /// ce soit ; l'écran l'indique quand il n'y en a aucune.
-async fn report_trial_balance(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(tenant_id): Path<String>,
-    Query(query): Query<ReportPeriodQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
-    require_tenant_path(&principal, &tenant_id)?;
-    let (from, to) = report_period(&query)?;
-    let country = report_tenant_country(&state, &tenant_id).await?;
+pub(crate) async fn compute_trial_balance_report(
+    state: &AppState,
+    tenant_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<Value, ApiError> {
+    let country = report_tenant_country(state, tenant_id).await?;
     // #197 : situation TVA déclarée pour le bandeau de l'état ;
     // les chiffres restent ceux des pièces, quel que soit le drapeau.
     let tenant_vat_liable: Option<bool> =
         sqlx::query_scalar::<_, Option<i32>>("SELECT vat_liable FROM tenants WHERE id = $1")
-            .bind(&tenant_id)
+            .bind(tenant_id)
             .fetch_optional(&state.pool)
             .await?
             .flatten()
@@ -5993,7 +6008,7 @@ async fn report_trial_balance(
          GROUP BY l.account_code, a.label \
          ORDER BY l.account_code",
     )
-    .bind(&tenant_id)
+    .bind(tenant_id)
     .bind(from)
     .bind(to)
     .fetch_all(&state.pool)
@@ -6006,7 +6021,7 @@ async fn report_trial_balance(
     // elle-même exclue des mouvements quand la période la contient
     // (sinon elle serait comptée deux fois) ; les totaux de
     // période, eux, restent exactement ceux de #193.
-    let opening = fiscal_years::current_posted_opening(&state.pool, &tenant_id).await?;
+    let opening = fiscal_years::current_posted_opening(&state.pool, tenant_id).await?;
     let opening_in_period = opening.as_ref().is_some_and(|opening| {
         from <= opening.entry_date.as_str() && opening.entry_date.as_str() <= to
     });
@@ -6081,10 +6096,10 @@ async fn report_trial_balance(
          JOIN journal_codes j ON j.tenant_id = e.tenant_id AND j.code = e.journal_code \
          WHERE e.tenant_id = $1 AND e.status = 'POSTED' AND j.kind = 'OPENING'",
     )
-    .bind(&tenant_id)
+    .bind(tenant_id)
     .fetch_one(&state.pool)
     .await?;
-    Ok(Json(json!({
+    Ok(json!({
         "tenant_id": tenant_id,
         "vat_liable": tenant_vat_liable,
         "vat_liable_label": fiscal_identity::vat_liable_label(tenant_vat_liable),
@@ -6100,7 +6115,142 @@ async fn report_trial_balance(
         "opening_fiscal_year_label": opening.as_ref().map(|opening| opening.fiscal_year_label.clone()),
         "opening_total_debit_xof": opening.as_ref().map(|opening| opening.total_debit.to_string()),
         "opening_total_credit_xof": opening.as_ref().map(|opening| opening.total_credit.to_string()),
-    })))
+    }))
+}
+
+async fn report_trial_balance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<ReportPeriodQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let (from, to) = report_period(&query)?;
+    Ok(Json(
+        compute_trial_balance_report(&state, &tenant_id, from, to).await?,
+    ))
+}
+
+pub(crate) fn csv_escape_cell(value: &str) -> String {
+    if value.contains(['"', ';', '\n']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+fn csv_rows(rows: Vec<Vec<String>>) -> String {
+    rows.iter()
+        .map(|r| {
+            r.iter()
+                .map(|c| csv_escape_cell(c))
+                .collect::<Vec<_>>()
+                .join(";")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+pub(crate) fn trial_balance_csv(report: &Value) -> String {
+    let has_opening = !report["opening_entry_id"].is_null();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let mut rows = vec![if has_opening {
+        vec![
+            "Compte",
+            "Libellé",
+            "Solde d'ouverture (XOF)",
+            "Total débit (XOF)",
+            "Total crédit (XOF)",
+            "Solde (XOF)",
+            "Solde final (XOF)",
+            "Sens",
+        ]
+    } else {
+        vec![
+            "Compte",
+            "Libellé",
+            "Total débit (XOF)",
+            "Total crédit (XOF)",
+            "Solde (XOF)",
+            "Sens",
+        ]
+    }
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>()];
+    for a in report["accounts"].as_array().cloned().unwrap_or_default() {
+        let side = match a["balance_side"].as_str() {
+            Some("DEBIT") => "Débit",
+            Some("CREDIT") => "Crédit",
+            _ => "Soldé",
+        };
+        rows.push(if has_opening {
+            vec![
+                text(&a["account_code"]),
+                text(&a["label"]),
+                text(&a["opening_balance_xof"]),
+                text(&a["total_debit_xof"]),
+                text(&a["total_credit_xof"]),
+                text(&a["balance_xof"]),
+                text(&a["final_balance_xof"]),
+                side.into(),
+            ]
+        } else {
+            vec![
+                text(&a["account_code"]),
+                text(&a["label"]),
+                text(&a["total_debit_xof"]),
+                text(&a["total_credit_xof"]),
+                text(&a["balance_xof"]),
+                side.into(),
+            ]
+        });
+    }
+    rows.push(if has_opening {
+        vec![
+            "".into(),
+            "Totaux généraux".into(),
+            "".into(),
+            text(&report["total_debit_xof"]),
+            text(&report["total_credit_xof"]),
+            "".into(),
+            "".into(),
+            "".into(),
+        ]
+    } else {
+        vec![
+            "".into(),
+            "Totaux généraux".into(),
+            text(&report["total_debit_xof"]),
+            text(&report["total_credit_xof"]),
+            "".into(),
+            "".into(),
+        ]
+    });
+    csv_rows(rows)
+}
+async fn report_trial_balance_csv(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<ReportPeriodQuery>,
+) -> Result<Response, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let (from, to) = report_period(&query)?;
+    let report = compute_trial_balance_report(&state, &tenant_id, from, to).await?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"balance-generale-{from}-{to}.csv\""),
+            ),
+        ],
+        trial_balance_csv(&report),
+    )
+        .into_response())
 }
 
 /// Rôles TVA de mouvement de l'état (#193), dans l'ordre d'affichage :
@@ -6150,22 +6300,19 @@ fn vat_role_name(role: core_accounting::country_pack::VatMappingRole) -> &'stati
 /// base de la nature concernée est `null`, pas une fausse valeur.
 /// Un mapping non vérifié du pack est signalé
 /// (`unverified_mappings`) sans bloquer l'état ni la balance.
-async fn report_vat(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(tenant_id): Path<String>,
-    Query(query): Query<ReportPeriodQuery>,
-) -> Result<Json<Value>, ApiError> {
+pub(crate) async fn compute_vat_report(
+    state: &AppState,
+    tenant_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<Value, ApiError> {
     use core_accounting::country_pack::{CountryPackResolver, VatMappingRole};
-    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
-    require_tenant_path(&principal, &tenant_id)?;
-    let (from, to) = report_period(&query)?;
-    let country = report_tenant_country(&state, &tenant_id).await?;
+    let country = report_tenant_country(state, tenant_id).await?;
     // #197 : situation TVA déclarée pour le bandeau de l'état ;
     // les chiffres restent ceux des pièces, quel que soit le drapeau.
     let tenant_vat_liable: Option<bool> =
         sqlx::query_scalar::<_, Option<i32>>("SELECT vat_liable FROM tenants WHERE id = $1")
-            .bind(&tenant_id)
+            .bind(tenant_id)
             .fetch_optional(&state.pool)
             .await?
             .flatten()
@@ -6222,7 +6369,7 @@ async fn report_vat(
                              AND v.account_code IN ({placeholders})) \
              ORDER BY e.id, l.line_no"
         );
-        let mut query = sqlx::query(&sql).bind(&tenant_id).bind(from).bind(to);
+        let mut query = sqlx::query(&sql).bind(tenant_id).bind(from).bind(to);
         for account in &vat_accounts {
             query = query.bind(*account);
         }
@@ -6371,7 +6518,7 @@ async fn report_vat(
         VatMappingRole::VatCreditCarryForward
     };
     let net_mapping = book.find(net_role).ok_or_else(ApiError::internal)?;
-    Ok(Json(json!({
+    Ok(json!({
         "tenant_id": tenant_id,
         "vat_liable": tenant_vat_liable,
         "vat_liable_label": fiscal_identity::vat_liable_label(tenant_vat_liable),
@@ -6393,7 +6540,88 @@ async fn report_vat(
             "side": if net > 0 { "DUE" } else if net < 0 { "CREDIT_CARRY_FORWARD" } else { "ZERO" },
         },
         "unverified_mappings": unverified_mappings,
-    })))
+    }))
+}
+async fn report_vat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<ReportPeriodQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let (from, to) = report_period(&query)?;
+    Ok(Json(
+        compute_vat_report(&state, &tenant_id, from, to).await?,
+    ))
+}
+pub(crate) fn vat_report_csv(report: &Value) -> String {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let label = |role: &str| match role {
+        "VAT_COLLECTED" => "TVA collectée",
+        "VAT_RECOVERABLE_FIXED_ASSETS" => "TVA récupérable sur immobilisations",
+        "VAT_RECOVERABLE_PURCHASES" => "TVA récupérable sur achats",
+        "VAT_RECOVERABLE_OTHER_1" => "TVA récupérable sur transport",
+        _ => "TVA récupérable sur services extérieurs",
+    };
+    let mut rows = vec![vec![
+        "Nature".into(),
+        "Compte".into(),
+        "Libellé du pack".into(),
+        "Base HT (XOF)".into(),
+        "Montant (XOF)".into(),
+    ]];
+    for r in report["roles"].as_array().cloned().unwrap_or_default() {
+        rows.push(vec![
+            label(r["role"].as_str().unwrap_or_default()).into(),
+            text(&r["account_code"]),
+            text(&r["label"]),
+            text(&r["base_xof"]),
+            text(&r["amount_xof"]),
+        ]);
+    }
+    rows.push(vec![
+        "TVA récupérable totale".into(),
+        "".into(),
+        "".into(),
+        "".into(),
+        text(&report["recoverable_total_xof"]),
+    ]);
+    rows.push(vec![
+        if report["net"]["side"].as_str() == Some("CREDIT_CARRY_FORWARD") {
+            "Crédit de TVA à reporter".into()
+        } else {
+            "TVA nette due".into()
+        },
+        text(&report["net"]["account_code"]),
+        text(&report["net"]["label"]),
+        "".into(),
+        text(&report["net"]["amount_xof"]),
+    ]);
+    csv_rows(rows)
+}
+async fn report_vat_csv(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tenant_id): Path<String>,
+    Query(query): Query<ReportPeriodQuery>,
+) -> Result<Response, ApiError> {
+    let principal = authenticate(&headers, &state, ApiScope::Read).await?;
+    require_tenant_path(&principal, &tenant_id)?;
+    let (from, to) = report_period(&query)?;
+    let report = compute_vat_report(&state, &tenant_id, from, to).await?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"etat-tva-{from}-{to}.csv\""),
+            ),
+        ],
+        vat_report_csv(&report),
+    )
+        .into_response())
 }
 
 async fn list_journals(
@@ -17489,6 +17717,260 @@ mod tests {
             cash_csv_after, cash_csv_before,
             "CSV flux avant/après clôture"
         );
+        Ok(())
+    }
+
+    /// #218 : liasse complète, documents identiques aux exports
+    /// écran, archive déterministe, en-tête, isolation, ouvert/clos.
+    #[tokio::test]
+    async fn fiscal_year_package_full_cycle() -> Result<()> {
+        let (app, pool, tokens) = test_app().await?;
+        assert_eq!(seed_accounts(&pool).await?, 283);
+        sqlx::raw_sql(
+            "INSERT INTO fiscal_years (id, tenant_id, label, start_date, end_date, status, created_at) VALUES \
+             ('fy218-a-2026', 'tenant-a', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now'), \
+             ('fy218-b-2026', 'tenant-b', 'Exercice 2026', '2026-01-01', '2026-12-31', 'OPEN', 'now'); \
+             INSERT INTO third_parties (id, tenant_id, kind, name, tax_id, is_resident, created_at) \
+             VALUES ('tp218', 'tenant-a', 'SUPPLIER', 'Prestataire Fictif', 'NIF-FICTIF-218', 1, 'now');",
+        ).execute(&pool).await?;
+        for (id, journal, date, lines) in [
+            (
+                "p218-opening",
+                "AN",
+                "2026-01-01",
+                vec![("521", 500_000, 0, "OTHER"), ("101", 0, 500_000, "OTHER")],
+            ),
+            (
+                "p218-sale",
+                "VE",
+                "2026-03-05",
+                vec![
+                    ("411", 118_000, 0, "THIRD_PARTY"),
+                    ("701", 0, 100_000, "PRINCIPAL"),
+                    ("4431", 0, 18_000, "VAT_OUTPUT"),
+                ],
+            ),
+            (
+                "p218-purchase",
+                "HA",
+                "2026-03-06",
+                vec![
+                    ("601", 40_000, 0, "PRINCIPAL"),
+                    ("4452", 7_200, 0, "VAT_INPUT"),
+                    ("401", 0, 47_200, "THIRD_PARTY"),
+                ],
+            ),
+        ] {
+            seed_report_entry(&pool, "tenant-a", id, journal, date, "POSTED", None, &lines).await?;
+        }
+        seed_report_entry(
+            &pool,
+            "tenant-a",
+            "p218-withholding",
+            "OD",
+            "2026-03-07",
+            "DRAFT",
+            None,
+            &[
+                ("6324", 100_000, 0, "PRINCIPAL"),
+                ("447", 0, 5_000, "WITHHOLDING"),
+                ("401", 0, 95_000, "THIRD_PARTY"),
+            ],
+        )
+        .await?;
+        sqlx::query("UPDATE journal_entries SET tax_context_json=$1, status='POSTED', posted_at='2026-03-07' WHERE id='p218-withholding'")
+            .bind(json!({"withholding":{"nature":"ART99","rule_id":"TG_ART99","rate_bp":500,"base_xof":"100000","third_party_id":"tp218","supplier_name":"Prestataire Fictif","annexe_nominative_required":false,"deadline":"2026-04-15"}}).to_string())
+            .execute(&pool).await?;
+        let uri = "/tenants/tenant-a/fiscal-years/fy218-a-2026/package";
+        let (status, manifest) =
+            fetch_json_req(app.clone(), &tokens.read_a, "GET", uri, "").await?;
+        assert_eq!(status, StatusCode::OK, "{manifest}");
+        assert_eq!(manifest["warnings"][0]["code"], "FISCAL_YEAR_OPEN");
+        assert!(manifest["controls"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .any(|c| c["code"] == "OPEN_MONTHS"));
+        assert_eq!(
+            manifest["documents_sha256"].as_str().expect("hash").len(),
+            64
+        );
+        assert!(!manifest.to_string().contains("token"));
+        let documents = manifest["documents"].as_array().expect("documents").clone();
+        assert_eq!(documents.len(), 8, "7 documents + attestation");
+        for kind in [
+            "balance_sheet",
+            "income_statement",
+            "notes_annexes",
+            "cash_flow",
+            "trial_balance",
+            "vat",
+            "withholdings",
+            "withholding_attestation",
+        ] {
+            assert!(documents.iter().any(|d| d["kind"] == kind), "{kind}");
+        }
+        // Comparaison octet à octet avec les routes écran.
+        let screens = [
+            (
+                "balance_sheet",
+                "/tenants/tenant-a/reports/balance-sheet.csv?fiscal_year_id=fy218-a-2026",
+            ),
+            (
+                "income_statement",
+                "/tenants/tenant-a/reports/income-statement.csv?fiscal_year_id=fy218-a-2026",
+            ),
+            (
+                "notes_annexes",
+                "/tenants/tenant-a/reports/notes-annexes.csv?fiscal_year_id=fy218-a-2026",
+            ),
+            (
+                "cash_flow",
+                "/tenants/tenant-a/reports/cash-flow.csv?fiscal_year_id=fy218-a-2026",
+            ),
+            (
+                "trial_balance",
+                "/tenants/tenant-a/reports/trial-balance.csv?from=2026-01-01&to=2026-12-31",
+            ),
+            (
+                "vat",
+                "/tenants/tenant-a/reports/vat.csv?from=2026-01-01&to=2026-12-31",
+            ),
+            (
+                "withholdings",
+                "/tenants/tenant-a/withholdings?from=2026-01-01&to=2026-12-31&format=csv",
+            ),
+        ];
+        let zip_response = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            &format!("{uri}.zip"),
+            "",
+        )
+        .await;
+        assert_eq!(zip_response.status(), StatusCode::OK);
+        let header_hash = zip_response
+            .headers()
+            .get("x-package-sha256")
+            .expect("header")
+            .to_str()?
+            .to_owned();
+        assert!(zip_response
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .expect("cd")
+            .to_str()?
+            .contains("liasse-2026-01-01-2026-12-31.zip"));
+        let zip_bytes = to_bytes(zip_response.into_body(), usize::MAX)
+            .await?
+            .to_vec();
+        assert_eq!(header_hash, crate::liasse::sha256_hex_for_test(&zip_bytes));
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(zip_bytes.clone())).expect("zip");
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).expect("entry").name().to_owned())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert_eq!(names.len(), 9);
+        assert!(names.contains(&"documents/attestations/tp218.csv".to_owned()));
+        for (kind, screen) in screens {
+            let response = request(app.clone(), &tokens.read_a, "GET", screen, "").await;
+            assert_eq!(response.status(), StatusCode::OK, "{screen}");
+            let expected = to_bytes(response.into_body(), usize::MAX).await?.to_vec();
+            let doc = documents.iter().find(|d| d["kind"] == kind).expect("doc");
+            assert_eq!(
+                doc["byte_size"].as_u64(),
+                Some(expected.len() as u64),
+                "{kind}"
+            );
+            assert_eq!(
+                doc["sha256"].as_str().expect("sha"),
+                crate::liasse::sha256_hex_for_test(&expected),
+                "{kind}"
+            );
+            let mut entry = archive
+                .by_name(doc["filename"].as_str().expect("filename"))
+                .expect("entry");
+            let mut actual = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut actual)?;
+            assert_eq!(actual, expected, "{kind} octet à octet");
+        }
+        // CSV balance/TVA : colonnes front d'origine.
+        let trial = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/trial-balance.csv?from=2026-01-01&to=2026-12-31",
+            "",
+        )
+        .await;
+        let trial = String::from_utf8(to_bytes(trial.into_body(), usize::MAX).await?.to_vec())?;
+        assert!(
+            trial.starts_with("Compte;Libellé;Total débit (XOF);"),
+            "{trial}"
+        );
+        assert!(trial.contains("Totaux généraux"));
+        let vat = request(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/reports/vat.csv?from=2026-01-01&to=2026-12-31",
+            "",
+        )
+        .await;
+        let vat = String::from_utf8(to_bytes(vat.into_body(), usize::MAX).await?.to_vec())?;
+        assert!(
+            vat.starts_with("Nature;Compte;Libellé du pack;Base HT (XOF);Montant (XOF)\n"),
+            "{vat}"
+        );
+        assert!(vat.contains("TVA récupérable totale"));
+        // Deux appels : mêmes empreintes documents.
+        let (_, again) = fetch_json_req(app.clone(), &tokens.a, "GET", uri, "").await?;
+        assert_eq!(again["documents"], manifest["documents"]);
+        assert_eq!(again["documents_sha256"], manifest["documents_sha256"]);
+        // 401 / 403 / 404.
+        assert_eq!(
+            request(app.clone(), "", "GET", uri, "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, _) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-b/fiscal-years/fy218-b-2026/package",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = fetch_json_req(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/tenants/tenant-a/fiscal-years/inconnu/package",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "fiscal_year_not_found");
+        // Sans retenues : pas d'attestation, liasse valide.
+        let (status, empty) = fetch_json_req(
+            app.clone(),
+            &tokens.b,
+            "GET",
+            "/tenants/tenant-b/fiscal-years/fy218-b-2026/package",
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["documents"].as_array().expect("docs").len(), 7);
+        // Clos : plus d'avertissement, documents identiques.
+        sqlx::query("UPDATE fiscal_years SET status='CLOSED',closed_at='now',closed_by='admin' WHERE id='fy218-a-2026'").execute(&pool).await?;
+        let (_, closed) = fetch_json_req(app.clone(), &tokens.read_a, "GET", uri, "").await?;
+        assert!(closed["warnings"].as_array().expect("warnings").is_empty());
+        assert_eq!(closed["documents"], manifest["documents"]);
         Ok(())
     }
 
