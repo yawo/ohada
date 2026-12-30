@@ -7805,8 +7805,8 @@
     "/tenants/{tenant_id}/copilot/query": {
       "post": {
         "operationId": "copilotQuery",
-        "summary": "Copilot en lecture : question sourcée sur les données du dossier",
-        "description": "Exige le scope read ; tenant pris dans le principal, 403 copilot_tenant_mismatch si le chemin diffère. Session démo exclue : 403 copilot_demo_session, aucun compteur consommé. Flag OHADA_COPILOT_ENABLED fermé ou client Gemini inexploitable : 503 copilot_not_configured. Une question, une réponse, aucun streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés (balance, etats, tva, ecritures, hitl, tiers, exercices) exécutés par le serveur, deux appels modèle au plus. Chaque figure est vérifiée à l'identique dans sa source ; un montant libre dans le texte remplace la réponse par un refus COPILOT_AMOUNT_UNVERIFIED, sans citation valide par COPILOT_UNCITED. Plafond quotidien par dossier (OHADA_COPILOT_DAILY_QUESTIONS, défaut 100, jour UTC) : 429 copilot_daily_cap. Contexte invalide (route hors application, entité ou sélection hors dossier, question ou historique hors bornes) : 400 copilot_invalid_context. Échec du modèle : 502 copilot_model_failed. Aucune écriture comptable, aucun historique serveur.",
+        "summary": "Copilot en lecture : question sourcée, carte d'action HITL éventuelle",
+        "description": "Exige le scope read ; tenant pris dans le principal, 403 copilot_tenant_mismatch si le chemin diffère. Session démo exclue : 403 copilot_demo_session, aucun compteur consommé. Flag OHADA_COPILOT_ENABLED fermé ou client Gemini inexploitable : 503 copilot_not_configured. Une question, une réponse, aucun streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés (balance, etats, tva, ecritures, hitl, tiers, exercices) exécutés par le serveur, deux appels modèle au plus. Chaque figure est vérifiée à l'identique dans sa source ; un montant libre dans le texte remplace la réponse par un refus COPILOT_AMOUNT_UNVERIFIED, sans citation valide par COPILOT_UNCITED. Plafond quotidien par dossier (OHADA_COPILOT_DAILY_QUESTIONS, défaut 100, jour UTC) : 429 copilot_daily_cap. Contexte invalide (route hors application, entité ou sélection hors dossier, question ou historique hors bornes) : 400 copilot_invalid_context. Échec du modèle : 502 copilot_model_failed. Aucune écriture comptable depuis cette route, aucun historique serveur. La réponse peut porter une carte d'action HITL (action_proposal, #222) : proposition du modèle limitée à task_id/action/justification (vocabulaire fermé approve_hitl_task/correct_hitl_task/reject_hitl_task, compte/montant/ligne refusés 400 copilot_action_out_of_scope), éligibilité calculée par le serveur (dossier BLOCKED jamais approuvable, copilot_action_ineligible ; tâche inconnue ou autre dossier : action_refusal copilot_action_unknown_task, aucune carte), lignes/montants/motifs/policy_id/seuils lus en base, audit COPILOT_ACTION_PROPOSED. L'exécution se fait par le clic via les routes HITL existantes (scope hitl) ; scope read seul : carte annoncée non exécutable.",
         "security": [
           {
             "bearerAuth": []
@@ -17738,6 +17738,122 @@
             }
           }
         },
+        "CopilotActionRefusal": {
+          "type": "object",
+          "required": ["code", "message_fr"],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "copilot_action_unknown_task",
+                "copilot_action_ineligible",
+                "copilot_action_out_of_scope",
+                "copilot_action_scope_missing"
+              ]
+            },
+            "message_fr": { "type": "string" }
+          }
+        },
+        "CopilotActionCard": {
+          "type": "object",
+          "description": "Carte d'action HITL (#222) calculée par le serveur : le modèle ne fournit que task_id, action et justification ; lignes, montants, motifs, policy_id et seuils sont lus en base. L'exécution passe par les routes HITL existantes.",
+          "required": [
+            "task_id", "action", "rationale", "eligible", "executable",
+            "ineligibility", "execution_blocker", "task", "third_party",
+            "lines", "reasons", "policy_ids", "thresholds"
+          ],
+          "properties": {
+            "task_id": { "type": "string" },
+            "action": {
+              "type": "string",
+              "enum": ["approve_hitl_task", "correct_hitl_task", "reject_hitl_task"]
+            },
+            "rationale": {
+              "type": "string",
+              "description": "Justification du modèle, affichée comme suggestion, sans montant"
+            },
+            "eligible": {
+              "type": "boolean",
+              "description": "Éligibilité calculée par le serveur (statut, motifs BLOCKING, dossier bloqué)"
+            },
+            "executable": {
+              "type": "boolean",
+              "description": "Éligible et scope hitl présent ; faux en lecture seule"
+            },
+            "ineligibility": {
+              "anyOf": [
+                { "$ref": "#/components/schemas/CopilotActionRefusal" },
+                { "type": "null" }
+              ]
+            },
+            "execution_blocker": {
+              "anyOf": [
+                { "$ref": "#/components/schemas/CopilotActionRefusal" },
+                { "type": "null" }
+              ]
+            },
+            "task": {
+              "type": "object",
+              "required": ["status", "entry_id", "description", "entry_date", "document_id"],
+              "properties": {
+                "status": { "type": "string" },
+                "entry_id": { "type": ["string", "null"] },
+                "description": { "type": "string" },
+                "entry_date": { "type": ["string", "null"] },
+                "document_id": { "type": ["string", "null"] }
+              }
+            },
+            "third_party": {
+              "type": ["object", "null"],
+              "required": ["id", "name"],
+              "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" }
+              }
+            },
+            "lines": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["line_no", "account_code", "debit", "credit", "line_role", "third_party_id", "label", "tax_rule_id"],
+                "properties": {
+                  "line_no": { "type": "integer" },
+                  "account_code": { "type": "string" },
+                  "debit": { "$ref": "#/components/schemas/XofAmount" },
+                  "credit": { "$ref": "#/components/schemas/XofAmount" },
+                  "line_role": { "type": "string" },
+                  "third_party_id": { "type": ["string", "null"] },
+                  "label": { "type": ["string", "null"] },
+                  "tax_rule_id": { "type": ["string", "null"] }
+                }
+              }
+            },
+            "reasons": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["reason_code", "severity", "policy_id"],
+                "properties": {
+                  "reason_code": { "type": "string" },
+                  "severity": { "type": "string", "enum": ["BLOCKING", "WARNING"] },
+                  "policy_id": { "type": ["string", "null"] }
+                }
+              }
+            },
+            "policy_ids": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "thresholds": {
+              "type": "object",
+              "required": ["amount_threshold_xof", "confidence_threshold_bp"],
+              "properties": {
+                "amount_threshold_xof": { "$ref": "#/components/schemas/XofAmount" },
+                "confidence_threshold_bp": { "type": "integer" }
+              }
+            }
+          }
+        },
         "CopilotQueryResponse": {
           "type": "object",
           "required": [
@@ -17764,7 +17880,9 @@
                 "figures",
                 "citations",
                 "unverified_citations",
-                "unverified_figures"
+                "unverified_figures",
+                "action_proposal",
+                "action_refusal"
               ],
               "properties": {
                 "answer_markdown": {
@@ -17788,6 +17906,18 @@
                 },
                 "unverified_figures": {
                   "type": "boolean"
+                },
+                "action_proposal": {
+                  "anyOf": [
+                    { "$ref": "#/components/schemas/CopilotActionCard" },
+                    { "type": "null" }
+                  ]
+                },
+                "action_refusal": {
+                  "anyOf": [
+                    { "$ref": "#/components/schemas/CopilotActionRefusal" },
+                    { "type": "null" }
+                  ]
                 }
               }
             },

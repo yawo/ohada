@@ -422,6 +422,8 @@
     "CashVarianceResult",
     "CloseFiscalYearRequest",
     "ClosePeriodRequest",
+    "CopilotActionCard",
+    "CopilotActionRefusal",
     "CopilotCitation",
     "CopilotFigure",
     "CopilotQueryRequest",
@@ -605,5 +607,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "9c4c173e922b7f4eb37cfd34987a5fcc6b6fef6455f5c67b03cab9a6ab4ab872"
+  "sha256_canonical": "15e60fdd88480040d84f7fc66d1cb9f83fd1cb9ed0c7160ac9b2e174f0055eb1"
 }

@@ -48,7 +48,7 @@ Read this section first. Everything after it is conditional on it.
 | 3 | Money as `$540.00`, 2 decimals, `decimal.js` `ROUND_HALF_UP` to 2 dp | `Xof(i64)`, 0 decimals, FCFA. DB `BIGINT`, JSON `xof` = integer. `$` is the wrong currency; 2 dp is the wrong scale. | **XOF, 0 decimals.** `decimal.js` kept, but scale 0; display `54 000 XOF`, never `$540.00`. Formula results must be integers (round to whole XOF). See §4. |
 | 4 | Money arrives as JSON strings | `Xof(pub i64)` serializes with serde as a JSON **number**, not a string. | **DECIDED (cf. #42):** api-server DTOs serialize XOF as **string** (`"54000"`) so the frontend parses to `Decimal` without precision risk. The DTO change lands in #42. |
 | 5 | Auth / multi-tenant login assumed | Tenant isolation is DB-level only (composite FKs, `tenant_id` everywhere). No users, no auth, no tenant picker. | Frontend must not invent a login screen. Auth + tenant resolution is a Phase 1 decision (see §7.1). Until then, no login UI. |
-| 6 | AI chat streams tokens (Vercel AI SDK / SSE) | L'IA d'ingestion est batch : triage → extraction → imputation → décision HITL déterministe. Le Copilot (#221) est un endpoint requête/réponse sourcé, sans SSE ni streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés exécutés par le serveur, deux appels au plus, aucun montant produit par le modèle, plafond quotidien par dossier, fermé par défaut. | **Tranché (#221)** : pas de Vercel AI SDK, pas de SSE. Tiroir Cmd/Ctrl+K ou I (§5.D), lecture seule ; les cartes d'approbation restent un lot séparé. |
+| 6 | AI chat streams tokens (Vercel AI SDK / SSE) | L'IA d'ingestion est batch : triage → extraction → imputation → décision HITL déterministe. Le Copilot (#221) est un endpoint requête/réponse sourcé, sans SSE ni streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés exécutés par le serveur, deux appels au plus, aucun montant produit par le modèle, plafond quotidien par dossier, fermé par défaut. | **Tranché (#221)** : pas de Vercel AI SDK, pas de SSE. Tiroir Cmd/Ctrl+K ou I (§5.D), lecture seule ; les cartes d'action HITL sont livrées en #222 (§5.D). |
 | 7 | OCR viewer highlights `(x, y, w, h)` bounding boxes per field | **No bbox fields anywhere.** `extraction.schema.json` v1 and `statement_extraction.schema.json` carry only values + `confidence_bp` per field/line + `quality.flags`. Gemini is not asked for coordinates. | **DECIDED (cf. #42): bbox deferred to extraction schema v2; viewer stays values-only.** OCR viewer can show the document + extracted values, but **no synchronized bbox highlight** until schema v2 adds coordinates. Do not build the canvas overlay now. |
 | 8 | Reconciliation matches ranked by "AI confidence" | Deterministic rules only (`reconciliation.rs`): `SAME_REFERENCE` (10000 bp), `AMOUNT_DATE` (9000 bp), `MOBILE_MONEY_SPLIT` (8000 bp); window 3 days default (tenant-configurable 0–365). Only `POSTED` entries are candidates. Scores are integers, not model probabilities. | Show `rule_applied` + integer score (bp → %). No "AI confidence" label on matches; they are rule scores. |
 | 9 | Spreadsheet formulas on any range (`=SUM`, `=IF`, `=ROUND`) | No formula engine in the backend; formulas are a frontend-only convenience. Amounts must still land as integer XOF. | Keep SheetXL formulas (§4) but constrain: results rounded to whole XOF; a formula that yields fractions is invalid for posting. |
@@ -158,7 +158,7 @@ frontend/
 │   │   ├── ocr/              # Split-screen PDF/image viewer + bounding box highlighter
 │   │   │                     # [ADAPTED] Viewer in Phase 2; highlighter only after schema v2.
 │   │   └── copilot/          # Collapsible AI drawer, citation pills, action confirmation cards
-│   │                         # Copilot en lecture (#221) ; cartes d'action : lot séparé.
+│   │                         # Copilot en lecture (#221) + cartes d'action HITL (#222).
 │   ├── features/
 │   │   ├── ledger/           # General Ledger & Journal Entry creation
 │   │   ├── reconciliation/   # Split-screen Bank Feed <-> Ledger matching
@@ -213,10 +213,10 @@ Every editable numeric cell in TanStack Table maintains two states:
 * **Confidence Indicators:** Cells below the tenant threshold (default `8500` bp = 0.85) render with an amber border so CPAs only review uncertain fields. Confidence is per-field `confidence_bp` (integer), plus `quality.overall_confidence_bp` and `quality.flags` (`BLURRY`, `CROPPED`, …). Show the `e_invoice` evidence string and the TG attestation status explicitly — they are `BLOCKING` HITL reasons, not cosmetic metadata.
 * **Arithmetic check:** Show `totals.arithmetic_consistent` (recomputed by Rust, which is authoritative). `HT + TVA != TTC` is `EXTRACTION_INCONSISTENT` → HITL.
 
-### D. Copilot en lecture (#221)
+### D. Copilot en lecture et cartes d'action HITL (#221, #222)
 * **Tiroir (`Cmd/Ctrl + K` ou `Cmd/Ctrl + I`) :** jamais de route dédiée, aucune entrée de menu. Échap et clic extérieur ferment, le focus revient au bouton de l'en-tête. Bouton grisé tant que `copilot_enabled` (`GET /me`) est faux ou que `/me` n'a pas répondu.
 * **Contexte injecté :** route courante, `entity_type`/`entity_id` quand l'écran en a une, `period` quand l'écran en a une, `selected_ids` seulement quand l'écran a une sélection — aucun identifiant inventé. Le tenant vient de la session (`/me`), jamais du corps ; le tiroir se ferme et le fil est purgé sur bascule de dossier.
-* **Lecture seule :** une question, une réponse en une fois (« Lecture du dossier… », bouton Annuler, aucun faux streaming). Le modèle demande au plus 3 lectures parmi 7 lecteurs fermés exécutés par le serveur ; il ne lit jamais la base et n'écrit jamais. Les cartes d'approbation HITL sont un lot séparé, aucun champ d'action ici.
+* **Lecture seule, cartes d'action (#222) :** une question, une réponse en une fois (« Lecture du dossier… », bouton Annuler, aucun faux streaming). Le modèle demande au plus 3 lectures parmi 7 lecteurs fermés exécutés par le serveur ; il ne lit jamais la base et n'écrit jamais. Une réponse peut porter **une** carte d'action HITL (`action_proposal` : tâche, lignes/montants/motifs/`policy_id`/seuils lus côté serveur, justification du modèle étiquetée suggestion) ; le front ne comptabilise jamais directement — Approuver/Rejeter appellent les mutations HITL existantes de `/invoices`, Corriger ouvre le formulaire de correction existant prérempli avec les lignes de la tâche (aucune ligne du modèle). Carte inéligible (motif `BLOCKING`, dossier bloqué, tâche résolue) : boutons désactivés, raison affichée. Scope `read` seul : carte annoncée non exécutable, le clic reçoit le 403 de la route HITL affiché en clair. Après succès : carte « fait », invalidation file/compteur HITL, grand livre et états ; erreurs 403/409 affichées telles quelles, jamais un succès supposé.
 * **Réponse sourcée :** markdown sans montant libre, `figures` rendues en tableau court (valeur XOF formatée en `Decimal` échelle 0, jamais recalculée côté front), citations en pastilles cliquables vers l'écran et l'entité cités. Refus et erreurs nommés affichés en clair, compteur `used_today / limit_today` visible. Les extraits du dossier partent chez Gemini : écrit en clair sous le champ de saisie.
 
 ---
@@ -290,7 +290,7 @@ Conventions (from the backend): IDs `TEXT` UUIDs; `entry_date` / `value_date`
 | `POST /tenants/{id}/hitl/tasks/{task_id}/reject` | Reject → `REJECTED`, `audit_log` | **in PR #33** |
 | `GET /tenants/{id}/audit-log?entity&entity_id` | Who did what, when | `audit_log` |
 
-### 7.5 Copilot en lecture (#221) — contrat livré
+### 7.5 Copilot en lecture et cartes d'action (#221, #222) — contrat livré
 `POST /tenants/{tenant_id}/copilot/query` (scope `read`, tenant pris
 dans le principal) : requête/réponse en une fois, aucun streaming, ni
 SSE, ni WebSocket, ni Vercel AI SDK. Corps : `question` (≤ 500
@@ -300,7 +300,9 @@ l'application, `entity_type`/`entity_id` et `selected_ids` vérifiés
 dans le dossier, `period`). Réponse : `query_id`, `answer`
 (`answer_markdown`, `figures[]` vérifiées à l'identique dans leur
 source, `citations[]` navigables, `unverified_citations`,
-`unverified_figures`) **ou** `refusal { reason, message_fr,
+`unverified_figures`, `action_proposal` — carte d'action HITL
+calculée par le serveur ou `null` — et `action_refusal` nommé ou
+`null`) **ou** `refusal { reason, message_fr,
 suggested_route }` (`COPILOT_AMOUNT_UNVERIFIED`, `COPILOT_UNCITED`,
 `COPILOT_INSUFFICIENT_DATA`), `sources[]`, `reads_refused[]`, `model`,
 `elapsed_ms`, `quota { used_today, limit_today }`. Erreurs nommées :
@@ -340,5 +342,5 @@ PR and saves those rewrites.
 2. XOF in JSON: **DECIDED — string `"54000"`** (cf. #42; frontend parses to `Decimal`, scale 0).
 3. File serving: how does the viewer fetch `storage_uri` — presigned URL, proxy endpoint, or same-origin static? (Phase 1.)
 4. Extraction schema v2: **DECIDED — bbox deferred to schema v2** (cf. #42); the viewer stays values-only (affects §5.C).
-5. Copilot : **tranché (#221)** — requête/réponse sans streaming, lecture seule, aucune mutation ; les cartes d'action HITL sont un lot séparé.
+5. Copilot : **tranché (#221, #222)** — requête/réponse sans streaming, endpoint en lecture seule ; les cartes d'action se résolvent par les routes HITL existantes, aucune mutation depuis le Copilot.
 6. Unverified data: CI reduced-VAT 9% product list, TG FEC calendar, TG withholding base, journal-code list, SYSCOHADA catalog — who validates, and by when? Until validated, the UI must show them as unverified and route to HITL.

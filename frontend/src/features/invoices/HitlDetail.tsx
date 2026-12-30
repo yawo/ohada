@@ -87,7 +87,7 @@ type Resolution =
   | { kind: "resolution"; response: ResolutionResponse; action: "Approuvée" | "Rejetée" }
   | { kind: "correction"; response: CorrectionResponse }
 
-function CorrectionForm({
+export function CorrectionForm({
   taskId,
   initialLines,
   withholding,
