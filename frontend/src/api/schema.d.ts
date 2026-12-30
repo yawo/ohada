@@ -84,6 +84,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/settings/whatsapp-senders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Expediteurs WhatsApp enregistres accessibles (#234)
+         * @description Scope settings (ou admin), session demo refusee. Lignes actives des dossiers accessibles a l'appelant (dossier actif, adhesion cabinet, operateur cabinet), sources connues (tenant_id null, dossier par defaut) comprises quand le dossier par defaut est accessible. Numero complet affiche a l'operateur habilite uniquement ; jamais journalise.
+         */
+        get: operations["listWhatsAppSenders"];
+        put?: never;
+        /**
+         * Enregistrer un expediteur WhatsApp, appaire ou source connue (#234)
+         * @description Scope settings (ou admin). phone E.164 strict (+, 8 a 15 chiffres), label 80 caracteres max, tenant_id facultatif : absent/null = source connue routee vers le dossier par defaut, present = appaire a ce dossier (doit exister et etre accessible, sinon 404/403). Un numero actif unique : doublon 409, contrainte en base. Audit WHATSAPP_SENDER_REGISTERED numero masque.
+         */
+        post: operations["createWhatsAppSender"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/settings/whatsapp-senders/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Retirer un expediteur WhatsApp (#234)
+         * @description Scope settings (ou admin). Revocation : historique conserve, envois suivants refuses SENDER_NOT_PAIRED. Audit WHATSAPP_SENDER_REVOKED numero masque.
+         */
+        delete: operations["deleteWhatsAppSender"];
+        options?: never;
+        head?: never;
+        /**
+         * Changer le dossier d'un expediteur WhatsApp (#234)
+         * @description Scope settings (ou admin). tenant_id chaine = appairer a ce dossier (existant et accessible), null = retirer l'appairage (source connue, dossier par defaut). Routage des envois suivants immediat, sans redeploiement. Audit WHATSAPP_SENDER_REPAIRED numero masque.
+         */
+        patch: operations["patchWhatsAppSender"];
+        trace?: never;
+    };
     "/settings/demo-links": {
         parameters: {
             query?: never;
@@ -3243,6 +3291,37 @@ export interface components {
             expert_confirmation_status?: "PENDING" | "CONFIRMED";
             tax_rules: components["schemas"]["TaxRuleView"][];
         };
+        WhatsAppSender: {
+            id: string;
+            /** @description E.164 normalise, par exemple +22890000000 */
+            phone: string;
+            label: string;
+            /** @description Dossier appaire, null = source connue (dossier par defaut) */
+            tenant_id: string | null;
+            tenant_name: string | null;
+            created_at: string;
+            created_by: string;
+        };
+        WhatsAppSenderListResponse: {
+            senders: components["schemas"]["WhatsAppSender"][];
+            default_tenant_id: string | null;
+        };
+        WhatsAppSenderCreateRequest: {
+            phone: string;
+            label?: string;
+            tenant_id?: string | null;
+        };
+        WhatsAppSenderPatchRequest: {
+            tenant_id: string | null;
+        };
+        WhatsAppSenderResponse: {
+            sender: components["schemas"]["WhatsAppSender"];
+        };
+        WhatsAppSenderRevokeResponse: {
+            /** @enum {string} */
+            status: "revoked";
+            id: string;
+        };
         /**
          * @description disposable : 15 min, usage unique ; durable : reutilisable sans expiration courte, revocation manuelle
          * @enum {string}
@@ -5251,6 +5330,112 @@ export interface operations {
                 };
                 content?: never;
             };
+        };
+    };
+    listWhatsAppSenders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Expediteurs actifs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhatsAppSenderListResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    createWhatsAppSender: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WhatsAppSenderCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Expediteur enregistre */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhatsAppSenderResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deleteWhatsAppSender: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Expediteur retire */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhatsAppSenderRevokeResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    patchWhatsAppSender: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WhatsAppSenderPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Expediteur mis a jour */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhatsAppSenderResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
         };
     };
     listDemoLinks: {

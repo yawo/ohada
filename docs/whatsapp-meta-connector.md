@@ -1,4 +1,4 @@
-# Connecteur WhatsApp Meta Cloud API (#179)
+# Connecteur WhatsApp Meta Cloud API (#179, routage #234)
 
 État : connecteur livré derrière un flag fermé, **aucun numéro
 réel, aucun secret réel, aucun appel à Meta, aucune activation**.
@@ -31,9 +31,9 @@ Manager / Cloud Run), jamais dans Git.
 | `OHADA_WHATSAPP_META_APP_SECRET` | Obligatoire flag ouvert. Signature HMAC des webhooks. |
 | `OHADA_WHATSAPP_META_VERIFY_TOKEN` | Obligatoire flag ouvert, 32 caractères minimum. Choisi par nous, recopié dans le panneau Meta. |
 | `OHADA_WHATSAPP_META_ACCESS_TOKEN` | Obligatoire flag ouvert. System User token (longue durée, permission `whatsapp_business_messaging`), sert à lire le média. |
-| `OHADA_WHATSAPP_META_TENANT_ID` | Obligatoire flag ouvert. Tenant qui reçoit les pièces en v1 (un numéro = un cabinet). Au démarrage, le tenant doit exister, sinon démarrage refusé : un identifiant faux perdrait les pièces en silence. |
+| `OHADA_WHATSAPP_META_TENANT_ID` | Obligatoire flag ouvert. Dossier par défaut (#234) : reçoit les pièces des sources connues (numéros enregistrés sans dossier). Il n'accepte plus personne à lui seul. Au démarrage, le tenant doit exister, sinon démarrage refusé : un identifiant faux perdrait les pièces en silence. |
 | `OHADA_WHATSAPP_META_PHONE_NUMBER_ID` | Facultatif, recommandé. Si renseigné, tout payload dont `metadata.phone_number_id` diffère est acquitté `200` et journalisé, sans ingestion. |
-| `OHADA_WHATSAPP_META_ALLOWED_SENDERS` | Facultatif, liste d'E.164 séparée par des virgules. Vide = tous les expéditeurs acceptés. |
+| `OHADA_WHATSAPP_META_ALLOWED_SENDERS` | Obsolète depuis #234 : encore parsée et validée, ne décide plus rien. La table `whatsapp_senders` est la seule porte d'entrée. |
 | `OHADA_WHATSAPP_INTAKE_SECRET` | Réutilisé de #176 (≥ 32 octets) : flag Meta ouvert sans secret d'intake = démarrage refusé. |
 | `OHADA_WHATSAPP_INTAKE_MAX_PER_HOUR` | Réutilisé de #176 (défaut 60) : quota horaire partagé avec l'intake HTTP. |
 
@@ -141,8 +141,38 @@ Correspondance avec le contrat #176 :
 - Corps : les octets téléchargés, `Content-Type` = le MIME
   validé. Aucun `financial_account_id`, comme dans #176 : un
   relevé sans compte reste à rattacher.
-- Expéditeur hors `OHADA_WHATSAPP_META_ALLOWED_SENDERS` : refus
-  journalisé, `200`. Liste vide : tout passe.
+- Routage par expéditeur (#234, section ci-dessous) : le dossier
+  remis à l'intake est celui résolu dans `whatsapp_senders`,
+  pas forcément le dossier par défaut.
+
+## Routage par expéditeur (#234)
+
+La table `whatsapp_senders` (migration 0043) est la seule porte
+d'entrée. Chaque numéro actif est soit une **source connue**
+(`tenant_id` NULL : pièces acceptées dans le dossier par
+défaut), soit **appairé à un dossier** (pièces routées dans ce
+dossier). Un dossier peut porter N numéros ; un numéro ne peut
+être actif qu'une fois (index unique partiel sur `phone_e164`).
+Numéro absent ou révoqué, **table vide comprise** : refus
+journalisé `refused:SENDER_NOT_PAIRED`, réponse `200` à Meta,
+aucun téléchargement de média, aucun document. BSUID seul :
+toujours `SENDER_UNKNOWN`. Un `phone_number_id` différent du
+configuré reste refusé avant tout routage.
+
+Administration dans Réglages, section « WhatsApp » (scope
+`settings`) : liste, ajout (numéro + libellé + dossier
+facultatif), changement de dossier, retrait. Routes
+`GET/POST /settings/whatsapp-senders`,
+`PATCH/DELETE /settings/whatsapp-senders/:id` ; dossier visé
+existant et accessible à l'appelant, ajouts/changements/retraits
+audités numéro masqué. Changer ou retirer un numéro change le
+routage des envois suivants sans redéploiement.
+
+**Conséquence de déploiement** : dès #234 en production, plus
+aucun numéro n'est accepté tant qu'il n'a pas de ligne en base.
+Enregistrer le numéro d'envoi dans Réglages (source connue ou
+appairé au dossier de test) immédiatement après le déploiement,
+avant le premier envoi réel.
 
 ## Réponse à Meta
 
@@ -192,11 +222,9 @@ Correspondance avec le contrat #176 :
 Messages sortants, réponses ou accusés au client, modèles
 WhatsApp, fenêtre de service, tarification, inscription Embedded
 Signup, coexistence avec l'application WhatsApp Business, mTLS,
-liste d'IP Meta, table des numéros par tenant (un seul numéro et
-un seul tenant en v1), pièces autres que pdf/png/jpeg/webp,
+liste d'IP Meta, plusieurs numéros WhatsApp côté cabinet, pièces autres que pdf/png/jpeg/webp,
 docx/xlsx, messages multi-pièces, nom de fichier et légende, file
-d'attente durable, rotation automatique des secrets, écran de
-réglages, création de l'app Meta ou du compte WhatsApp Business,
+d'attente durable, rotation automatique des secrets, création de l'app Meta ou du compte WhatsApp Business,
 déploiement, activation, numéro réel, secret réel : feu vert
 explicite requis pour chacun.
 

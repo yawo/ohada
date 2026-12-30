@@ -63,6 +63,7 @@ pub(crate) mod vat_declaration;
 pub mod wave_sync;
 pub mod whatsapp_intake;
 pub mod whatsapp_meta;
+pub(crate) mod whatsapp_senders;
 pub(crate) mod withholding;
 pub use suggestions::build_vertex_catalog_snapshot;
 
@@ -1320,6 +1321,8 @@ pub const API_ROUTES: &[&str] = &[
     "/auth/demo/abort",
     "/settings/demo-links",
     "/settings/demo-links/:invitation_id/revoke",
+    "/settings/whatsapp-senders",
+    "/settings/whatsapp-senders/:id",
     "/auth/rotate",
     "/documents",
     "/documents/:id",
@@ -2452,6 +2455,15 @@ pub fn router(state: AppState) -> Router {
             "/settings/demo-links/:invitation_id/revoke",
             post(auth::revoke_demo_link),
         )
+        .route(
+            "/settings/whatsapp-senders",
+            get(whatsapp_senders::list_senders).post(whatsapp_senders::create_sender),
+        )
+        .route(
+            "/settings/whatsapp-senders/:id",
+            axum::routing::patch(whatsapp_senders::patch_sender)
+                .delete(whatsapp_senders::delete_sender),
+        )
         .route("/auth/rotate", post(rotate_token))
         .route("/documents", post(ingestion::upload_document))
         .route("/documents/:id", get(ingestion::get_document))
@@ -2837,6 +2849,7 @@ const API_PREFIXES: &[&str] = &[
     "/entries",
     // #167 : seul le sous-chemin API est réservé, /settings reste la route SPA Réglages.
     "/settings/demo-links",
+    "/settings/whatsapp-senders",
     "/health",
     "/healthz",
     "/openapi.json",
@@ -7561,6 +7574,13 @@ mod tests {
                  id TEXT PRIMARY KEY, tenant_id TEXT, actor TEXT NOT NULL, action TEXT NOT NULL,
                  entity TEXT NOT NULL, entity_id TEXT NOT NULL, detail_json TEXT, at TEXT NOT NULL
              );
+             CREATE TABLE whatsapp_senders (
+                 id TEXT PRIMARY KEY, tenant_id TEXT, phone_e164 TEXT NOT NULL,
+                 label TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
+                 created_by TEXT NOT NULL, revoked_at TEXT
+             );
+             CREATE UNIQUE INDEX uq_whatsapp_senders_phone_active
+               ON whatsapp_senders (phone_e164) WHERE revoked_at IS NULL;
              CREATE TABLE accounts (
                  code TEXT PRIMARY KEY, label TEXT NOT NULL, class INTEGER NOT NULL,
                  normal_balance TEXT NOT NULL, system TEXT NOT NULL DEFAULT 'NORMAL',
@@ -30475,12 +30495,21 @@ rules:
         max_per_hour: i64,
         config: Option<WhatsAppMetaConfig>,
         source: Arc<FakeMediaSource>,
-    ) -> Result<(Router, AnyPool)> {
-        let (_app, pool, _tokens, state) = test_app_with_ingestion_state(ingestion).await?;
+    ) -> Result<(Router, AnyPool, TestTokens)> {
+        let (_app, pool, tokens, state) = test_app_with_ingestion_state(ingestion).await?;
         // Les documents seedés ne comptent pas dans le quota horaire.
         sqlx::query("UPDATE source_documents SET received_at = '2020-01-01T00:00:00Z'")
             .execute(&pool)
             .await?;
+        // #234 : l'expéditeur des tests Meta est une source connue
+        // (dossier par défaut tenant-a), sinon refus par défaut.
+        sqlx::query(
+            "INSERT INTO whatsapp_senders \
+             (id, tenant_id, phone_e164, label, created_at, created_by, revoked_at) \
+             VALUES ('sender-meta-test', NULL, '+22890000000', 'test', 'now', 'test', NULL)",
+        )
+        .execute(&pool)
+        .await?;
         let mut state = state
             .with_whatsapp_intake(WhatsAppIntakeConfig::new(
                 true,
@@ -30491,7 +30520,7 @@ rules:
         if let Some(config) = config {
             state = state.with_whatsapp_meta(config);
         }
-        Ok((router(state), pool))
+        Ok((router(state), pool, tokens))
     }
 
     fn meta_now() -> u64 {
@@ -30605,7 +30634,7 @@ rules:
         let storage_dir = test_storage_dir();
         // Flag fermé par défaut : routes montées, 503, aucun appel.
         let source = FakeMediaSource::new(vec![]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             60,
             None,
@@ -30633,7 +30662,7 @@ rules:
 
         // Flag ouvert : vérification GET exacte.
         let source = FakeMediaSource::new(vec![]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             60,
             Some(meta_config(None, None)),
@@ -30758,7 +30787,7 @@ rules:
                 ],
             ),
         ]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             60,
             Some(meta_config(Some("123456789"), None)),
@@ -30873,13 +30902,15 @@ rules:
                     "123456789",
                 ),
             ),
-            // Expéditeur hors liste.
+            // Expéditeur non enregistré (#234) : refus avant
+            // téléchargement, même si l'ancienne liste d'environnement
+            // le contient.
             (
-                Some(meta_config(None, Some("+33612345678"))),
+                Some(meta_config(None, Some("+22890000009"))),
                 meta_payload(
                     vec![meta_message(
                         "wamid.liste",
-                        Some("22890000000"),
+                        Some("22890000009"),
                         "document",
                         "m2",
                         "application/pdf",
@@ -30951,7 +30982,7 @@ rules:
         ];
         for (config, body) in cases {
             let source = FakeMediaSource::new(vec![]);
-            let (app, pool) = meta_app(
+            let (app, pool, _tokens) = meta_app(
                 Some(invoice_ingestion(storage_dir.clone())),
                 60,
                 config,
@@ -30962,6 +30993,347 @@ rules:
             assert_eq!(status, StatusCode::OK, "{text}");
             assert_eq!(meta_docs(&pool).await, 0);
             assert!(source.calls().is_empty(), "refus avant téléchargement");
+        }
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_senders_routing_and_settings_234() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let source = FakeMediaSource::new(vec![
+            (
+                "m-a1",
+                vec![Ok(meta_download(b"%PDF-1.4 a1", "application/pdf"))],
+            ),
+            (
+                "m-a2",
+                vec![Ok(meta_download(b"%PDF-1.4 a2", "application/pdf"))],
+            ),
+            (
+                "m-known",
+                vec![Ok(meta_download(b"%PDF-1.4 known", "application/pdf"))],
+            ),
+            (
+                "m-b",
+                vec![Ok(meta_download(b"%PDF-1.4 b", "application/pdf"))],
+            ),
+            (
+                "m-a1b",
+                vec![Ok(meta_download(b"%PDF-1.4 a1b", "application/pdf"))],
+            ),
+            (
+                "m-moved",
+                vec![Ok(meta_download(b"%PDF-1.4 moved", "application/pdf"))],
+            ),
+        ]);
+        let (app, pool, tokens) = meta_app(
+            Some(invoice_ingestion(storage_dir.clone())),
+            60,
+            Some(meta_config(Some("123456789"), None)),
+            source.clone(),
+        )
+        .await?;
+        async fn call(
+            app: Router,
+            token: &str,
+            method: &str,
+            uri: &str,
+            body: &str,
+        ) -> (StatusCode, Value) {
+            let response = request(app, token, method, uri, body).await;
+            let status = response.status();
+            let value: Value = serde_json::from_slice(
+                &to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body"),
+            )
+            .unwrap_or(Value::Null);
+            (status, value)
+        }
+        let send =
+            |app: Router, wamid: &str, from: &str, media: &str, bytes: &[u8], phone_id: &str| {
+                let body = meta_payload(
+                    vec![meta_message(
+                        wamid,
+                        Some(from),
+                        "document",
+                        media,
+                        "application/pdf",
+                        bytes,
+                    )],
+                    phone_id,
+                );
+                meta_signed_post(app, body)
+            };
+        // Table vide : tout expéditeur refusé, aucun téléchargement.
+        sqlx::query("DELETE FROM whatsapp_senders")
+            .execute(&pool)
+            .await?;
+        let (status, _, _) = send(
+            app.clone(),
+            "wamid.vide",
+            "22890000000",
+            "m-a1",
+            b"%PDF-1.4 a1",
+            "123456789",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(meta_docs(&pool).await, 0);
+        assert!(source.calls().is_empty());
+        // Scope réglages exigé, format et dossier contrôlés.
+        let (status, _) = call(
+            app.clone(),
+            &tokens.read_a,
+            "GET",
+            "/settings/whatsapp-senders",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, value) = call(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/settings/whatsapp-senders",
+            r#"{"phone":"22890000001","label":"x"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        let (status, _) = call(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/settings/whatsapp-senders",
+            r#"{"phone":"+22890000004","label":"b","tenant_id":"tenant-b"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "hors dossier");
+        let (status, _) = call(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/settings/whatsapp-senders",
+            r#"{"phone":"+22890000004","label":"b","tenant_id":"tenant-zzz"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Source connue + deux numéros appairés au même dossier.
+        let (status, known) = call(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/settings/whatsapp-senders",
+            r#"{"phone":"+22890000003","label":"Source connue"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{known}");
+        assert_eq!(known["sender"]["tenant_id"], Value::Null);
+        let known_id = known["sender"]["id"].as_str().expect("id").to_owned();
+        let (status, value) = call(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/settings/whatsapp-senders",
+            r#"{"phone":"+22890000003","label":"doublon","tenant_id":"tenant-a"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        for phone in ["+22890000001", "+22890000002"] {
+            let (status, value) = call(
+                app.clone(),
+                &tokens.a,
+                "POST",
+                "/settings/whatsapp-senders",
+                &format!(r#"{{"phone":"{phone}","label":"Associe","tenant_id":"tenant-a"}}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{value}");
+        }
+        let (status, paired_b) = call(
+            app.clone(),
+            &tokens.b,
+            "POST",
+            "/settings/whatsapp-senders",
+            r#"{"phone":"+22890000004","label":"Comptable B","tenant_id":"tenant-b"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{paired_b}");
+        let paired_b_id = paired_b["sender"]["id"].as_str().expect("id").to_owned();
+        // Liste isolée : A ne voit pas le numéro de B.
+        let (status, list) = call(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/settings/whatsapp-senders",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["senders"].as_array().map(Vec::len), Some(3), "{list}");
+        assert_eq!(list["default_tenant_id"], "tenant-a");
+        // phone_number_id différent : jamais routé vers B.
+        let (status, _, _) = send(
+            app.clone(),
+            "wamid.mismatch",
+            "22890000004",
+            "m-b",
+            b"%PDF-1.4 b",
+            "999999999",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(meta_docs(&pool).await, 0);
+        assert!(source.calls().is_empty());
+        // Routage : appairés A, source connue vers défaut A, appairé B vers B.
+        for (wamid, from, media, bytes) in [
+            ("wamid.a1", "22890000001", "m-a1", &b"%PDF-1.4 a1"[..]),
+            ("wamid.a2", "22890000002", "m-a2", &b"%PDF-1.4 a2"[..]),
+            (
+                "wamid.known",
+                "22890000003",
+                "m-known",
+                &b"%PDF-1.4 known"[..],
+            ),
+            ("wamid.b", "22890000004", "m-b", &b"%PDF-1.4 b"[..]),
+        ] {
+            let (status, _, _) = send(app.clone(), wamid, from, media, bytes, "123456789").await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let per_tenant: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT tenant_id, COUNT(*) FROM source_documents WHERE channel = 'WHATSAPP' \
+             GROUP BY tenant_id ORDER BY tenant_id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            per_tenant,
+            vec![("tenant-a".to_owned(), 3), ("tenant-b".to_owned(), 1)]
+        );
+        // A ne peut pas déplacer le numéro de B, et B ne peut pas
+        // le verser dans le dossier par défaut A sans accès à A.
+        let (status, _) = call(
+            app.clone(),
+            &tokens.a,
+            "PATCH",
+            &format!("/settings/whatsapp-senders/{paired_b_id}"),
+            r#"{"tenant_id":"tenant-a"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(
+            app.clone(),
+            &tokens.b,
+            "PATCH",
+            &format!("/settings/whatsapp-senders/{paired_b_id}"),
+            r#"{"tenant_id":null}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // B retire, A réenregistre en source connue : routage
+        // vers le défaut A sans redéploiement.
+        let (status, _) = call(
+            app.clone(),
+            &tokens.b,
+            "DELETE",
+            &format!("/settings/whatsapp-senders/{paired_b_id}"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, value) = call(
+            app.clone(),
+            &tokens.a,
+            "POST",
+            "/settings/whatsapp-senders",
+            r#"{"phone":"+22890000004","label":"Devenu source connue"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let (status, _, _) = send(
+            app.clone(),
+            "wamid.moved",
+            "22890000004",
+            "m-moved",
+            b"%PDF-1.4 moved",
+            "123456789",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let moved_tenant: String = sqlx::query_scalar(
+            "SELECT tenant_id FROM source_documents WHERE channel = 'WHATSAPP' ORDER BY received_at DESC, rowid DESC LIMIT 1",
+        ).fetch_one(&pool).await?;
+        assert_eq!(moved_tenant, "tenant-a");
+        // PATCH appairé A -> source connue par A : envoi suivant
+        // toujours reçu via le défaut A.
+        let (status, list) = call(
+            app.clone(),
+            &tokens.a,
+            "GET",
+            "/settings/whatsapp-senders",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let paired_a_id = list["senders"]
+            .as_array()
+            .expect("liste")
+            .iter()
+            .find(|sender| sender["phone"] == "+22890000001")
+            .and_then(|sender| sender["id"].as_str())
+            .expect("id a1")
+            .to_owned();
+        let (status, value) = call(
+            app.clone(),
+            &tokens.a,
+            "PATCH",
+            &format!("/settings/whatsapp-senders/{paired_a_id}"),
+            r#"{"tenant_id":null}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["sender"]["tenant_id"], Value::Null);
+        let (status, _, _) = send(
+            app.clone(),
+            "wamid.a1b",
+            "22890000001",
+            "m-a1b",
+            b"%PDF-1.4 a1b",
+            "123456789",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Retrait : envois suivants refusés, aucun téléchargement.
+        let calls_before = source.calls().len();
+        let (status, _) = call(
+            app.clone(),
+            &tokens.a,
+            "DELETE",
+            &format!("/settings/whatsapp-senders/{known_id}"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = send(
+            app.clone(),
+            "wamid.retire",
+            "22890000003",
+            "m-known",
+            b"%PDF-1.4 known",
+            "123456789",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(source.calls().len(), calls_before);
+        assert_eq!(meta_docs(&pool).await, 6);
+        // Audits présents, numéro complet absent des détails.
+        let audits: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action, detail_json FROM audit_log WHERE action LIKE 'WHATSAPP_SENDER_%' ORDER BY action",
+        ).fetch_all(&pool).await?;
+        assert!(audits.len() >= 6, "{audits:?}");
+        for (_, detail) in &audits {
+            assert!(!detail.contains("2289000000"), "{detail}");
         }
         let _ = std::fs::remove_dir_all(storage_dir);
         Ok(())
@@ -30992,7 +31364,7 @@ rules:
                 Ok(meta_download(&bytes, "application/pdf")),
             ],
         )]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             60,
             Some(meta_config(None, None)),
@@ -31016,7 +31388,7 @@ rules:
                 Err(whatsapp_meta::MediaError::NotFound),
             ],
         )]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             60,
             Some(meta_config(None, None)),
@@ -31033,7 +31405,7 @@ rules:
             "media-dl",
             vec![Err(whatsapp_meta::MediaError::Transient)],
         )]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             60,
             Some(meta_config(None, None)),
@@ -31056,7 +31428,7 @@ rules:
         refused_mime.announced_mime_type = Some("text/plain".to_owned());
         for download in [wrong_mime, wrong_sha, too_large, refused_mime] {
             let source = FakeMediaSource::new(vec![("media-dl", vec![Ok(download)])]);
-            let (app, pool) = meta_app(
+            let (app, pool, _tokens) = meta_app(
                 Some(invoice_ingestion(storage_dir.clone())),
                 60,
                 Some(meta_config(None, None)),
@@ -31087,7 +31459,7 @@ rules:
                 vec![Ok(meta_download(&second, "application/pdf"))],
             ),
         ]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             1,
             Some(meta_config(None, None)),
@@ -31135,7 +31507,7 @@ rules:
             "media-big",
             vec![Ok(meta_download(&bytes, "application/pdf"))],
         )]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             60,
             Some(meta_config(None, None)),
@@ -31174,7 +31546,7 @@ rules:
                 Ok(meta_download(&bytes, "application/pdf")),
             ],
         )]);
-        let (app, pool) = meta_app(
+        let (app, pool, _tokens) = meta_app(
             Some(invoice_ingestion(storage_dir.clone())),
             60,
             Some(meta_config(None, None)),

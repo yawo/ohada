@@ -101,6 +101,14 @@
     "/settings/demo-links/{invitation_id}/revoke": [
       "post"
     ],
+    "/settings/whatsapp-senders": [
+      "get",
+      "post"
+    ],
+    "/settings/whatsapp-senders/{id}": [
+      "delete",
+      "patch"
+    ],
     "/tenants": [
       "post"
     ],
@@ -605,7 +613,13 @@
     "WaveSyncSummary",
     "WhatsAppIntakeDuplicateResponse",
     "WhatsAppIntakeResponse",
+    "WhatsAppSender",
+    "WhatsAppSenderCreateRequest",
+    "WhatsAppSenderListResponse",
+    "WhatsAppSenderPatchRequest",
+    "WhatsAppSenderResponse",
+    "WhatsAppSenderRevokeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "6de002136bf075587c17fdc807079ef68d9417938b1fe0cb24ef144464220507"
+  "sha256_canonical": "5783fb34e5f08a76d528d4a27d318e2d8368a11260aa0828ebe442faae4d7b42"
 }
