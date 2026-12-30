@@ -7611,3 +7611,144 @@ async fn pg_smoke_copilot_action() -> Result<()> {
     assert_eq!(approved, 1);
     Ok(())
 }
+
+/// #234 sur PostgreSQL 17 réel : appairage multi-dossiers,
+/// unicité active du numéro tenue en base (index partiel),
+/// isolation des listes, retrait puis réenregistrement.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_whatsapp_senders_234() -> Result<()> {
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres://") || database_url.starts_with("postgresql://"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant_a = format!("tenant-wa234-a-{s}");
+    let tenant_b = format!("tenant-wa234-b-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant_a}', 'Cabinet A 234', 'TG', 'now'),
+                ('{tenant_b}', 'Cabinet B 234', 'TG', 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?;
+    let token_a = format!("token-wa234-a-{s}");
+    let token_b = format!("token-wa234-b-{s}");
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant_a.clone(),
+                actor_id: "admin-a".to_owned(),
+                token: token_a.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: tenant_b.clone(),
+                actor_id: "admin-b".to_owned(),
+                token: token_b.clone(),
+                scopes: vec![ApiScope::Admin],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+    // Numéros uniques par exécution (base réutilisable).
+    let digits: String = Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .take(8)
+        .collect();
+    let phone_a = format!("+2289{digits}");
+    let phone_b = format!("+2288{digits}");
+    let (status, value) = request(
+        app.clone(),
+        &token_a,
+        "POST",
+        "/settings/whatsapp-senders",
+        &format!(r#"{{"phone":"{phone_a}","label":"A","tenant_id":"{tenant_a}"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let id_a = value["sender"]["id"].as_str().unwrap().to_owned();
+    let (status, value) = request(
+        app.clone(),
+        &token_b,
+        "POST",
+        "/settings/whatsapp-senders",
+        &format!(r#"{{"phone":"{phone_b}","label":"B","tenant_id":"{tenant_b}"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    // Doublon via API : 409. Doublon direct en base : refusé par
+    // l'index unique partiel PostgreSQL.
+    let (status, _) = request(
+        app.clone(),
+        &token_b,
+        "POST",
+        "/settings/whatsapp-senders",
+        &format!(r#"{{"phone":"{phone_a}","label":"doublon","tenant_id":"{tenant_b}"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let direct = sqlx::query(
+        "INSERT INTO whatsapp_senders \
+         (id, tenant_id, phone_e164, label, created_at, created_by) \
+         VALUES ($1, $2, $3, 'direct', 'now', 'test')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&tenant_b)
+    .bind(&phone_a)
+    .execute(&pool)
+    .await;
+    assert!(direct.is_err(), "unicité active tenue en base PG");
+    // Isolation : chaque liste ne voit que son dossier.
+    for (token, phone) in [(&token_a, &phone_a), (&token_b, &phone_b)] {
+        let (status, list) =
+            request(app.clone(), token, "GET", "/settings/whatsapp-senders", "").await?;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let phones: Vec<&str> = list["senders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|sender| sender["phone"].as_str())
+            .collect();
+        assert!(phones.contains(&phone.as_str()), "{list}");
+        let other = if phone == &phone_a {
+            &phone_b
+        } else {
+            &phone_a
+        };
+        assert!(!phones.contains(&other.as_str()), "{list}");
+    }
+    // Retrait puis réenregistrement du même numéro : accepté.
+    let (status, _) = request(
+        app.clone(),
+        &token_a,
+        "DELETE",
+        &format!("/settings/whatsapp-senders/{id_a}"),
+        "",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, value) = request(
+        app.clone(),
+        &token_a,
+        "POST",
+        "/settings/whatsapp-senders",
+        &format!(r#"{{"phone":"{phone_a}","label":"A2"}}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["sender"]["tenant_id"], Value::Null);
+    Ok(())
+}

@@ -10,6 +10,15 @@
 //! `whatsapp_intake::receive` (quota, déduplication, audit et
 //! pipeline inchangés, aucune duplication).
 //!
+//! Routage par expéditeur (#234) : la table `whatsapp_senders`
+//! est la seule porte d'entrée. Numéro appairé à un dossier =
+//! pièces routées dans ce dossier ; source connue (sans dossier)
+//! = dossier par défaut `OHADA_WHATSAPP_META_TENANT_ID` ; numéro
+//! absent ou révoqué = refus `SENDER_NOT_PAIRED`, table vide
+//! comprise, avant tout téléchargement. L'ancienne liste
+//! `OHADA_WHATSAPP_META_ALLOWED_SENDERS` reste parsée mais ne
+//! décide plus rien.
+//!
 //! Flag `OHADA_WHATSAPP_META_ENABLED` fermé par défaut : les deux
 //! routes restent montées et répondent `503` (Meta réessaie
 //! jusqu'à 7 jours, rien n'est perdu si on ouvre après coup).
@@ -87,6 +96,12 @@ impl std::fmt::Debug for WhatsAppMetaConfig {
 impl WhatsAppMetaConfig {
     pub fn disabled() -> Self {
         Self::default()
+    }
+
+    /// Dossier par défaut des sources connues (#234), `None`
+    /// quand le connecteur est fermé.
+    pub(crate) fn default_tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
     }
 }
 
@@ -541,6 +556,54 @@ fn normalize_sender(from: &str) -> Option<String> {
     Some(format!("+{digits}"))
 }
 
+/// Ligne d'enregistrement d'un expéditeur (#234), telle que lue
+/// en base pour la décision de routage.
+#[derive(Debug, Clone)]
+pub(crate) struct SenderRow {
+    pub(crate) phone_e164: String,
+    pub(crate) tenant_id: Option<String>,
+    pub(crate) revoked: bool,
+}
+
+/// Décision de routage d'une pièce entrante (#234).
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum IntakeDecision {
+    /// Numéro appairé : ingestion dans ce dossier.
+    Paired(String),
+    /// Source connue sans dossier : dossier par défaut.
+    Known(String),
+    /// Refus nommé, acquitté `200`, aucun téléchargement.
+    Refused(&'static str),
+}
+
+/// Décision pure de routage (#234) : `from` absent (BSUID seul)
+/// ou malformé refusé, ligne active appairée routée vers son
+/// dossier, ligne active sans dossier vers le dossier par
+/// défaut, aucune ligne active (absent, révoqué, table vide)
+/// refusé `SENDER_NOT_PAIRED`. Aucun repli d'acceptation.
+pub(crate) fn resolve_intake_tenant(
+    from: Option<&str>,
+    rows: &[SenderRow],
+    default_tenant: &str,
+) -> IntakeDecision {
+    let Some(from) = from.filter(|from| !from.trim().is_empty()) else {
+        return IntakeDecision::Refused("SENDER_UNKNOWN");
+    };
+    let Some(sender) = normalize_sender(from) else {
+        return IntakeDecision::Refused("SENDER_INVALID");
+    };
+    match rows
+        .iter()
+        .find(|row| !row.revoked && row.phone_e164 == sender)
+    {
+        Some(row) => match &row.tenant_id {
+            Some(tenant_id) => IntakeDecision::Paired(tenant_id.clone()),
+            None => IntakeDecision::Known(default_tenant.to_owned()),
+        },
+        None => IntakeDecision::Refused("SENDER_NOT_PAIRED"),
+    }
+}
+
 /// Numéro masqué pour les journaux : 4 derniers chiffres.
 fn masked_sender(sender: Option<&str>) -> String {
     match sender {
@@ -787,11 +850,51 @@ async fn process_message(
     let Some(sender) = normalize_sender(from) else {
         return refused("SENDER_INVALID", Some(from));
     };
-    if !config.allowed_senders.is_empty()
-        && !config.allowed_senders.iter().any(|known| known == &sender)
+    // Routage #234 : lecture de la table une fois par message,
+    // décision avant tout téléchargement. Erreur de lecture =
+    // transitoire (Meta réessaiera), jamais d'acceptation par
+    // défaut. Le dossier résolu remplace le dossier configuré
+    // pour la remise partagée.
+    let Some(default_tenant) = config.tenant_id.as_deref() else {
+        log_message(message, Some(&sender), "retry", None);
+        return MessageOutcome::Retry;
+    };
+    let rows = match sqlx::query(
+        "SELECT phone_e164, tenant_id, revoked_at FROM whatsapp_senders \
+         WHERE phone_e164 = $1",
+    )
+    .bind(&sender)
+    .fetch_all(&state.pool)
+    .await
     {
-        return refused("SENDER_NOT_ALLOWED", Some(&sender));
+        Ok(rows) => rows,
+        Err(_) => {
+            log_message(message, Some(&sender), "retry", None);
+            return MessageOutcome::Retry;
+        }
+    };
+    let mut sender_rows = Vec::with_capacity(rows.len());
+    for row in &rows {
+        use sqlx::Row as _;
+        let parsed = (|| -> Result<SenderRow, sqlx::Error> {
+            Ok(SenderRow {
+                phone_e164: row.try_get("phone_e164")?,
+                tenant_id: row.try_get("tenant_id")?,
+                revoked: row.try_get::<Option<String>, _>("revoked_at")?.is_some(),
+            })
+        })();
+        match parsed {
+            Ok(row) => sender_rows.push(row),
+            Err(_) => {
+                log_message(message, Some(&sender), "retry", None);
+                return MessageOutcome::Retry;
+            }
+        }
     }
+    let tenant_id = match resolve_intake_tenant(Some(&sender), &sender_rows, default_tenant) {
+        IntakeDecision::Paired(tenant_id) | IntakeDecision::Known(tenant_id) => tenant_id,
+        IntakeDecision::Refused(reason) => return refused(reason, Some(&sender)),
+    };
     // Le wamid est la clé de déduplication : trop long (> 128,
     // limite #176) ou illisible = refus, jamais tronqué.
     let Some(wamid) = message.wamid.as_deref().filter(|wamid| {
@@ -823,9 +926,7 @@ async fn process_message(
     if !ALLOWED_MIME_TYPES.contains(&webhook_mime) {
         return refused("MIME_NOT_ALLOWED", Some(&sender));
     }
-    let (Some(tenant_id), Some(access_token)) =
-        (config.tenant_id.as_deref(), config.access_token.as_deref())
-    else {
+    let Some(access_token) = config.access_token.as_deref() else {
         log_message(message, Some(&sender), "retry", None);
         return MessageOutcome::Retry;
     };
@@ -904,7 +1005,7 @@ async fn process_message(
     // `financial_account_id`, comme dans #176.
     match receive(
         state,
-        tenant_id,
+        &tenant_id,
         &sender,
         wamid,
         &received_at,
@@ -1290,5 +1391,64 @@ mod tests {
         );
         assert!(!line.contains(announced));
         assert!(!line.contains("47DEQpj8"));
+    }
+
+    #[test]
+    fn intake_routing_decision_matrix_234() {
+        let row = |phone: &str, tenant: Option<&str>, revoked: bool| SenderRow {
+            phone_e164: phone.to_owned(),
+            tenant_id: tenant.map(str::to_owned),
+            revoked,
+        };
+        let rows = vec![
+            row("+22890000001", Some("dossier-a"), false),
+            row("+22890000002", Some("dossier-a"), false),
+            row("+22890000003", None, false),
+            row("+22890000004", Some("dossier-b"), true),
+        ];
+        // Appairé : son dossier, quel que soit le défaut. Deux
+        // numéros du même dossier routent pareil.
+        assert_eq!(
+            resolve_intake_tenant(Some("22890000001"), &rows, "defaut"),
+            IntakeDecision::Paired("dossier-a".to_owned())
+        );
+        assert_eq!(
+            resolve_intake_tenant(Some("+22890000002"), &rows, "defaut"),
+            IntakeDecision::Paired("dossier-a".to_owned())
+        );
+        // Source connue sans dossier : dossier par défaut.
+        assert_eq!(
+            resolve_intake_tenant(Some("22890000003"), &rows, "defaut"),
+            IntakeDecision::Known("defaut".to_owned())
+        );
+        // Absent table non vide, révoqué seul, table vide : refus.
+        for (from, table) in [
+            (Some("22890000009"), rows.as_slice()),
+            (Some("22890000004"), rows.as_slice()),
+            (Some("22890000001"), &[][..]),
+        ] {
+            assert_eq!(
+                resolve_intake_tenant(from, table, "defaut"),
+                IntakeDecision::Refused("SENDER_NOT_PAIRED")
+            );
+        }
+        // BSUID seul et malformé : refus nommés distincts.
+        assert_eq!(
+            resolve_intake_tenant(None, &rows, "defaut"),
+            IntakeDecision::Refused("SENDER_UNKNOWN")
+        );
+        assert_eq!(
+            resolve_intake_tenant(Some("123"), &rows, "defaut"),
+            IntakeDecision::Refused("SENDER_INVALID")
+        );
+        // Révoqué + réenregistré actif : la ligne active décide.
+        let rows = vec![
+            row("+22890000005", Some("dossier-b"), true),
+            row("+22890000005", None, false),
+        ];
+        assert_eq!(
+            resolve_intake_tenant(Some("22890000005"), &rows, "defaut"),
+            IntakeDecision::Known("defaut".to_owned())
+        );
     }
 }

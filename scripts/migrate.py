@@ -54,6 +54,7 @@ MIGRATIONS = {
         ROOT / "migrations/0040_tenant_memberships.sql",
         ROOT / "migrations/0041_assets.sql",
         ROOT / "migrations/sqlite/0042_cash_registers.sql",
+        ROOT / "migrations/0043_whatsapp_senders.sql",
     ),
     "pg": (
         ROOT / "migrations/0001_ledger.sql",
@@ -99,6 +100,7 @@ MIGRATIONS = {
         ROOT / "migrations/0040_tenant_memberships.sql",
         ROOT / "migrations/0041_assets.sql",
         ROOT / "migrations/pg/0042_cash_registers.sql",
+        ROOT / "migrations/0043_whatsapp_senders.sql",
     ),
 }
 MIGRATION_TABLE = "_schema_migrations"
