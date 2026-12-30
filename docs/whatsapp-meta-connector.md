@@ -174,6 +174,18 @@ Correspondance avec le contrat #176 :
   dans l'audit de #176.
 - Aucun corps de payload, aucun en-tête de signature, aucun
   secret, aucun token, jamais.
+- Temporaire (#233) : sur un refus `SHA256_MISMATCH`, une ligne
+  `whatsapp_meta sha256_diag webhook=<forme> graph=<forme>
+  computed_len=32` précède la ligne du message. La forme porte
+  seulement longueur, alphabet (`base64-standard`,
+  `base64-url-safe`, `hex`, `mixte`, `inconnu`), présence de
+  blancs, padding final et résultat du décodage — jamais
+  l'empreinte. Raison : le premier envoi réel (30/12/2026) a été
+  refusé sur l'empreinte sans qu'on puisse distinguer une forme
+  URL-safe/hexadécimale d'un fichier réellement différent.
+  Retrait prévu dès le diagnostic du prochain envoi réel, dans
+  l'issue de correction qui suivra ; le refus et la réponse
+  `200` à Meta sont inchangés d'ici là.
 
 ## Hors périmètre
 
