@@ -216,6 +216,49 @@ const ENTITY_TABLES: &[(&str, &str)] = &[
     ("financial_account", "financial_accounts"),
 ];
 
+/// Tables où résoudre une entité de contexte, dans l'ordre (#226) :
+/// un dossier bloqué partage la file de revue (`hitl_task` côté
+/// produit) sans ligne `hitl_tasks` — il vit dans
+/// `proposal_blocked_cases`. Lecture seule, filtrage tenant
+/// inchangé ; aucun autre type ne gagne de seconde source.
+fn entity_tables(entity_type: &str) -> Option<&'static [&'static str]> {
+    match entity_type {
+        "journal_entry" => Some(&["journal_entries"]),
+        "hitl_task" => Some(&["hitl_tasks", "proposal_blocked_cases"]),
+        "third_party" => Some(&["third_parties"]),
+        "fiscal_year" => Some(&["fiscal_years"]),
+        "document" => Some(&["source_documents"]),
+        "financial_account" => Some(&["financial_accounts"]),
+        _ => None,
+    }
+}
+
+/// L'entité existe-t-elle dans le dossier du principal ? Résolution
+/// dans les sources du type, dans l'ordre, première trouvée gagne.
+async fn entity_exists(
+    state: &AppState,
+    tenant_id: &str,
+    entity_type: &str,
+    entity_id: &str,
+) -> Result<bool, ApiError> {
+    let Some(tables) = entity_tables(entity_type) else {
+        return Ok(false);
+    };
+    for table in tables {
+        let exists: Option<String> = sqlx::query_scalar(&format!(
+            "SELECT id FROM {table} WHERE tenant_id = $1 AND id = $2"
+        ))
+        .bind(tenant_id)
+        .bind(entity_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        if exists.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CopilotQueryRequest {
@@ -366,21 +409,11 @@ async fn validate_context(
     match (&context.entity_type, &context.entity_id) {
         (None, None) => {}
         (Some(entity_type), Some(entity_id)) => {
-            let Some((_, table)) = ENTITY_TABLES.iter().find(|(name, _)| name == entity_type)
-            else {
-                return Err(invalid_context());
-            };
-            if entity_id.trim().is_empty() || entity_id.chars().count() > 128 {
-                return Err(invalid_context());
-            }
-            let exists: Option<String> = sqlx::query_scalar(&format!(
-                "SELECT id FROM {table} WHERE tenant_id = $1 AND id = $2"
-            ))
-            .bind(tenant_id)
-            .bind(entity_id)
-            .fetch_optional(&state.pool)
-            .await?;
-            if exists.is_none() {
+            if entity_tables(entity_type).is_none()
+                || entity_id.trim().is_empty()
+                || entity_id.chars().count() > 128
+                || !entity_exists(state, tenant_id, entity_type, entity_id).await?
+            {
                 return Err(invalid_context());
             }
         }
@@ -394,17 +427,11 @@ async fn validate_context(
             return Err(invalid_context());
         }
         // Un identifiant sélectionné doit appartenir au dossier,
-        // dans l'une des tables sélectionnables des écrans.
+        // dans l'une des tables sélectionnables des écrans (dossier
+        // bloqué compris, même file que la tâche HITL, #226).
         let mut found = false;
-        for (_, table) in ENTITY_TABLES {
-            let exists: Option<String> = sqlx::query_scalar(&format!(
-                "SELECT id FROM {table} WHERE tenant_id = $1 AND id = $2"
-            ))
-            .bind(tenant_id)
-            .bind(selected_id)
-            .fetch_optional(&state.pool)
-            .await?;
-            if exists.is_some() {
+        for (entity_type, _) in ENTITY_TABLES {
+            if entity_exists(state, tenant_id, entity_type, selected_id).await? {
                 found = true;
                 break;
             }
@@ -2891,6 +2918,145 @@ mod tests {
         .await
         .expect("audits proposition");
         assert_eq!(proposed, 4);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[test]
+    fn entity_tables_hitl_task_two_sources_in_order() {
+        // #226 : même file, deux sources, hitl_tasks d'abord.
+        assert_eq!(
+            entity_tables("hitl_task"),
+            Some(&["hitl_tasks", "proposal_blocked_cases"][..])
+        );
+        assert_eq!(
+            entity_tables("journal_entry"),
+            Some(&["journal_entries"][..])
+        );
+        assert_eq!(entity_tables("inconnu"), None);
+    }
+
+    #[tokio::test]
+    async fn blocked_context_accepted_approve_ineligible_invalid_still_400() {
+        // #226 : contexte d'écran d'un dossier bloqué (sans ligne
+        // hitl_tasks) accepté ; approbation = carte Non éligible,
+        // aucune écriture ; autre dossier / inexistant / route hors
+        // application restent 400 sans appel modèle ; OPEN inchangé.
+        let screen_answer = model_json(json!({
+            "answer_markdown": "Ce dossier est bloqué, voir l'écran de revue.",
+            "figures": [], "citations": [{"source_id": "screen", "label": "Écran"}],
+            "next_reads": [], "insufficient_data": false
+        }));
+        let fake = FakeGemini::scripted(vec![
+            screen_answer,
+            proposal_answer("blocked-226", "approve_hitl_task"),
+            proposal_answer("task-1", "approve_hitl_task"),
+        ]);
+        let test = test_app(fake.clone(), 100).await;
+        sqlx::raw_sql(
+            "INSERT INTO source_documents
+               (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+             VALUES ('doc-226', 'tenant-a', 'UPLOAD', '', 'fixture',
+                     'application/pdf', 'now'),
+                    ('doc-226-b', 'tenant-b', 'UPLOAD', '', 'fixture',
+                     'application/pdf', 'now');
+             INSERT INTO extractions
+               (id, document_id, tenant_id, model, schema_version, payload_json, created_at)
+             VALUES ('ext-226', 'doc-226', 'tenant-a', 'fictif', '2', '{}', 'now'),
+                    ('ext-226-b', 'doc-226-b', 'tenant-b', 'fictif', '2', '{}', 'now');
+             INSERT INTO proposal_blocked_cases
+               (id, tenant_id, document_id, extraction_id, status, description,
+                entry_date, refusals_json, created_at)
+             VALUES ('blocked-226', 'tenant-a', 'doc-226', 'ext-226', 'BLOCKED',
+                     'facture bloquée fictive', '2026-12-06',
+                     '[{\"code\":\"TOTALS_INCONSISTENT\",\"message\":\"Totaux incohérents.\"}]',
+                     'now'),
+                    ('blocked-autre', 'tenant-b', 'doc-226-b', 'ext-226-b', 'BLOCKED',
+                     'bloqué autre dossier', '2026-12-06', '[]', 'now');",
+        )
+        .execute(&test.pool)
+        .await
+        .expect("seed blocked 226");
+        let blocked_body = |entity_id: &str| {
+            json!({
+                "question": "Pourquoi ce dossier est-il bloqué ?",
+                "history": [],
+                "context": {
+                    "route": "/invoices",
+                    "entity_type": "hitl_task",
+                    "entity_id": entity_id,
+                    "selected_ids": [entity_id]
+                }
+            })
+        };
+        let before = table_counts(&test.pool).await;
+        // (a) Contexte bloqué du même dossier : 200, question traitée.
+        let (status, body) = post_query(
+            &test.app,
+            "token-hitl-a",
+            "tenant-a",
+            blocked_body("blocked-226"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["refusal"].is_null(), "{body}");
+        assert_eq!(fake.calls(), 1);
+        // (d) Approbation du bloqué : carte Non éligible nommée,
+        // tâche toujours BLOCKED, compteurs inchangés.
+        let mut approve_body = blocked_body("blocked-226");
+        approve_body["question"] = json!("Approuve ce dossier bloqué.");
+        let (status, body) = post_query(&test.app, "token-hitl-a", "tenant-a", approve_body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let card = &body["answer"]["action_proposal"];
+        assert_eq!(card["eligible"], false, "{body}");
+        assert_eq!(card["executable"], false);
+        assert_eq!(card["ineligibility"]["code"], "copilot_action_ineligible");
+        assert_eq!(card["task"]["status"], "BLOCKED");
+        assert_eq!(table_counts(&test.pool).await, before);
+        let blocked_status: String = sqlx::query_scalar(
+            "SELECT status FROM proposal_blocked_cases WHERE id = 'blocked-226'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("blocked status");
+        assert_eq!(blocked_status, "BLOCKED");
+        let proposed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'COPILOT_ACTION_PROPOSED'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("audit proposition");
+        assert_eq!(proposed, 1);
+        // (b) Bloqué d'un autre dossier, (c) inexistant, route hors
+        // application : 400 nommé, aucun appel modèle.
+        for invalid in [
+            blocked_body("blocked-autre"),
+            blocked_body("inexistant-226"),
+            json!({
+                "question": "Pourquoi ?",
+                "history": [],
+                "context": {"route": "/hors-application", "entity_type": "hitl_task",
+                            "entity_id": "blocked-226"}
+            }),
+        ] {
+            let (status, body) = post_query(&test.app, "token-hitl-a", "tenant-a", invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"], "copilot_invalid_context");
+        }
+        assert_eq!(fake.calls(), 2, "aucun appel sur contexte invalide");
+        // (e) OPEN inchangé : contexte tâche ouverte, carte éligible.
+        let open_body = json!({
+            "question": "Approuve la tâche en attente.",
+            "history": [],
+            "context": {"route": "/invoices", "entity_type": "hitl_task",
+                        "entity_id": "task-1"}
+        });
+        let (status, body) = post_query(&test.app, "token-hitl-a", "tenant-a", open_body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["answer"]["action_proposal"]["eligible"], true,
+            "{body}"
+        );
+        assert_eq!(table_counts(&test.pool).await, before);
         let _ = std::fs::remove_file(&test.db_path);
     }
 }
