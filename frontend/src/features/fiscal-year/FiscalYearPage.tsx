@@ -28,7 +28,9 @@ import {
   fiscalControlLabel,
   fiscalControlScreenLabel,
   fiscalControlScreenPath,
+  downloadFiscalYearPackage,
   loadFiscalYearControls,
+  loadFiscalYearPackage,
   loadFiscalYears,
   openFiscalYear,
   postOpeningImport,
@@ -343,6 +345,121 @@ function AnnualClosingBlock({
               Correction par extourne puis nouveau report.
             </p>
           ) : null}
+        </div>
+      ) : null}
+    </section>
+  )
+}
+
+
+function LiasseBlock({ tenantId, year }: { tenantId: string; year: FiscalYear }) {
+  const [error, setError] = useState<string | null>(null)
+  const [downloading, setDownloading] = useState(false)
+  const manifest = useQuery({
+    queryKey: ["fiscal-year-package", tenantId, year.id],
+    enabled: tenantId !== "",
+    retry: false,
+    queryFn: ({ signal }) => loadFiscalYearPackage(tenantId, year.id, signal),
+  })
+  const data = manifest.data
+  return (
+    <section aria-label="Liasse de fin d'exercice" className="rounded-lg bg-white p-4 shadow-sm">
+      <h2 className="text-sm font-bold uppercase tracking-wide text-[var(--review-dim)]">
+        Liasse de fin d'exercice — {year.label}
+      </h2>
+      <p className="mt-1 text-sm text-[var(--review-dim)]">
+        Sept documents calculés par le serveur, identiques aux exports des
+        écrans, plus les attestations de retenue par tiers. Structure à
+        valider par l'expert-comptable ; ni DSF ni format de dépôt.
+      </p>
+      {error ? <p role="alert" className="mt-3 rounded-lg bg-[#f7e3e0] px-3 py-2 text-sm font-semibold text-[#8c2b1d]">{error}</p> : null}
+      {manifest.isPending ? (
+        <p role="status" className="mt-2 text-sm">Chargement du manifeste…</p>
+      ) : manifest.isError ? (
+        <p role="alert" className="mt-2 text-sm font-semibold text-[#8c2b1d]">{errorMessage(manifest.error)}</p>
+      ) : data ? (
+        <div className="mt-3 space-y-3 text-sm">
+          <p>
+            Période {data.period.from} au {data.period.to} · pack {data.pack.pack_id}{" "}
+            {data.pack.pack_version} · seuils HITL {formatXof(data.thresholds.hitl_amount_threshold_xof)},
+            confiance {data.thresholds.hitl_confidence_threshold_bp} bp, rapprochement{" "}
+            {data.thresholds.reconciliation_date_window_days} jours.
+          </p>
+          <p className="text-[var(--review-dim)]">
+            Produite par {data.actor.actor_id} ({data.actor.authentication_type}) le {data.generated_at}.
+            Empreinte des documents :{" "}
+            <span className="break-all font-mono text-xs" title={data.documents_sha256}>
+              {data.documents_sha256.slice(0, 12)}…
+            </span>
+          </p>
+          {data.warnings.map((warning) => (
+            <p key={warning.code} className="rounded-lg bg-[#f6ecd4] px-3 py-2 font-semibold text-[#674b24]">
+              {warning.message}
+            </p>
+          ))}
+          {data.controls.filter((control) => control.count > 0).length > 0 ? (
+            <ul className="space-y-1.5">
+              {data.controls.filter((control) => control.count > 0).map((control, index) => {
+                const target = (control as { target_screen?: string | null }).target_screen
+                const message = (control as { message?: string }).message
+                return (
+                  <li key={`${control.code}-${index}`} className="rounded-lg bg-[#f6ecd4] px-3 py-2">
+                    <strong>{control.code}</strong> — {control.count} concerné{control.count > 1 ? "s" : ""}
+                    {message ? ` : ${message}` : ""}
+                    {target ? <> <Link to={target} className="font-semibold underline underline-offset-2">Ouvrir</Link></> : null}
+                  </li>
+                )
+              })}
+            </ul>
+          ) : null}
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[320px] border-collapse text-[13px] sm:text-sm">
+              <thead>
+                <tr className="border-b-2 border-[var(--review-rule)] text-left text-[11px] font-bold uppercase tracking-wide text-[var(--review-dim)]">
+                  <th className="py-2 pr-3">Document</th>
+                  <th className="hidden py-2 pr-3 sm:table-cell">Fichier</th>
+                  <th className="py-2 pr-3 text-right">Taille</th>
+                  <th className="py-2">Empreinte SHA-256</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.documents.map((document) => (
+                  <tr key={document.filename} className="border-b border-[var(--review-rule)]">
+                    <td className="py-2 pr-3 font-semibold">{document.label}</td>
+                    <td className="hidden break-all py-2 pr-3 font-mono text-xs sm:table-cell">{document.filename}</td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums">{document.byte_size} o</td>
+                    <td className="py-2">
+                      <button
+                        type="button"
+                        title={document.sha256}
+                        className="font-mono text-xs underline-offset-2 hover:underline"
+                        onClick={() => void navigator.clipboard?.writeText(document.sha256)}
+                      >
+                        {document.sha256.slice(0, 12)}…
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <Button
+            type="button"
+            disabled={downloading}
+            onClick={() => {
+              setDownloading(true)
+              setError(null)
+              void downloadFiscalYearPackage(
+                tenantId,
+                year.id,
+                `liasse-${data.period.from}-${data.period.to}.zip`,
+              )
+                .catch((downloadError: unknown) => setError(errorMessage(downloadError)))
+                .finally(() => setDownloading(false))
+            }}
+          >
+            {downloading ? "Téléchargement…" : "Télécharger la liasse (.zip)"}
+          </Button>
         </div>
       ) : null}
     </section>
@@ -997,6 +1114,7 @@ export default function FiscalYearPage() {
                 canHitl={canHitl}
                 onChanged={invalidate}
               />
+              <LiasseBlock key={`liasse-${selected.id}`} tenantId={tenantId} year={selected} />
             </div>
           ) : null}
         </div>

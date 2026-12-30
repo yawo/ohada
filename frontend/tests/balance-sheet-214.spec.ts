@@ -160,8 +160,14 @@ async function mockApi(page: Page) {
         tenant_id: TENANT, source_fiscal_year: FY_2026, target_fiscal_year: FY_2027,
         result: { net_xof: "10000", profit_account: "131", loss_account: "139" },
         lines: [
+          { account_code: "241", label: "Matériel et outillage", debit_xof: "200000", credit_xof: "0", source: "BALANCE" },
+          { account_code: "411", label: "Clients", debit_xof: "118000", credit_xof: "0", source: "BALANCE" },
           { account_code: "521", label: "Banques locales", debit_xof: "300000", credit_xof: "0", source: "BALANCE" },
+          { account_code: "2811", label: "Amortissements du matériel", debit_xof: "0", credit_xof: "50000", source: "BALANCE" },
+          { account_code: "101", label: "Capital social", debit_xof: "0", credit_xof: "500000", source: "BALANCE" },
           { account_code: "131", label: "Résultat net : bénéfice", debit_xof: "0", credit_xof: "10000", source: "RESULT" },
+          { account_code: "401", label: "Fournisseurs", debit_xof: "0", credit_xof: "40000", source: "BALANCE" },
+          { account_code: "443", label: "TVA facturée", debit_xof: "0", credit_xof: "18000", source: "BALANCE" },
         ],
         excluded: [{ account_code: "701", amount_xof: "-100000", reason: "compte de gestion" }],
         total_debit_xof: "618000", total_credit_xof: "618000", balanced: true,
@@ -183,6 +189,20 @@ async function mockApi(page: Page) {
       posted = true
       return json({ entry_id: "entry-1", status: "POSTED" })
     }
+    if (pathname.endsWith("/package"))
+      return json({
+        tenant_id: TENANT, tenant_name: "Dossier fictif", country_code: "TG", accounting_regime: "NORMAL",
+        fiscal_year: { id: FY_2027.id, label: "Exercice 2027", start_date: "2027-01-01", end_date: "2027-12-31", status: "OPEN", closed_at: null, closed_by: null },
+        period: { from: "2027-01-01", to: "2027-12-31" },
+        pack: { pack_id: "tg-2026-v2-2", pack_version: "2.2.0", content_hash: "a".repeat(64) },
+        thresholds: { hitl_amount_threshold_xof: "1000000", hitl_confidence_threshold_bp: 8500, reconciliation_date_window_days: 3 },
+        actor: { actor_id: "settings-a", authentication_type: "bearer", scopes: ["read"] },
+        generated_at: "2027-12-31T10:00:00Z",
+        documents: [["balance_sheet","Bilan","documents/bilan.csv"],["income_statement","Compte de résultat","documents/compte-de-resultat.csv"],["notes_annexes","Notes annexes","documents/notes-annexes.csv"],["cash_flow","Tableau des flux de trésorerie","documents/flux-de-tresorerie.csv"],["trial_balance","Balance générale","documents/balance-generale.csv"],["vat","État TVA","documents/etat-tva.csv"],["withholdings","Récapitulatif des retenues","documents/retenues.csv"]].map(([kind,label,filename],i)=>({kind,label,filename,media_type:"text/csv; charset=utf-8",sha256:String(i).repeat(64),byte_size:100+i})),
+        documents_sha256: "a".repeat(64), controls: [],
+        warnings: [{ code: "FISCAL_YEAR_OPEN", message: "Liasse produite sur un exercice ouvert : les chiffres peuvent encore bouger." }],
+        disclaimer: "Structure à valider par l'expert-comptable.",
+      })
     return json({ error: "not found" }, 404)
   })
 }

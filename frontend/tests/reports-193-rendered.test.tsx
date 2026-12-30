@@ -14,8 +14,8 @@ import { clearToken, setApiConfig } from "../src/api/config.ts"
 import App from "../src/App.tsx"
 import {
   currentMonthPeriod,
-  trialBalanceCsv,
-  vatReportCsv,
+  trialBalanceCsvUrl,
+  vatReportCsvUrl,
   type TrialBalanceReport,
   type VatReport,
 } from "../src/features/reports/reports.ts"
@@ -232,15 +232,14 @@ test("mapping non vérifié signalé à l'écran TVA", async () => {
   expect(screen.getByText(/la balance reste disponible/)).toBeTruthy()
 })
 
-test("CSV identique à l'écran, montants XOF entiers", () => {
-  const balanceCsv = trialBalanceCsv(BALANCE)
-  expect(balanceCsv).toContain("4431;TVA facturée;1800;19800;-18000;Crédit")
-  expect(balanceCsv).toContain(";Totaux généraux;472000;472000;;")
-  const vatCsv = vatReportCsv(VAT)
-  expect(vatCsv).toContain("TVA collectée;4431;TVA facturée sur ventes;100000;18000")
-  expect(vatCsv).toContain("TVA récupérable totale;;;;50400")
-  expect(vatCsv).toContain("Crédit de TVA à reporter;4449;")
-  expect(vatCsv).toContain(";32400")
+test("CSV balance et TVA servis par le serveur (#218)", () => {
+  const period = { from: BALANCE.from, to: BALANCE.to }
+  expect(trialBalanceCsvUrl(TENANT, period, "")).toBe(
+    "/tenants/tenant-b/reports/trial-balance.csv?from=2026-12-01&to=2026-12-31",
+  )
+  expect(vatReportCsvUrl(TENANT, period, "")).toBe(
+    "/tenants/tenant-b/reports/vat.csv?from=2026-12-01&to=2026-12-31",
+  )
 })
 
 test("balance #203 : colonnes Ouverture et Solde final, totaux de période inchangés", async () => {
@@ -250,19 +249,5 @@ test("balance #203 : colonnes Ouverture et Solde final, totaux de période incha
   expect(within(table).getByText("Solde final (XOF)")).toBeTruthy()
   expect(await screen.findByText(/À-nouveaux de l'exercice Exercice 2026/)).toBeTruthy()
   expect(within(table).getByText(/168\s?000/)).toBeTruthy()
-  const csv = trialBalanceCsv({
-    ...BALANCE,
-    accounts: BALANCE.accounts.map((account) => ({
-      ...account,
-      opening_balance_xof: "0",
-      final_balance_xof: account.balance_xof,
-    })),
-    opening_entry_id: "entry-an-fictive",
-    opening_fiscal_year_id: "fy-2026-fictif",
-    opening_fiscal_year_label: "Exercice 2026",
-    opening_total_debit_xof: "100000",
-    opening_total_credit_xof: "100000",
-  })
-  expect(csv).toContain("Solde d'ouverture (XOF)")
-  expect(csv).toContain("Solde final (XOF)")
+  expect(trialBalanceCsvUrl(TENANT, { from: BALANCE.from, to: BALANCE.to }, "")).toContain("trial-balance.csv")
 })

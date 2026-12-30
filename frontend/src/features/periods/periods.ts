@@ -8,10 +8,8 @@ import { api, authFetchInit, callApi, type ApiClient } from "../../api/client.ts
 import { getBaseUrl } from "../../api/config.ts"
 import type { components } from "../../api/schema.d.ts"
 import {
-  loadTrialBalance,
-  loadVatReport,
-  trialBalanceCsv,
-  vatReportCsv,
+  downloadTrialBalanceCsv,
+  downloadVatReportCsv,
 } from "../reports/reports.ts"
 import { downloadWithholdingsCsv } from "../withholding/withholding.ts"
 
@@ -187,17 +185,11 @@ export async function downloadPackageExport(
 ): Promise<void> {
   const range = { from: pkg.period_start, to: pkg.period_end }
   if (item.kind === "trial_balance_csv") {
-    const report = await loadTrialBalance(tenantId, range)
-    downloadText(
-      `balance-${pkg.period}.csv`,
-      trialBalanceCsv(report),
-      "text/csv;charset=utf-8",
-    )
+    await downloadTrialBalanceCsv(tenantId, range)
     return
   }
   if (item.kind === "vat_csv") {
-    const report = await loadVatReport(tenantId, range)
-    downloadText(`tva-${pkg.period}.csv`, vatReportCsv(report), "text/csv;charset=utf-8")
+    await downloadVatReportCsv(tenantId, range)
     return
   }
   if (item.kind === "withholdings_csv") {

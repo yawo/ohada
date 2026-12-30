@@ -3,7 +3,8 @@
 // totaux, soldes, ventilation TVA et net viennent du serveur, par
 // rôle du pack résolu pour le dossier. Aucun montant en flottant.
 
-import { api, callApi, type ApiClient } from "../../api/client.ts"
+import { api, authFetchInit, callApi, type ApiClient } from "../../api/client.ts"
+import { getBaseUrl } from "../../api/config.ts"
 import type { components } from "../../api/schema.d.ts"
 
 export type TrialBalanceReport = components["schemas"]["TrialBalanceReport"]
@@ -81,94 +82,34 @@ export function vatRoleLabel(role: VatReportRole["role"]): string {
   return ROLE_LABELS[role]
 }
 
-function csvCell(value: string): string {
-  return /[";\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value
+async function downloadServerCsv(tenantId: string, path: string, period: ReportPeriod, filename: string) {
+  const query = new URLSearchParams({ from: period.from, to: period.to })
+  const response = await fetch(
+    `${getBaseUrl()}/tenants/${encodeURIComponent(tenantId)}/reports/${path}?${query}`,
+    authFetchInit("GET"),
+  )
+  if (!response.ok) throw new Error(`Export CSV impossible (${response.status})`)
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement("a")
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
 }
 
-function csv(rows: string[][]): string {
-  return rows.map((row) => row.map(csvCell).join(";")).join("\n") + "\n"
+export function trialBalanceCsvUrl(tenantId: string, period: ReportPeriod, baseUrl: string = getBaseUrl()) {
+  return `${baseUrl}/tenants/${encodeURIComponent(tenantId)}/reports/trial-balance.csv?${new URLSearchParams(period)}`
+}
+export function vatReportCsvUrl(tenantId: string, period: ReportPeriod, baseUrl: string = getBaseUrl()) {
+  return `${baseUrl}/tenants/${encodeURIComponent(tenantId)}/reports/vat.csv?${new URLSearchParams(period)}`
 }
 
-const SIDE_LABELS: Record<TrialBalanceAccount["balance_side"], string> = {
-  DEBIT: "Débit",
-  CREDIT: "Crédit",
-  ZERO: "Soldé",
+/** CSV balance produit par le serveur (#218), même fichier que la liasse. */
+export function downloadTrialBalanceCsv(tenantId: string, period: ReportPeriod) {
+  return downloadServerCsv(tenantId, "trial-balance.csv", period, `balance-${period.from}-${period.to}.csv`)
 }
 
-/** CSV balance identique à l'écran : mêmes lignes, montants XOF entiers. */
-export function trialBalanceCsv(report: TrialBalanceReport): string {
-  // #203 : colonnes d'à-nouveaux seulement quand un à-nouveau
-  // courant comptabilisé existe ; totaux de période inchangés.
-  const hasOpening = report.opening_entry_id != null
-  return csv([
-    hasOpening
-      ? [
-          "Compte",
-          "Libellé",
-          "Solde d'ouverture (XOF)",
-          "Total débit (XOF)",
-          "Total crédit (XOF)",
-          "Solde (XOF)",
-          "Solde final (XOF)",
-          "Sens",
-        ]
-      : ["Compte", "Libellé", "Total débit (XOF)", "Total crédit (XOF)", "Solde (XOF)", "Sens"],
-    ...report.accounts.map((account) =>
-      hasOpening
-        ? [
-            account.account_code,
-            account.label ?? "",
-            account.opening_balance_xof ?? "",
-            account.total_debit_xof,
-            account.total_credit_xof,
-            account.balance_xof,
-            account.final_balance_xof ?? "",
-            SIDE_LABELS[account.balance_side],
-          ]
-        : [
-            account.account_code,
-            account.label ?? "",
-            account.total_debit_xof,
-            account.total_credit_xof,
-            account.balance_xof,
-            SIDE_LABELS[account.balance_side],
-          ],
-    ),
-    hasOpening
-      ? [
-          "",
-          "Totaux généraux",
-          "",
-          report.total_debit_xof,
-          report.total_credit_xof,
-          "",
-          "",
-          "",
-        ]
-      : ["", "Totaux généraux", report.total_debit_xof, report.total_credit_xof, "", ""],
-  ])
-}
-
-/** CSV TVA identique à l'écran : natures, bases, net. */
-export function vatReportCsv(report: VatReport): string {
-  return csv([
-    ["Nature", "Compte", "Libellé du pack", "Base HT (XOF)", "Montant (XOF)"],
-    ...report.roles.map((role) => [
-      vatRoleLabel(role.role),
-      role.account_code,
-      role.label,
-      role.base_xof ?? "",
-      role.amount_xof,
-    ]),
-    ["TVA récupérable totale", "", "", "", report.recoverable_total_xof],
-    [
-      report.net.side === "CREDIT_CARRY_FORWARD"
-        ? "Crédit de TVA à reporter"
-        : "TVA nette due",
-      report.net.account_code,
-      report.net.label,
-      "",
-      report.net.amount_xof,
-    ],
-  ])
+/** CSV TVA produit par le serveur (#218), même fichier que la liasse. */
+export function downloadVatReportCsv(tenantId: string, period: ReportPeriod) {
+  return downloadServerCsv(tenantId, "vat.csv", period, `tva-${period.from}-${period.to}.csv`)
 }

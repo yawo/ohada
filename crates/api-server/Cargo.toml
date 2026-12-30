@@ -26,6 +26,7 @@ tower-http = { version = "=0.6.11", features = ["cors", "fs"] }
 url = "2"
 uuid = { version = "=1.12.1", features = ["v4"] }
 sha2 = "=0.10.9"
+zip = { version = "2", default-features = false }
 # Adaptateur Wave (#169) : client async rustls, jamais construit par le binaire.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 

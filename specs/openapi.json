@@ -3968,6 +3968,65 @@
         }
       }
     },
+      "/tenants/{tenant_id}/reports/trial-balance.csv": {
+        "get": {
+          "operationId": "getTrialBalanceCsv",
+          "summary": "Balance générale en CSV",
+          "description": "CSV serveur identique à l’ancien export front.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "from",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "to",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Balance générale en CSV",
+              "content": {
+                "text/csv": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            }
+          }
+        }
+      },
     "/tenants/{tenant_id}/reports/vat": {
       "get": {
         "operationId": "getVatReport",
@@ -4470,6 +4529,65 @@
           "responses": {
             "200": {
               "description": "Balance âgée CSV",
+              "content": {
+                "text/csv": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "400": {
+              "$ref": "#/components/responses/BadRequest"
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/reports/vat.csv": {
+        "get": {
+          "operationId": "getVatReportCsv",
+          "summary": "État TVA en CSV",
+          "description": "CSV serveur identique à l’ancien export front.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "from",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            },
+            {
+              "name": "to",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "date"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "État TVA en CSV",
               "content": {
                 "text/csv": {
                   "schema": {
@@ -5931,6 +6049,117 @@
         }
       }
     },
+      "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/package": {
+        "get": {
+          "operationId": "getFiscalYearPackage",
+          "summary": "Manifeste de la liasse de fin d’exercice",
+          "description": "Scope read. Liasse calculée jamais stockée, sept documents identiques aux écrans, empreintes indépendantes acteur/horodatage, contrôles, FISCAL_YEAR_OPEN, aucun secret.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "fiscal_year_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Manifeste",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/FiscalYearPackage"
+                  }
+                }
+              }
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            },
+            "500": {
+              "description": "package_document_failed avec kind"
+            }
+          }
+        }
+      },
+      "/tenants/{tenant_id}/fiscal-years/{fiscal_year_id}/package.zip": {
+        "get": {
+          "operationId": "getFiscalYearPackageZip",
+          "summary": "Archive de la liasse de fin d’exercice",
+          "description": "Scope read. ZIP déterministe stored, entrées triées, 1980-01-01, X-Package-Sha256.",
+          "security": [
+            {
+              "bearerAuth": []
+            },
+            {
+              "cookieAuth": []
+            }
+          ],
+          "parameters": [
+            {
+              "$ref": "#/components/parameters/TenantId"
+            },
+            {
+              "name": "fiscal_year_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Archive ZIP",
+              "headers": {
+                "X-Package-Sha256": {
+                  "description": "SHA-256 archive",
+                  "schema": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                }
+              },
+              "content": {
+                "application/zip": {
+                  "schema": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            },
+            "401": {
+              "$ref": "#/components/responses/Unauthorized"
+            },
+            "403": {
+              "$ref": "#/components/responses/Forbidden"
+            },
+            "404": {
+              "$ref": "#/components/responses/NotFound"
+            }
+          }
+        }
+      },
     "/tenants/{tenant_id}/vat/declarations/{period}": {
       "get": {
         "operationId": "getVatDeclaration",
@@ -16921,7 +17150,290 @@
             "type": "integer"
           }
         }
-      }
+      },
+        "FiscalYearPackageDocument": {
+          "type": "object",
+          "required": [
+            "kind",
+            "label",
+            "filename",
+            "media_type",
+            "sha256",
+            "byte_size"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "balance_sheet",
+                "income_statement",
+                "notes_annexes",
+                "cash_flow",
+                "trial_balance",
+                "vat",
+                "withholdings",
+                "withholding_attestation"
+              ]
+            },
+            "label": {
+              "type": "string"
+            },
+            "filename": {
+              "type": "string"
+            },
+            "media_type": {
+              "type": "string"
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "byte_size": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "FiscalYearPackageControl": {
+          "type": "object",
+          "required": [
+            "code",
+            "severity",
+            "count"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "severity": {
+              "type": "string"
+            },
+            "count": {
+              "type": "integer"
+            }
+          }
+        },
+        "FiscalYearPackageWarning": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "FISCAL_YEAR_OPEN"
+              ]
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        },
+        "FiscalYearPackageYear": {
+          "type": "object",
+          "required": [
+            "id",
+            "label",
+            "start_date",
+            "end_date",
+            "status",
+            "closed_at",
+            "closed_by"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "start_date": {
+              "type": "string"
+            },
+            "end_date": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "closed_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "closed_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "FiscalYearPackagePeriod": {
+          "type": "object",
+          "required": [
+            "from",
+            "to"
+          ],
+          "properties": {
+            "from": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          }
+        },
+        "FiscalYearPackagePack": {
+          "type": "object",
+          "required": [
+            "pack_id",
+            "pack_version",
+            "content_hash"
+          ],
+          "properties": {
+            "pack_id": {
+              "type": "string"
+            },
+            "pack_version": {
+              "type": "string"
+            },
+            "content_hash": {
+              "type": "string"
+            }
+          }
+        },
+        "FiscalYearPackageThresholds": {
+          "type": "object",
+          "required": [
+            "hitl_amount_threshold_xof",
+            "hitl_confidence_threshold_bp",
+            "reconciliation_date_window_days"
+          ],
+          "properties": {
+            "hitl_amount_threshold_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "hitl_confidence_threshold_bp": {
+              "type": "integer"
+            },
+            "reconciliation_date_window_days": {
+              "type": "integer"
+            }
+          }
+        },
+        "FiscalYearPackageActor": {
+          "type": "object",
+          "required": [
+            "actor_id",
+            "authentication_type",
+            "scopes"
+          ],
+          "properties": {
+            "actor_id": {
+              "type": "string"
+            },
+            "authentication_type": {
+              "type": "string",
+              "enum": [
+                "bearer",
+                "browser_session",
+                "demo_session"
+              ]
+            },
+            "scopes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "FiscalYearPackage": {
+          "type": "object",
+          "required": [
+            "tenant_id",
+            "tenant_name",
+            "country_code",
+            "accounting_regime",
+            "fiscal_year",
+            "period",
+            "pack",
+            "thresholds",
+            "actor",
+            "generated_at",
+            "documents",
+            "documents_sha256",
+            "controls",
+            "warnings",
+            "disclaimer"
+          ],
+          "properties": {
+            "tenant_id": {
+              "type": "string"
+            },
+            "tenant_name": {
+              "type": "string"
+            },
+            "country_code": {
+              "type": "string"
+            },
+            "accounting_regime": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fiscal_year": {
+              "$ref": "#/components/schemas/FiscalYearPackageYear"
+            },
+            "period": {
+              "$ref": "#/components/schemas/FiscalYearPackagePeriod"
+            },
+            "pack": {
+              "$ref": "#/components/schemas/FiscalYearPackagePack"
+            },
+            "thresholds": {
+              "$ref": "#/components/schemas/FiscalYearPackageThresholds"
+            },
+            "actor": {
+              "$ref": "#/components/schemas/FiscalYearPackageActor"
+            },
+            "generated_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "documents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/FiscalYearPackageDocument"
+              }
+            },
+            "documents_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "controls": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/FiscalYearPackageControl"
+              }
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/FiscalYearPackageWarning"
+              }
+            },
+            "disclaimer": {
+              "type": "string"
+            }
+          }
+        }
     }
   }
 }

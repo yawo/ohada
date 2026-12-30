@@ -152,16 +152,9 @@ function mockApi(options: { blocked?: boolean; closed?: boolean } = {}) {
         status = "OPEN"
         return Response.json({ tenant_id: TENANT, period: period("OPEN") })
       }
-      if (path === `/tenants/${TENANT}/reports/trial-balance`)
-        return Response.json({
-          tenant_id: TENANT,
-          country_code: "TG",
-          from: "2026-01-01",
-          to: "2026-01-31",
-          accounts: [],
-          total_debit_xof: "54100",
-          total_credit_xof: "54100",
-          has_opening_entry: false,
+      if (path === `/tenants/${TENANT}/reports/trial-balance.csv`)
+        return new Response("Compte;Libellé\n;Totaux généraux;54100;54100;;\n", {
+          headers: { "content-type": "text/csv; charset=utf-8" },
         })
       return Response.json({ error: "not found" }, { status: 404 })
     }),
@@ -237,13 +230,13 @@ test("acquittement explicite puis clôture, paquet et téléchargement", async (
     "NO_OPENING_ENTRY",
     "VAT_SITUATION_UNDECLARED",
   ])
-  // Téléchargement balance du paquet : endpoint États relu.
+  // Téléchargement balance du paquet : CSV serveur (#218).
   await userEvent.click(
     screen.getByRole("button", { name: /Balance générale \(CSV\)/ }),
   )
   await vi.waitFor(() =>
     expect(
-      requests.some((request) => request.path.endsWith("/reports/trial-balance")),
+      requests.some((request) => request.path.endsWith("/reports/trial-balance.csv")),
     ).toBe(true),
   )
   expect(createObjectUrl).toHaveBeenCalled()
