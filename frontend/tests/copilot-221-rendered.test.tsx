@@ -73,6 +73,7 @@ function answerBody() {
       },
     ],
     reads_refused: [],
+    relaunched: false,
     model: "gemini-fictif",
     elapsed_ms: 12,
     quota: { used_today: 1, limit_today: 100 },
@@ -163,6 +164,8 @@ describe("CopilotDrawer #221", () => {
     // 12 chiffres formatés Decimal échelle 0, jamais recalculés.
     screen.getByText(/123.456.789.012 XOF/)
     screen.getByText("1 / 100 questions aujourd'hui")
+    // #224 : résumé discret des lectures, dépliable.
+    screen.getByText("1 lecture : balance (3 lignes)")
     fireEvent.click(
       screen.getByRole("button", { name: "Balance générale" }),
     )
@@ -208,6 +211,9 @@ describe("CopilotDrawer #221", () => {
           JSON.stringify({
             ...answerBody(),
             answer: null,
+            sources: [],
+            reads_refused: [{ reader: "balance", reason: "invalid_params" }],
+            relaunched: true,
             refusal: {
               reason: "COPILOT_UNCITED",
               message_fr:
@@ -236,9 +242,49 @@ describe("CopilotDrawer #221", () => {
     fireEvent.click(screen.getByRole("button", { name: "Demander" }))
     await screen.findByText(/aucune source du dossier/)
     screen.getByRole("button", { name: "Ouvrir l'écran concerné" })
+    // #224 : la lecture refusée et son motif sont visibles.
+    screen.getByText("1 lecture refusée : balance (invalid_params)")
     fireEvent.change(field, { target: { value: "Encore ?" } })
     fireEvent.click(screen.getByRole("button", { name: "Demander" }))
     await screen.findByText(/Plafond quotidien atteint : 100 \/ 100/)
+  })
+
+  it("aucun résumé quand sources et refus sont vides (#224)", async () => {
+    mockFetch(
+      true,
+      () =>
+        new Response(
+          JSON.stringify({
+            ...answerBody(),
+            answer: {
+              answer_markdown: "Vous êtes sur l'écran du bilan.",
+              figures: [],
+              citations: [
+                {
+                  source_id: "screen",
+                  label: "Écran courant",
+                  reader: "screen",
+                  route: "/etats/bilan",
+                },
+              ],
+              unverified_citations: false,
+              unverified_figures: false,
+            },
+            sources: [],
+            reads_refused: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    )
+    renderDrawer()
+    const button = await screen.findByRole("button", { name: /Copilot/ })
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(button)
+    const field = await screen.findByLabelText("Question au Copilot")
+    fireEvent.change(field, { target: { value: "Où suis-je ?" } })
+    fireEvent.click(screen.getByRole("button", { name: "Demander" }))
+    await screen.findByText("Vous êtes sur l'écran du bilan.")
+    expect(screen.queryByText(/lecture/)).toBeNull()
   })
 
   it("double soumission : un seul POST", async () => {

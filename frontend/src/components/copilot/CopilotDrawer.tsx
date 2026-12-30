@@ -22,6 +22,7 @@ import {
   boundedHistory,
   buildCopilotContext,
   clearCopilotSelection,
+  readsSummary,
 } from "./copilotContext.ts"
 import {
   CopilotActionCard,
@@ -364,6 +365,32 @@ export function CopilotDrawer({ className }: { className?: string } = {}) {
                       </button>
                     </div>
                   ) : null}
+                  {(() => {
+                    const summary = readsSummary(
+                      response.sources,
+                      response.reads_refused,
+                    )
+                    if (summary === null) return null
+                    return (
+                      <details className="text-xs text-[#5c6b64]">
+                        <summary className="cursor-pointer">{summary}</summary>
+                        <ul className="mt-1 space-y-0.5 pl-4">
+                          {response.sources.map((source) => (
+                            <li key={source.source_id}>
+                              {source.reader} — {source.row_count} ligne
+                              {source.row_count === 1 ? "" : "s"}
+                              {source.truncated ? " (tronqué)" : ""}
+                            </li>
+                          ))}
+                          {response.reads_refused.map((refused, i) => (
+                            <li key={`refused-${i}`}>
+                              {refused.reader} refusée : {refused.reason}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )
+                  })()}
                 </div>
               )
             })}

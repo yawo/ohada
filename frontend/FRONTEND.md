@@ -218,6 +218,7 @@ Every editable numeric cell in TanStack Table maintains two states:
 * **Contexte injecté :** route courante, `entity_type`/`entity_id` quand l'écran en a une, `period` quand l'écran en a une, `selected_ids` seulement quand l'écran a une sélection — aucun identifiant inventé. Le tenant vient de la session (`/me`), jamais du corps ; le tiroir se ferme et le fil est purgé sur bascule de dossier.
 * **Lecture seule, cartes d'action (#222) :** une question, une réponse en une fois (« Lecture du dossier… », bouton Annuler, aucun faux streaming). Le modèle demande au plus 3 lectures parmi 7 lecteurs fermés exécutés par le serveur ; il ne lit jamais la base et n'écrit jamais. Une réponse peut porter **une** carte d'action HITL (`action_proposal` : tâche, lignes/montants/motifs/`policy_id`/seuils lus côté serveur, justification du modèle étiquetée suggestion) ; le front ne comptabilise jamais directement — Approuver/Rejeter appellent les mutations HITL existantes de `/invoices`, Corriger ouvre le formulaire de correction existant prérempli avec les lignes de la tâche (aucune ligne du modèle). Carte inéligible (motif `BLOCKING`, dossier bloqué, tâche résolue) : boutons désactivés, raison affichée. Scope `read` seul : carte annoncée non exécutable, le clic reçoit le 403 de la route HITL affiché en clair. Après succès : carte « fait », invalidation file/compteur HITL, grand livre et états ; erreurs 403/409 affichées telles quelles, jamais un succès supposé.
 * **Réponse sourcée :** markdown sans montant libre, `figures` rendues en tableau court (valeur XOF formatée en `Decimal` échelle 0, jamais recalculée côté front), citations en pastilles cliquables vers l'écran et l'entité cités. Refus et erreurs nommés affichés en clair, compteur `used_today / limit_today` visible. Les extraits du dossier partent chez Gemini : écrit en clair sous le champ de saisie.
+* **Relance et résumé des lectures (#224) :** si le tour 1 cite une source non fournie sans lire, le serveur relance une fois (deux appels au plus, `relaunched` additif) et synthétise la réponse sourcée depuis les lectures exécutées ; le tiroir affiche sous la réponse ou le refus un résumé discret dépliable des sources et lectures refusées avec motif (ex. « 1 lecture : balance (3 lignes) · 1 lecture refusée : balance (invalid_params) »), rien quand les deux listes sont vides.
 
 ---
 
@@ -305,7 +306,7 @@ calculée par le serveur ou `null` — et `action_refusal` nommé ou
 `null`) **ou** `refusal { reason, message_fr,
 suggested_route }` (`COPILOT_AMOUNT_UNVERIFIED`, `COPILOT_UNCITED`,
 `COPILOT_INSUFFICIENT_DATA`), `sources[]`, `reads_refused[]`, `model`,
-`elapsed_ms`, `quota { used_today, limit_today }`. Erreurs nommées :
+`elapsed_ms`, `quota { used_today, limit_today }`, `relaunched` additif (#224 : relance lecture forcée unique, réponse synthétisée serveur, deux appels au plus). Erreurs nommées :
 400 `copilot_invalid_context`, 403 `copilot_tenant_mismatch`, 403
 `copilot_demo_session`, 429 `copilot_daily_cap`, 502
 `copilot_model_failed`, 503 `copilot_not_configured` (flag

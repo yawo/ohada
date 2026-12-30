@@ -199,6 +199,7 @@ async function mockApi(page: Page) {
           },
         ],
         reads_refused: [],
+        relaunched: false,
         model: "gemini-fictif",
         elapsed_ms: 42,
         quota: { used_today: 1, limit_today: 100 },

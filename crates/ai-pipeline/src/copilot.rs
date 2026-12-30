@@ -8,7 +8,9 @@
 //! l'identique dans la charge de leur source, aucun montant libre
 //! dans le texte, lecteurs et paramètres bornés, historique et
 //! question bornés. Le serveur (`api-server/src/copilot.rs`)
-//! exécute les lecteurs, le plafond et l'audit.
+//! exécute les lecteurs, le plafond, l'audit et la relance
+//! lecture forcée unique (#224, `needs_forced_reads` +
+//! `synthesized_answer`, deux appels au plus).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -469,6 +471,223 @@ pub fn validate_final_answer(answer: &ModelAnswer, sources: &[SourcePayload]) ->
         unverified_citations,
         unverified_figures,
         action_proposal: answer.action_proposal.clone(),
+    }
+}
+
+/// Motif interne d'une relance forcée (#224) : au tour 1, le
+/// modèle répond sans demander de lecture alors qu'il ne cite
+/// aucune source fournie — citation `src-N` inventée avant toute
+/// lecture (`unknown_source_before_reads`, le cas préprod), aucune
+/// citation (`uncited_before_reads`), ou données insuffisantes
+/// déclarées sans avoir lu (`insufficient_before_reads`). Une
+/// réponse directe citant `screen` sans source inconnue n'est
+/// jamais relancée ; dès que `next_reads` est non vide, la
+/// validation des lectures (et leurs refus nommés) décide, sans
+/// relance. Au-delà du tour 1, jamais de relance : deux appels au
+/// plus par question, relance comprise.
+pub fn forced_reads_reason(answer: &ModelAnswer, turn: u8) -> Option<&'static str> {
+    if turn != 1 || !answer.next_reads.is_empty() || answer.action_proposal.is_some() {
+        // Une proposition d'action (#222) n'est jamais relancée :
+        // la validation finale et l'éligibilité serveur décident.
+        return None;
+    }
+    let unknown_source = answer
+        .citations
+        .iter()
+        .any(|citation| citation.source_id != "screen")
+        || answer
+            .figures
+            .iter()
+            .any(|figure| figure.source_id != "screen");
+    if unknown_source {
+        return Some("unknown_source_before_reads");
+    }
+    if answer.insufficient_data {
+        return Some("insufficient_before_reads");
+    }
+    if answer.citations.is_empty() {
+        return Some("uncited_before_reads");
+    }
+    None
+}
+
+/// Vrai si le tour 1 doit être relancé une fois avec consigne de
+/// lecture explicite (#224). Fonction pure, voir
+/// [`forced_reads_reason`] pour les motifs.
+pub fn needs_forced_reads(answer: &ModelAnswer, turn: u8) -> bool {
+    forced_reads_reason(answer, turn).is_some()
+}
+
+/// Libellé français d'un lecteur, pour les citations et le résumé
+/// d'une réponse synthétisée par le serveur.
+pub fn reader_label(reader: &str) -> &'static str {
+    match reader {
+        "balance" => "Balance générale",
+        "etats" => "États financiers",
+        "tva" => "État TVA",
+        "ecritures" => "Écritures du journal",
+        "hitl" => "File de validation",
+        "tiers" => "Fiche tiers",
+        "exercices" => "Exercices",
+        _ => "Données du dossier",
+    }
+}
+
+fn humanize_key(key: &str) -> String {
+    let stem = key.strip_suffix("_xof").unwrap_or(key);
+    let mut label = stem.replace('_', " ");
+    if let Some(first) = label.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    label
+}
+
+fn push_figure(figures: &mut Vec<Figure>, label: String, value: &Value, source_id: &str) {
+    if figures.len() >= MAX_FIGURES {
+        return;
+    }
+    let Some(amount) = parse_xof_value(value) else {
+        return;
+    };
+    let label: String = label
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    // Un libellé portant un montant libre différent serait retiré
+    // par la validation finale : repli sur le libellé sans la
+    // partie libre n'est pas deviné, la figure est simplement
+    // omise ici (la citation reste).
+    if free_amounts(&label).iter().any(|free| *free != amount) {
+        return;
+    }
+    let figure = Figure {
+        label,
+        value_xof: amount.to_string(),
+        source_id: source_id.to_owned(),
+    };
+    if !figures.contains(&figure) {
+        figures.push(figure);
+    }
+}
+
+/// Figures déterministes d'une charge lue (#224) : totaux et
+/// soldes présents à l'identique dans la charge, jamais calculés.
+/// Pour la balance : totaux de période puis solde par compte
+/// (solde final quand un à-nouveau le fournit). Pour les autres
+/// lecteurs : montants `*_xof` de premier niveau et totaux
+/// imbriqués bornés en profondeur. Plafond `MAX_FIGURES` global
+/// appliqué par l'appelant via `figures` partagé.
+fn source_figures(source: &SourcePayload, figures: &mut Vec<Figure>) {
+    let payload = &source.payload;
+    if source.reader == "balance" {
+        for (key, label) in [
+            ("total_debit_xof", "Total débit de la période"),
+            ("total_credit_xof", "Total crédit de la période"),
+        ] {
+            if let Some(value) = payload.get(key) {
+                push_figure(figures, label.to_owned(), value, &source.source_id);
+            }
+        }
+        if let Some(accounts) = payload.get("accounts").and_then(Value::as_array) {
+            for account in accounts {
+                let code = account
+                    .get("account_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let name = account.get("label").and_then(Value::as_str).unwrap_or("");
+                let (value, suffix) = match account.get("final_balance_xof") {
+                    Some(value) if !value.is_null() => (Some(value), "solde final"),
+                    _ => (account.get("balance_xof"), "solde de la période"),
+                };
+                if let Some(value) = value {
+                    let label = if name.trim().is_empty() {
+                        format!("Compte {code} — {suffix}")
+                    } else {
+                        format!("Compte {code} {name} — {suffix}")
+                    };
+                    push_figure(figures, label, value, &source.source_id);
+                }
+            }
+        }
+        return;
+    }
+    fn walk(value: &Value, depth: usize, source_id: &str, figures: &mut Vec<Figure>) {
+        if depth > 3 || figures.len() >= MAX_FIGURES {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let monetary = key.ends_with("_xof");
+                    let headline = depth == 0
+                        || key.contains("total")
+                        || key.contains("balance")
+                        || key.contains("net");
+                    if monetary && headline && !child.is_object() && !child.is_array() {
+                        push_figure(figures, humanize_key(key), child, source_id);
+                    } else {
+                        walk(child, depth + 1, source_id, figures);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                // Les lignes de détail ne deviennent pas des figures
+                // génériques : seuls les objets de tête comptent.
+                if depth == 0 {
+                    for item in items.iter().take(MAX_ROWS_PER_READER) {
+                        walk(item, depth + 1, source_id, figures);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(payload, 0, &source.source_id, figures);
+}
+
+/// Réponse finale synthétisée par le serveur après une relance
+/// forcée (#224) : le second appel a servi à demander les
+/// lectures, il ne reste aucun appel pour composer — deux appels
+/// au plus, relance comprise. Le texte est donc déterministe et
+/// sans montant, les figures sont extraites à l'identique des
+/// charges lues, et l'ensemble repasse par
+/// [`validate_final_answer`] comme toute réponse du modèle :
+/// aucun garde n'est affaibli. Sans source lue, la réponse est
+/// `insufficient_data` et le refus nommé s'applique.
+pub fn synthesized_answer(sources: &[SourcePayload]) -> ModelAnswer {
+    let mut figures: Vec<Figure> = Vec::new();
+    for source in sources {
+        source_figures(source, &mut figures);
+    }
+    let citations: Vec<Citation> = sources
+        .iter()
+        .map(|source| Citation {
+            source_id: source.source_id.clone(),
+            label: reader_label(&source.reader).to_owned(),
+        })
+        .collect();
+    let readers: Vec<&str> = sources.iter().map(|s| reader_label(&s.reader)).collect();
+    let answer_markdown = if sources.is_empty() {
+        "Aucune lecture du dossier n'a pu être effectuée pour répondre.".to_owned()
+    } else if figures.is_empty() {
+        format!(
+            "Lectures effectuées dans le dossier : {}. Ouvrez l'écran cité pour le détail.",
+            readers.join(", ")
+        )
+    } else {
+        format!(
+            "Lectures effectuées dans le dossier : {}. Les montants vérifiés sont dans les figures.",
+            readers.join(", ")
+        )
+    };
+    ModelAnswer {
+        answer_markdown,
+        figures,
+        citations,
+        next_reads: Vec::new(),
+        insufficient_data: sources.is_empty(),
+        action_proposal: None,
     }
 }
 
@@ -1024,5 +1243,128 @@ mod tests {
         ]));
         assert!(!valid_history(&[turn("system", 1)]));
         assert!(!valid_history(&[turn("user", 501)]));
+    }
+
+    #[test]
+    fn forced_reads_only_turn_one_without_valid_source() {
+        // Cas préprod : citation src-1 inventée avant toute lecture.
+        let mut model = answer("Le solde est dans les figures.");
+        assert_eq!(
+            forced_reads_reason(&model, 1),
+            Some("unknown_source_before_reads")
+        );
+        assert!(needs_forced_reads(&model, 1));
+        // Aucune citation, ou insuffisant sans avoir lu.
+        model.citations.clear();
+        assert_eq!(forced_reads_reason(&model, 1), Some("uncited_before_reads"));
+        model.insufficient_data = true;
+        assert_eq!(
+            forced_reads_reason(&model, 1),
+            Some("insufficient_before_reads")
+        );
+        // Figure citant une source inconnue, même avec l'écran.
+        model.insufficient_data = false;
+        model.citations = vec![Citation {
+            source_id: "screen".to_owned(),
+            label: "Écran".to_owned(),
+        }];
+        model.figures = vec![Figure {
+            label: "Solde".to_owned(),
+            value_xof: "54000".to_owned(),
+            source_id: "src-1".to_owned(),
+        }];
+        assert_eq!(
+            forced_reads_reason(&model, 1),
+            Some("unknown_source_before_reads")
+        );
+        // Réponse directe sourcée par l'écran : pas de relance.
+        model.figures.clear();
+        assert_eq!(forced_reads_reason(&model, 1), None);
+        // Lectures demandées (même invalides) : pas de relance, les
+        // refus de validation sont nommés et affichés.
+        model.citations.clear();
+        model.next_reads = vec![ReadRequest {
+            reader: "balance".to_owned(),
+            params: json!({"from": "2026-12-31", "to": "2026-01-01"}),
+        }];
+        assert_eq!(forced_reads_reason(&model, 1), None);
+        // Proposition d'action (#222) : pas de relance, même sans
+        // citation — validation et éligibilité décident.
+        model.next_reads.clear();
+        model.citations.clear();
+        model.action_proposal = Some(ActionProposal {
+            task_id: "task-1".to_owned(),
+            action: "approve_hitl_task".to_owned(),
+            rationale: "En attente.".to_owned(),
+        });
+        assert_eq!(forced_reads_reason(&model, 1), None);
+        model.action_proposal = None;
+        // Tour 2 : jamais de relance, deux appels au plus.
+        model.next_reads.clear();
+        model.citations = vec![Citation {
+            source_id: "src-1".to_owned(),
+            label: "Balance".to_owned(),
+        }];
+        assert_eq!(forced_reads_reason(&model, 2), None);
+        assert!(!needs_forced_reads(&model, 2));
+    }
+
+    #[test]
+    fn synthesized_answer_figures_from_payload_and_validated() {
+        let balance = SourcePayload {
+            source_id: "src-1".to_owned(),
+            reader: "balance".to_owned(),
+            payload: json!({
+                "accounts": [
+                    {"account_code": "411", "label": "Clients", "total_debit_xof": "59000",
+                     "total_credit_xof": "0", "balance_xof": "59000",
+                     "final_balance_xof": null},
+                    {"account_code": "4431", "label": "TVA facturée", "total_debit_xof": "0",
+                     "total_credit_xof": "9000", "balance_xof": "-9000",
+                     "final_balance_xof": "-9000"}
+                ],
+                "total_debit_xof": "59000",
+                "total_credit_xof": "59000"
+            }),
+        };
+        let synthesized = synthesized_answer(std::slice::from_ref(&balance));
+        assert!(free_amounts(&synthesized.answer_markdown).is_empty());
+        let values: Vec<(&str, &str)> = synthesized
+            .figures
+            .iter()
+            .map(|f| (f.label.as_str(), f.value_xof.as_str()))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                ("Total débit de la période", "59000"),
+                ("Total crédit de la période", "59000"),
+                ("Compte 411 Clients — solde de la période", "59000"),
+                ("Compte 4431 TVA facturée — solde final", "-9000"),
+            ]
+        );
+        // Même garde que le modèle : réponse sourcée, rien retiré.
+        match validate_final_answer(&synthesized, std::slice::from_ref(&balance)) {
+            ValidatedAnswer::Answer {
+                figures,
+                citations,
+                unverified_citations,
+                unverified_figures,
+                ..
+            } => {
+                assert_eq!(figures.len(), 4);
+                assert_eq!(citations[0].label, "Balance générale");
+                assert!(!unverified_citations && !unverified_figures);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Sans source lue : refus nommé, pas de réponse inventée.
+        let empty = synthesized_answer(&[]);
+        assert_eq!(
+            validate_final_answer(&empty, &[]),
+            ValidatedAnswer::Refusal {
+                reason: "COPILOT_INSUFFICIENT_DATA"
+            }
+        );
     }
 }

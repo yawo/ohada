@@ -25,10 +25,28 @@ réutilisant le calcul de l'écran correspondant :
 | `tiers` | Fiche tiers et balance âgée d'un tiers |
 | `exercices` | Exercices et périodes, statuts |
 
-Deux appels au modèle au plus par question : le premier demande les
-lectures (ou répond depuis le contexte de l'écran), le serveur les
-exécute, le second rend la réponse. Contexte sérialisé ≤ 32 Ko,
-50 lignes par lecteur, troncature toujours dite (`truncated: true`).
+Deux appels au modèle au plus par question, relance comprise : le
+premier demande les lectures (ou répond depuis le contexte de
+l'écran), le serveur les exécute, le second rend la réponse.
+Contexte sérialisé ≤ 32 Ko, 50 lignes par lecteur, troncature
+toujours dite (`truncated: true`).
+
+**Relance lecture forcée (#224).** Si le premier tour cite une
+source non fournie (`src-1` inventée avant toute lecture, le cas
+préprod) ou aucune source sans demander de lecture, le serveur
+relance une fois — second et dernier appel, même prompt système,
+consigne de lecture explicite bornée. Le modèle doit rendre
+`next_reads` ; le serveur exécute les lectures validées puis
+synthétise la réponse finale depuis leurs charges (texte
+déterministe sans montant, figures extraites à l'identique,
+citations des lecteurs lus), repassée par la même validation
+qu'une réponse du modèle. Aucun troisième appel ne compose, aucun
+garde n'est affaibli : si la relance ne lit toujours pas, le refus
+nommé s'applique (`COPILOT_UNCITED` /
+`COPILOT_INSUFFICIENT_DATA`). La réponse porte `relaunched: true`
+(additif). Une lecture aux paramètres invalides (dates inversées)
+n'est pas relancée : elle est refusée nommée dans `reads_refused`
+et le tiroir l'affiche.
 
 ## Ce qu'il ne peut pas faire
 
@@ -112,8 +130,17 @@ exécute, le second rend la réponse. Contexte sérialisé ≤ 32 Ko,
 - **Audit** : une ligne `COPILOT_QUERY` par question traitée (route,
   entité, lecteurs et paramètres, nombre de lignes, taille du
   contexte, citations retenues, refus éventuel, modèle, latence,
-  question tronquée à 500 caractères). Jamais le contexte complet,
-  jamais un jeton, jamais un secret.
+  question tronquée à 500 caractères, plus depuis #224
+  `relaunched`, `refusal_reason` — motif interne de relance
+  (`unknown_source_before_reads`, `uncited_before_reads`,
+  `insufficient_before_reads`) ou refus final —, `reads_refused` et
+  `readers_requested` bornés). Jamais le contexte complet, jamais
+  un jeton, jamais un secret.
+- **Résumé des lectures dans le tiroir (#224)** : sous chaque
+  réponse ou refus, un résumé discret dépliable quand il y a
+  matière, par exemple « 1 lecture : balance (3 lignes) · 1 lecture
+  refusée : balance (invalid_params) » ; rien quand sources et
+  refus sont vides.
 
 ## Ce qui part chez Gemini
 
