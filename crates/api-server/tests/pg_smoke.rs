@@ -7071,7 +7071,21 @@ async fn pg_smoke_copilot_query() -> Result<()> {
          UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-12-05'
          WHERE id = 'sale-{s}';
          INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at)
-         VALUES ('task-{s}', '{tenant}', 'pending-{s}', 'OPEN', 'now');"
+         VALUES ('task-{s}', '{tenant}', 'pending-{s}', 'OPEN', 'now');
+         INSERT INTO source_documents
+           (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+         VALUES ('doc-blocked-{s}', '{tenant}', 'UPLOAD', '', 'fixture',
+                 'application/pdf', 'now');
+         INSERT INTO extractions
+           (id, document_id, tenant_id, model, schema_version, payload_json, created_at)
+         VALUES ('ext-blocked-{s}', 'doc-blocked-{s}', '{tenant}', 'fictif', '2', '{{}}', 'now');
+         INSERT INTO proposal_blocked_cases
+           (id, tenant_id, document_id, extraction_id, status, description,
+            entry_date, refusals_json, created_at)
+         VALUES ('blocked-{s}', '{tenant}', 'doc-blocked-{s}', 'ext-blocked-{s}', 'BLOCKED',
+                 'facture bloquée fictive', '2026-12-06',
+                 '[{{\"code\":\"TOTALS_INCONSISTENT\",\"message\":\"Totaux incohérents.\"}}]',
+                 'now');"
     ))
     .execute(&pool)
     .await?;
@@ -7124,13 +7138,20 @@ async fn pg_smoke_copilot_query() -> Result<()> {
                     "next_reads": [], "insufficient_data": false
                 })
                 .to_string(),
+                // #226 : contexte d'écran d'un dossier bloqué.
+                serde_json::json!({
+                    "answer_markdown": "Ce dossier est bloqué, voir l'écran de revue.",
+                    "figures": [], "citations": [{"source_id": "screen", "label": "Écran"}],
+                    "next_reads": [], "insufficient_data": false
+                })
+                .to_string(),
             ]
             .into(),
         ),
     });
-    // Plafond 3 : la quatrième question du dossier est refusée 429.
+    // Plafond 4 : la cinquième question du dossier est refusée 429.
     let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
-        .with_copilot_config(api_server::CopilotConfig::new(true, 3, Some(fake)));
+        .with_copilot_config(api_server::CopilotConfig::new(true, 4, Some(fake)));
     let token = Uuid::new_v4().simple().to_string();
     let other_token = Uuid::new_v4().simple().to_string();
     state
@@ -7171,7 +7192,7 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     assert_eq!(answer["answer"]["figures"][0]["value_xof"], "59000");
     assert_eq!(answer["sources"].as_array().map(Vec::len), Some(2));
     assert_eq!(answer["quota"]["used_today"], 1);
-    assert_eq!(answer["quota"]["limit_today"], 3);
+    assert_eq!(answer["quota"]["limit_today"], 4);
 
     // Refus inter-dossier, sans consommer le compteur.
     let (status, refused) = request(
@@ -7219,6 +7240,45 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     assert_eq!(answer["relaunched"], false);
     assert_eq!(answer["quota"]["used_today"], 3);
 
+    // #226 sur PostgreSQL : contexte hitl_task sur dossier bloqué
+    // (proposal_blocked_cases, sans ligne hitl_tasks) accepté,
+    // audit de même forme ; inconnu reste 400 sans compteur.
+    let blocked_body = serde_json::json!({
+        "question": "Pourquoi ce dossier est-il bloqué ?",
+        "history": [],
+        "context": {"route": "/invoices", "entity_type": "hitl_task",
+                    "entity_id": format!("blocked-{s}")}
+    })
+    .to_string();
+    let (status, answer) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &blocked_body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["refusal"].is_null(), "{answer}");
+    assert_eq!(answer["quota"]["used_today"], 4);
+    let unknown_body = serde_json::json!({
+        "question": "Pourquoi ce dossier est-il bloqué ?",
+        "history": [],
+        "context": {"route": "/invoices", "entity_type": "hitl_task",
+                    "entity_id": "inexistant-pg"}
+    })
+    .to_string();
+    let (status, refused) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &unknown_body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["error"], "copilot_invalid_context");
+
     let (status, capped) = request(
         app,
         &token,
@@ -7229,17 +7289,17 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{capped}");
     assert_eq!(capped["error"], "copilot_daily_cap");
-    assert_eq!(capped["quota"]["used_today"], 3);
+    assert_eq!(capped["quota"]["used_today"], 4);
 
-    // Audit : une ligne par question traitée du dossier (3 réponses
-    // + 1 plafond), aucune pour le refus inter-dossier.
+    // Audit : une ligne par question traitée du dossier (4 réponses
+    // + 1 plafond), aucune pour les refus inter-dossier/contexte.
     let audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_log WHERE action = 'COPILOT_QUERY' AND tenant_id = $1",
     )
     .bind(&tenant)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(audits, 4);
+    assert_eq!(audits, 5);
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-# Copilot en lecture et cartes d'action HITL (#221, #222)
+# Copilot en lecture et cartes d'action HITL (#221, #222, #226)
 
 Le Copilot répond, en lecture seule, à des questions sur le dossier
 actif depuis un tiroir ouvert par **Cmd/Ctrl+K** ou **Cmd/Ctrl+I**
@@ -108,6 +108,18 @@ et le tiroir l'affiche.
 - Hors périmètre : actions en masse, extourne, réglages, dossiers,
   exports, envois, dérogation à ADR-001, nouvelle route, migration,
   lecteur ou plafond.
+- **Contexte d'un dossier bloqué (#226)** : ouvrir le tiroir depuis
+  l'écran d'une tâche `BLOCKED` envoie `entity_type: hitl_task`
+  avec l'identifiant du dossier bloqué (même file de revue). Le
+  serveur résout cet identifiant dans `hitl_tasks` puis, à défaut,
+  dans `proposal_blocked_cases`, toujours filtré par le dossier
+  actif et en lecture seule : la question « pourquoi c'est
+  bloqué ? » est traitée normalement, et une approbation proposée
+  rend une carte **Non éligible** (`copilot_action_ineligible`,
+  ADR-001) sans aucune écriture. Le rejet motivé reste possible
+  par la route HITL existante. Identifiant inexistant, d'un autre
+  dossier ou route hors application : toujours
+  `400 copilot_invalid_context`, sans appel modèle ni compteur.
 
 ## Plafond et activation
 
