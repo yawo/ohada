@@ -106,13 +106,47 @@ export function boundedHistory(
 }
 
 export type CopilotSourceSummary = { reader: string; row_count: number }
-export type CopilotRefusedRead = { reader: string; reason: string }
+export type CopilotRefusedRead = {
+  reader: string
+  reason: string
+  /** Paramètres demandés, bornés côté serveur (#228). */
+  params?: Record<string, unknown>
+}
 
 /**
- * Résumé discret des lectures (#224) : sources lues et lectures
- * refusées avec leur motif, par exemple « 1 lecture : balance
- * (3 lignes) · 1 lecture refusée : balance (invalid_params) ».
- * Rien (`null`) quand les deux listes sont vides.
+ * Paramètres demandés d'une lecture refusée (#228), en
+ * `clé=valeur` joints par des virgules, par exemple
+ * `period=2026-12`. Chaîne vide sans paramètre (réponse
+ * d'avant #228 comprise) : rien n'est affiché alors.
+ */
+export function formatRefusedParams(
+  params: Record<string, unknown> | undefined,
+): string {
+  if (!params) return ""
+  const entries = Object.entries(params).slice(0, 10)
+  if (entries.length === 0) return ""
+  const formatValue = (value: unknown): string => {
+    const text =
+      typeof value === "string"
+        ? value
+        : value === null || value === undefined
+          ? "null"
+          : typeof value === "object"
+            ? JSON.stringify(value)
+            : String(value)
+    return text.length > 80 ? `${text.slice(0, 80)}…` : text
+  }
+  return entries
+    .map(([key, value]) => `${key}=${formatValue(value)}`)
+    .join(", ")
+}
+
+/**
+ * Résumé discret des lectures (#224, paramètres #228) : sources
+ * lues et lectures refusées avec motif et paramètres demandés,
+ * par exemple « 1 lecture : balance (3 lignes) · 1 lecture
+ * refusée : balance (invalid_params) : period=2026-12 ». Rien
+ * (`null`) quand les deux listes sont vides.
  */
 export function readsSummary(
   sources: CopilotSourceSummary[],
@@ -132,7 +166,12 @@ export function readsSummary(
   }
   if (readsRefused.length > 0) {
     const list = readsRefused
-      .map((refused) => `${refused.reader} (${refused.reason})`)
+      .map((refused) => {
+        const params = formatRefusedParams(refused.params)
+        return params
+          ? `${refused.reader} (${refused.reason}) : ${params}`
+          : `${refused.reader} (${refused.reason})`
+      })
       .join(", ")
     parts.push(
       `${readsRefused.length} lecture${readsRefused.length === 1 ? "" : "s"} refusée${readsRefused.length === 1 ? "" : "s"} : ${list}`,

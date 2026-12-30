@@ -13,10 +13,13 @@
 //! (`OHADA_COPILOT_DAILY_QUESTIONS`, défaut 100) compté dans
 //! `api_auth_state` sous `copilot-day:<tenant>:<jour UTC>`, même
 //! mécanique que les quotas démo, sans migration. Session démo
-//! exclue (403, aucun compteur, aucun audit). Relance lecture
-//! forcée unique (#224) si le tour 1 cite une source non fournie
-//! sans lire : second appel borné, lectures exécutées, réponse
-//! synthétisée serveur, deux appels au plus. Une ligne d'audit
+//! exclue (403, aucun compteur, aucun audit). Relances uniques
+//! (#224 lecture forcée si le tour 1 cite une source non fournie
+//! sans lire ; #228 si toutes les lectures demandées sont
+//! refusées, paramètres de période normalisés avant validation
+//! et portés par les refus) : second appel borné, lectures
+//! exécutées, réponse synthétisée serveur, deux appels au plus.
+//! Une ligne d'audit
 //! `COPILOT_QUERY` par question traitée, sans contexte complet,
 //! sans jeton, sans secret.
 
@@ -28,10 +31,10 @@ use crate::{
 };
 use ai_pipeline::clients::HttpGeminiClient;
 use ai_pipeline::copilot::{
-    forced_reads_reason, needs_forced_reads, parse_model_answer, synthesized_answer, valid_history,
-    valid_month, valid_question, validate_final_answer, validate_reads, ActionProposal,
-    ModelAnswer, ReadRequest, RefusedRead, SourcePayload, ValidatedAnswer, MAX_CONTEXT_BYTES,
-    MAX_ROWS_PER_READER,
+    forced_reads_reason, needs_forced_reads, needs_forced_reads_after_refusals, parse_model_answer,
+    synthesized_answer, valid_history, valid_month, valid_question, validate_final_answer,
+    validate_reads, ActionProposal, ModelAnswer, ReadRequest, RefusedRead, SourcePayload,
+    ValidatedAnswer, MAX_CONTEXT_BYTES, MAX_ROWS_PER_READER,
 };
 use ai_pipeline::vertex::VertexGemini;
 use ai_pipeline::{GeminiClient, GeminiModel, GeminiRequest};
@@ -579,10 +582,7 @@ async fn execute_reader(
     source_id: String,
     read: &ReadRequest,
 ) -> Result<ExecutedSource, RefusedRead> {
-    let refused = |reason: &'static str| RefusedRead {
-        reader: read.reader.clone(),
-        reason,
-    };
+    let refused = |reason: &'static str| RefusedRead::new(&read.reader, reason, &read.params);
     let params = &read.params;
     let (mut payload, route, mut truncated) = match read.reader.as_str() {
         "balance" => {
@@ -834,7 +834,7 @@ async fn execute_reader(
 /// ni l'étendre ni le modifier.
 fn readers_catalog() -> Value {
     json!([
-        {"reader": "balance", "params": {"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}, "description": "Balance générale de la période"},
+        {"reader": "balance", "params": {"from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}, "description": "Balance générale de la période ; from/to uniquement, aucun account_code (les comptes sont dans la charge), period YYYY-MM toléré"},
         {"reader": "etats", "params": {"fiscal_year_id": "id OU from/to"}, "description": "Bilan, compte de résultat, notes annexes et flux de trésorerie"},
         {"reader": "tva", "params": {"month": "YYYY-MM"}, "description": "État TVA du mois"},
         {"reader": "ecritures", "params": {"from": "optionnel", "to": "optionnel", "account_code": "optionnel", "third_party_id": "optionnel", "status": "DRAFT|PENDING_HITL|POSTED|REJECTED optionnel"}, "description": "Écritures du journal, 50 au plus, plus récentes d'abord"},
@@ -844,24 +844,32 @@ fn readers_catalog() -> Value {
     ])
 }
 
-/// Contexte sérialisé envoyé au modèle : question, historique et
-/// écran étiquetés non fiables, sources délimitées. Borné à
-/// 32 Ko par construction (charges réduites avant assemblage,
-/// contrôle final ici).
 /// Consigne de relance (#224), bornée, ajoutée au seul second
 /// appel quand le tour 1 a cité une source non fournie (ou aucune)
 /// sans demander de lecture. Même prompt système ; le modèle doit
 /// rendre `next_reads`, le serveur exécute puis synthétise la
 /// réponse sourcée — aucun troisième appel.
 const FORCED_READS_INSTRUCTION: &str = "RELANCE LECTURE OBLIGATOIRE : ta réponse précédente citait une source non fournie ou aucune source, sans demander de lecture. Aucune source src-N n'existe encore : ne cite jamais src-1, src-2, etc. avant qu'elle te soit fournie. Tu DOIS maintenant rendre next_reads non vide (1 à 3 lecteurs du catalogue, paramètres bornés, dates YYYY-MM-DD avec from <= to) pour toute question portant sur un montant, un solde, un total ou une période — par exemple balance avec from et to. figures et citations vides, answer_markdown vide ou phrase neutre sans aucun montant. Si aucune lecture du catalogue ne peut répondre, mets insufficient_data=true et next_reads vide. Le serveur exécutera les lectures validées et joindra les figures sourcées.";
+/// Consigne de relance sur lectures toutes refusées (#228),
+/// bornée, ajoutée au seul second appel quand le tour 1 a
+/// demandé des lectures et qu'aucune n'était exécutable. Le
+/// contexte porte `reads_refused` (lecteur, motif, paramètres
+/// demandés) : le modèle corrige ses paramètres, le serveur
+/// exécute puis synthétise — aucun troisième appel.
+const REFUSED_READS_INSTRUCTION: &str = "RELANCE CORRECTION DE PARAMÈTRES : toutes les lectures que tu as demandées ont été refusées, aucune n'a été exécutée. reads_refused donne pour chacune le lecteur, le motif et les paramètres demandés : corrige-les et rends next_reads non vide (1 à 3 lecteurs du catalogue, uniquement les clés du catalogue pour chaque lecteur — balance n'accepte que from et to en YYYY-MM-DD avec from <= to, aucun account_code, aucune clé period en texte libre ; tva n'accepte que month en YYYY-MM). figures et citations vides, answer_markdown vide ou phrase neutre sans aucun montant, ne cite aucune source src-N. Si aucune lecture du catalogue ne peut répondre, mets insufficient_data=true et next_reads vide. Le serveur exécutera les lectures validées et joindra les figures sourcées.";
 
+/// Contexte sérialisé envoyé au modèle : question, historique et
+/// écran étiquetés non fiables, sources délimitées. Borné à
+/// 32 Ko par construction (charges réduites avant assemblage,
+/// contrôle final ici). `relaunch_instruction` est la consigne
+/// bornée de l'unique relance (#224 ou #228), sinon nulle.
 fn model_context(
     request: &CopilotQueryRequest,
     country: &str,
     sources: &[ExecutedSource],
     refused: &[RefusedRead],
     turn: u8,
-    forced_reads: bool,
+    relaunch_instruction: Option<&str>,
 ) -> String {
     // Charges clonées pour le contrôle final : si l'assemblage
     // dépasse 32 Ko, on réduit les plus grosses charges (troncature
@@ -899,10 +907,9 @@ fn model_context(
             "untrusted_data": payloads[index],
         })).collect::<Vec<_>>(),
         "reads_refused": refused,
-        "forced_reads_instruction": if forced_reads {
-            Value::String(FORCED_READS_INSTRUCTION.to_owned())
-        } else {
-            Value::Null
+        "forced_reads_instruction": match relaunch_instruction {
+            Some(instruction) => Value::String(instruction.to_owned()),
+            None => Value::Null,
         },
         })
     };
@@ -1516,7 +1523,7 @@ pub(crate) async fn copilot_query(
     let country = country.unwrap_or_default();
 
     // Tour 1 : réponse directe sourcée par l'écran, ou lectures.
-    let context_one = model_context(&request, &country, &[], &[], 1, false);
+    let context_one = model_context(&request, &country, &[], &[], 1, None);
     let context_bytes_one = context_one.len();
     let first = match call_model(client.clone(), context_one).await {
         Ok(answer) => answer,
@@ -1542,57 +1549,56 @@ pub(crate) async fn copilot_query(
         }
     };
     let mut readers_requested = readers_requested_json(&first.next_reads);
+    let requested = first.next_reads.len();
     let (accepted, mut refused) = validate_reads(&first.next_reads);
+    let accepted_count = accepted.len();
     let mut sources: Vec<ExecutedSource> = Vec::new();
-    // Relance forcée (#224) : le tour 1 cite une source non
-    // fournie (ou aucune) sans demander de lecture. Un seul
-    // second appel, avec consigne de lecture explicite ; les
-    // lectures validées sont exécutées puis la réponse finale est
-    // synthétisée par le serveur depuis leurs charges et repasse
-    // par la même validation. Deux appels au plus dans tous les
-    // cas, relance comprise : aucun troisième appel ne compose.
-    let relaunch_reason = if accepted.is_empty() {
+    // Lectures acceptées exécutées d'abord (paramètres normalisés
+    // #228) : un refus d'exécution `not_found` compte aussi dans
+    // la relance sur lectures toutes refusées.
+    for read in &accepted {
+        let source_id = format!("src-{}", sources.len() + 1);
+        match execute_reader(&state, &headers, &tenant_id, source_id, read).await {
+            Ok(source) => sources.push(source),
+            Err(refusal) => refused.push(refusal),
+        }
+    }
+    // Relance unique, deux motifs exclusifs (#224, #228) :
+    // - lecture forcée : le tour 1 cite une source non fournie
+    //   (ou aucune) sans demander de lecture ;
+    // - lectures toutes refusées : le tour 1 a demandé des
+    //   lectures et aucune n'a produit de source, refus de
+    //   validation (`invalid_params`, `unknown_reader`) ou
+    //   `not_found` à l'exécution. Le modèle voit `reads_refused`
+    //   (motif et paramètres) et corrige.
+    // Dans les deux cas un seul second appel, même prompt système,
+    // lectures validées exécutées puis réponse synthétisée par le
+    // serveur : deux appels au plus, relance comprise, aucun
+    // troisième appel ne compose. Une source au moins lue : tour
+    // 2 normal. `reader_failed` seul : tour 2 normal, le modèle
+    // voit le refus nommé.
+    let forced_reason = if accepted_count == 0 {
         forced_reads_reason(&first, 1)
     } else {
         None
     };
-    let relaunched = relaunch_reason.is_some() && needs_forced_reads(&first, 1);
-    let (final_answer, context_bytes) = if !accepted.is_empty() {
-        for read in &accepted {
-            let source_id = format!("src-{}", sources.len() + 1);
-            match execute_reader(&state, &headers, &tenant_id, source_id, read).await {
-                Ok(source) => sources.push(source),
-                Err(refusal) => refused.push(refusal),
-            }
-        }
-        // Tour 2, le dernier : réponse finale, aucune boucle.
-        let context_two = model_context(&request, &country, &sources, &refused, 2, false);
-        let context_bytes = context_two.len();
-        match call_model(client.clone(), context_two).await {
-            Ok(answer) => (answer, context_bytes),
-            Err(error) => {
-                write_copilot_audit(
-                    &state,
-                    &principal,
-                    &query_id,
-                    &request,
-                    &sources,
-                    &refused,
-                    &[],
-                    Some("copilot_model_failed"),
-                    &model_name,
-                    started.elapsed().as_millis(),
-                    context_bytes,
-                    false,
-                    Some("copilot_model_failed"),
-                    &readers_requested,
-                )
-                .await?;
-                return Err(error);
-            }
-        }
-    } else if relaunched {
-        let context_forced = model_context(&request, &country, &[], &refused, 1, true);
+    let refused_relaunch = sources.is_empty()
+        && (needs_forced_reads_after_refusals(1, requested, accepted_count, refused.len())
+            || (requested > 0 && refused.iter().any(|refusal| refusal.reason == "not_found")));
+    let relaunch_reason = forced_reason.or(if refused_relaunch {
+        Some("reads_refused_before_reads")
+    } else {
+        None
+    });
+    let relaunched =
+        relaunch_reason.is_some() && (needs_forced_reads(&first, 1) || refused_relaunch);
+    let (final_answer, context_bytes) = if relaunched {
+        let instruction = if forced_reason.is_some() {
+            FORCED_READS_INSTRUCTION
+        } else {
+            REFUSED_READS_INSTRUCTION
+        };
+        let context_forced = model_context(&request, &country, &[], &refused, 1, Some(instruction));
         let context_bytes = context_forced.len();
         let second = match call_model(client.clone(), context_forced).await {
             Ok(answer) => answer,
@@ -1602,7 +1608,7 @@ pub(crate) async fn copilot_query(
                     &principal,
                     &query_id,
                     &request,
-                    &[],
+                    &sources,
                     &refused,
                     &[],
                     Some("copilot_model_failed"),
@@ -1643,6 +1649,33 @@ pub(crate) async fn copilot_query(
                 })
                 .collect();
             (synthesized_answer(&payloads), context_bytes)
+        }
+    } else if accepted_count > 0 {
+        // Tour 2, le dernier : réponse finale, aucune boucle.
+        let context_two = model_context(&request, &country, &sources, &refused, 2, None);
+        let context_bytes = context_two.len();
+        match call_model(client.clone(), context_two).await {
+            Ok(answer) => (answer, context_bytes),
+            Err(error) => {
+                write_copilot_audit(
+                    &state,
+                    &principal,
+                    &query_id,
+                    &request,
+                    &sources,
+                    &refused,
+                    &[],
+                    Some("copilot_model_failed"),
+                    &model_name,
+                    started.elapsed().as_millis(),
+                    context_bytes,
+                    false,
+                    Some("copilot_model_failed"),
+                    &readers_requested,
+                )
+                .await?;
+                return Err(error);
+            }
         }
     } else {
         (first, context_bytes_one)
@@ -2257,8 +2290,9 @@ mod tests {
     #[tokio::test]
     async fn forced_relaunch_failure_named_refusal_and_inverted_dates_visible() {
         // #224 (c) relance qui cite encore src-1 : refus nommé,
-        // garde inchangé. (d) dates inversées au tour 1 : pas de
-        // relance, lecture refusée nommée dans la réponse.
+        // garde inchangé. #228 (d) dates inversées au tour 1 :
+        // relance de correction ; encore inversées, refus nommé,
+        // deux appels, refus et paramètres visibles.
         let fake = FakeGemini::scripted(vec![
             model_json(json!({
                 "answer_markdown": "Voir figures.",
@@ -2280,6 +2314,14 @@ mod tests {
                 ],
                 "insufficient_data": false
             })),
+            model_json(json!({
+                "answer_markdown": "",
+                "figures": [], "citations": [],
+                "next_reads": [
+                    {"reader": "balance", "params": {"from": "2026-12-31", "to": "2026-12-01"}}
+                ],
+                "insufficient_data": false
+            })),
         ]);
         let test = test_app(fake.clone(), 100).await;
         let (_, body) = post_query(&test.app, "token-a", "tenant-a", question_body()).await;
@@ -2287,12 +2329,21 @@ mod tests {
         assert_eq!(body["relaunched"], true);
         assert_eq!(fake.calls(), 2);
         let (_, body) = post_query(&test.app, "token-a", "tenant-a", question_body()).await;
-        assert_eq!(body["relaunched"], false, "{body}");
-        assert_eq!(fake.calls(), 3, "dates inversées : un seul appel");
+        assert_eq!(body["relaunched"], true, "{body}");
+        assert_eq!(
+            fake.calls(),
+            4,
+            "relance comprise, deux appels par question"
+        );
         assert_eq!(body["sources"].as_array().map(Vec::len), Some(0));
+        assert_eq!(body["reads_refused"].as_array().map(Vec::len), Some(2));
         assert_eq!(body["reads_refused"][0]["reader"], "balance");
         assert_eq!(body["reads_refused"][0]["reason"], "invalid_params");
-        assert!(body["refusal"]["reason"].is_string(), "{body}");
+        assert_eq!(
+            body["reads_refused"][0]["params"],
+            json!({"from": "2026-12-31", "to": "2026-12-01"})
+        );
+        assert_eq!(body["refusal"]["reason"], "COPILOT_UNCITED", "{body}");
         let audits = audit_rows(&test.pool).await;
         assert_eq!(audits.len(), 2);
         assert!(
@@ -2301,7 +2352,163 @@ mod tests {
             audits[0].1
         );
         assert!(audits[1].1.contains("invalid_params"), "{}", audits[1].1);
+        assert!(
+            audits[1].1.contains("\"relaunched\":true"),
+            "{}",
+            audits[1].1
+        );
+        assert!(
+            audits[1].1.contains("reads_refused_before_reads"),
+            "{}",
+            audits[1].1
+        );
         assert!(audits[1].1.contains("\"readers_requested\""));
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn refused_reads_relaunch_and_period_normalization() {
+        // #228 (a) `period: "2026-12"` est normalisée dès le
+        // tour 1 : lecture exécutée, tour 2 final sourcé, deux
+        // appels, aucune relance nécessaire.
+        // (b) paramètres ininterprétables (`period` en texte,
+        // `account_code` sur balance — le cas compte 401 préprod) :
+        // relance unique avec `reads_refused` (motif + paramètres)
+        // dans le contexte, paramètres corrigés, réponse
+        // synthétisée sourcée, deux appels.
+        // (c) lecteur inconnu seul, puis (d) `not_found` à
+        // l'exécution : même relance de correction.
+        let reads = |next_reads: Value| {
+            model_json(json!({
+                "answer_markdown": "",
+                "figures": [], "citations": [],
+                "next_reads": next_reads,
+                "insufficient_data": false
+            }))
+        };
+        let fake = FakeGemini::scripted(vec![
+            reads(json!([{"reader": "balance", "params": {"period": "2026-12"}}])),
+            model_json(json!({
+                "answer_markdown": "Le total débit de décembre est dans les figures.",
+                "figures": [{"label": "Total débit", "value_xof": "59000", "source_id": "src-1"}],
+                "citations": [{"source_id": "src-1", "label": "Balance générale"}],
+                "next_reads": [], "insufficient_data": false
+            })),
+            reads(json!([{
+                "reader": "balance",
+                "params": {"period": "décembre 2026", "account_code": "401"}
+            }])),
+            reads(json!([{
+                "reader": "balance",
+                "params": {"from": "2026-12-01", "to": "2026-12-31"}
+            }])),
+            reads(json!([{"reader": "sql", "params": {"query": "SELECT 1"}}])),
+            reads(json!([{"reader": "balance", "params": {"from": "01/12/2026"}}])),
+            reads(json!([{"reader": "tiers", "params": {"third_party_id": "inconnu"}}])),
+            reads(json!([{"reader": "tiers", "params": {"third_party_id": "tp-1"}}])),
+        ]);
+        let test = test_app(fake.clone(), 100).await;
+
+        // (a) Normalisation tour 1.
+        let (status, body) = post_query(&test.app, "token-a", "tenant-a", question_body()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fake.calls(), 2, "deux appels, relance comprise");
+        assert_eq!(body["relaunched"], false, "{body}");
+        assert!(body["refusal"].is_null(), "{body}");
+        assert_eq!(body["answer"]["figures"][0]["value_xof"], "59000");
+        assert_eq!(
+            body["sources"][0]["params"],
+            json!({"from": "2026-12-01", "to": "2026-12-31"}),
+            "paramètres normalisés exécutés et audités"
+        );
+        assert_eq!(body["reads_refused"].as_array().map(Vec::len), Some(0));
+
+        // (b) Relance correction de paramètres.
+        let (status, body) = post_query(&test.app, "token-a", "tenant-a", question_body()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fake.calls(), 4, "relance comprise, jamais trois appels");
+        assert_eq!(body["relaunched"], true, "{body}");
+        assert!(body["refusal"].is_null(), "{body}");
+        assert_eq!(body["answer"]["citations"][0]["reader"], "balance");
+        assert!(
+            body["answer"]["figures"]
+                .as_array()
+                .is_some_and(|figures| figures.iter().any(|figure| {
+                    figure["label"] == "Total débit de la période" && figure["value_xof"] == "59000"
+                })),
+            "{body}"
+        );
+        assert_eq!(body["reads_refused"][0]["reader"], "balance");
+        assert_eq!(body["reads_refused"][0]["reason"], "invalid_params");
+        assert_eq!(
+            body["reads_refused"][0]["params"],
+            json!({"account_code": "401", "period": "décembre 2026"}),
+            "paramètres demandés visibles dans la réponse"
+        );
+        {
+            let prompts = fake.prompts.lock().expect("prompts");
+            assert!(
+                prompts[3].contains("RELANCE CORRECTION DE PARAMÈTRES"),
+                "{}",
+                prompts[3]
+            );
+            assert!(prompts[3].contains("décembre 2026"));
+            assert!(prompts[3].contains("account_code"));
+            assert!(prompts[3].len() <= MAX_CONTEXT_BYTES);
+            assert!(!prompts[3].contains("999000"), "isolation tenant");
+        }
+
+        // (c) Lecteur inconnu seul : relance, `from` seul en
+        // JJ/MM/AAAA normalisé en mois complet.
+        let (_, body) = post_query(&test.app, "token-a", "tenant-a", question_body()).await;
+        assert_eq!(fake.calls(), 6);
+        assert_eq!(body["relaunched"], true, "{body}");
+        assert!(body["refusal"].is_null(), "{body}");
+        assert_eq!(body["reads_refused"][0]["reason"], "unknown_reader");
+        assert_eq!(
+            body["reads_refused"][0]["params"],
+            json!({"query": "SELECT 1"})
+        );
+        assert_eq!(
+            body["sources"][0]["params"],
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+
+        // (d) `not_found` à l'exécution : relance de correction.
+        let (_, body) = post_query(&test.app, "token-a", "tenant-a", question_body()).await;
+        assert_eq!(fake.calls(), 8);
+        assert_eq!(body["relaunched"], true, "{body}");
+        assert!(body["refusal"].is_null(), "{body}");
+        assert_eq!(body["reads_refused"][0]["reason"], "not_found");
+        assert_eq!(
+            body["reads_refused"][0]["params"],
+            json!({"third_party_id": "inconnu"})
+        );
+        assert_eq!(body["sources"][0]["reader"], "tiers");
+        assert_eq!(body["quota"]["used_today"], 4, "un compteur par question");
+
+        // Audit : une ligne par question, `reads_refused` enrichi
+        // des paramètres, `relaunched` inchangé dans sa forme.
+        let audits = audit_rows(&test.pool).await;
+        assert_eq!(audits.len(), 4);
+        assert!(
+            audits[0].1.contains("\"relaunched\":false"),
+            "{}",
+            audits[0].1
+        );
+        assert!(
+            audits[1].1.contains("\"relaunched\":true"),
+            "{}",
+            audits[1].1
+        );
+        assert!(
+            audits[1].1.contains("reads_refused_before_reads"),
+            "{}",
+            audits[1].1
+        );
+        assert!(audits[1].1.contains("décembre 2026"), "{}", audits[1].1);
+        assert!(audits[1].1.contains("account_code"), "{}", audits[1].1);
+        assert!(!audits[1].1.contains("token-a"));
         let _ = std::fs::remove_file(&test.db_path);
     }
 

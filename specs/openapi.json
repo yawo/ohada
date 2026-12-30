@@ -7806,7 +7806,7 @@
       "post": {
         "operationId": "copilotQuery",
         "summary": "Copilot en lecture : question sourcée, carte d'action HITL éventuelle",
-        "description": "Exige le scope read ; tenant pris dans le principal, 403 copilot_tenant_mismatch si le chemin diffère. Session démo exclue : 403 copilot_demo_session, aucun compteur consommé. Flag OHADA_COPILOT_ENABLED fermé ou client Gemini inexploitable : 503 copilot_not_configured. Une question, une réponse, aucun streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés (balance, etats, tva, ecritures, hitl, tiers, exercices) exécutés par le serveur, deux appels modèle au plus, relance comprise : si le tour 1 cite une source non fournie (src-N) ou aucune sans demander de lecture, le serveur relance une fois avec consigne de lecture explicite, exécute les lectures validées et synthétise la réponse sourcée depuis leurs charges (relaunched: true), sans troisième appel ; les lectures refusées sont nommées dans reads_refused (ex. balance invalid_params) et affichées par le tiroir. Chaque figure est vérifiée à l'identique dans sa source ; un montant libre dans le texte remplace la réponse par un refus COPILOT_AMOUNT_UNVERIFIED, sans citation valide par COPILOT_UNCITED. Plafond quotidien par dossier (OHADA_COPILOT_DAILY_QUESTIONS, défaut 100, jour UTC) : 429 copilot_daily_cap. Contexte invalide (route hors application, entité ou sélection hors dossier, question ou historique hors bornes) : 400 copilot_invalid_context. Échec du modèle : 502 copilot_model_failed. Aucune écriture comptable depuis cette route, aucun historique serveur. La réponse peut porter une carte d'action HITL (action_proposal, #222) : proposition du modèle limitée à task_id/action/justification (vocabulaire fermé approve_hitl_task/correct_hitl_task/reject_hitl_task, compte/montant/ligne refusés 400 copilot_action_out_of_scope), éligibilité calculée par le serveur (dossier BLOCKED jamais approuvable, copilot_action_ineligible ; tâche inconnue ou autre dossier : action_refusal copilot_action_unknown_task, aucune carte), lignes/montants/motifs/policy_id/seuils lus en base, audit COPILOT_ACTION_PROPOSED. L'exécution se fait par le clic via les routes HITL existantes (scope hitl) ; scope read seul : carte annoncée non exécutable.",
+        "description": "Exige le scope read ; tenant pris dans le principal, 403 copilot_tenant_mismatch si le chemin diffère. Session démo exclue : 403 copilot_demo_session, aucun compteur consommé. Flag OHADA_COPILOT_ENABLED fermé ou client Gemini inexploitable : 503 copilot_not_configured. Une question, une réponse, aucun streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés (balance, etats, tva, ecritures, hitl, tiers, exercices) exécutés par le serveur, deux appels modèle au plus, relance comprise : si le tour 1 cite une source non fournie (src-N) ou aucune sans demander de lecture, ou si toutes les lectures demandées sont refusées (invalid_params, unknown_reader, not_found), le serveur relance une fois avec consigne explicite (lecture forcée ou correction de paramètres, reads_refused dans le contexte), exécute les lectures validées et synthétise la réponse sourcée depuis leurs charges (relaunched: true), sans troisième appel ; les formes usuelles de période sont normalisées avant validation (period YYYY-MM, JJ/MM/AAAA, from ou to seul : mois complet, mêmes bornes) ; les lectures refusées sont nommées dans reads_refused avec les paramètres demandés bornés (ex. balance invalid_params, params period) et affichées par le tiroir. Chaque figure est vérifiée à l'identique dans sa source ; un montant libre dans le texte remplace la réponse par un refus COPILOT_AMOUNT_UNVERIFIED, sans citation valide par COPILOT_UNCITED. Plafond quotidien par dossier (OHADA_COPILOT_DAILY_QUESTIONS, défaut 100, jour UTC) : 429 copilot_daily_cap. Contexte invalide (route hors application, entité ou sélection hors dossier, question ou historique hors bornes) : 400 copilot_invalid_context. Échec du modèle : 502 copilot_model_failed. Aucune écriture comptable depuis cette route, aucun historique serveur. La réponse peut porter une carte d'action HITL (action_proposal, #222) : proposition du modèle limitée à task_id/action/justification (vocabulaire fermé approve_hitl_task/correct_hitl_task/reject_hitl_task, compte/montant/ligne refusés 400 copilot_action_out_of_scope), éligibilité calculée par le serveur (dossier BLOCKED jamais approuvable, copilot_action_ineligible ; tâche inconnue ou autre dossier : action_refusal copilot_action_unknown_task, aucune carte), lignes/montants/motifs/policy_id/seuils lus en base, audit COPILOT_ACTION_PROPOSED. L'exécution se fait par le clic via les routes HITL existantes (scope hitl) ; scope read seul : carte annoncée non exécutable.",
         "security": [
           {
             "bearerAuth": []
@@ -17719,7 +17719,8 @@
           "type": "object",
           "required": [
             "reader",
-            "reason"
+            "reason",
+            "params"
           ],
           "properties": {
             "reader": {
@@ -17735,6 +17736,11 @@
                 "not_found",
                 "reader_failed"
               ]
+            },
+            "params": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "Paramètres demandés, bornés (10 entrées, 512 octets sérialisés, sans caractère de contrôle), affichés par le tiroir (#228)"
             }
           }
         },
@@ -17963,7 +17969,7 @@
             },
             "relaunched": {
               "type": "boolean",
-              "description": "Vrai si le tour 1 a été relancé une fois avec consigne de lecture forcée (#224) ; deux appels modèle au plus dans tous les cas"
+              "description": "Vrai si le tour 1 a été relancé une fois (#224 lecture forcée, #228 lectures toutes refusées) ; deux appels modèle au plus dans tous les cas"
             },
             "model": {
               "type": "string"

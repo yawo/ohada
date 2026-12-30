@@ -7145,13 +7145,34 @@ async fn pg_smoke_copilot_query() -> Result<()> {
                     "next_reads": [], "insufficient_data": false
                 })
                 .to_string(),
+                // #228 : balance aux paramètres refusés, relance
+                // de correction, réponse synthétisée sourcée.
+                serde_json::json!({
+                    "answer_markdown": "",
+                    "figures": [], "citations": [],
+                    "next_reads": [
+                        {"reader": "balance",
+                         "params": {"period": "décembre 2026", "account_code": "401"}}
+                    ],
+                    "insufficient_data": false
+                })
+                .to_string(),
+                serde_json::json!({
+                    "answer_markdown": "",
+                    "figures": [], "citations": [],
+                    "next_reads": [
+                        {"reader": "balance", "params": {"period": "2026-12"}}
+                    ],
+                    "insufficient_data": false
+                })
+                .to_string(),
             ]
             .into(),
         ),
     });
-    // Plafond 4 : la cinquième question du dossier est refusée 429.
+    // Plafond 5 : la sixième question du dossier est refusée 429.
     let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
-        .with_copilot_config(api_server::CopilotConfig::new(true, 4, Some(fake)));
+        .with_copilot_config(api_server::CopilotConfig::new(true, 5, Some(fake)));
     let token = Uuid::new_v4().simple().to_string();
     let other_token = Uuid::new_v4().simple().to_string();
     state
@@ -7192,7 +7213,7 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     assert_eq!(answer["answer"]["figures"][0]["value_xof"], "59000");
     assert_eq!(answer["sources"].as_array().map(Vec::len), Some(2));
     assert_eq!(answer["quota"]["used_today"], 1);
-    assert_eq!(answer["quota"]["limit_today"], 4);
+    assert_eq!(answer["quota"]["limit_today"], 5);
 
     // Refus inter-dossier, sans consommer le compteur.
     let (status, refused) = request(
@@ -7279,6 +7300,41 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert_eq!(refused["error"], "copilot_invalid_context");
 
+    // #228 sur PostgreSQL : balance refusée (period en texte,
+    // account_code), relance de correction, period normalisée,
+    // réponse synthétisée sourcée, paramètres du refus visibles.
+    let (status, answer) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["relaunched"], true, "{answer}");
+    assert!(answer["refusal"].is_null(), "{answer}");
+    assert_eq!(answer["reads_refused"][0]["reader"], "balance");
+    assert_eq!(answer["reads_refused"][0]["reason"], "invalid_params");
+    assert_eq!(
+        answer["reads_refused"][0]["params"]["account_code"], "401",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["sources"][0]["params"],
+        serde_json::json!({"from": "2026-12-01", "to": "2026-12-31"}),
+        "{answer}"
+    );
+    assert!(
+        answer["answer"]["figures"]
+            .as_array()
+            .is_some_and(|figures| figures.iter().any(|figure| {
+                figure["label"] == "Total débit de la période" && figure["value_xof"] == "59000"
+            })),
+        "{answer}"
+    );
+    assert_eq!(answer["quota"]["used_today"], 5);
+
     let (status, capped) = request(
         app,
         &token,
@@ -7289,9 +7345,9 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{capped}");
     assert_eq!(capped["error"], "copilot_daily_cap");
-    assert_eq!(capped["quota"]["used_today"], 4);
+    assert_eq!(capped["quota"]["used_today"], 5);
 
-    // Audit : une ligne par question traitée du dossier (4 réponses
+    // Audit : une ligne par question traitée du dossier (5 réponses
     // + 1 plafond), aucune pour les refus inter-dossier/contexte.
     let audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_log WHERE action = 'COPILOT_QUERY' AND tenant_id = $1",
@@ -7299,7 +7355,7 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     .bind(&tenant)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(audits, 5);
+    assert_eq!(audits, 6);
     Ok(())
 }
 
