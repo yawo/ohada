@@ -628,6 +628,80 @@ fn decode_base64(value: &str) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
+/// Forme d'une empreinte annoncée, sans jamais porter sa valeur :
+/// longueur, alphabet, blancs, padding, résultat du décodage.
+/// temporaire, #233
+#[derive(Debug, PartialEq, Eq)]
+struct FingerprintShape {
+    len: usize,
+    alphabet: &'static str,
+    whitespace: bool,
+    padding: bool,
+    decoded_len: Option<usize>,
+}
+
+impl std::fmt::Display for FingerprintShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "len={},alphabet={},blancs={},padding={},decode=",
+            self.len, self.alphabet, self.whitespace, self.padding
+        )?;
+        match self.decoded_len {
+            Some(len) => write!(f, "ok:{len}"),
+            None => write!(f, "echec"),
+        }
+    }
+}
+
+/// temporaire, #233 : classer la forme annoncée pour trancher
+/// URL-safe/hexadécimal contre fichier réellement différent,
+/// sans journaliser l'empreinte elle-même.
+fn fingerprint_shape(value: &str) -> FingerprintShape {
+    let core = value.trim().trim_end_matches('=');
+    let standard_only = core.chars().any(|c| matches!(c, '+' | '/'));
+    let url_safe_only = core.chars().any(|c| matches!(c, '-' | '_'));
+    let base64_chars = |extra: &[char]| {
+        !core.is_empty()
+            && core
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+    };
+    let alphabet = if core.len() == 64 && core.chars().all(|c| c.is_ascii_hexdigit()) {
+        "hex"
+    } else if standard_only && url_safe_only && base64_chars(&['+', '/', '-', '_']) {
+        "mixte"
+    } else if url_safe_only && base64_chars(&['-', '_']) {
+        "base64-url-safe"
+    } else if base64_chars(&['+', '/']) {
+        "base64-standard"
+    } else {
+        "inconnu"
+    };
+    FingerprintShape {
+        len: value.chars().count(),
+        alphabet,
+        whitespace: value.chars().any(char::is_whitespace),
+        padding: value.ends_with('='),
+        decoded_len: decode_base64(value).map(|decoded| decoded.len()),
+    }
+}
+
+/// temporaire, #233 : ligne de diagnostic du refus
+/// `SHA256_MISMATCH`, formes des deux empreintes annoncées et
+/// longueur de l'empreinte recalculée, jamais une valeur.
+fn sha256_diag_line(webhook: Option<&str>, graph: Option<&str>) -> String {
+    let shape = |value: Option<&str>| match value {
+        Some(value) => fingerprint_shape(value).to_string(),
+        None => "absent".to_owned(),
+    };
+    format!(
+        "whatsapp_meta sha256_diag webhook={} graph={} computed_len=32",
+        shape(webhook),
+        shape(graph)
+    )
+}
+
 /// `GET /webhooks/whatsapp` : vérification d'URL Meta. Flag fermé
 /// `503`, paramètre manquant `400`, mode autre que `subscribe`
 /// `400`, token faux `403` (comparaison à temps constant),
@@ -811,7 +885,18 @@ async fn process_message(
     {
         match decode_base64(announced) {
             Some(expected) if expected.as_slice() == computed.as_slice() => {}
-            _ => return refused("SHA256_MISMATCH", Some(&sender)),
+            _ => {
+                // temporaire, #233 : formes annoncées seulement,
+                // refus et réponse inchangés.
+                eprintln!(
+                    "{}",
+                    sha256_diag_line(
+                        message.sha256.as_deref(),
+                        download.announced_sha256.as_deref()
+                    )
+                );
+                return refused("SHA256_MISMATCH", Some(&sender));
+            }
         }
     }
     // Remise à l'intake #176 par la fonction partagée : quota,
@@ -1153,5 +1238,57 @@ mod tests {
         for invalid in ["", "a", "aGVsbG8*", "===="] {
             assert_eq!(decode_base64(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn fingerprint_shape_classifies_without_leaking_value() {
+        // temporaire, #233
+        let standard = fingerprint_shape("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
+        assert_eq!(
+            standard,
+            FingerprintShape {
+                len: 44,
+                alphabet: "base64-standard",
+                whitespace: false,
+                padding: true,
+                decoded_len: Some(32),
+            }
+        );
+        assert_eq!(
+            fingerprint_shape("U29tZVN0cmluZzMyQnl0ZXM=").alphabet,
+            "base64-standard"
+        );
+        let url_safe = fingerprint_shape("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU=");
+        assert_eq!(url_safe.alphabet, "base64-url-safe");
+        assert_eq!(url_safe.decoded_len, None);
+        // Hexadécimal 64 : décodé comme base64 en 48 octets, la
+        // forme journalisée distingue les deux causes.
+        let hex =
+            fingerprint_shape("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex.alphabet, "hex");
+        assert_eq!(hex.len, 64);
+        assert_eq!(hex.decoded_len, Some(48));
+        assert_eq!(fingerprint_shape("").alphabet, "inconnu");
+        assert_eq!(fingerprint_shape("").decoded_len, None);
+        assert_eq!(fingerprint_shape("a").len, 1);
+        assert_eq!(fingerprint_shape("a").decoded_len, None);
+        let newline = fingerprint_shape("aGVsbG8=\n");
+        assert!(newline.whitespace);
+        assert!(!newline.padding);
+        let trailing = fingerprint_shape("aGVsbG8= ");
+        assert!(trailing.whitespace);
+        assert_eq!(trailing.decoded_len, Some(5));
+        assert_eq!(fingerprint_shape("aGVs+bG8-_").alphabet, "mixte");
+        assert_eq!(fingerprint_shape("empreinte-é").alphabet, "inconnu");
+        // La ligne ne porte aucune valeur annoncée.
+        let announced = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let line = sha256_diag_line(Some(announced), None);
+        assert_eq!(
+            line,
+            "whatsapp_meta sha256_diag webhook=len=44,alphabet=base64-standard,\
+             blancs=false,padding=true,decode=ok:32 graph=absent computed_len=32"
+        );
+        assert!(!line.contains(announced));
+        assert!(!line.contains("47DEQpj8"));
     }
 }
