@@ -154,6 +154,9 @@
     "/tenants/{tenant_id}/cash-registers/{register_id}/counts/{count_id}/variance/post": [
       "post"
     ],
+    "/tenants/{tenant_id}/copilot/query": [
+      "post"
+    ],
     "/tenants/{tenant_id}/depreciations/{period}": [
       "get",
       "post"
@@ -419,6 +422,13 @@
     "CashVarianceResult",
     "CloseFiscalYearRequest",
     "ClosePeriodRequest",
+    "CopilotCitation",
+    "CopilotFigure",
+    "CopilotQueryRequest",
+    "CopilotQueryResponse",
+    "CopilotQuota",
+    "CopilotRefusedRead",
+    "CopilotSource",
     "CorrectionLineInput",
     "CorrectionRequest",
     "CorrectionResponse",
@@ -595,5 +605,5 @@
     "WhatsAppIntakeResponse",
     "XofAmount"
   ],
-  "sha256_canonical": "9bad44cd67065259bc542b0f37193066083871e9e2942246eafe75f03476fd51"
+  "sha256_canonical": "9c4c173e922b7f4eb37cfd34987a5fcc6b6fef6455f5c67b03cab9a6ab4ab872"
 }

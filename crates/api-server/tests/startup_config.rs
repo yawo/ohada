@@ -437,3 +437,32 @@ fn whatsapp_meta_disabled_or_valid_passes_config_control() {
         );
     }
 }
+
+#[test]
+fn copilot_invalid_config_refused_before_database() {
+    // #221 : flag illisible, plafond illisible ou nul, flag ouvert
+    // sans client Gemini exploitable (aucune clé dans l'env de
+    // test) bloquent le démarrage avant la DB.
+    for envs in [
+        vec![("OHADA_COPILOT_ENABLED", "oui")],
+        vec![("OHADA_COPILOT_DAILY_QUESTIONS", "beaucoup")],
+        vec![("OHADA_COPILOT_DAILY_QUESTIONS", "0")],
+        vec![("OHADA_COPILOT_ENABLED", "true")],
+        vec![
+            ("OHADA_COPILOT_ENABLED", "true"),
+            ("OHADA_AI_PROVIDER", "autre"),
+        ],
+    ] {
+        let output = run(&envs);
+        assert!(!output.status.success(), "{envs:?} accepté");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid startup configuration"),
+            "{envs:?} : {stderr}"
+        );
+        assert!(
+            stderr.contains("OHADA_COPILOT") || stderr.contains("OHADA_AI_PROVIDER"),
+            "{envs:?} : {stderr}"
+        );
+    }
+}

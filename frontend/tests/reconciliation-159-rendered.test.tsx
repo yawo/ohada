@@ -241,7 +241,7 @@ test("groupes, tri, compteurs filtrés, pays TG, aucune lecture de détail avant
   expect(within(nav).getByRole("link", { name: "Rapprochement" }).getAttribute("aria-current")).toBe("page")
   expect(await screen.findByText("Togo")).toBeTruthy()
   expect(screen.queryByText("Côte d’Ivoire")).toBeNull()
-  expect(screen.getByRole("button", { name: /Copilot \(Phase 3\)/ })).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Copilot" })).toBeTruthy()
   expect(document.body.textContent).not.toContain("Données fictives")
   expect(document.body.textContent).not.toContain("Maquette statique")
   expect(await screen.findByText("6 lignes sur la période")).toBeTruthy()

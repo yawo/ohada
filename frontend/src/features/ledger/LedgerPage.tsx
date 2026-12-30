@@ -8,7 +8,7 @@
 // extourne + remplacement. Le frontend ne comptabilise jamais
 // directement ; aucun montant n'est converti en flottant.
 
-import { useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import Decimal from "decimal.js"
 import { Link } from "react-router-dom"
@@ -38,6 +38,10 @@ import {
   type ReversalResponse,
 } from "./entries.ts"
 import { EntryForm } from "./EntryForm.tsx"
+import {
+  clearCopilotSelection,
+  publishCopilotSelection,
+} from "@/components/copilot/copilotContext.ts"
 import { applyEntryFilters, canReverseEntry, type DraftInput } from "./validation.ts"
 
 const PAGE_SIZE = 100 // Plafond du serveur, la taille gouverne aussi les offsets.
@@ -244,6 +248,21 @@ function Ledger({ tenantId, canWrite }: { tenantId: string; canWrite: boolean })
           visibleEntries.some((entry) => entry.id === requestedSelectedId)
         ? requestedSelectedId
         : (visibleEntries[0]?.id ?? null)
+
+  // Contexte Copilot (#221) : l'écriture sélectionnée est publiée
+  // comme entité de l'écran, purgée au démontage.
+  useEffect(() => {
+    publishCopilotSelection(
+      selectedId === null
+        ? null
+        : {
+            entityType: "journal_entry",
+            entityId: selectedId,
+            selectedIds: [selectedId],
+          },
+    )
+    return () => clearCopilotSelection()
+  }, [selectedId])
 
   const detailQuery = useQuery({
     queryKey: ["ledger", tenantId, "entry", selectedId],

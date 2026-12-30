@@ -7005,3 +7005,199 @@ async fn pg_smoke_fiscal_year_package() -> Result<()> {
     assert!(bytes.starts_with(b"PK"));
     Ok(())
 }
+
+/// #221 sur PostgreSQL 17 : question Copilot sourcée (lecteurs
+/// balance + hitl), compteur quotidien incrémenté, audit, refus
+/// inter-dossier, plafond atteint. Client Gemini simulé, données
+/// fictives, suffixe unique par run, passe seul sur base fraîche.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_copilot_query() -> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct CopilotGemini {
+        queue: Mutex<VecDeque<String>>,
+    }
+    impl ai_pipeline::GeminiClient for CopilotGemini {
+        fn extract(
+            &self,
+            _request: ai_pipeline::GeminiRequest<'_>,
+        ) -> Result<String, ai_pipeline::PipelineError> {
+            self.queue
+                .lock()
+                .expect("queue")
+                .pop_front()
+                .ok_or(ai_pipeline::PipelineError::GeminiClient)
+        }
+        fn model_name(&self, _model: ai_pipeline::GeminiModel) -> &str {
+            "gemini-fictif-pg"
+        }
+    }
+
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke copilot: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-copilot-{s}");
+    let other_tenant = format!("other-copilot-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet copilot PG', 'TG', 'now'),
+                ('{other_tenant}', 'Autre cabinet PG', 'TG', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'VE', 'Ventes', 'SALES'),
+                ('{tenant}', 'HA', 'Achats', 'PURCHASES');
+         INSERT INTO journal_entries
+           (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('sale-{s}', '{tenant}', 'VE', '2026-12-05', 'vente fictive', 'PENDING_HITL', 'now'),
+                ('pending-{s}', '{tenant}', 'HA', '2026-12-06', 'achat en attente', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+           (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+         VALUES ('sale-{s}-a', 'sale-{s}', 1, '411', 59000, 0, 'THIRD_PARTY', '{tenant}'),
+                ('sale-{s}-b', 'sale-{s}', 2, '702', 0, 50000, 'PRINCIPAL', '{tenant}'),
+                ('sale-{s}-c', 'sale-{s}', 3, '4431', 0, 9000, 'VAT_OUTPUT', '{tenant}'),
+                ('pending-{s}-a', 'pending-{s}', 1, '602', 10000, 0, 'PRINCIPAL', '{tenant}'),
+                ('pending-{s}-b', 'pending-{s}', 2, '401', 0, 10000, 'THIRD_PARTY', '{tenant}');
+         UPDATE journal_entries SET status = 'POSTED', posted_at = '2026-12-05'
+         WHERE id = 'sale-{s}';
+         INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at)
+         VALUES ('task-{s}', '{tenant}', 'pending-{s}', 'OPEN', 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let fake = Arc::new(CopilotGemini {
+        queue: Mutex::new(
+            [
+                serde_json::json!({
+                    "answer_markdown": "",
+                    "figures": [], "citations": [],
+                    "next_reads": [
+                        {"reader": "balance", "params": {"from": "2026-12-01", "to": "2026-12-31"}},
+                        {"reader": "hitl", "params": {"status": "OPEN"}}
+                    ],
+                    "insufficient_data": false
+                })
+                .to_string(),
+                serde_json::json!({
+                    "answer_markdown": "Total débit de décembre, voir figures.",
+                    "figures": [{"label": "Total débit", "value_xof": "59000", "source_id": "src-1"}],
+                    "citations": [
+                        {"source_id": "src-1", "label": "Balance générale"},
+                        {"source_id": "src-2", "label": "File HITL"}
+                    ],
+                    "next_reads": [], "insufficient_data": false
+                })
+                .to_string(),
+                serde_json::json!({
+                    "answer_markdown": "Vous êtes sur l'écran du bilan.",
+                    "figures": [],
+                    "citations": [{"source_id": "screen", "label": "Écran"}],
+                    "next_reads": [], "insufficient_data": false
+                })
+                .to_string(),
+            ]
+            .into(),
+        ),
+    });
+    // Plafond 2 : la troisième question du dossier est refusée 429.
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
+        .with_copilot_config(api_server::CopilotConfig::new(true, 2, Some(fake)));
+    let token = Uuid::new_v4().simple().to_string();
+    let other_token = Uuid::new_v4().simple().to_string();
+    state
+        .bootstrap_tokens(vec![
+            TenantCredential {
+                tenant_id: tenant.clone(),
+                actor_id: "pg-copilot".to_owned(),
+                token: token.clone(),
+                scopes: vec![ApiScope::Read],
+                country_code: None,
+            },
+            TenantCredential {
+                tenant_id: other_tenant.clone(),
+                actor_id: "pg-copilot-other".to_owned(),
+                token: other_token.clone(),
+                scopes: vec![ApiScope::Read],
+                country_code: None,
+            },
+        ])
+        .await?;
+    let app = router(state);
+    let body = serde_json::json!({
+        "question": "Quel est le total débit de décembre ?",
+        "history": [],
+        "context": {"route": "/etats/bilan"}
+    })
+    .to_string();
+
+    let (status, answer) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["answer"]["figures"][0]["value_xof"], "59000");
+    assert_eq!(answer["sources"].as_array().map(Vec::len), Some(2));
+    assert_eq!(answer["quota"]["used_today"], 1);
+    assert_eq!(answer["quota"]["limit_today"], 2);
+
+    // Refus inter-dossier, sans consommer le compteur.
+    let (status, refused) = request(
+        app.clone(),
+        &other_token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], "copilot_tenant_mismatch");
+
+    let (status, answer) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["quota"]["used_today"], 2);
+
+    let (status, capped) = request(
+        app,
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{capped}");
+    assert_eq!(capped["error"], "copilot_daily_cap");
+    assert_eq!(capped["quota"]["used_today"], 2);
+
+    // Audit : une ligne par question traitée du dossier (2 réponses
+    // + 1 plafond), aucune pour le refus inter-dossier.
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'COPILOT_QUERY' AND tenant_id = $1",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audits, 3);
+    Ok(())
+}

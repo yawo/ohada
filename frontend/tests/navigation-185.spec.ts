@@ -136,7 +136,7 @@ async function assertBar(page: Page, activeLabel: string, width: number) {
   await expect(header.getByText("Ohada", { exact: true })).toBeVisible()
   await expect(header.getByText("Togo")).toBeVisible()
   await expect(header.getByText(TENANT)).toBeVisible()
-  await expect(header.getByRole("button", { name: /Copilot \(Phase 3\)/ })).toBeVisible()
+  await expect(header.getByRole("button", { name: "Copilot" })).toBeVisible()
   const report = await page.evaluate(() => {
     const boxes = [...document.querySelectorAll("header nav a, header button")]
       .map((el) => {

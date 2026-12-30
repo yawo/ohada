@@ -47,6 +47,8 @@ export type TenantContext = {
   cabinetOperator: boolean
   /** Adhésion au dossier actif retirée : retour au sélecteur. */
   activeDossierRemoved: boolean
+  /** Copilot en lecture actif (#221), provenance /me ; faux avant réponse. */
+  copilotEnabled: boolean
 }
 
 export const meQueryKey = (version: number) => ["api", "me", version] as const
@@ -89,5 +91,6 @@ export function useTenant(): TenantContext {
     dossiers: identity?.dossiers ?? [],
     cabinetOperator: identity?.cabinet_operator ?? false,
     activeDossierRemoved: identity?.active_dossier_removed ?? false,
+    copilotEnabled: identity?.copilot_enabled ?? false,
   }
 }

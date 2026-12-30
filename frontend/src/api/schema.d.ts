@@ -2315,6 +2315,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/tenants/{tenant_id}/copilot/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Copilot en lecture : question sourcée sur les données du dossier
+         * @description Exige le scope read ; tenant pris dans le principal, 403 copilot_tenant_mismatch si le chemin diffère. Session démo exclue : 403 copilot_demo_session, aucun compteur consommé. Flag OHADA_COPILOT_ENABLED fermé ou client Gemini inexploitable : 503 copilot_not_configured. Une question, une réponse, aucun streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés (balance, etats, tva, ecritures, hitl, tiers, exercices) exécutés par le serveur, deux appels modèle au plus. Chaque figure est vérifiée à l'identique dans sa source ; un montant libre dans le texte remplace la réponse par un refus COPILOT_AMOUNT_UNVERIFIED, sans citation valide par COPILOT_UNCITED. Plafond quotidien par dossier (OHADA_COPILOT_DAILY_QUESTIONS, défaut 100, jour UTC) : 429 copilot_daily_cap. Contexte invalide (route hors application, entité ou sélection hors dossier, question ou historique hors bornes) : 400 copilot_invalid_context. Échec du modèle : 502 copilot_model_failed. Aucune écriture comptable, aucun historique serveur.
+         */
+        post: operations["copilotQuery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2325,6 +2345,7 @@ export interface components {
             period?: string;
             controls?: components["schemas"]["PeriodControl"][];
             warnings?: string[];
+            quota?: components["schemas"]["CopilotQuota"];
         };
         /**
          * @description Montant XOF (i64, FCFA, 0 decimales) serialise en string. En entree, un entier JSON reste accepte.
@@ -2975,6 +2996,8 @@ export interface components {
             cabinet_operator: boolean;
             /** @description Adhésion au dossier actif retirée : choisir un autre dossier */
             active_dossier_removed: boolean;
+            /** @description Copilot en lecture actif (#221) : flag ouvert et client Gemini exploitable ; faux = bouton grisé, route en 503 */
+            copilot_enabled: boolean;
         };
         TenantSettings: {
             tenant_id: string;
@@ -4831,6 +4854,91 @@ export interface components {
             controls: components["schemas"]["FiscalYearPackageControl"][];
             warnings: components["schemas"]["FiscalYearPackageWarning"][];
             disclaimer: string;
+        };
+        CopilotQuota: {
+            /**
+             * Format: int64
+             * @description Questions consommées aujourd'hui (UTC) par le dossier, celle-ci comprise
+             */
+            used_today: number;
+            /**
+             * Format: int64
+             * @description Plafond quotidien du dossier
+             */
+            limit_today: number;
+        };
+        CopilotQueryRequest: {
+            question: string;
+            /** @description Fil du navigateur, 3 tours au plus, jamais stocké côté serveur */
+            history?: {
+                /** @enum {string} */
+                role: "user" | "assistant";
+                content: string;
+            }[];
+            context: {
+                /** @description Route SPA courante, validée contre la liste de l'application */
+                route: string;
+                /** @enum {string|null} */
+                entity_type?: "journal_entry" | "hitl_task" | "third_party" | "fiscal_year" | "document" | "financial_account" | null;
+                /** @description Entité de l'écran, vérifiée dans le dossier */
+                entity_id?: string | null;
+                /** @description Période de l'écran (YYYY-MM ou YYYY-MM-DD) quand il en a une */
+                period?: string | null;
+                /** @description Sélection de l'écran, chaque identifiant vérifié dans le dossier */
+                selected_ids?: string[];
+            };
+        };
+        CopilotFigure: {
+            label: string;
+            value_xof: components["schemas"]["XofAmount"];
+            /** @description Source serveur où le montant existe à l'identique */
+            source_id: string;
+        };
+        CopilotCitation: {
+            source_id: string;
+            label: string;
+            /** @description Lecteur d'origine, ou screen pour le contexte d'écran */
+            reader: string;
+            /** @description Écran cité, navigation front */
+            route: string;
+        };
+        CopilotSource: {
+            source_id: string;
+            /** @enum {string} */
+            reader: "balance" | "etats" | "tva" | "ecritures" | "hitl" | "tiers" | "exercices";
+            params: Record<string, never>;
+            row_count: number;
+            /** @description Charge tronquée aux bornes, jamais en silence */
+            truncated: boolean;
+            route: string;
+        };
+        CopilotRefusedRead: {
+            reader: string;
+            /** @enum {string} */
+            reason: "unknown_reader" | "invalid_params" | "too_many_reads" | "duplicate_read" | "not_found" | "reader_failed";
+        };
+        CopilotQueryResponse: {
+            query_id: string;
+            answer: {
+                /** @description Texte sans montant libre ; les montants sont dans figures */
+                answer_markdown: string;
+                figures: components["schemas"]["CopilotFigure"][];
+                citations: components["schemas"]["CopilotCitation"][];
+                unverified_citations: boolean;
+                unverified_figures: boolean;
+            } | null;
+            refusal: {
+                /** @enum {string} */
+                reason: "COPILOT_AMOUNT_UNVERIFIED" | "COPILOT_UNCITED" | "COPILOT_INSUFFICIENT_DATA";
+                message_fr: string;
+                suggested_route: string;
+            } | null;
+            sources: components["schemas"]["CopilotSource"][];
+            reads_refused: components["schemas"]["CopilotRefusedRead"][];
+            model: string;
+            /** Format: int64 */
+            elapsed_ms: number;
+            quota: components["schemas"]["CopilotQuota"];
         };
     };
     responses: {
@@ -9135,6 +9243,63 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+        };
+    };
+    copilotQuery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifiant TEXT du tenant (doit correspondre au tenant du jeton) */
+                tenant_id: components["parameters"]["TenantId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CopilotQueryRequest"];
+            };
+        };
+        responses: {
+            /** @description Réponse sourcée ou refus nommé */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CopilotQueryResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description Plafond quotidien du dossier atteint (copilot_daily_cap, quota dans le corps) */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Modèle en échec ou sortie hors schéma (copilot_model_failed) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Copilot désactivé ou non configuré (copilot_not_configured) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
 }

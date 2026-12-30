@@ -36,12 +36,20 @@ export type ApiErrorKind = "unauthorized" | "forbidden" | "http" | "network"
 export class ApiError extends Error {
   readonly kind: ApiErrorKind
   readonly status: number | undefined
+  /** Compteur Copilot (#221) porté par une 429 `copilot_daily_cap`. */
+  readonly quota: { used_today: number; limit_today: number } | undefined
 
-  constructor(kind: ApiErrorKind, message: string, status?: number) {
+  constructor(
+    kind: ApiErrorKind,
+    message: string,
+    status?: number,
+    quota?: { used_today: number; limit_today: number },
+  ) {
     super(message)
     this.name = "ApiError"
     this.kind = kind
     this.status = status
+    this.quota = quota
   }
 }
 
@@ -450,4 +458,72 @@ export async function removeDossierMember(tenantId: string, identityId: string) 
       params: { path: { tenant_id: tenantId, identity_id: identityId } },
     }),
   )
+}
+
+/**
+ * POST /tenants/{id}/copilot/query (#221) : question sourcée en
+ * lecture. Contrairement à `callApi`, le code d'erreur nommé du
+ * serveur (`copilot_daily_cap`, `copilot_demo_session`, …) est
+ * conservé tel quel dans `ApiError.message` pour l'affichage en
+ * clair du tiroir, avec le compteur sur une 429. Le CSRF de
+ * session est posé par le client typé sur les POST.
+ */
+export async function queryCopilot(
+  tenantId: string,
+  body: {
+    question: string
+    history: Array<{ role: "user" | "assistant"; content: string }>
+    context: {
+      route: string
+      entity_type?:
+        | "journal_entry"
+        | "hitl_task"
+        | "third_party"
+        | "fiscal_year"
+        | "document"
+        | "financial_account"
+        | null
+      entity_id?: string | null
+      period?: string | null
+      selected_ids: string[]
+    }
+  },
+  signal?: AbortSignal,
+) {
+  const client = api()
+  let result
+  try {
+    result = await client.POST("/tenants/{tenant_id}/copilot/query", {
+      params: { path: { tenant_id: tenantId } },
+      body,
+      signal,
+    })
+  } catch (error) {
+    if (isApiError(error)) throw error
+    if (error instanceof Error && error.name === "AbortError") throw error
+    throw new ApiError(
+      "network",
+      error instanceof Error ? error.message : "Erreur reseau",
+    )
+  }
+  if (!result.response.ok || result.error !== undefined) {
+    const status = result.response.status
+    const code = result.error?.error
+    const kind: ApiErrorKind =
+      status === 401 ? "unauthorized" : status === 403 ? "forbidden" : "http"
+    throw new ApiError(
+      kind,
+      code !== undefined && code !== "" ? code : `Erreur API (${status})`,
+      status,
+      result.error?.quota,
+    )
+  }
+  if (result.data === undefined) {
+    throw new ApiError(
+      "http",
+      `Reponse API vide (${result.response.status})`,
+      result.response.status,
+    )
+  }
+  return result.data
 }
