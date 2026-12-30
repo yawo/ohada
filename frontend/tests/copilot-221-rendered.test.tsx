@@ -212,7 +212,13 @@ describe("CopilotDrawer #221", () => {
             ...answerBody(),
             answer: null,
             sources: [],
-            reads_refused: [{ reader: "balance", reason: "invalid_params" }],
+            reads_refused: [
+              {
+                reader: "balance",
+                reason: "invalid_params",
+                params: { period: "2026-12" },
+              },
+            ],
             relaunched: true,
             refusal: {
               reason: "COPILOT_UNCITED",
@@ -242,8 +248,11 @@ describe("CopilotDrawer #221", () => {
     fireEvent.click(screen.getByRole("button", { name: "Demander" }))
     await screen.findByText(/aucune source du dossier/)
     screen.getByRole("button", { name: "Ouvrir l'écran concerné" })
-    // #224 : la lecture refusée et son motif sont visibles.
-    screen.getByText("1 lecture refusée : balance (invalid_params)")
+    // #224/#228 : la lecture refusée, son motif et les
+    // paramètres demandés sont visibles, texte exact.
+    screen.getByText(
+      "1 lecture refusée : balance (invalid_params) : period=2026-12",
+    )
     fireEvent.change(field, { target: { value: "Encore ?" } })
     fireEvent.click(screen.getByRole("button", { name: "Demander" }))
     await screen.findByText(/Plafond quotidien atteint : 100 \/ 100/)

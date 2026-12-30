@@ -8,9 +8,12 @@
 //! l'identique dans la charge de leur source, aucun montant libre
 //! dans le texte, lecteurs et paramètres bornés, historique et
 //! question bornés. Le serveur (`api-server/src/copilot.rs`)
-//! exécute les lecteurs, le plafond, l'audit et la relance
-//! lecture forcée unique (#224, `needs_forced_reads` +
-//! `synthesized_answer`, deux appels au plus).
+//! exécute les lecteurs, le plafond, l'audit et les relances
+//! uniques (#224 lecture forcée, #228 lectures toutes refusées :
+//! `needs_forced_reads`, `needs_forced_reads_after_refusals`,
+//! `synthesized_answer`, deux appels au plus). Les formes
+//! usuelles de période sont normalisées avant validation
+//! (`normalize_period_params`, #228), sans relâcher aucune borne.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +37,11 @@ pub const READERS: [&str; 7] = [
 /// par lecteur, question et tours d'historique ≤ 500 caractères,
 /// trois tours d'historique au plus.
 pub const MAX_READS: usize = 3;
+/// Lectures demandées par tour au plus (#228) : au-delà, la
+/// sortie du modèle est hors schéma — les refus nommés et leurs
+/// paramètres bornés ne peuvent pas gonfler contexte, réponse ni
+/// audit sans borne.
+pub const MAX_NEXT_READS: usize = 10;
 pub const MAX_HISTORY_TURNS: usize = 3;
 pub const MAX_QUESTION_CHARS: usize = 500;
 pub const MAX_CONTEXT_BYTES: usize = 32 * 1024;
@@ -211,6 +219,9 @@ pub fn parse_model_answer(raw: &str) -> Result<ModelAnswer, &'static str> {
     }
     if answer.figures.len() > MAX_FIGURES || answer.citations.len() > MAX_CITATIONS {
         return Err("model answer has too many figures or citations");
+    }
+    if answer.next_reads.len() > MAX_NEXT_READS {
+        return Err("model answer has too many reads");
     }
     Ok(answer)
 }
@@ -481,9 +492,10 @@ pub fn validate_final_answer(answer: &ModelAnswer, sources: &[SourcePayload]) ->
 /// citation (`uncited_before_reads`), ou données insuffisantes
 /// déclarées sans avoir lu (`insufficient_before_reads`). Une
 /// réponse directe citant `screen` sans source inconnue n'est
-/// jamais relancée ; dès que `next_reads` est non vide, la
-/// validation des lectures (et leurs refus nommés) décide, sans
-/// relance. Au-delà du tour 1, jamais de relance : deux appels au
+/// jamais relancée ; dès que `next_reads` est non vide, ce motif
+/// ne s'applique pas — la relance sur lectures toutes refusées
+/// (#228, [`needs_forced_reads_after_refusals`]) décide alors.
+/// Au-delà du tour 1, jamais de relance : deux appels au
 /// plus par question, relance comprise.
 pub fn forced_reads_reason(answer: &ModelAnswer, turn: u8) -> Option<&'static str> {
     if turn != 1 || !answer.next_reads.is_empty() || answer.action_proposal.is_some() {
@@ -516,6 +528,25 @@ pub fn forced_reads_reason(answer: &ModelAnswer, turn: u8) -> Option<&'static st
 /// [`forced_reads_reason`] pour les motifs.
 pub fn needs_forced_reads(answer: &ModelAnswer, turn: u8) -> bool {
     forced_reads_reason(answer, turn).is_some()
+}
+
+/// Vrai si le tour 1 doit être relancé une fois parce que toutes
+/// les lectures demandées ont été refusées (#228) : au moins une
+/// lecture demandée, aucune acceptée, au moins un refus nommé
+/// (`invalid_params`, `unknown_reader`, ou `not_found` à
+/// l'exécution côté serveur). Le modèle voit `reads_refused`
+/// (motif et paramètres demandés) dans le contexte de relance et
+/// corrige ses paramètres. Faux dès qu'une lecture est acceptée
+/// (le tour 2 normal décide), faux sans lecture demandée (la
+/// relance #224 décide), faux au-delà du tour 1 : deux appels au
+/// plus par question, relance comprise, jamais de boucle.
+pub fn needs_forced_reads_after_refusals(
+    turn: u8,
+    requested: usize,
+    accepted: usize,
+    refused: usize,
+) -> bool {
+    turn == 1 && requested > 0 && accepted == 0 && refused > 0
 }
 
 /// Libellé français d'un lecteur, pour les citations et le résumé
@@ -691,11 +722,113 @@ pub fn synthesized_answer(sources: &[SourcePayload]) -> ModelAnswer {
     }
 }
 
-/// Une lecture refusée, nommée, jamais exécutée.
+/// Bornes des paramètres portés par un refus (#228) : dix
+/// entrées au plus, 512 octets sérialisés au plus, aucun
+/// caractère de contrôle — le refus reste diagnosticable sans
+/// devenir un canal de contexte.
+pub const MAX_REFUSED_PARAMS_ENTRIES: usize = 10;
+pub const MAX_REFUSED_PARAMS_BYTES: usize = 512;
+
+/// Une lecture refusée, nommée, jamais exécutée. `params` porte
+/// les paramètres demandés, bornés par
+/// [`bounded_refused_params`] (#228) : l'opérateur et le modèle
+/// relancé voient pourquoi la lecture a été refusée.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct RefusedRead {
     pub reader: String,
     pub reason: &'static str,
+    pub params: Value,
+}
+
+impl RefusedRead {
+    /// Refus nommé avec paramètres bornés ; lecteur tronqué sans
+    /// caractère de contrôle, comme les autres surfaces.
+    pub fn new(reader: &str, reason: &'static str, params: &Value) -> Self {
+        Self {
+            reader: reader
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect(),
+            reason,
+            params: bounded_refused_params(params),
+        }
+    }
+}
+
+/// Paramètres demandés, bornés pour l'affichage, l'audit et le
+/// contexte de relance (#228) : objet de dix entrées au plus,
+/// chaînes sans caractère de contrôle et tronquées, profondeur
+/// bornée, 512 octets sérialisés au plus. Un paramètre non-objet
+/// (nul, chaîne, tableau) devient un objet vide ou `value` : la
+/// forme portée est toujours un objet.
+pub fn bounded_refused_params(params: &Value) -> Value {
+    fn sanitize(value: &Value, depth: usize) -> Value {
+        match value {
+            Value::Object(map) if depth < 3 => Value::Object(
+                map.iter()
+                    .take(MAX_REFUSED_PARAMS_ENTRIES)
+                    .map(|(key, child)| {
+                        (
+                            key.chars()
+                                .filter(|c| !c.is_control())
+                                .take(64)
+                                .collect::<String>(),
+                            sanitize(child, depth + 1),
+                        )
+                    })
+                    .collect(),
+            ),
+            Value::Array(items) if depth < 3 => Value::Array(
+                items
+                    .iter()
+                    .take(MAX_REFUSED_PARAMS_ENTRIES)
+                    .map(|item| sanitize(item, depth + 1))
+                    .collect(),
+            ),
+            Value::String(text) => {
+                Value::String(text.chars().filter(|c| !c.is_control()).take(200).collect())
+            }
+            Value::Object(_) | Value::Array(_) => Value::String("…".to_owned()),
+            other => other.clone(),
+        }
+    }
+    let mut bounded = match sanitize(params, 0) {
+        Value::Object(map) => Value::Object(map),
+        Value::Null => Value::Object(serde_json::Map::new()),
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("value".to_owned(), other);
+            Value::Object(map)
+        }
+    };
+    // 512 octets sérialisés au plus : retirer les dernières
+    // entrées, puis tronquer la dernière chaîne restante.
+    while bounded.to_string().len() > MAX_REFUSED_PARAMS_BYTES {
+        let Value::Object(map) = &mut bounded else {
+            break;
+        };
+        if map.len() > 1 {
+            if let Some(key) = map.keys().next_back().cloned() {
+                map.remove(&key);
+                continue;
+            }
+        }
+        let shrunk = map.values_mut().any(|value| match value {
+            Value::String(text) if text.chars().count() > 16 => {
+                *text = text.chars().take(text.chars().count() / 2).collect();
+                true
+            }
+            _ => false,
+        });
+        if !shrunk {
+            let mut map = serde_json::Map::new();
+            map.insert("truncated".to_owned(), Value::Bool(true));
+            bounded = Value::Object(map);
+            break;
+        }
+    }
+    bounded
 }
 
 /// Date `YYYY-MM-DD` réelle.
@@ -746,7 +879,178 @@ fn params_object(params: &Value) -> Option<&serde_json::Map<String, Value>> {
     }
 }
 
-/// Paramètres bornés par lecteur. Toute clé inconnue, tout type
+/// Dernier jour réel d'un mois `YYYY-MM` validé.
+fn month_last_day(year: i64, month: i64) -> i64 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        _ => 28,
+    }
+}
+
+/// Bornes `from`/`to` du mois d'une date ISO validée.
+fn month_bounds_of(iso_date: &str) -> (String, String) {
+    let year: i64 = iso_date[..4].parse().unwrap_or(0);
+    let month: i64 = iso_date[5..7].parse().unwrap_or(1);
+    (
+        format!("{}-01", &iso_date[..7]),
+        format!("{}-{:02}", &iso_date[..7], month_last_day(year, month)),
+    )
+}
+
+/// Une forme de date usuelle du modèle (#228) ramenée en ISO :
+/// `YYYY-MM-DD` inchangée, `JJ/MM/AAAA` convertie, `YYYY-MM`
+/// ramenée au premier jour (borne `from`) ou au dernier jour
+/// (borne `to`). Toute autre forme, ou une date impossible,
+/// rend `None` : le refus `invalid_params` s'applique, rien
+/// n'est deviné.
+fn flexible_date(value: &str, is_end: bool) -> Option<String> {
+    let value = value.trim();
+    if valid_date(value) {
+        return Some(value.to_owned());
+    }
+    if valid_month(value) {
+        let (first, last) = month_bounds_of(&format!("{value}-01"));
+        return Some(if is_end { last } else { first });
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() == 10
+        && bytes[2] == b'/'
+        && bytes[5] == b'/'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 2 | 5) || byte.is_ascii_digit())
+    {
+        let iso = format!("{}-{}-{}", &value[6..10], &value[3..5], &value[..2]);
+        if valid_date(&iso) {
+            return Some(iso);
+        }
+    }
+    None
+}
+
+/// Valeur de la clé `period` (#228) ramenée à un intervalle :
+/// `YYYY-MM`, ou une date `YYYY-MM-DD` / `JJ/MM/AAAA` dont on
+/// prend le mois complet. Le langage naturel (« décembre 2026 »)
+/// n'est pas interprété côté serveur : `None`, refus nommé, la
+/// relance laisse le modèle corriger.
+fn period_bounds(value: &str) -> Option<(String, String)> {
+    let value = value.trim();
+    if valid_month(value) {
+        return Some(month_bounds_of(&format!("{value}-01")));
+    }
+    flexible_date(value, false).map(|iso| month_bounds_of(&iso))
+}
+
+/// Normalisation pure des paramètres de période (#228), avant
+/// la même validation bornée qu'aujourd'hui : on élargit les
+/// formes acceptées, on ne relâche aucune borne.
+///
+/// Pour les lecteurs à intervalle (`balance`, `etats`,
+/// `ecritures`) : clé `period` (`YYYY-MM` ou date du mois) →
+/// mois complet en `from`/`to` ; `from`/`to` en `YYYY-MM`,
+/// `JJ/MM/AAAA` ou `YYYY-MM-DD` → ISO ; `from` ou `to` seul →
+/// mois complet de la date fournie. `period` jointe à `from` ou
+/// `to` est ambiguë : refusée, jamais arbitrée. Pour `tiers`,
+/// `as_of` en `JJ/MM/AAAA` → ISO ; pour `tva`, `month` en
+/// `MM/AAAA` ou date du mois → `YYYY-MM`. Les autres clés sont
+/// conservées telles quelles : la validation refuse ensuite
+/// toute clé inconnue, rien n'est filtré en silence. `None` si
+/// une forme de période présente est ininterprétable ou
+/// impossible — le refus reste `invalid_params`.
+pub fn normalize_period_params(reader: &str, params: &Value) -> Option<Value> {
+    let Some(map) = params.as_object() else {
+        return Some(params.clone());
+    };
+    let mut normalized = map.clone();
+    match reader {
+        "balance" | "etats" | "ecritures" => {
+            if let Some(period) = map.get("period") {
+                if map.contains_key("from") || map.contains_key("to") {
+                    return None;
+                }
+                let (from, to) = period_bounds(period.as_str()?)?;
+                normalized.remove("period");
+                normalized.insert("from".to_owned(), Value::String(from));
+                normalized.insert("to".to_owned(), Value::String(to));
+                return Some(Value::Object(normalized));
+            }
+            let from = match map.get("from") {
+                Some(value) => Some(flexible_date(value.as_str()?, false)?),
+                None => None,
+            };
+            let to = match map.get("to") {
+                Some(value) => Some(flexible_date(value.as_str()?, true)?),
+                None => None,
+            };
+            // Une borne seule vaut le mois complet de la date
+            // fournie ; aucune borne : inchangé, la validation
+            // décide (`balance` refuse, `ecritures` tolère).
+            let (from, to) = match (from, to) {
+                (Some(from), Some(to)) => (Some(from), Some(to)),
+                (Some(from), None) => {
+                    let (_, last) = month_bounds_of(&from);
+                    (Some(from), Some(last))
+                }
+                (None, Some(to)) => {
+                    let (first, _) = month_bounds_of(&to);
+                    (Some(first), Some(to))
+                }
+                (None, None) => (None, None),
+            };
+            if let Some(from) = from {
+                normalized.insert("from".to_owned(), Value::String(from));
+            }
+            if let Some(to) = to {
+                normalized.insert("to".to_owned(), Value::String(to));
+            }
+            Some(Value::Object(normalized))
+        }
+        "tiers" => {
+            if let Some(as_of) = map.get("as_of") {
+                let iso = flexible_date(as_of.as_str()?, false)?;
+                // `YYYY-MM` seul n'est pas une date d'arrêté :
+                // seule une date complète est normalisée.
+                if valid_month(as_of.as_str()?.trim()) {
+                    return None;
+                }
+                normalized.insert("as_of".to_owned(), Value::String(iso));
+            }
+            Some(Value::Object(normalized))
+        }
+        "tva" => {
+            if let Some(month) = map.get("month") {
+                let text = month.as_str()?.trim();
+                let normalized_month = if valid_month(text) {
+                    text.to_owned()
+                } else if text.len() == 7
+                    && text.as_bytes()[2] == b'/'
+                    && text
+                        .bytes()
+                        .enumerate()
+                        .all(|(index, byte)| index == 2 || byte.is_ascii_digit())
+                {
+                    let candidate = format!("{}-{}", &text[3..7], &text[..2]);
+                    if !valid_month(&candidate) {
+                        return None;
+                    }
+                    candidate
+                } else {
+                    flexible_date(text, false)?[..7].to_owned()
+                };
+                normalized.insert("month".to_owned(), Value::String(normalized_month));
+            }
+            Some(Value::Object(normalized))
+        }
+        _ => Some(params.clone()),
+    }
+}
+
+/// Paramètres bornés par lecteur, appliqués aux paramètres
+/// normalisés (#228). Toute clé inconnue, tout type
 /// inattendu et toute valeur hors bornes refusent la lecture :
 /// rien n'est ignoré en silence, aucun paramètre ne vient du
 /// texte du dossier.
@@ -813,40 +1117,48 @@ fn valid_params(reader: &str, params: &Value) -> bool {
     }
 }
 
-/// Valide les lectures demandées : liste fermée, paramètres
-/// bornés, trois au plus, doublons exacts refusés. L'ordre du
-/// modèle est conservé pour les lectures retenues ; les refus
-/// sont nommés et listés, jamais exécutés.
+/// Valide les lectures demandées : liste fermée, paramètres de
+/// période normalisés (#228) puis bornés, trois au plus,
+/// doublons exacts après normalisation refusés. L'ordre du
+/// modèle est conservé pour les lectures retenues, portées avec
+/// leurs paramètres normalisés (ceux exécutés et audités) ; les
+/// refus sont nommés, portent les paramètres demandés bornés, et
+/// ne sont jamais exécutés.
 pub fn validate_reads(requests: &[ReadRequest]) -> (Vec<ReadRequest>, Vec<RefusedRead>) {
     let mut accepted: Vec<ReadRequest> = Vec::new();
     let mut refused: Vec<RefusedRead> = Vec::new();
     for request in requests {
-        let reader_label: String = request
-            .reader
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect();
+        let normalized = normalize_period_params(&request.reader, &request.params);
         let reason = if !READERS.contains(&request.reader.as_str()) {
             Some("unknown_reader")
-        } else if !valid_params(&request.reader, &request.params) {
+        } else if normalized
+            .as_ref()
+            .map_or(true, |params| !valid_params(&request.reader, params))
+        {
             Some("invalid_params")
         } else if accepted.len() >= MAX_READS {
             Some("too_many_reads")
         } else if accepted
             .iter()
-            .any(|kept| kept.reader == request.reader && kept.params == request.params)
+            .any(|kept| kept.reader == request.reader && Some(&kept.params) == normalized.as_ref())
         {
             Some("duplicate_read")
         } else {
             None
         };
-        match reason {
-            Some(reason) => refused.push(RefusedRead {
-                reader: reader_label,
-                reason,
+        match (reason, normalized) {
+            (Some(reason), _) => {
+                refused.push(RefusedRead::new(&request.reader, reason, &request.params))
+            }
+            (None, Some(params)) => accepted.push(ReadRequest {
+                reader: request.reader.clone(),
+                params,
             }),
-            None => accepted.push(request.clone()),
+            (None, None) => refused.push(RefusedRead::new(
+                &request.reader,
+                "invalid_params",
+                &request.params,
+            )),
         }
     }
     (accepted, refused)
@@ -937,6 +1249,12 @@ mod tests {
         )
         .is_err());
         assert!(parse_model_answer("pas du json").is_err());
+        // Lectures demandées bornées par tour (#228).
+        let many_reads = format!(
+            r#"{{"answer_markdown":"x","figures":[],"citations":[],"next_reads":[{}],"insufficient_data":false}}"#,
+            [r#"{"reader":"hitl","params":{}}"#; MAX_NEXT_READS + 1].join(",")
+        );
+        assert!(parse_model_answer(&many_reads).is_err());
     }
 
     #[test]
@@ -1280,8 +1598,8 @@ mod tests {
         // Réponse directe sourcée par l'écran : pas de relance.
         model.figures.clear();
         assert_eq!(forced_reads_reason(&model, 1), None);
-        // Lectures demandées (même invalides) : pas de relance, les
-        // refus de validation sont nommés et affichés.
+        // Lectures demandées (même invalides) : pas de relance
+        // #224 — la relance #228 sur refus décide à part.
         model.citations.clear();
         model.next_reads = vec![ReadRequest {
             reader: "balance".to_owned(),
@@ -1365,6 +1683,148 @@ mod tests {
             ValidatedAnswer::Refusal {
                 reason: "COPILOT_INSUFFICIENT_DATA"
             }
+        );
+    }
+
+    #[test]
+    fn refused_relaunch_only_turn_one_when_all_refused() {
+        // #228 : toutes refusées au tour 1 → relance unique.
+        assert!(needs_forced_reads_after_refusals(1, 1, 0, 1));
+        assert!(needs_forced_reads_after_refusals(1, 3, 0, 3));
+        // Une lecture acceptée : tour 2 normal, pas de relance.
+        assert!(!needs_forced_reads_after_refusals(1, 2, 1, 1));
+        // Aucune lecture demandée : relance #224, pas celle-ci.
+        assert!(!needs_forced_reads_after_refusals(1, 0, 0, 0));
+        // Tour 2 : jamais, deux appels au plus.
+        assert!(!needs_forced_reads_after_refusals(2, 1, 0, 1));
+    }
+
+    #[test]
+    fn period_forms_normalized_then_validated() {
+        let normalized = |reader: &str, params: Value| {
+            normalize_period_params(reader, &params).expect("forme interprétable")
+        };
+        // Clé period YYYY-MM → mois complet (cas préprod #228).
+        assert_eq!(
+            normalized("balance", json!({"period": "2026-12"})),
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+        // Février bissextile et non bissextile.
+        assert_eq!(
+            normalized("balance", json!({"period": "2024-02"}))["to"],
+            "2024-02-29"
+        );
+        assert_eq!(
+            normalized("balance", json!({"period": "2026-02"}))["to"],
+            "2026-02-28"
+        );
+        // JJ/MM/AAAA → ISO, des deux bornes.
+        assert_eq!(
+            normalized("balance", json!({"from": "01/12/2026", "to": "31/12/2026"})),
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+        // from seul → fin de mois ; to seul → début de mois.
+        assert_eq!(
+            normalized("balance", json!({"from": "2026-12-01"})),
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+        assert_eq!(
+            normalized("balance", json!({"to": "31/12/2026"})),
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+        // from/to en YYYY-MM : premier / dernier jour.
+        assert_eq!(
+            normalized("balance", json!({"from": "2026-12", "to": "2026-12"})),
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+        // period en date → mois complet de la date.
+        assert_eq!(
+            normalized("balance", json!({"period": "15/12/2026"})),
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+        // Ininterprétable, impossible, ambigu : refus, rien deviné.
+        for params in [
+            json!({"period": "décembre 2026"}),
+            json!({"period": "2026-13"}),
+            json!({"from": "31/02/2026", "to": "2026-12-31"}),
+            json!({"from": "2026-02-31", "to": "2026-12-31"}),
+            json!({"period": "2026-12", "from": "2026-12-01"}),
+            json!({"from": 20261201, "to": "2026-12-31"}),
+            // Multioctet : refus nommé, jamais de panique.
+            json!({"from": "éé/12/2026", "to": "2026-12-31"}),
+        ] {
+            assert_eq!(
+                normalize_period_params("balance", &params),
+                None,
+                "{params}"
+            );
+        }
+        // from > to après normalisation : validation inchangée.
+        let (accepted, refused) = validate_reads(&[ReadRequest {
+            reader: "balance".to_owned(),
+            params: json!({"from": "31/12/2026", "to": "01/12/2026"}),
+        }]);
+        assert!(accepted.is_empty());
+        assert_eq!(refused[0].reason, "invalid_params");
+        // Les formes normalisées sont acceptées et portées telles
+        // quelles (exécutées et auditées), doublon après
+        // normalisation refusé.
+        let (accepted, refused) = validate_reads(&[
+            ReadRequest {
+                reader: "balance".to_owned(),
+                params: json!({"period": "2026-12"}),
+            },
+            ReadRequest {
+                reader: "balance".to_owned(),
+                params: json!({"from": "2026-12-01", "to": "2026-12-31"}),
+            },
+        ]);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(
+            accepted[0].params,
+            json!({"from": "2026-12-01", "to": "2026-12-31"})
+        );
+        assert_eq!(refused[0].reason, "duplicate_read");
+        // Clé inconnue jointe à une période valide : toujours
+        // refusée, jamais filtrée (compte 401 du cas préprod).
+        let (accepted, refused) = validate_reads(&[ReadRequest {
+            reader: "balance".to_owned(),
+            params: json!({"period": "2026-12", "account_code": "401"}),
+        }]);
+        assert!(accepted.is_empty());
+        assert_eq!(refused[0].reason, "invalid_params");
+        assert_eq!(
+            refused[0].params,
+            json!({"account_code": "401", "period": "2026-12"})
+        );
+    }
+
+    #[test]
+    fn refused_params_bounded_and_visible() {
+        // Paramètres demandés portés par le refus (#228).
+        let (_, refused) = validate_reads(&[ReadRequest {
+            reader: "balance".to_owned(),
+            params: json!({"period": "décembre 2026"}),
+        }]);
+        assert_eq!(refused[0].params, json!({"period": "décembre 2026"}));
+        // Bornes : 10 entrées, 512 octets, aucun contrôle.
+        let mut params = serde_json::Map::new();
+        for index in 0..20 {
+            params.insert(
+                format!("k{index}"),
+                Value::String(format!("v\u{0007}{}", "x".repeat(100))),
+            );
+        }
+        let bounded = bounded_refused_params(&Value::Object(params));
+        let object = bounded.as_object().expect("objet");
+        assert!(object.len() <= MAX_REFUSED_PARAMS_ENTRIES);
+        assert!(bounded.to_string().len() <= MAX_REFUSED_PARAMS_BYTES);
+        assert!(!bounded.to_string().contains('\u{0007}'));
+        // Non-objet : forme objet toujours, vide si nul.
+        assert_eq!(bounded_refused_params(&Value::Null), json!({}));
+        assert_eq!(
+            bounded_refused_params(&json!("2026-12")),
+            json!({"value": "2026-12"})
         );
     }
 }

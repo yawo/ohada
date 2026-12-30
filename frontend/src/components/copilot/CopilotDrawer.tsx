@@ -22,6 +22,7 @@ import {
   boundedHistory,
   buildCopilotContext,
   clearCopilotSelection,
+  formatRefusedParams,
   readsSummary,
 } from "./copilotContext.ts"
 import {
@@ -382,11 +383,18 @@ export function CopilotDrawer({ className }: { className?: string } = {}) {
                               {source.truncated ? " (tronqué)" : ""}
                             </li>
                           ))}
-                          {response.reads_refused.map((refused, i) => (
-                            <li key={`refused-${i}`}>
-                              {refused.reader} refusée : {refused.reason}
-                            </li>
-                          ))}
+                          {response.reads_refused.map((refused, i) => {
+                            const params = formatRefusedParams(refused.params)
+                            return (
+                              <li
+                                key={`refused-${i}`}
+                                className="break-words"
+                              >
+                                {refused.reader} refusée : {refused.reason}
+                                {params ? ` : ${params}` : ""}
+                              </li>
+                            )
+                          })}
                         </ul>
                       </details>
                     )

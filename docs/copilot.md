@@ -1,4 +1,4 @@
-# Copilot en lecture et cartes d'action HITL (#221, #222, #226)
+# Copilot en lecture et cartes d'action HITL (#221, #222, #226, #228)
 
 Le Copilot répond, en lecture seule, à des questions sur le dossier
 actif depuis un tiroir ouvert par **Cmd/Ctrl+K** ou **Cmd/Ctrl+I**
@@ -44,9 +44,27 @@ qu'une réponse du modèle. Aucun troisième appel ne compose, aucun
 garde n'est affaibli : si la relance ne lit toujours pas, le refus
 nommé s'applique (`COPILOT_UNCITED` /
 `COPILOT_INSUFFICIENT_DATA`). La réponse porte `relaunched: true`
-(additif). Une lecture aux paramètres invalides (dates inversées)
-n'est pas relancée : elle est refusée nommée dans `reads_refused`
-et le tiroir l'affiche.
+(additif).
+
+**Relance sur lectures refusées et périodes normalisées
+(#228).** Les formes usuelles de période que le modèle produit
+sont normalisées avant la même validation bornée : clé `period`
+en `YYYY-MM` (ou date du mois) → mois complet, `JJ/MM/AAAA` →
+ISO, `from` ou `to` seul → mois complet de la date fournie,
+`from`/`to` en `YYYY-MM` → premier/dernier jour. On élargit les
+formes acceptées, on ne relâche aucune borne : date impossible,
+`from > to`, clé inconnue (`account_code` sur `balance`) ou
+`period` en texte libre restent refusés `invalid_params`. Si le
+tour 1 demande des lectures et qu'aucune n'est exécutable
+(`invalid_params`, `unknown_reader`, `not_found` à l'exécution),
+le serveur relance une fois — second et dernier appel, même
+prompt système, consigne de correction de paramètres, contexte
+portant `reads_refused` — puis exécute et synthétise comme en
+#224. Si la relance échoue encore, le refus reste nommé. Chaque
+entrée de `reads_refused[]` porte les paramètres demandés,
+bornés (10 entrées, 512 octets sérialisés, sans caractère de
+contrôle), affichés par le tiroir : « balance (invalid_params) :
+period=2026-12 ».
 
 ## Ce qu'il ne peut pas faire
 
@@ -145,14 +163,16 @@ et le tiroir l'affiche.
   question tronquée à 500 caractères, plus depuis #224
   `relaunched`, `refusal_reason` — motif interne de relance
   (`unknown_source_before_reads`, `uncited_before_reads`,
-  `insufficient_before_reads`) ou refus final —, `reads_refused` et
-  `readers_requested` bornés). Jamais le contexte complet, jamais
+  `insufficient_before_reads`, `reads_refused_before_reads` #228)
+  ou refus final —, `reads_refused` enrichi des paramètres
+  demandés bornés (#228) et `readers_requested` bornés). Jamais
+  le contexte complet, jamais
   un jeton, jamais un secret.
-- **Résumé des lectures dans le tiroir (#224)** : sous chaque
-  réponse ou refus, un résumé discret dépliable quand il y a
-  matière, par exemple « 1 lecture : balance (3 lignes) · 1 lecture
-  refusée : balance (invalid_params) » ; rien quand sources et
-  refus sont vides.
+- **Résumé des lectures dans le tiroir (#224, #228)** : sous
+  chaque réponse ou refus, un résumé discret dépliable quand il
+  y a matière, par exemple « 1 lecture : balance (3 lignes) · 1
+  lecture refusée : balance (invalid_params) : period=2026-12 » ;
+  rien quand sources et refus sont vides.
 
 ## Ce qui part chez Gemini
 
