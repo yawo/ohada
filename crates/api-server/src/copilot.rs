@@ -26,8 +26,8 @@ use crate::{
 use ai_pipeline::clients::HttpGeminiClient;
 use ai_pipeline::copilot::{
     parse_model_answer, valid_history, valid_month, valid_question, validate_final_answer,
-    validate_reads, ModelAnswer, ReadRequest, RefusedRead, SourcePayload, ValidatedAnswer,
-    MAX_CONTEXT_BYTES, MAX_ROWS_PER_READER,
+    validate_reads, ActionProposal, ModelAnswer, ReadRequest, RefusedRead, SourcePayload,
+    ValidatedAnswer, MAX_CONTEXT_BYTES, MAX_ROWS_PER_READER,
 };
 use ai_pipeline::vertex::VertexGemini;
 use ai_pipeline::{GeminiClient, GeminiModel, GeminiRequest};
@@ -902,8 +902,15 @@ async fn call_model(
     .await
     .map_err(|_| named_error(StatusCode::BAD_GATEWAY, "copilot_model_failed"))?
     .map_err(|_| named_error(StatusCode::BAD_GATEWAY, "copilot_model_failed"))?;
-    parse_model_answer(&raw)
-        .map_err(|_| named_error(StatusCode::BAD_GATEWAY, "copilot_model_failed"))
+    parse_model_answer(&raw).map_err(|reason| {
+        // Proposition hors périmètre / tâche vide (#222) : refus
+        // nommé du schéma, jamais filtrée ni déguisée en panne.
+        if reason.starts_with("copilot_action_") {
+            named_error(StatusCode::BAD_REQUEST, reason)
+        } else {
+            named_error(StatusCode::BAD_GATEWAY, "copilot_model_failed")
+        }
+    })
 }
 
 /// Message français d'un refus nommé, affiché tel quel par le
@@ -966,6 +973,391 @@ async fn write_copilot_audit(
     sqlx::query(
         "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
          VALUES ($1, $2, $3, 'COPILOT_QUERY', 'COPILOT', $4, $5, CAST(CURRENT_TIMESTAMP AS TEXT))",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&principal.tenant_id)
+    .bind(&principal.actor_id)
+    .bind(query_id)
+    .bind(detail.to_string())
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+/// Carte d'action résolue côté serveur (#222) : éligibilité,
+/// lignes, motifs, seuils lus en base. `card` nulle = refus nommé
+/// sans carte (tâche inconnue ou d'un autre dossier).
+struct ResolvedAction {
+    card: Option<Value>,
+    refusal: Option<Value>,
+    eligible: bool,
+    blocking_codes: Vec<String>,
+    policy_ids: Vec<String>,
+}
+
+/// Éligibilité d'une proposition (#222), règles existantes sans
+/// les réécrire : approuver exige une tâche `OPEN` sur écriture
+/// `PENDING_HITL` sans motif `BLOCKING` autre que la validation
+/// humaine normale (ADR-001) ; un dossier `BLOCKED` n'est jamais
+/// approuvable ni corrigeable (#105/#139) ; rejeter reste possible
+/// sur toute tâche ouverte, bloquée comprise (motif exigé par la
+/// route) ; corriger exige `OPEN`. La route HITL refuse toujours
+/// de son côté : la carte n'assouplit rien.
+fn action_eligibility(
+    action: &str,
+    status: &str,
+    entry_status: Option<&str>,
+    blocking_codes: &[String],
+) -> Option<(&'static str, String)> {
+    let hard_blocking: Vec<&String> = blocking_codes
+        .iter()
+        .filter(|code| code.as_str() != "HUMAN_VALIDATION_REQUIRED")
+        .collect();
+    match action {
+        "approve_hitl_task" => {
+            if status == "BLOCKED" {
+                Some((
+                    "copilot_action_ineligible",
+                    format!(
+                        "Dossier bloqué non approuvable{} : corrigez la source puis rejouez.",
+                        if hard_blocking.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " ({})",
+                                hard_blocking
+                                    .iter()
+                                    .map(|code| code.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        }
+                    ),
+                ))
+            } else if status != "OPEN" || entry_status != Some("PENDING_HITL") {
+                Some((
+                    "copilot_action_ineligible",
+                    "Tâche déjà résolue : elle ne peut plus être approuvée.".to_owned(),
+                ))
+            } else if !hard_blocking.is_empty() {
+                Some((
+                    "copilot_action_ineligible",
+                    format!(
+                        "Motif bloquant ({}) : approbation refusée.",
+                        hard_blocking
+                            .iter()
+                            .map(|code| code.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ))
+            } else {
+                None
+            }
+        }
+        "correct_hitl_task" => {
+            if status == "BLOCKED" {
+                Some((
+                    "copilot_action_ineligible",
+                    "Dossier bloqué non corrigeable en l'état : corrigez la source puis rejouez."
+                        .to_owned(),
+                ))
+            } else if status != "OPEN" || entry_status != Some("PENDING_HITL") {
+                Some((
+                    "copilot_action_ineligible",
+                    "Tâche déjà résolue : elle ne peut plus être corrigée.".to_owned(),
+                ))
+            } else {
+                None
+            }
+        }
+        // reject_hitl_task : toute tâche ouverte, bloquée comprise.
+        _ => {
+            if status == "OPEN" || status == "BLOCKED" {
+                None
+            } else {
+                Some((
+                    "copilot_action_ineligible",
+                    "Tâche déjà résolue : elle ne peut plus être rejetée.".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+/// Résout la proposition dans le dossier courant, en lecture
+/// seule : tâche HITL ou dossier bloqué, lignes de l'écriture
+/// proposée, motifs et `policy_id` persistés, tiers des lignes,
+/// seuils du dossier. Aucune écriture comptable ici ; l'audit de
+/// proposition est écrit par l'appelant, l'exécution par la route
+/// HITL existante.
+async fn resolve_action_proposal(
+    state: &AppState,
+    principal: &TenantPrincipal,
+    proposal: &ActionProposal,
+) -> Result<ResolvedAction, ApiError> {
+    let tenant_id = &principal.tenant_id;
+    let task_id = proposal.task_id.trim();
+    let thresholds = sqlx::query(
+        "SELECT hitl_amount_threshold_xof, hitl_confidence_threshold_bp \
+         FROM tenants WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let thresholds_json = match &thresholds {
+        Some(row) => json!({
+            "amount_threshold_xof": row
+                .try_get::<i64, _>("hitl_amount_threshold_xof")?
+                .to_string(),
+            "confidence_threshold_bp": row
+                .try_get::<i32, _>("hitl_confidence_threshold_bp")?,
+        }),
+        None => json!({
+            "amount_threshold_xof": "1000000",
+            "confidence_threshold_bp": 8500,
+        }),
+    };
+    let executable_scope =
+        principal.scopes.contains(&ApiScope::Hitl) || principal.scopes.contains(&ApiScope::Admin);
+    let execution_blocker = if executable_scope {
+        Value::Null
+    } else {
+        json!({
+            "code": "copilot_action_scope_missing",
+            "message_fr": "Carte non exécutable : votre accès est en lecture seule (scope hitl absent). Le clic recevra le refus 403 de la route HITL.",
+        })
+    };
+
+    // Tâche HITL du dossier courant.
+    let task = sqlx::query(
+        "SELECT t.id, t.entry_id, t.document_id, t.status, \
+                e.status AS entry_status, e.description, e.entry_date \
+         FROM hitl_tasks t \
+         JOIN journal_entries e ON e.id = t.entry_id AND e.tenant_id = t.tenant_id \
+         WHERE t.tenant_id = $1 AND t.id = $2",
+    )
+    .bind(tenant_id)
+    .bind(task_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some(task) = task {
+        let status: String = task.try_get("status")?;
+        let entry_status: String = task.try_get("entry_status")?;
+        let entry_id: String = task.try_get("entry_id")?;
+        let line_rows = sqlx::query(
+            "SELECT line_no, account_code, debit, credit, line_role, \
+                    third_party_id, label, tax_rule_id \
+             FROM journal_lines WHERE tenant_id = $1 AND entry_id = $2 \
+             ORDER BY line_no",
+        )
+        .bind(tenant_id)
+        .bind(&entry_id)
+        .fetch_all(&state.pool)
+        .await?;
+        let mut lines = Vec::new();
+        let mut third_party_id: Option<String> = None;
+        for line in &line_rows {
+            let line_third_party: Option<String> = line.try_get("third_party_id")?;
+            if third_party_id.is_none() {
+                third_party_id = line_third_party.clone();
+            }
+            lines.push(json!({
+                "line_no": line.try_get::<i32, _>("line_no")?,
+                "account_code": line.try_get::<String, _>("account_code")?,
+                "debit": line.try_get::<i64, _>("debit")?.to_string(),
+                "credit": line.try_get::<i64, _>("credit")?.to_string(),
+                "line_role": line.try_get::<String, _>("line_role")?,
+                "third_party_id": line_third_party,
+                "label": line.try_get::<Option<String>, _>("label")?,
+                "tax_rule_id": line.try_get::<Option<String>, _>("tax_rule_id")?,
+            }));
+        }
+        let reason_rows = sqlx::query(
+            "SELECT reason_code, severity, policy_id FROM hitl_reasons \
+             WHERE tenant_id = $1 AND task_id = $2 ORDER BY id",
+        )
+        .bind(tenant_id)
+        .bind(task_id)
+        .fetch_all(&state.pool)
+        .await?;
+        let mut reasons = Vec::new();
+        let mut blocking_codes = Vec::new();
+        let mut policy_ids: Vec<String> = Vec::new();
+        for reason in &reason_rows {
+            let code: String = reason.try_get("reason_code")?;
+            let severity: String = reason.try_get("severity")?;
+            let policy_id: Option<String> = reason.try_get("policy_id")?;
+            if severity == "BLOCKING" {
+                blocking_codes.push(code.clone());
+            }
+            if let Some(policy) = &policy_id {
+                if !policy_ids.contains(policy) {
+                    policy_ids.push(policy.clone());
+                }
+            }
+            reasons.push(json!({
+                "reason_code": code,
+                "severity": severity,
+                "policy_id": policy_id,
+            }));
+        }
+        let third_party = match &third_party_id {
+            Some(id) => {
+                let name: Option<String> = sqlx::query_scalar(
+                    "SELECT name FROM third_parties WHERE tenant_id = $1 AND id = $2",
+                )
+                .bind(tenant_id)
+                .bind(id)
+                .fetch_optional(&state.pool)
+                .await?;
+                name.map(|name| json!({ "id": id, "name": name }))
+            }
+            None => None,
+        };
+        let ineligibility = action_eligibility(
+            &proposal.action,
+            &status,
+            Some(&entry_status),
+            &blocking_codes,
+        );
+        let eligible = ineligibility.is_none();
+        let card = json!({
+            "task_id": task_id,
+            "action": proposal.action,
+            "rationale": proposal.rationale,
+            "eligible": eligible,
+            "executable": eligible && executable_scope,
+            "ineligibility": ineligibility.map(|(code, message)| json!({
+                "code": code,
+                "message_fr": message,
+            })),
+            "execution_blocker": execution_blocker,
+            "task": {
+                "status": status,
+                "entry_id": entry_id,
+                "description": task.try_get::<String, _>("description")?,
+                "entry_date": task.try_get::<String, _>("entry_date")?,
+                "document_id": task.try_get::<Option<String>, _>("document_id")?,
+            },
+            "third_party": third_party,
+            "lines": lines,
+            "reasons": reasons,
+            "policy_ids": policy_ids,
+            "thresholds": thresholds_json,
+        });
+        return Ok(ResolvedAction {
+            card: Some(card),
+            refusal: None,
+            eligible,
+            blocking_codes,
+            policy_ids,
+        });
+    }
+
+    // Dossier bloqué du dossier courant : jamais approuvable ni
+    // corrigeable, rejet motivé possible par la route existante.
+    let blocked = sqlx::query(
+        "SELECT id, document_id, status, description, entry_date, refusals_json \
+         FROM proposal_blocked_cases WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant_id)
+    .bind(task_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some(blocked) = blocked {
+        let status: String = blocked.try_get("status")?;
+        let refusals: Value = blocked
+            .try_get::<String, _>("refusals_json")
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(|| json!([]));
+        let mut reasons = Vec::new();
+        let mut blocking_codes = Vec::new();
+        if let Some(items) = refusals.as_array() {
+            for refusal in items {
+                if let Some(code) = refusal["code"].as_str() {
+                    blocking_codes.push(code.to_owned());
+                    reasons.push(json!({
+                        "reason_code": code,
+                        "severity": "BLOCKING",
+                        "policy_id": Value::Null,
+                    }));
+                }
+            }
+        }
+        let ineligibility = action_eligibility(&proposal.action, &status, None, &blocking_codes);
+        let eligible = ineligibility.is_none();
+        let card = json!({
+            "task_id": task_id,
+            "action": proposal.action,
+            "rationale": proposal.rationale,
+            "eligible": eligible,
+            "executable": eligible && executable_scope,
+            "ineligibility": ineligibility.map(|(code, message)| json!({
+                "code": code,
+                "message_fr": message,
+            })),
+            "execution_blocker": execution_blocker,
+            "task": {
+                "status": status,
+                "entry_id": Value::Null,
+                "description": blocked.try_get::<String, _>("description")?,
+                "entry_date": blocked.try_get::<Option<String>, _>("entry_date")?,
+                "document_id": blocked.try_get::<String, _>("document_id")?,
+            },
+            "third_party": Value::Null,
+            "lines": [],
+            "reasons": reasons,
+            "policy_ids": [],
+            "thresholds": thresholds_json,
+        });
+        return Ok(ResolvedAction {
+            card: Some(card),
+            refusal: None,
+            eligible,
+            blocking_codes,
+            policy_ids: Vec::new(),
+        });
+    }
+
+    // Inconnue dans ce dossier (autre dossier compris) : aucune
+    // carte, refus nommé, rien de l'autre dossier ne fuit.
+    Ok(ResolvedAction {
+        card: None,
+        refusal: Some(json!({
+            "code": "copilot_action_unknown_task",
+            "message_fr": "Tâche inconnue dans le dossier actif : aucune carte d'action.",
+        })),
+        eligible: false,
+        blocking_codes: Vec::new(),
+        policy_ids: Vec::new(),
+    })
+}
+
+/// Audit de la proposition (#222) : une ligne par proposition,
+/// sans montant recopié, sans secret. L'exécution est auditée par
+/// la route HITL existante ; le lien se fait par acteur, tâche et
+/// horodatage.
+async fn write_action_proposal_audit(
+    state: &AppState,
+    principal: &TenantPrincipal,
+    query_id: &str,
+    proposal: &ActionProposal,
+    resolved: &ResolvedAction,
+) -> Result<(), ApiError> {
+    let detail = json!({
+        "task_id": proposal.task_id.trim(),
+        "action": proposal.action,
+        "eligible": resolved.eligible,
+        "blocking_reason_codes": resolved.blocking_codes,
+        "policy_ids": resolved.policy_ids,
+        "card": resolved.card.is_some(),
+    });
+    sqlx::query(
+        "INSERT INTO audit_log (id, tenant_id, actor, action, entity, entity_id, detail_json, at) \
+         VALUES ($1, $2, $3, 'COPILOT_ACTION_PROPOSED', 'COPILOT_ACTION', $4, $5, \
+                 CAST(CURRENT_TIMESTAMP AS TEXT))",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(&principal.tenant_id)
@@ -1131,8 +1523,21 @@ pub(crate) async fn copilot_query(
             citations,
             unverified_citations,
             unverified_figures,
+            action_proposal,
         } => {
             let citation_ids: Vec<String> = citations.iter().map(|c| c.source_id.clone()).collect();
+            // Proposition d'action (#222) : résolution et
+            // éligibilité côté serveur, audit dédié, aucune
+            // écriture comptable depuis cette route.
+            let (action_card, action_refusal) = match &action_proposal {
+                Some(proposal) => {
+                    let resolved = resolve_action_proposal(&state, &principal, proposal).await?;
+                    write_action_proposal_audit(&state, &principal, &query_id, proposal, &resolved)
+                        .await?;
+                    (resolved.card, resolved.refusal)
+                }
+                None => (None, None),
+            };
             write_copilot_audit(
                 &state,
                 &principal,
@@ -1175,6 +1580,8 @@ pub(crate) async fn copilot_query(
                     "citations": citations_json,
                     "unverified_citations": unverified_citations,
                     "unverified_figures": unverified_figures,
+                    "action_proposal": action_card,
+                    "action_refusal": action_refusal,
                 },
                 "refusal": Value::Null,
                 "sources": source_summaries,
@@ -1373,6 +1780,13 @@ mod tests {
                     actor_id: "reader-a".to_owned(),
                     token: "token-a".to_owned(),
                     scopes: vec![ApiScope::Read],
+                    country_code: Some(core_accounting::CountryCode::Tg),
+                },
+                TenantCredential {
+                    tenant_id: "tenant-a".to_owned(),
+                    actor_id: "hitl-a".to_owned(),
+                    token: "token-hitl-a".to_owned(),
+                    scopes: vec![ApiScope::Read, ApiScope::Hitl],
                     country_code: Some(core_accounting::CountryCode::Tg),
                 },
                 TenantCredential {
@@ -1885,6 +2299,309 @@ mod tests {
         .await
         .expect("counters");
         assert_eq!(counters, 0, "aucun compteur consommé");
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+    #[test]
+    fn action_eligibility_matrix() {
+        let human = vec!["HUMAN_VALIDATION_REQUIRED".to_owned()];
+        let hard = vec!["UNVERIFIED_TAX_RULE".to_owned()];
+        // OPEN + validation humaine normale : approuvable.
+        assert!(
+            action_eligibility("approve_hitl_task", "OPEN", Some("PENDING_HITL"), &human).is_none()
+        );
+        // Motif bloquant dur, BLOCKED, résolue : jamais approuvable.
+        assert!(
+            action_eligibility("approve_hitl_task", "OPEN", Some("PENDING_HITL"), &hard).is_some()
+        );
+        assert!(action_eligibility("approve_hitl_task", "BLOCKED", None, &hard).is_some());
+        assert!(action_eligibility("approve_hitl_task", "APPROVED", Some("POSTED"), &[]).is_some());
+        // Corriger : OPEN seulement.
+        assert!(
+            action_eligibility("correct_hitl_task", "OPEN", Some("PENDING_HITL"), &hard).is_none()
+        );
+        assert!(action_eligibility("correct_hitl_task", "BLOCKED", None, &hard).is_some());
+        // Rejeter : OPEN et BLOCKED, pas résolue.
+        assert!(
+            action_eligibility("reject_hitl_task", "OPEN", Some("PENDING_HITL"), &hard).is_none()
+        );
+        assert!(action_eligibility("reject_hitl_task", "BLOCKED", None, &hard).is_none());
+        assert!(
+            action_eligibility("reject_hitl_task", "REJECTED", Some("REJECTED"), &[]).is_some()
+        );
+    }
+
+    fn proposal_answer(task_id: &str, action: &str) -> Result<String, PipelineError> {
+        model_json(json!({
+            "answer_markdown": "Proposition ci-dessous, à valider par vous.",
+            "figures": [],
+            "citations": [{"source_id": "screen", "label": "Écran"}],
+            "next_reads": [],
+            "insufficient_data": false,
+            "action_proposal": {
+                "task_id": task_id,
+                "action": action,
+                "rationale": "En attente de validation humaine."
+            }
+        }))
+    }
+
+    async fn post_hitl(
+        app: &axum::Router,
+        token: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn table_counts(pool: &sqlx::AnyPool) -> Vec<(String, i64)> {
+        let mut counts = Vec::new();
+        for table in [
+            "journal_entries",
+            "journal_lines",
+            "hitl_tasks",
+            "hitl_reasons",
+            "proposal_blocked_cases",
+        ] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(pool)
+                .await
+                .expect("count");
+            counts.push((table.to_owned(), count));
+        }
+        counts
+    }
+
+    #[tokio::test]
+    async fn action_card_approve_flow_no_write_from_query() {
+        let fake = FakeGemini::scripted(vec![proposal_answer("task-1", "approve_hitl_task")]);
+        let test = test_app(fake, 100).await;
+        sqlx::raw_sql(
+            "INSERT INTO hitl_reasons
+               (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json)
+             VALUES ('reason-1', 'tenant-a', 'task-1', 'HUMAN_VALIDATION_REQUIRED',
+                     'BLOCKING', 'policy-adr-001', '{}'),
+                    ('reason-2', 'tenant-a', 'task-1', 'UNVERIFIED_TAX_RULE',
+                     'WARNING', 'TG_VAT_STANDARD', '\"note experte\"');
+             UPDATE journal_lines SET third_party_id = 'tp-1'
+             WHERE id = 'pending-1-b';",
+        )
+        .execute(&test.pool)
+        .await
+        .expect("reasons");
+        let before = table_counts(&test.pool).await;
+        // Scope read seul : carte éligible, annoncée non exécutable.
+        let (status, body) = post_query(&test.app, "token-a", "tenant-a", question_body()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let card = &body["answer"]["action_proposal"];
+        assert_eq!(card["task_id"], "task-1", "{body}");
+        assert_eq!(card["eligible"], true, "{body}");
+        assert_eq!(card["executable"], false, "{body}");
+        assert_eq!(
+            card["execution_blocker"]["code"],
+            "copilot_action_scope_missing"
+        );
+        assert_eq!(card["lines"][0]["account_code"], "602");
+        assert_eq!(card["lines"][0]["debit"], "10000");
+        assert_eq!(card["third_party"]["name"], "Client Fictif");
+        assert_eq!(card["policy_ids"][0], "policy-adr-001");
+        assert_eq!(card["thresholds"]["amount_threshold_xof"], "1000000");
+        assert!(body["answer"]["action_refusal"].is_null());
+        // Aucune écriture comptable depuis la question ; seuls les
+        // audits Copilot existent.
+        assert_eq!(table_counts(&test.pool).await, before);
+        let entry_status: String =
+            sqlx::query_scalar("SELECT status FROM journal_entries WHERE id = 'pending-1'")
+                .fetch_one(&test.pool)
+                .await
+                .expect("entry");
+        assert_eq!(entry_status, "PENDING_HITL");
+        let proposed: Vec<(String, String)> = sqlx::query(
+            "SELECT entity_id, detail_json FROM audit_log
+             WHERE action = 'COPILOT_ACTION_PROPOSED'",
+        )
+        .fetch_all(&test.pool)
+        .await
+        .expect("audit proposition")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get::<String, _>("entity_id").expect("entity"),
+                row.try_get::<String, _>("detail_json").expect("detail"),
+            )
+        })
+        .collect();
+        assert_eq!(proposed.len(), 1);
+        assert_eq!(proposed[0].0, body["query_id"].as_str().expect("query"));
+        assert!(proposed[0].1.contains("\"task-1\""));
+        assert!(proposed[0].1.contains("policy-adr-001"));
+        assert!(!proposed[0].1.contains("10000"), "aucun montant recopié");
+        // Clic simulé scope read : 403 de la route HITL existante.
+        let (status, _) = post_hitl(
+            &test.app,
+            "token-a",
+            "/hitl/task-1/approve",
+            json!({ "note": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Clic scope hitl : route existante, POSTED, audit APPROVE.
+        let (status, body) = post_hitl(
+            &test.app,
+            "token-hitl-a",
+            "/hitl/task-1/approve",
+            json!({ "note": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "POSTED");
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'APPROVE' AND entity_id = 'task-1'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("audit approve");
+        assert_eq!(audits, 1);
+        let _ = std::fs::remove_file(&test.db_path);
+    }
+
+    #[tokio::test]
+    async fn action_card_blocked_unknown_and_reject_correct() {
+        let fake = FakeGemini::scripted(vec![
+            proposal_answer("blocked-1", "approve_hitl_task"),
+            proposal_answer("blocked-1", "reject_hitl_task"),
+            proposal_answer("task-autre-dossier", "approve_hitl_task"),
+            proposal_answer("task-1", "correct_hitl_task"),
+        ]);
+        let test = test_app(fake, 100).await;
+        sqlx::raw_sql(
+            "INSERT INTO source_documents
+               (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+             VALUES ('doc-blocked', 'tenant-a', 'UPLOAD', '', 'fixture',
+                     'application/pdf', 'now');
+             INSERT INTO extractions
+               (id, document_id, tenant_id, model, schema_version, payload_json, created_at)
+             VALUES ('ext-blocked', 'doc-blocked', 'tenant-a', 'fictif', '2', '{}', 'now');
+             INSERT INTO proposal_blocked_cases
+               (id, tenant_id, document_id, extraction_id, status, description,
+                entry_date, refusals_json, created_at)
+             VALUES ('blocked-1', 'tenant-a', 'doc-blocked', 'ext-blocked', 'BLOCKED',
+                     'facture bloquée fictive', '2026-12-06',
+                     '[{\"code\":\"TOTALS_INCONSISTENT\",\"message\":\"Totaux incohérents.\"}]',
+                     'now');
+             INSERT INTO journal_entries
+               (id, tenant_id, journal_code, entry_date, description, status, created_at)
+             VALUES ('other-pending', 'tenant-b', 'VE', '2026-12-06', 'autre', 'PENDING_HITL', 'now');
+             INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at)
+             VALUES ('task-autre-dossier', 'tenant-b', 'other-pending', 'OPEN', 'now');",
+        )
+        .execute(&test.pool)
+        .await
+        .expect("seed blocked");
+        // BLOCKED + approve : carte non exécutable, motif affiché,
+        // route HITL refuse toujours (409).
+        let (status, body) =
+            post_query(&test.app, "token-hitl-a", "tenant-a", question_body()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let card = &body["answer"]["action_proposal"];
+        assert_eq!(card["eligible"], false, "{body}");
+        assert_eq!(card["executable"], false);
+        assert_eq!(card["ineligibility"]["code"], "copilot_action_ineligible");
+        assert_eq!(card["reasons"][0]["reason_code"], "TOTALS_INCONSISTENT");
+        assert_eq!(card["lines"].as_array().map(Vec::len), Some(0));
+        let (status, _) = post_hitl(
+            &test.app,
+            "token-hitl-a",
+            "/hitl/blocked-1/approve",
+            json!({ "note": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // BLOCKED + reject : éligible, rejet motivé par la route.
+        let (status, body) =
+            post_query(&test.app, "token-hitl-a", "tenant-a", question_body()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["answer"]["action_proposal"]["eligible"], true);
+        assert_eq!(body["answer"]["action_proposal"]["executable"], true);
+        let (status, body) = post_hitl(
+            &test.app,
+            "token-hitl-a",
+            "/hitl/blocked-1/reject",
+            json!({ "note": "Pièce incohérente, à refaire." }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "REJECTED");
+        // Autre dossier : aucune carte, refus nommé, rien ne fuit.
+        let (status, body) =
+            post_query(&test.app, "token-hitl-a", "tenant-a", question_body()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body["answer"]["action_proposal"].is_null(), "{body}");
+        assert_eq!(
+            body["answer"]["action_refusal"]["code"],
+            "copilot_action_unknown_task"
+        );
+        // Correct : carte éligible, correction par la route existante
+        // avec les lignes de la tâche (aucune ligne du modèle).
+        let (status, body) =
+            post_query(&test.app, "token-hitl-a", "tenant-a", question_body()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let card = &body["answer"]["action_proposal"];
+        assert_eq!(card["action"], "correct_hitl_task");
+        assert_eq!(card["eligible"], true);
+        let lines: Vec<Value> = card["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|line| {
+                json!({
+                    "account_code": line["account_code"],
+                    "debit": line["debit"],
+                    "credit": line["credit"],
+                    "line_role": line["line_role"],
+                    "third_party_id": line["third_party_id"],
+                    "label": line["label"],
+                    "tax_rule_id": line["tax_rule_id"],
+                })
+            })
+            .collect();
+        let (status, body) = post_hitl(
+            &test.app,
+            "token-hitl-a",
+            "/hitl/task-1/correct",
+            json!({ "note": null, "lines": lines }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "POSTED");
+        // Une ligne d'audit de proposition par question.
+        let proposed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'COPILOT_ACTION_PROPOSED'",
+        )
+        .fetch_one(&test.pool)
+        .await
+        .expect("audits proposition");
+        assert_eq!(proposed, 4);
         let _ = std::fs::remove_file(&test.db_path);
     }
 }

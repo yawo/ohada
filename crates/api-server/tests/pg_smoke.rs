@@ -7201,3 +7201,202 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     assert_eq!(audits, 3);
     Ok(())
 }
+
+/// #222 : cartes d'action HITL sur PostgreSQL — proposition sur
+/// tâche ouverte et dossier bloqué, approbation par la route
+/// existante, refus de la bloquée, aucune écriture depuis
+/// `/copilot/query`, audits des deux côtés.
+#[tokio::test]
+#[ignore = "PostgreSQL smoke: set TEST_DATABASE_URL and run with --ignored pg_smoke"]
+async fn pg_smoke_copilot_action() -> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct CopilotGemini {
+        queue: Mutex<VecDeque<String>>,
+    }
+    impl ai_pipeline::GeminiClient for CopilotGemini {
+        fn extract(
+            &self,
+            _request: ai_pipeline::GeminiRequest<'_>,
+        ) -> Result<String, ai_pipeline::PipelineError> {
+            self.queue
+                .lock()
+                .expect("queue")
+                .pop_front()
+                .ok_or(ai_pipeline::PipelineError::GeminiClient)
+        }
+        fn model_name(&self, _model: ai_pipeline::GeminiModel) -> &str {
+            "gemini-fictif-pg"
+        }
+    }
+
+    let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("pg_smoke copilot action: TEST_DATABASE_URL absent, smoke ignoré");
+        return Ok(());
+    };
+    assert!(
+        database_url.starts_with("postgres"),
+        "TEST_DATABASE_URL doit pointer sur PostgreSQL, pas SQLite"
+    );
+    run_migrations(&database_url).await?;
+    let pool = connect_database(&database_url).await?;
+    seed_accounts(&pool).await?;
+
+    let s = &Uuid::new_v4().simple().to_string()[..12];
+    let tenant = format!("tenant-copilot-action-{s}");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO tenants (id, name, country_code, created_at)
+         VALUES ('{tenant}', 'Cabinet copilot action PG', 'TG', 'now');
+         INSERT INTO journal_codes (tenant_id, code, label, kind)
+         VALUES ('{tenant}', 'HA', 'Achats', 'PURCHASES');
+         INSERT INTO journal_entries
+           (id, tenant_id, journal_code, entry_date, description, status, created_at)
+         VALUES ('pending-{s}', '{tenant}', 'HA', '2026-12-06', 'achat en attente', 'PENDING_HITL', 'now');
+         INSERT INTO journal_lines
+           (id, entry_id, line_no, account_code, debit, credit, line_role, tenant_id)
+         VALUES ('pending-{s}-a', 'pending-{s}', 1, '602', 10000, 0, 'PRINCIPAL', '{tenant}'),
+                ('pending-{s}-b', 'pending-{s}', 2, '401', 0, 10000, 'THIRD_PARTY', '{tenant}');
+         INSERT INTO hitl_tasks (id, tenant_id, entry_id, status, created_at)
+         VALUES ('task-{s}', '{tenant}', 'pending-{s}', 'OPEN', 'now');
+         INSERT INTO hitl_reasons
+           (id, tenant_id, task_id, reason_code, severity, policy_id, detail_json)
+         VALUES ('reason-{s}', '{tenant}', 'task-{s}', 'HUMAN_VALIDATION_REQUIRED',
+                 'BLOCKING', 'policy-adr-001', '{{}}');
+         INSERT INTO source_documents
+           (id, tenant_id, channel, storage_uri, sha256, mime_type, received_at)
+         VALUES ('doc-{s}', '{tenant}', 'UPLOAD', '', 'fixture', 'application/pdf', 'now');
+         INSERT INTO extractions
+           (id, document_id, tenant_id, model, schema_version, payload_json, created_at)
+         VALUES ('ext-{s}', 'doc-{s}', '{tenant}', 'fictif', '2', '{{}}', 'now');
+         INSERT INTO proposal_blocked_cases
+           (id, tenant_id, document_id, extraction_id, status, description,
+            entry_date, refusals_json, created_at)
+         VALUES ('blocked-{s}', '{tenant}', 'doc-{s}', 'ext-{s}', 'BLOCKED',
+                 'facture bloquée fictive', '2026-12-06',
+                 '[{{\"code\":\"TOTALS_INCONSISTENT\",\"message\":\"Totaux incohérents.\"}}]',
+                 'now');"
+    ))
+    .execute(&pool)
+    .await?;
+
+    let proposal = |task_id: String| {
+        serde_json::json!({
+            "answer_markdown": "Proposition ci-dessous, à valider par vous.",
+            "figures": [],
+            "citations": [{"source_id": "screen", "label": "Écran"}],
+            "next_reads": [],
+            "insufficient_data": false,
+            "action_proposal": {
+                "task_id": task_id,
+                "action": "approve_hitl_task",
+                "rationale": "En attente de validation humaine."
+            }
+        })
+        .to_string()
+    };
+    let fake = Arc::new(CopilotGemini {
+        queue: Mutex::new(
+            [
+                proposal(format!("task-{s}")),
+                proposal(format!("blocked-{s}")),
+            ]
+            .into(),
+        ),
+    });
+    let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
+        .with_copilot_config(api_server::CopilotConfig::new(true, 100, Some(fake)));
+    let token = Uuid::new_v4().simple().to_string();
+    state
+        .bootstrap_tokens(vec![TenantCredential {
+            tenant_id: tenant.clone(),
+            actor_id: "pg-copilot-action".to_owned(),
+            token: token.clone(),
+            scopes: vec![ApiScope::Read, ApiScope::Hitl],
+            country_code: None,
+        }])
+        .await?;
+    let app = router(state);
+    let body = serde_json::json!({
+        "question": "Approuve la tâche en attente.",
+        "history": [],
+        "context": {"route": "/invoices"}
+    })
+    .to_string();
+
+    // Proposition sur la tâche ouverte : carte éligible, lignes
+    // lues en base, aucune écriture depuis la question.
+    let (status, answer) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let card = &answer["answer"]["action_proposal"];
+    assert_eq!(card["eligible"], true, "{answer}");
+    assert_eq!(card["executable"], true);
+    assert_eq!(card["lines"][0]["debit"], "10000");
+    let entry_status: String =
+        sqlx::query_scalar("SELECT status FROM journal_entries WHERE id = $1")
+            .bind(format!("pending-{s}"))
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(entry_status, "PENDING_HITL", "aucune écriture Copilot");
+
+    // Clic : route HITL existante, POSTED, audit APPROVE.
+    let (status, resolved) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/hitl/task-{s}/approve"),
+        "{\"note\": null}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["status"], "POSTED");
+
+    // Proposition sur le dossier bloqué : carte non éligible,
+    // route HITL refuse toujours (409).
+    let (status, answer) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let card = &answer["answer"]["action_proposal"];
+    assert_eq!(card["eligible"], false, "{answer}");
+    assert_eq!(card["ineligibility"]["code"], "copilot_action_ineligible");
+    let (status, _) = request(
+        app,
+        &token,
+        "POST",
+        &format!("/hitl/blocked-{s}/approve"),
+        "{\"note\": null}",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Audits : 2 propositions, 1 approbation HITL.
+    let proposed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log
+         WHERE action = 'COPILOT_ACTION_PROPOSED' AND tenant_id = $1",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(proposed, 2);
+    let approved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'APPROVE' AND tenant_id = $1",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(approved, 1);
+    Ok(())
+}

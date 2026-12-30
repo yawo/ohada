@@ -2325,8 +2325,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Copilot en lecture : question sourcée sur les données du dossier
-         * @description Exige le scope read ; tenant pris dans le principal, 403 copilot_tenant_mismatch si le chemin diffère. Session démo exclue : 403 copilot_demo_session, aucun compteur consommé. Flag OHADA_COPILOT_ENABLED fermé ou client Gemini inexploitable : 503 copilot_not_configured. Une question, une réponse, aucun streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés (balance, etats, tva, ecritures, hitl, tiers, exercices) exécutés par le serveur, deux appels modèle au plus. Chaque figure est vérifiée à l'identique dans sa source ; un montant libre dans le texte remplace la réponse par un refus COPILOT_AMOUNT_UNVERIFIED, sans citation valide par COPILOT_UNCITED. Plafond quotidien par dossier (OHADA_COPILOT_DAILY_QUESTIONS, défaut 100, jour UTC) : 429 copilot_daily_cap. Contexte invalide (route hors application, entité ou sélection hors dossier, question ou historique hors bornes) : 400 copilot_invalid_context. Échec du modèle : 502 copilot_model_failed. Aucune écriture comptable, aucun historique serveur.
+         * Copilot en lecture : question sourcée, carte d'action HITL éventuelle
+         * @description Exige le scope read ; tenant pris dans le principal, 403 copilot_tenant_mismatch si le chemin diffère. Session démo exclue : 403 copilot_demo_session, aucun compteur consommé. Flag OHADA_COPILOT_ENABLED fermé ou client Gemini inexploitable : 503 copilot_not_configured. Une question, une réponse, aucun streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés (balance, etats, tva, ecritures, hitl, tiers, exercices) exécutés par le serveur, deux appels modèle au plus. Chaque figure est vérifiée à l'identique dans sa source ; un montant libre dans le texte remplace la réponse par un refus COPILOT_AMOUNT_UNVERIFIED, sans citation valide par COPILOT_UNCITED. Plafond quotidien par dossier (OHADA_COPILOT_DAILY_QUESTIONS, défaut 100, jour UTC) : 429 copilot_daily_cap. Contexte invalide (route hors application, entité ou sélection hors dossier, question ou historique hors bornes) : 400 copilot_invalid_context. Échec du modèle : 502 copilot_model_failed. Aucune écriture comptable depuis cette route, aucun historique serveur. La réponse peut porter une carte d'action HITL (action_proposal, #222) : proposition du modèle limitée à task_id/action/justification (vocabulaire fermé approve_hitl_task/correct_hitl_task/reject_hitl_task, compte/montant/ligne refusés 400 copilot_action_out_of_scope), éligibilité calculée par le serveur (dossier BLOCKED jamais approuvable, copilot_action_ineligible ; tâche inconnue ou autre dossier : action_refusal copilot_action_unknown_task, aucune carte), lignes/montants/motifs/policy_id/seuils lus en base, audit COPILOT_ACTION_PROPOSED. L'exécution se fait par le clic via les routes HITL existantes (scope hitl) ; scope read seul : carte annoncée non exécutable.
          */
         post: operations["copilotQuery"];
         delete?: never;
@@ -4917,6 +4917,57 @@ export interface components {
             /** @enum {string} */
             reason: "unknown_reader" | "invalid_params" | "too_many_reads" | "duplicate_read" | "not_found" | "reader_failed";
         };
+        CopilotActionRefusal: {
+            /** @enum {string} */
+            code: "copilot_action_unknown_task" | "copilot_action_ineligible" | "copilot_action_out_of_scope" | "copilot_action_scope_missing";
+            message_fr: string;
+        };
+        /** @description Carte d'action HITL (#222) calculée par le serveur : le modèle ne fournit que task_id, action et justification ; lignes, montants, motifs, policy_id et seuils sont lus en base. L'exécution passe par les routes HITL existantes. */
+        CopilotActionCard: {
+            task_id: string;
+            /** @enum {string} */
+            action: "approve_hitl_task" | "correct_hitl_task" | "reject_hitl_task";
+            /** @description Justification du modèle, affichée comme suggestion, sans montant */
+            rationale: string;
+            /** @description Éligibilité calculée par le serveur (statut, motifs BLOCKING, dossier bloqué) */
+            eligible: boolean;
+            /** @description Éligible et scope hitl présent ; faux en lecture seule */
+            executable: boolean;
+            ineligibility: components["schemas"]["CopilotActionRefusal"] | null;
+            execution_blocker: components["schemas"]["CopilotActionRefusal"] | null;
+            task: {
+                status: string;
+                entry_id: string | null;
+                description: string;
+                entry_date: string | null;
+                document_id: string | null;
+            };
+            third_party: {
+                id: string;
+                name: string;
+            } | null;
+            lines: {
+                line_no: number;
+                account_code: string;
+                debit: components["schemas"]["XofAmount"];
+                credit: components["schemas"]["XofAmount"];
+                line_role: string;
+                third_party_id: string | null;
+                label: string | null;
+                tax_rule_id: string | null;
+            }[];
+            reasons: {
+                reason_code: string;
+                /** @enum {string} */
+                severity: "BLOCKING" | "WARNING";
+                policy_id: string | null;
+            }[];
+            policy_ids: string[];
+            thresholds: {
+                amount_threshold_xof: components["schemas"]["XofAmount"];
+                confidence_threshold_bp: number;
+            };
+        };
         CopilotQueryResponse: {
             query_id: string;
             answer: {
@@ -4926,6 +4977,8 @@ export interface components {
                 citations: components["schemas"]["CopilotCitation"][];
                 unverified_citations: boolean;
                 unverified_figures: boolean;
+                action_proposal: components["schemas"]["CopilotActionCard"] | null;
+                action_refusal: components["schemas"]["CopilotActionRefusal"] | null;
             } | null;
             refusal: {
                 /** @enum {string} */

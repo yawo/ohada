@@ -1,6 +1,9 @@
-// Copilot en lecture (#221) : tiroir Cmd/Ctrl+K ou Cmd/Ctrl+I,
-// une question, une réponse sourcée, aucun streaming, aucune
-// écriture. Le fil vit dans le navigateur (3 tours renvoyés au
+// Copilot (#221 lecture, #222 action HITL sur clic humain) :
+// tiroir Cmd/Ctrl+K ou Cmd/Ctrl+I, une question, une réponse
+// sourcée, aucun streaming. Une proposition d'action HITL
+// (`answer.action_proposal`) s'affiche en carte sous la réponse et
+// ne s'exécute que sur clic (endpoints HITL existants). Le fil vit
+// dans le navigateur (3 tours renvoyés au
 // plus), le tenant vient de /me, le tiroir se ferme et le fil est
 // purgé sur bascule de dossier. Bouton grisé tant que
 // `copilot_enabled` est faux ou que /me n'a pas répondu.
@@ -20,6 +23,11 @@ import {
   buildCopilotContext,
   clearCopilotSelection,
 } from "./copilotContext.ts"
+import {
+  CopilotActionCard,
+  CopilotActionRefusalNotice,
+} from "./CopilotActionCard.tsx"
+import { extractCopilotAction } from "./copilotAction.ts"
 
 type CopilotResponse = Awaited<ReturnType<typeof queryCopilot>>
 
@@ -222,7 +230,7 @@ export function CopilotDrawer({ className }: { className?: string } = {}) {
             demo
               ? "Copilot : non disponible en session démo"
               : enabled
-                ? "Copilot en lecture (Cmd/Ctrl+K)"
+                ? "Copilot (Cmd/Ctrl+K)"
                 : "Copilot : désactivé sur ce déploiement"
           }
         >
@@ -283,6 +291,9 @@ export function CopilotDrawer({ className }: { className?: string } = {}) {
                 )
               }
               const { response } = turn
+              const action = response.answer
+                ? extractCopilotAction(response.answer)
+                : { proposal: null, refusal: null }
               return (
                 <div key={index} className="space-y-3">
                   {response.answer ? (
@@ -324,6 +335,15 @@ export function CopilotDrawer({ className }: { className?: string } = {}) {
                           </button>
                         ))}
                       </div>
+                      {action.refusal ? (
+                        <CopilotActionRefusalNotice refusal={action.refusal} />
+                      ) : null}
+                      {action.proposal ? (
+                        <CopilotActionCard
+                          proposal={action.proposal}
+                          tenantId={tenant.tenantId}
+                        />
+                      ) : null}
                     </>
                   ) : response.refusal ? (
                     <div className="space-y-2">

@@ -1,11 +1,13 @@
-# Copilot en lecture (#221)
+# Copilot en lecture et cartes d'action HITL (#221, #222)
 
 Le Copilot répond, en lecture seule, à des questions sur le dossier
 actif depuis un tiroir ouvert par **Cmd/Ctrl+K** ou **Cmd/Ctrl+I**
 (bouton « Copilot » de l'en-tête). Une question, une réponse, aucun
 streaming. Il ne comptabilise rien, ne modifie rien, ne change jamais
-de dossier : les cartes d'action et l'approbation HITL depuis le
-tiroir sont un lot séparé.
+de dossier. Depuis #222, une réponse peut porter **une** carte
+d'action HITL : le modèle propose, le serveur décide de
+l'éligibilité, l'utilisateur clique, la route HITL existante
+exécute et audite.
 
 ## Ce que le Copilot lit
 
@@ -44,12 +46,50 @@ exécute, le second rend la réponse. Contexte sérialisé ≤ 32 Ko,
   étiquetés non fiables : ils ne déclenchent aucune lecture, aucune
   action, aucun changement de dossier. La liste des lecteurs est côté
   serveur.
-- Aucune écriture, aucune approbation/correction/rejet HITL, aucun
-  export, aucun envoi, aucun upload de pièce, aucune recherche dans
-  les pièces non ingérées.
+- Aucune écriture depuis `POST /copilot/query`, aucun export, aucun
+  envoi, aucun upload de pièce, aucune recherche dans les pièces non
+  ingérées. L'approbation/correction/rejet ne se fait que par le
+  clic sur la carte, via les routes HITL existantes (scope `hitl`,
+  CSRF, audit) — jamais par le modèle ni par l'endpoint Copilot.
 - Aucune conversation côté serveur : le fil vit dans le navigateur
   (3 tours au plus renvoyés, chacun ≤ 500 caractères). Le tiroir se
   ferme sur bascule de dossier et le fil est purgé.
+
+## Cartes d'action HITL (#222)
+
+- **Vocabulaire fermé** : `approve_hitl_task`, `correct_hitl_task`,
+  `reject_hitl_task`, sur **une** tâche du dossier courant, une
+  seule carte par réponse. La proposition du modèle ne porte qu'un
+  `task_id`, une action et une justification en texte ; un compte,
+  un montant, une ligne ou une figure joints sont refusés nommés
+  (`copilot_action_out_of_scope`), jamais filtrés. Le modèle ne
+  propose aucune ligne de correction : « Corriger » ouvre le
+  formulaire existant prérempli avec les lignes de la tâche.
+- **Éligibilité côté serveur** : approuver exige une tâche `OPEN`
+  sur écriture `PENDING_HITL` sans motif `BLOCKING` autre que la
+  validation humaine normale (ADR-001) ; un dossier `BLOCKED`
+  n'est jamais approuvable ni corrigeable (#105/#139) ; rejeter
+  reste possible sur toute tâche ouverte, bloquée comprise (motif
+  exigé par la route) ; corriger exige `OPEN`. Une proposition
+  inéligible est affichée non exécutable avec son motif
+  (`copilot_action_ineligible`) et la route HITL refuse toujours
+  de son côté. Tâche inconnue ou d'un autre dossier : aucune
+  carte, refus `copilot_action_unknown_task`.
+- **Montants de la carte lus en base** : lignes, comptes, débits et
+  crédits (XOF en chaînes), motifs et sévérités, `policy_id`,
+  seuils du dossier. La justification du modèle est affichée comme
+  suggestion.
+- **Scope** : un porteur du seul scope `read` reçoit la carte,
+  annoncée non exécutable (`copilot_action_scope_missing`) ; le
+  clic reçoit le 403 de la route HITL, affiché en clair. Session
+  démo toujours exclue (403 `copilot_demo_session`).
+- **Audit** : une ligne `COPILOT_ACTION_PROPOSED` par proposition
+  (`entity_id = query_id`, tâche, action, éligibilité, motifs
+  bloquants, `policy_id` ; jamais de montant recopié). L'exécution
+  est auditée par la route HITL existante.
+- Hors périmètre : actions en masse, extourne, réglages, dossiers,
+  exports, envois, dérogation à ADR-001, nouvelle route, migration,
+  lecteur ou plafond.
 
 ## Plafond et activation
 

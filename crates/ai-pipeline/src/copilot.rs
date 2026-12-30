@@ -84,7 +84,16 @@ pub const COPILOT_SCHEMA: &str = r#"{
         "required": ["reader", "params"]
       }
     },
-    "insufficient_data": { "type": "boolean" }
+    "insufficient_data": { "type": "boolean" },
+    "action_proposal": {
+      "type": "object",
+      "properties": {
+        "task_id": { "type": "string" },
+        "action": { "type": "string" },
+        "rationale": { "type": "string" }
+      },
+      "required": ["task_id", "action", "rationale"]
+    }
   },
   "required": ["answer_markdown", "figures", "citations", "next_reads", "insufficient_data"]
 }"#;
@@ -116,6 +125,25 @@ pub struct ReadRequest {
     pub params: Value,
 }
 
+/// Actions HITL proposables par le Copilot (#222) : vocabulaire
+/// fermé de trois, sur une tâche ouverte du dossier courant.
+/// Rien d'autre n'est proposable ni exécutable depuis une carte.
+pub const ACTION_PROPOSALS: [&str; 3] =
+    ["approve_hitl_task", "correct_hitl_task", "reject_hitl_task"];
+
+/// Proposition d'action du modèle (#222) : un identifiant de
+/// tâche, une action du vocabulaire fermé, une justification en
+/// texte. Aucun compte, aucun montant, aucune ligne : tout champ
+/// supplémentaire est refusé par `deny_unknown_fields` et par le
+/// contrôle explicite de `parse_model_answer` (refus nommé).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActionProposal {
+    pub task_id: String,
+    pub action: String,
+    pub rationale: String,
+}
+
 /// Réponse brute du modèle, telle que le schéma la contraint.
 /// Tout champ inconnu ou manquant rend la réponse inexploitable.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -126,13 +154,56 @@ pub struct ModelAnswer {
     pub citations: Vec<Citation>,
     pub next_reads: Vec<ReadRequest>,
     pub insufficient_data: bool,
+    /// Proposition d'action optionnelle (#222) : absente = réponse
+    /// en lecture pure, comme en #221.
+    #[serde(default)]
+    pub action_proposal: Option<ActionProposal>,
 }
 
 /// Parse strict de la sortie du modèle. Une sortie non conforme
 /// au schéma est une erreur du modèle, jamais corrigée en silence.
 pub fn parse_model_answer(raw: &str) -> Result<ModelAnswer, &'static str> {
+    // Contrôle nommé de la proposition avant le parse strict : un
+    // compte, un montant ou une ligne glissés dans la proposition
+    // sont un refus `copilot_action_out_of_scope`, jamais un champ
+    // filtré à l'affichage.
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        if let Some(proposal) = value.get("action_proposal") {
+            if !proposal.is_null() {
+                let Some(object) = proposal.as_object() else {
+                    return Err("copilot_action_out_of_scope");
+                };
+                if object
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "task_id" | "action" | "rationale"))
+                {
+                    return Err("copilot_action_out_of_scope");
+                }
+            }
+        }
+    }
     let answer: ModelAnswer =
         serde_json::from_str(raw).map_err(|_| "model output does not match copilot schema")?;
+    if let Some(proposal) = &answer.action_proposal {
+        if !ACTION_PROPOSALS.contains(&proposal.action.as_str()) {
+            return Err("copilot_action_out_of_scope");
+        }
+        let task_id = proposal.task_id.trim();
+        if task_id.is_empty() || task_id.chars().count() > 128 || task_id.contains(char::is_control)
+        {
+            return Err("copilot_action_unknown_task");
+        }
+        if proposal.rationale.chars().count() > 500
+            || !free_amounts(&proposal.rationale).is_empty()
+            || !answer.figures.is_empty()
+            || !answer.next_reads.is_empty()
+        {
+            // Justification avec montant libre, proposition
+            // accompagnée d'une figure ou de lectures : hors
+            // périmètre, refusée nommée.
+            return Err("copilot_action_out_of_scope");
+        }
+    }
     if answer.answer_markdown.chars().count() > MAX_ANSWER_CHARS {
         return Err("model answer too long");
     }
@@ -323,6 +394,9 @@ pub enum ValidatedAnswer {
         unverified_citations: bool,
         /// Vrai si au moins une figure inventée a été retirée.
         unverified_figures: bool,
+        /// Proposition d'action validée au schéma (#222), ou
+        /// absente. L'éligibilité est calculée par le serveur.
+        action_proposal: Option<ActionProposal>,
     },
     /// Refus nommé qui remplace la réponse.
     Refusal { reason: &'static str },
@@ -394,6 +468,7 @@ pub fn validate_final_answer(answer: &ModelAnswer, sources: &[SourcePayload]) ->
         citations,
         unverified_citations,
         unverified_figures,
+        action_proposal: answer.action_proposal.clone(),
     }
 }
 
@@ -604,6 +679,7 @@ mod tests {
             }],
             next_reads: vec![],
             insufficient_data: false,
+            action_proposal: None,
         }
     }
 
@@ -619,6 +695,7 @@ mod tests {
             "citations",
             "next_reads",
             "insufficient_data",
+            "action_proposal",
         ] {
             assert!(schema["properties"].get(field).is_some(), "{field}");
         }
@@ -634,6 +711,10 @@ mod tests {
         assert!(parse_model_answer(r#"{"answer_markdown":"x"}"#).is_err());
         assert!(parse_model_answer(
             r#"{"answer_markdown":"x","figures":[],"citations":[],"next_reads":[],"insufficient_data":false,"action_proposal":{}}"#
+        )
+        .is_err());
+        assert!(parse_model_answer(
+            r#"{"answer_markdown":"x","figures":[],"citations":[],"next_reads":[],"insufficient_data":false,"inconnu":1}"#
         )
         .is_err());
         assert!(parse_model_answer("pas du json").is_err());
@@ -863,6 +944,68 @@ mod tests {
         assert!(!ok("tiers", json!({})));
         assert!(ok("exercices", json!({})));
         assert!(!ok("exercices", json!({"tenant_id": "autre"})));
+    }
+
+    #[test]
+    fn action_proposal_schema_accepted_and_refused_named() {
+        let base = |proposal: &str| {
+            format!(
+                r#"{{"answer_markdown":"x","figures":[],"citations":[],"next_reads":[],"insufficient_data":false,"action_proposal":{proposal}}}"#
+            )
+        };
+        for action in ACTION_PROPOSALS {
+            let parsed = parse_model_answer(&base(&format!(
+                r#"{{"task_id":"task-1","action":"{action}","rationale":"En attente de validation."}}"#
+            )))
+            .expect("proposition valide");
+            assert_eq!(parsed.action_proposal.expect("proposition").action, action);
+        }
+        // Absente ou nulle : réponse en lecture pure (#221).
+        assert!(parse_model_answer(
+            r#"{"answer_markdown":"x","figures":[],"citations":[],"next_reads":[],"insufficient_data":false}"#
+        )
+        .expect("sans proposition")
+        .action_proposal
+        .is_none());
+        assert!(parse_model_answer(&base("null"))
+            .expect("proposition nulle")
+            .action_proposal
+            .is_none());
+        // Action hors vocabulaire, compte, montant, ligne :
+        // refus nommé hors périmètre, jamais filtré.
+        for proposal in [
+            r#"{"task_id":"task-1","action":"post_entry","rationale":"x"}"#,
+            r#"{"task_id":"task-1","action":"approve_hitl_task","rationale":"x","account_code":"602"}"#,
+            r#"{"task_id":"task-1","action":"approve_hitl_task","rationale":"x","amount_xof":"10000"}"#,
+            r#"{"task_id":"task-1","action":"correct_hitl_task","rationale":"x","lines":[]}"#,
+            r#"{"task_id":"task-1","action":"approve_hitl_task","rationale":"Approuver 10 000 XOF."}"#,
+        ] {
+            assert_eq!(
+                parse_model_answer(&base(proposal)),
+                Err("copilot_action_out_of_scope"),
+                "{proposal}"
+            );
+        }
+        // task_id vide : refus nommé tâche inconnue.
+        assert_eq!(
+            parse_model_answer(&base(
+                r#"{"task_id":"  ","action":"approve_hitl_task","rationale":"x"}"#
+            )),
+            Err("copilot_action_unknown_task")
+        );
+        // Proposition accompagnée d'une figure ou de lectures.
+        assert_eq!(
+            parse_model_answer(
+                r#"{"answer_markdown":"x","figures":[{"label":"T","value_xof":"10000","source_id":"src-1"}],"citations":[],"next_reads":[],"insufficient_data":false,"action_proposal":{"task_id":"task-1","action":"approve_hitl_task","rationale":"x"}}"#
+            ),
+            Err("copilot_action_out_of_scope")
+        );
+        assert_eq!(
+            parse_model_answer(
+                r#"{"answer_markdown":"x","figures":[],"citations":[],"next_reads":[{"reader":"hitl","params":{}}],"insufficient_data":false,"action_proposal":{"task_id":"task-1","action":"approve_hitl_task","rationale":"x"}}"#
+            ),
+            Err("copilot_action_out_of_scope")
+        );
     }
 
     #[test]
