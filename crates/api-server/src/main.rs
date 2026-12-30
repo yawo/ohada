@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use api_server::{
-    connect_database, ensure_whatsapp_meta_tenant, parse_cors_origins, parse_demo_auth_config,
-    parse_google_auth_config, parse_sn_enabled, parse_tenant_credentials, parse_wave_config,
-    parse_whatsapp_intake_config, parse_whatsapp_meta_config, resolve_bind_address, router,
-    run_migrations, seed_accounts, AppState,
+    connect_database, ensure_whatsapp_meta_tenant, parse_copilot_config, parse_cors_origins,
+    parse_demo_auth_config, parse_google_auth_config, parse_sn_enabled, parse_tenant_credentials,
+    parse_wave_config, parse_whatsapp_intake_config, parse_whatsapp_meta_config,
+    resolve_bind_address, router, run_migrations, seed_accounts, AppState,
 };
 use std::env;
 
@@ -79,6 +79,16 @@ async fn main() -> Result<()> {
         Err(_) => Some(String::new()),
     })
     .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
+    // #221 : Copilot en lecture fermé par défaut ; flag ou plafond
+    // illisible, ou flag ouvert sans client Gemini exploitable =
+    // démarrage bloqué, avant toute opération DB. L'activation en
+    // préprod reste à l'accord de l'utilisateur.
+    let copilot_config = parse_copilot_config(|name| match env::var(name) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => Some(String::new()),
+    })
+    .map_err(|error| anyhow::anyhow!("invalid startup configuration: {error}"))?;
     let sn_enabled = match env::var("OHADA_SN_ENABLED") {
         Ok(value) => parse_sn_enabled(Some(&value))?,
         Err(env::VarError::NotPresent) => parse_sn_enabled(None)?,
@@ -111,6 +121,7 @@ async fn main() -> Result<()> {
     let mut state = AppState::new(pool, token_hash_key)?
         .with_sn_enabled(sn_enabled)
         .with_wave_config(wave_config)
+        .with_copilot_config(copilot_config)
         .with_whatsapp_intake(whatsapp_intake)
         .with_whatsapp_meta(whatsapp_meta.clone())
         .with_google_auth(google_auth)?

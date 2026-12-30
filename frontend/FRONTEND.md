@@ -32,7 +32,7 @@ Read this section first. Everything after it is conditional on it.
 | Money | `Xof(i64)` — signed integer FCFA, **0 decimals, never float** (`crates/core-accounting/src/model.rs`). DB: `BIGINT`. |
 | Confidence | `ConfidenceBp(u16)` — basis points, integer `0..=10000` (`8500` = 0.85). DB: `INTEGER confidence_bp`. No floats anywhere. |
 | Tax rates | Basis points in `specs/tax_rules_ci.yaml` / `tax_rules_tg.yaml` (e.g. VAT `1800` = 18%). Rates come from those files via `tax_rule_id`; the LLM never chooses a rate or an account. |
-| AI pipeline | Jev triage (`Choice` + `Noul`) → Gemini Flash/Pro extraction (Structured Outputs, `specs/schemas/extraction.schema.json` v1) → BGE-M3 embeddings (1024 dims, `specs/runtime.yaml`) Top-5 candidates → Jev `Choice` + `Score` imputation (`specs/schemas/imputation.schema.json`). No chat endpoint, no SSE/streaming, no copilot API. |
+| AI pipeline | Jev triage (`Choice` + `Noul`) → Gemini Flash/Pro extraction (Structured Outputs, `specs/schemas/extraction.schema.json` v1) → BGE-M3 embeddings (1024 dims, `specs/runtime.yaml`) Top-5 candidates → Jev `Choice` + `Score` imputation (`specs/schemas/imputation.schema.json`). Copilot en lecture (#221) : `POST /tenants/{id}/copilot/query`, requête/réponse sans streaming, sept lecteurs fermés exécutés par le serveur, réponses sourcées ou refusées, plafond quotidien par dossier, fermé par défaut. |
 | Queue | `JobQueue` trait (`ports.rs`); Tokio mpsc in memory locally, Redis in prod. No job-status endpoint yet. |
 | Ingest channels | WhatsApp, Email, Upload, bank statement, Mobile Money statement (`source_documents.channel`). Files are referenced by `storage_uri` + `sha256` dedup; there is **no upload endpoint yet** and no file-serving endpoint. |
 | Tenants | `tenants` table (`country_code` `CI`/`TG`, `currency = 'XOF'`, per-tenant `hitl_amount_threshold_xof` default `1_000_000`, `hitl_confidence_threshold_bp` default `8500`, `reconciliation_date_window_days` default `3`). Every domain table carries `tenant_id` with composite foreign keys. **There is no users table, no login, no auth.** Tenant identity must be established by the API server (Phase 1 decision, cf. #35). |
@@ -48,7 +48,7 @@ Read this section first. Everything after it is conditional on it.
 | 3 | Money as `$540.00`, 2 decimals, `decimal.js` `ROUND_HALF_UP` to 2 dp | `Xof(i64)`, 0 decimals, FCFA. DB `BIGINT`, JSON `xof` = integer. `$` is the wrong currency; 2 dp is the wrong scale. | **XOF, 0 decimals.** `decimal.js` kept, but scale 0; display `54 000 XOF`, never `$540.00`. Formula results must be integers (round to whole XOF). See §4. |
 | 4 | Money arrives as JSON strings | `Xof(pub i64)` serializes with serde as a JSON **number**, not a string. | **DECIDED (cf. #42):** api-server DTOs serialize XOF as **string** (`"54000"`) so the frontend parses to `Decimal` without precision risk. The DTO change lands in #42. |
 | 5 | Auth / multi-tenant login assumed | Tenant isolation is DB-level only (composite FKs, `tenant_id` everywhere). No users, no auth, no tenant picker. | Frontend must not invent a login screen. Auth + tenant resolution is a Phase 1 decision (see §7.1). Until then, no login UI. |
-| 6 | AI chat streams tokens (Vercel AI SDK / SSE) | Backend has no chat, no SSE, no streaming endpoint. AI is batch: triage → extraction → imputation → deterministic HITL decision (`posting.rs`: `generate_entry` → `POSTED` or `PENDING_HITL`). | Copilot drawer is **Phase 3**. Keep its UI contract (approval cards, context payload) in §5.D, but build no chat client until the endpoint is designed. Vercel AI SDK is not usable against this backend as-is. |
+| 6 | AI chat streams tokens (Vercel AI SDK / SSE) | L'IA d'ingestion est batch : triage → extraction → imputation → décision HITL déterministe. Le Copilot (#221) est un endpoint requête/réponse sourcé, sans SSE ni streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés exécutés par le serveur, deux appels au plus, aucun montant produit par le modèle, plafond quotidien par dossier, fermé par défaut. | **Tranché (#221)** : pas de Vercel AI SDK, pas de SSE. Tiroir Cmd/Ctrl+K ou I (§5.D), lecture seule ; les cartes d'approbation restent un lot séparé. |
 | 7 | OCR viewer highlights `(x, y, w, h)` bounding boxes per field | **No bbox fields anywhere.** `extraction.schema.json` v1 and `statement_extraction.schema.json` carry only values + `confidence_bp` per field/line + `quality.flags`. Gemini is not asked for coordinates. | **DECIDED (cf. #42): bbox deferred to extraction schema v2; viewer stays values-only.** OCR viewer can show the document + extracted values, but **no synchronized bbox highlight** until schema v2 adds coordinates. Do not build the canvas overlay now. |
 | 8 | Reconciliation matches ranked by "AI confidence" | Deterministic rules only (`reconciliation.rs`): `SAME_REFERENCE` (10000 bp), `AMOUNT_DATE` (9000 bp), `MOBILE_MONEY_SPLIT` (8000 bp); window 3 days default (tenant-configurable 0–365). Only `POSTED` entries are candidates. Scores are integers, not model probabilities. | Show `rule_applied` + integer score (bp → %). No "AI confidence" label on matches; they are rule scores. |
 | 9 | Spreadsheet formulas on any range (`=SUM`, `=IF`, `=ROUND`) | No formula engine in the backend; formulas are a frontend-only convenience. Amounts must still land as integer XOF. | Keep SheetXL formulas (§4) but constrain: results rounded to whole XOF; a formula that yields fractions is invalid for posting. |
@@ -108,7 +108,7 @@ if they differ, PR #33 wins and this file is updated.
 2. No auth, no users, no tenant resolution (cf. #35).
 3. No upload / file-serving endpoints (`storage_uri` is opaque) — ingestion: #36; file-serving + settings: #45.
 4. No OCR bounding boxes in extraction schema v1 — deferred to schema v2 (cf. #42).
-5. No chat / streaming endpoint for the copilot.
+5. No streaming endpoint for the copilot (request/response only, #221).
 6. XOF DTO decision taken: string (cf. #42).
 7. Tax catalog + journal codes partly unverified (`verified: false`) — validation dossier: #40.
 
@@ -122,7 +122,7 @@ This frontend is a high-precision, low-friction accounting, OCR verification, an
 * **Core UX Principles:**
   * **Zero-Friction Data Entry:** Keyboard-first navigation (`Tab`, `Enter`, Arrow keys) mirroring Excel muscle memory.
   * **Financial Accuracy:** Exact integer arithmetic on the client (XOF, 0 decimals — **[ADAPTED]** from "$ / 2 decimals"); strict double-entry validation before server mutation. The server re-validates everything (`BalancedEntry` + DB guards); client validation is UX, not authority.
-  * **Contextual AI & OCR:** Side-by-side document inspection and a persistent AI drawer that understands the user's active screen — **[ADAPTED]** the drawer is Phase 3 (§0.2 #6); the document side shows extracted values, not bbox highlights, until schema v2 (§0.2 #7).
+  * **Contextual AI & OCR:** Side-by-side document inspection and a persistent AI drawer that understands the user's active screen — **[ADAPTED]** le tiroir Copilot en lecture est livré (#221, §0.2 #6, §5.D); the document side shows extracted values, not bbox highlights, until schema v2 (§0.2 #7).
 
 ---
 
@@ -140,7 +140,7 @@ This frontend is a high-precision, low-friction accounting, OCR verification, an
 | **Forms & Schema** | `react-hook-form` + `zod` | MIT | Client-side accounting rule validation (e.g., Debit == Credit). Zod schemas must mirror §0.3 exactly (XOF integer, bp integer, enums). |
 | **Precision Math** | `decimal.js` | MIT | Arbitrary-precision decimal arithmetic (prevents IEEE 754 float drift). **[ADAPTED]** Scale **0** for XOF (§4). |
 | **OCR Viewer** | `react-pdf` + HTML5 Canvas overlay | MIT | Rendering PDFs/receipts with interactive OCR bounding-box highlights. **[ADAPTED]** Viewer first, overlay later: no bbox data exists yet (§0.2 #7). Do not build the overlay in Phase 2. |
-| **AI Chat** | Vercel AI SDK (`@ai-sdk/react`) or native SSE | MIT | Streaming token responses & structured tool-call UI cards. **[ADAPTED]** Phase 3 only; no backend endpoint exists (§0.2 #6). |
+| **AI Chat** | Requête/réponse typée (`openapi-fetch`), aucun SDK de chat | — | Copilot en lecture (#221) : tiroir Cmd/Ctrl+K ou I, figures et citations rendues par l'interface, refus nommés. Pas de streaming (§0.2 #6). |
 
 ---
 
@@ -158,7 +158,7 @@ frontend/
 │   │   ├── ocr/              # Split-screen PDF/image viewer + bounding box highlighter
 │   │   │                     # [ADAPTED] Viewer in Phase 2; highlighter only after schema v2.
 │   │   └── copilot/          # Collapsible AI drawer, citation pills, action confirmation cards
-│   │                         # [ADAPTED] Phase 3 only.
+│   │                         # Copilot en lecture (#221) ; cartes d'action : lot séparé.
 │   ├── features/
 │   │   ├── ledger/           # General Ledger & Journal Entry creation
 │   │   ├── reconciliation/   # Split-screen Bank Feed <-> Ledger matching
@@ -213,10 +213,11 @@ Every editable numeric cell in TanStack Table maintains two states:
 * **Confidence Indicators:** Cells below the tenant threshold (default `8500` bp = 0.85) render with an amber border so CPAs only review uncertain fields. Confidence is per-field `confidence_bp` (integer), plus `quality.overall_confidence_bp` and `quality.flags` (`BLURRY`, `CROPPED`, …). Show the `e_invoice` evidence string and the TG attestation status explicitly — they are `BLOCKING` HITL reasons, not cosmetic metadata.
 * **Arithmetic check:** Show `totals.arithmetic_consistent` (recomputed by Rust, which is authoritative). `HT + TVA != TTC` is `EXTRACTION_INCONSISTENT` → HITL.
 
-### D. Contextual AI Chatbot — [ADAPTED] Phase 3
-* **Slide-Over Drawer (`Cmd/Ctrl + K` or `Cmd/Ctrl + I`):** Never traps the user in a separate route.
-* **Context Injection:** Automatically attaches the current route, active entity/client ID, and selected ledger row IDs to the chat payload. **[ADAPTED]** Tenant ID must be included; the payload shape is TBD in Phase 1/3 — there is no endpoint to send it to yet.
-* **Human-in-the-Loop Mutations:** When the AI suggests categorizing transactions or creating a journal entry, render an interactive **Approval Card** inside the chat stream rather than mutating Postgres silently. Approval maps to the HITL resolve actions (§7.4): approve / correct (with corrected lines) / reject — each writes `audit_log` and, for a `POSTED` entry, goes through reversal, never edit-in-place.
+### D. Copilot en lecture (#221)
+* **Tiroir (`Cmd/Ctrl + K` ou `Cmd/Ctrl + I`) :** jamais de route dédiée, aucune entrée de menu. Échap et clic extérieur ferment, le focus revient au bouton de l'en-tête. Bouton grisé tant que `copilot_enabled` (`GET /me`) est faux ou que `/me` n'a pas répondu.
+* **Contexte injecté :** route courante, `entity_type`/`entity_id` quand l'écran en a une, `period` quand l'écran en a une, `selected_ids` seulement quand l'écran a une sélection — aucun identifiant inventé. Le tenant vient de la session (`/me`), jamais du corps ; le tiroir se ferme et le fil est purgé sur bascule de dossier.
+* **Lecture seule :** une question, une réponse en une fois (« Lecture du dossier… », bouton Annuler, aucun faux streaming). Le modèle demande au plus 3 lectures parmi 7 lecteurs fermés exécutés par le serveur ; il ne lit jamais la base et n'écrit jamais. Les cartes d'approbation HITL sont un lot séparé, aucun champ d'action ici.
+* **Réponse sourcée :** markdown sans montant libre, `figures` rendues en tableau court (valeur XOF formatée en `Decimal` échelle 0, jamais recalculée côté front), citations en pastilles cliquables vers l'écran et l'entité cités. Refus et erreurs nommés affichés en clair, compteur `used_today / limit_today` visible. Les extraits du dossier partent chez Gemini : écrit en clair sous le champ de saisie.
 
 ---
 
@@ -289,13 +290,29 @@ Conventions (from the backend): IDs `TEXT` UUIDs; `entry_date` / `value_date`
 | `POST /tenants/{id}/hitl/tasks/{task_id}/reject` | Reject → `REJECTED`, `audit_log` | **in PR #33** |
 | `GET /tenants/{id}/audit-log?entity&entity_id` | Who did what, when | `audit_log` |
 
-### 7.5 Copilot chat — Phase 3, no contract yet
-No endpoint exists. Do not assume SSE, WebSocket, or Vercel AI SDK
-compatibility. Phase 3 must first decide: request/response shape, context
-payload (route + tenant + selected row IDs), approval-card actions (mapped to
-§7.4 resolve actions), and whether streaming is needed at all — the backend
-pipeline is batch, so a request/response + polling design may fit better than
-streaming.
+### 7.5 Copilot en lecture (#221) — contrat livré
+`POST /tenants/{tenant_id}/copilot/query` (scope `read`, tenant pris
+dans le principal) : requête/réponse en une fois, aucun streaming, ni
+SSE, ni WebSocket, ni Vercel AI SDK. Corps : `question` (≤ 500
+caractères), `history` (3 tours au plus, fil du navigateur, aucun
+historique serveur), `context` (`route` validée contre les routes de
+l'application, `entity_type`/`entity_id` et `selected_ids` vérifiés
+dans le dossier, `period`). Réponse : `query_id`, `answer`
+(`answer_markdown`, `figures[]` vérifiées à l'identique dans leur
+source, `citations[]` navigables, `unverified_citations`,
+`unverified_figures`) **ou** `refusal { reason, message_fr,
+suggested_route }` (`COPILOT_AMOUNT_UNVERIFIED`, `COPILOT_UNCITED`,
+`COPILOT_INSUFFICIENT_DATA`), `sources[]`, `reads_refused[]`, `model`,
+`elapsed_ms`, `quota { used_today, limit_today }`. Erreurs nommées :
+400 `copilot_invalid_context`, 403 `copilot_tenant_mismatch`, 403
+`copilot_demo_session`, 429 `copilot_daily_cap`, 502
+`copilot_model_failed`, 503 `copilot_not_configured` (flag
+`OHADA_COPILOT_ENABLED` fermé par défaut ; `copilot_enabled` additif
+dans `GET /me`). Sept lecteurs fermés exécutés par le serveur
+(`balance`, `etats`, `tva`, `ecritures`, `hitl`, `tiers`,
+`exercices`), deux appels modèle au plus, contexte ≤ 32 Ko, plafond
+quotidien par dossier (`OHADA_COPILOT_DAILY_QUESTIONS`, défaut 100).
+Détail : `docs/copilot.md`.
 
 ---
 
@@ -323,5 +340,5 @@ PR and saves those rewrites.
 2. XOF in JSON: **DECIDED — string `"54000"`** (cf. #42; frontend parses to `Decimal`, scale 0).
 3. File serving: how does the viewer fetch `storage_uri` — presigned URL, proxy endpoint, or same-origin static? (Phase 1.)
 4. Extraction schema v2: **DECIDED — bbox deferred to schema v2** (cf. #42); the viewer stays values-only (affects §5.C).
-5. Copilot: streaming or request/response + polling? What can it mutate, and does every mutation map to a §7.4 resolve action? (Phase 3.)
+5. Copilot : **tranché (#221)** — requête/réponse sans streaming, lecture seule, aucune mutation ; les cartes d'action HITL sont un lot séparé.
 6. Unverified data: CI reduced-VAT 9% product list, TG FEC calendar, TG withholding base, journal-code list, SYSCOHADA catalog — who validates, and by when? Until validated, the UI must show them as unverified and route to HITL.

@@ -5,6 +5,7 @@ use std::fmt;
 use thiserror::Error;
 
 pub mod clients;
+pub mod copilot;
 pub mod decisions;
 pub mod extraction_v2;
 pub mod imputation;

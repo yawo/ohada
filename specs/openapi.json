@@ -7801,6 +7801,87 @@
           }
         }
       }
+    },
+    "/tenants/{tenant_id}/copilot/query": {
+      "post": {
+        "operationId": "copilotQuery",
+        "summary": "Copilot en lecture : question sourcée sur les données du dossier",
+        "description": "Exige le scope read ; tenant pris dans le principal, 403 copilot_tenant_mismatch si le chemin diffère. Session démo exclue : 403 copilot_demo_session, aucun compteur consommé. Flag OHADA_COPILOT_ENABLED fermé ou client Gemini inexploitable : 503 copilot_not_configured. Une question, une réponse, aucun streaming : le modèle demande au plus 3 lectures parmi 7 lecteurs fermés (balance, etats, tva, ecritures, hitl, tiers, exercices) exécutés par le serveur, deux appels modèle au plus. Chaque figure est vérifiée à l'identique dans sa source ; un montant libre dans le texte remplace la réponse par un refus COPILOT_AMOUNT_UNVERIFIED, sans citation valide par COPILOT_UNCITED. Plafond quotidien par dossier (OHADA_COPILOT_DAILY_QUESTIONS, défaut 100, jour UTC) : 429 copilot_daily_cap. Contexte invalide (route hors application, entité ou sélection hors dossier, question ou historique hors bornes) : 400 copilot_invalid_context. Échec du modèle : 502 copilot_model_failed. Aucune écriture comptable, aucun historique serveur.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CopilotQueryRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Réponse sourcée ou refus nommé",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CopilotQueryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "description": "Plafond quotidien du dossier atteint (copilot_daily_cap, quota dans le corps)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Modèle en échec ou sortie hors schéma (copilot_model_failed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Copilot désactivé ou non configuré (copilot_not_configured)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -7934,6 +8015,9 @@
             "items": {
               "type": "string"
             }
+          },
+          "quota": {
+            "$ref": "#/components/schemas/CopilotQuota"
           }
         }
       },
@@ -10192,7 +10276,8 @@
           "tax_id",
           "dossiers",
           "cabinet_operator",
-          "active_dossier_removed"
+          "active_dossier_removed",
+          "copilot_enabled"
         ],
         "properties": {
           "actor": {
@@ -10278,6 +10363,10 @@
           "active_dossier_removed": {
             "type": "boolean",
             "description": "Adhésion au dossier actif retirée : choisir un autre dossier"
+          },
+          "copilot_enabled": {
+            "type": "boolean",
+            "description": "Copilot en lecture actif (#221) : flag ouvert et client Gemini exploitable ; faux = bouton grisé, route en 503"
           }
         }
       },
@@ -17431,6 +17520,325 @@
             },
             "disclaimer": {
               "type": "string"
+            }
+          }
+        },
+        "CopilotQuota": {
+          "type": "object",
+          "required": [
+            "used_today",
+            "limit_today"
+          ],
+          "properties": {
+            "used_today": {
+              "type": "integer",
+              "format": "int64",
+              "description": "Questions consommées aujourd'hui (UTC) par le dossier, celle-ci comprise"
+            },
+            "limit_today": {
+              "type": "integer",
+              "format": "int64",
+              "description": "Plafond quotidien du dossier"
+            }
+          }
+        },
+        "CopilotQueryRequest": {
+          "type": "object",
+          "required": [
+            "question",
+            "context"
+          ],
+          "properties": {
+            "question": {
+              "type": "string",
+              "maxLength": 500
+            },
+            "history": {
+              "type": "array",
+              "maxItems": 3,
+              "items": {
+                "type": "object",
+                "required": [
+                  "role",
+                  "content"
+                ],
+                "properties": {
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "user",
+                      "assistant"
+                    ]
+                  },
+                  "content": {
+                    "type": "string",
+                    "maxLength": 500
+                  }
+                }
+              },
+              "description": "Fil du navigateur, 3 tours au plus, jamais stocké côté serveur"
+            },
+            "context": {
+              "type": "object",
+              "required": [
+                "route"
+              ],
+              "properties": {
+                "route": {
+                  "type": "string",
+                  "description": "Route SPA courante, validée contre la liste de l'application"
+                },
+                "entity_type": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "journal_entry",
+                    "hitl_task",
+                    "third_party",
+                    "fiscal_year",
+                    "document",
+                    "financial_account",
+                    null
+                  ]
+                },
+                "entity_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Entité de l'écran, vérifiée dans le dossier"
+                },
+                "period": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Période de l'écran (YYYY-MM ou YYYY-MM-DD) quand il en a une"
+                },
+                "selected_ids": {
+                  "type": "array",
+                  "maxItems": 50,
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Sélection de l'écran, chaque identifiant vérifié dans le dossier"
+                }
+              }
+            }
+          }
+        },
+        "CopilotFigure": {
+          "type": "object",
+          "required": [
+            "label",
+            "value_xof",
+            "source_id"
+          ],
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "value_xof": {
+              "$ref": "#/components/schemas/XofAmount"
+            },
+            "source_id": {
+              "type": "string",
+              "description": "Source serveur où le montant existe à l'identique"
+            }
+          }
+        },
+        "CopilotCitation": {
+          "type": "object",
+          "required": [
+            "source_id",
+            "label",
+            "reader",
+            "route"
+          ],
+          "properties": {
+            "source_id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "reader": {
+              "type": "string",
+              "description": "Lecteur d'origine, ou screen pour le contexte d'écran"
+            },
+            "route": {
+              "type": "string",
+              "description": "Écran cité, navigation front"
+            }
+          }
+        },
+        "CopilotSource": {
+          "type": "object",
+          "required": [
+            "source_id",
+            "reader",
+            "params",
+            "row_count",
+            "truncated",
+            "route"
+          ],
+          "properties": {
+            "source_id": {
+              "type": "string"
+            },
+            "reader": {
+              "type": "string",
+              "enum": [
+                "balance",
+                "etats",
+                "tva",
+                "ecritures",
+                "hitl",
+                "tiers",
+                "exercices"
+              ]
+            },
+            "params": {
+              "type": "object"
+            },
+            "row_count": {
+              "type": "integer"
+            },
+            "truncated": {
+              "type": "boolean",
+              "description": "Charge tronquée aux bornes, jamais en silence"
+            },
+            "route": {
+              "type": "string"
+            }
+          }
+        },
+        "CopilotRefusedRead": {
+          "type": "object",
+          "required": [
+            "reader",
+            "reason"
+          ],
+          "properties": {
+            "reader": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "unknown_reader",
+                "invalid_params",
+                "too_many_reads",
+                "duplicate_read",
+                "not_found",
+                "reader_failed"
+              ]
+            }
+          }
+        },
+        "CopilotQueryResponse": {
+          "type": "object",
+          "required": [
+            "query_id",
+            "answer",
+            "refusal",
+            "sources",
+            "reads_refused",
+            "model",
+            "elapsed_ms",
+            "quota"
+          ],
+          "properties": {
+            "query_id": {
+              "type": "string"
+            },
+            "answer": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "required": [
+                "answer_markdown",
+                "figures",
+                "citations",
+                "unverified_citations",
+                "unverified_figures"
+              ],
+              "properties": {
+                "answer_markdown": {
+                  "type": "string",
+                  "description": "Texte sans montant libre ; les montants sont dans figures"
+                },
+                "figures": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CopilotFigure"
+                  }
+                },
+                "citations": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/CopilotCitation"
+                  }
+                },
+                "unverified_citations": {
+                  "type": "boolean"
+                },
+                "unverified_figures": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "refusal": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "required": [
+                "reason",
+                "message_fr",
+                "suggested_route"
+              ],
+              "properties": {
+                "reason": {
+                  "type": "string",
+                  "enum": [
+                    "COPILOT_AMOUNT_UNVERIFIED",
+                    "COPILOT_UNCITED",
+                    "COPILOT_INSUFFICIENT_DATA"
+                  ]
+                },
+                "message_fr": {
+                  "type": "string"
+                },
+                "suggested_route": {
+                  "type": "string"
+                }
+              }
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/CopilotSource"
+              }
+            },
+            "reads_refused": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/CopilotRefusedRead"
+              }
+            },
+            "model": {
+              "type": "string"
+            },
+            "elapsed_ms": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "quota": {
+              "$ref": "#/components/schemas/CopilotQuota"
             }
           }
         }

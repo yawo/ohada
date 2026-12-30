@@ -147,7 +147,7 @@ test("TG en-tête et cartes, métadonnées, valeurs groupées, connexion vérifi
   expect(await screen.findByRole("heading", { name: "Réglages" })).toBeTruthy()
   const nav = await screen.findByRole("navigation", { name: "Navigation principale" })
   expect(within(nav).getByRole("link", { name: "Réglages" }).getAttribute("aria-current")).toBe("page")
-  expect(screen.getByRole("button", { name: /Copilot \(Phase 3\)/ })).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Copilot" })).toBeTruthy()
   // Pastille pays de l'en-tête + carte : Togo, jamais repli CI.
   expect((await screen.findAllByText("Togo")).length).toBeGreaterThanOrEqual(2)
   expect(screen.getByText("TG", { exact: true })).toBeTruthy()

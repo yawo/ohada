@@ -92,6 +92,9 @@ pub(crate) async fn get_me(
             crate::AuthKind::BrowserSession => "browser_session",
             crate::AuthKind::DemoSession => "demo_session",
         },
+        // #221 : bouton Copilot actif seulement si la route peut
+        // répondre (flag ouvert et client exploitable).
+        "copilot_enabled": state.copilot_config().is_configured(),
         "csrf_token": principal.csrf_token,
         "session_expires_at": principal.session_expires_at,
     })))

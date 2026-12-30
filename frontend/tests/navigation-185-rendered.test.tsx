@@ -137,7 +137,9 @@ async function expectUnifiedBar(activeLabel: string) {
   expect(country.closest("span")?.className).not.toContain("hidden")
   expect(within(header).getByText("TG", { exact: true })).toBeTruthy()
   expect(within(header).getByText(TENANT)).toBeTruthy()
-  expect(within(header).getByRole("button", { name: /Copilot \(Phase 3\)/ })).toBeTruthy()
+  // #221 : bouton Copilot réel, grisé tant que copilot_enabled est faux.
+  const copilot = within(header).getByRole("button", { name: "Copilot" })
+  expect((copilot as HTMLButtonElement).disabled).toBe(true)
   return nav
 }
 

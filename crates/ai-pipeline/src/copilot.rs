@@ -1,0 +1,885 @@
+//! Copilot en lecture (#221) : validation pure, sans réseau.
+//!
+//! Le modèle ne lit jamais la base. Il rend soit une réponse
+//! sourcée, soit une demande de lectures parmi une liste fermée de
+//! sept lecteurs exécutés par le serveur. Ce module fixe le schéma
+//! JSON envoyé à Gemini et toutes les validations qui ne dépendent
+//! pas de la base : citations connues, figures présentes à
+//! l'identique dans la charge de leur source, aucun montant libre
+//! dans le texte, lecteurs et paramètres bornés, historique et
+//! question bornés. Le serveur (`api-server/src/copilot.rs`)
+//! exécute les lecteurs, le plafond et l'audit.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+/// Lecteurs fermés (#221) : sept, pas un de plus. Le modèle ne
+/// peut demander que ceux-ci ; tout autre nom est refusé sans
+/// exécution (`reads_refused`).
+pub const READERS: [&str; 7] = [
+    "balance",
+    "etats",
+    "tva",
+    "ecritures",
+    "hitl",
+    "tiers",
+    "exercices",
+];
+
+/// Bornes de construction du coût (#221) : deux appels au plus,
+/// trois lecteurs au plus, contexte sérialisé ≤ 32 Ko, 50 lignes
+/// par lecteur, question et tours d'historique ≤ 500 caractères,
+/// trois tours d'historique au plus.
+pub const MAX_READS: usize = 3;
+pub const MAX_HISTORY_TURNS: usize = 3;
+pub const MAX_QUESTION_CHARS: usize = 500;
+pub const MAX_CONTEXT_BYTES: usize = 32 * 1024;
+pub const MAX_ROWS_PER_READER: usize = 50;
+pub const MAX_ANSWER_CHARS: usize = 8_000;
+pub const MAX_FIGURES: usize = 20;
+pub const MAX_CITATIONS: usize = 20;
+
+/// Schéma de la réponse du modèle, en style `responseSchema`
+/// Gemini : aucun `$ref`/`$defs` non inliné. Le `$defs` vide est
+/// présent parce que le client HTTP existant n'envoie le schéma
+/// que s'il peut l'inliner (`clients::inline_refs`) ; sans lui le
+/// schéma serait silencieusement omis.
+pub const COPILOT_SCHEMA: &str = r#"{
+  "$defs": {},
+  "type": "object",
+  "properties": {
+    "answer_markdown": { "type": "string" },
+    "figures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": { "type": "string" },
+          "value_xof": { "type": "string" },
+          "source_id": { "type": "string" }
+        },
+        "required": ["label", "value_xof", "source_id"]
+      }
+    },
+    "citations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "source_id": { "type": "string" },
+          "label": { "type": "string" }
+        },
+        "required": ["source_id", "label"]
+      }
+    },
+    "next_reads": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "reader": { "type": "string" },
+          "params": { "type": "object" }
+        },
+        "required": ["reader", "params"]
+      }
+    },
+    "insufficient_data": { "type": "boolean" }
+  },
+  "required": ["answer_markdown", "figures", "citations", "next_reads", "insufficient_data"]
+}"#;
+
+/// Une figure citée par le modèle : montant XOF en chaîne entière
+/// (jamais un flottant), vérifié à l'identique dans sa source.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Figure {
+    pub label: String,
+    pub value_xof: String,
+    pub source_id: String,
+}
+
+/// Une citation du modèle : `source_id` fourni par le serveur.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Citation {
+    pub source_id: String,
+    pub label: String,
+}
+
+/// Une lecture demandée par le modèle, avant validation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRequest {
+    pub reader: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// Réponse brute du modèle, telle que le schéma la contraint.
+/// Tout champ inconnu ou manquant rend la réponse inexploitable.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelAnswer {
+    pub answer_markdown: String,
+    pub figures: Vec<Figure>,
+    pub citations: Vec<Citation>,
+    pub next_reads: Vec<ReadRequest>,
+    pub insufficient_data: bool,
+}
+
+/// Parse strict de la sortie du modèle. Une sortie non conforme
+/// au schéma est une erreur du modèle, jamais corrigée en silence.
+pub fn parse_model_answer(raw: &str) -> Result<ModelAnswer, &'static str> {
+    let answer: ModelAnswer =
+        serde_json::from_str(raw).map_err(|_| "model output does not match copilot schema")?;
+    if answer.answer_markdown.chars().count() > MAX_ANSWER_CHARS {
+        return Err("model answer too long");
+    }
+    if answer.figures.len() > MAX_FIGURES || answer.citations.len() > MAX_CITATIONS {
+        return Err("model answer has too many figures or citations");
+    }
+    Ok(answer)
+}
+
+/// Une source fournie au modèle par le serveur : identifiant,
+/// lecteur d'origine et charge sérialisée. La charge est la seule
+/// origine licite des montants cités.
+#[derive(Clone, Debug)]
+pub struct SourcePayload {
+    pub source_id: String,
+    pub reader: String,
+    pub payload: Value,
+}
+
+/// Montants présents dans une charge : valeurs entières des clés
+/// monétaires (`*_xof`, `debit`, `credit`), en chaîne ou en
+/// nombre JSON entier. Les compteurs, années et points de base ne
+/// sont pas des montants et ne valident aucune figure.
+pub fn source_amounts(payload: &Value) -> BTreeSet<i64> {
+    fn walk(value: &Value, out: &mut BTreeSet<i64>) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let monetary = key.ends_with("_xof")
+                        || key == "debit"
+                        || key == "credit"
+                        || key == "amount";
+                    if monetary {
+                        if let Some(amount) = parse_xof_value(child) {
+                            out.insert(amount);
+                        }
+                    }
+                    walk(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(payload, &mut out);
+    out
+}
+
+/// Chaîne entière signée ou entier JSON → i64. Tout le reste
+/// (flottant, chaîne non entière) n'est pas un montant.
+pub fn parse_xof_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::String(text) => parse_xof_str(text),
+        Value::Number(number) => number.as_i64(),
+        _ => None,
+    }
+}
+
+/// Chaîne entière signée stricte : `-?` puis chiffres, aucun
+/// espace, aucun séparateur.
+pub fn parse_xof_str(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok()
+}
+
+/// Montants « libres » détectés dans un texte : formes qui
+/// désignent un montant plutôt qu'un compte, une date ou un
+/// compteur — groupes de milliers (`54 000`, `1.000.000`),
+/// décimales (`54000,00`), suffixe/préfixe XOF/FCFA, ou entier
+/// d'au moins six chiffres. Un petit entier nu (compte `4451`,
+/// année, nombre de tâches) n'est pas un montant.
+pub fn free_amounts(text: &str) -> Vec<i64> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut amounts = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let starts_number = chars[index].is_ascii_digit()
+            || (chars[index] == '-'
+                && chars.get(index + 1).is_some_and(|c| c.is_ascii_digit())
+                && (index == 0 || !chars[index - 1].is_alphanumeric()));
+        if !starts_number {
+            index += 1;
+            continue;
+        }
+        // Jeton numérique maximal : chiffres et séparateurs internes.
+        let start = index;
+        if chars[index] == '-' {
+            index += 1;
+        }
+        while index < chars.len()
+            && (chars[index].is_ascii_digit()
+                || matches!(chars[index], ' ' | '\u{a0}' | '\u{202f}' | '.' | ','))
+        {
+            index += 1;
+        }
+        // Le jeton se termine sur un chiffre.
+        let mut end = index;
+        while end > start && !chars[end - 1].is_ascii_digit() {
+            end -= 1;
+        }
+        let token: String = chars[start..end].iter().collect();
+        let after: String = chars[end..].iter().take(8).collect();
+        let before: String = chars[..start]
+            .iter()
+            .rev()
+            .take(8)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Some(amount) = amount_like(&token, &before, &after) {
+            amounts.push(amount);
+        }
+        index = end.max(start + 1);
+    }
+    amounts
+}
+
+fn amount_like(token: &str, before: &str, after: &str) -> Option<i64> {
+    let negative = token.starts_with('-');
+    let body = token.strip_prefix('-').unwrap_or(token);
+    let currency_near = {
+        let after = after.trim_start().to_uppercase();
+        let before = before.trim_end().to_uppercase();
+        after.starts_with("XOF")
+            || after.starts_with("FCFA")
+            || after.starts_with("F CFA")
+            || before.ends_with("XOF")
+            || before.ends_with("FCFA")
+    };
+    // Groupes de milliers : séparateur suivi d'exactement 3 chiffres.
+    let grouped = {
+        let parts: Vec<&str> = body.split([' ', '\u{a0}', '\u{202f}', '.', ',']).collect();
+        parts.len() > 1
+            && parts[0].len() <= 3
+            && !parts[0].is_empty()
+            && parts[1..].iter().all(|part| part.len() == 3)
+            && parts
+                .iter()
+                .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    // Décimale : séparateur suivi d'exactement 2 chiffres en fin.
+    let decimal = {
+        let compact: String = body
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '\u{a0}' | '\u{202f}'))
+            .collect();
+        let bytes = compact.as_bytes();
+        bytes.len() >= 4
+            && matches!(bytes[bytes.len() - 3], b'.' | b',')
+            && bytes[..bytes.len() - 3]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b','))
+    };
+    let digits: String = body.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let plain_long = !body.contains([' ', '\u{a0}', '\u{202f}', '.', ',']) && digits.len() >= 6;
+    if !grouped && !decimal && !plain_long && !currency_near {
+        return None;
+    }
+    // Décimale non nulle : ce n'est pas un montant XOF entier, mais
+    // c'est bien un montant libre — le signaler avec sa partie
+    // entière suffit à le refuser s'il n'est pas une figure.
+    let value: i64 = digits.parse().ok()?;
+    let value = if decimal { value / 100 } else { value };
+    Some(if negative { -value } else { value })
+}
+
+/// Résultat de la validation d'une réponse finale.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValidatedAnswer {
+    /// Réponse sourcée : citations et figures retenues.
+    Answer {
+        answer_markdown: String,
+        figures: Vec<Figure>,
+        citations: Vec<Citation>,
+        /// Vrai si au moins une citation inconnue a été retirée.
+        unverified_citations: bool,
+        /// Vrai si au moins une figure inventée a été retirée.
+        unverified_figures: bool,
+    },
+    /// Refus nommé qui remplace la réponse.
+    Refusal { reason: &'static str },
+}
+
+/// Valide une réponse finale contre les sources fournies :
+/// citations inconnues retirées, figures absentes de leur source
+/// retirées, montant libre non validé → `COPILOT_AMOUNT_UNVERIFIED`,
+/// aucune citation valide → `COPILOT_UNCITED`, données
+/// insuffisantes déclarées → `COPILOT_INSUFFICIENT_DATA`.
+pub fn validate_final_answer(answer: &ModelAnswer, sources: &[SourcePayload]) -> ValidatedAnswer {
+    let known: BTreeSet<&str> = sources.iter().map(|s| s.source_id.as_str()).collect();
+    let mut unverified_citations = false;
+    let mut citations: Vec<Citation> = Vec::new();
+    for citation in &answer.citations {
+        if known.contains(citation.source_id.as_str()) {
+            if !citations
+                .iter()
+                .any(|kept: &Citation| kept.source_id == citation.source_id)
+            {
+                citations.push(citation.clone());
+            }
+        } else {
+            unverified_citations = true;
+        }
+    }
+    let mut unverified_figures = false;
+    let mut figures: Vec<Figure> = Vec::new();
+    for figure in &answer.figures {
+        let valid = parse_xof_str(&figure.value_xof).is_some_and(|amount| {
+            sources
+                .iter()
+                .find(|source| source.source_id == figure.source_id)
+                .is_some_and(|source| source_amounts(&source.payload).contains(&amount))
+        }) && free_amounts(&figure.label)
+            .iter()
+            .all(|amount| parse_xof_str(&figure.value_xof) == Some(*amount));
+        if valid {
+            figures.push(figure.clone());
+        } else {
+            unverified_figures = true;
+        }
+    }
+    let validated: BTreeSet<i64> = figures
+        .iter()
+        .filter_map(|figure| parse_xof_str(&figure.value_xof))
+        .collect();
+    if free_amounts(&answer.answer_markdown)
+        .iter()
+        .any(|amount| !validated.contains(amount))
+    {
+        return ValidatedAnswer::Refusal {
+            reason: "COPILOT_AMOUNT_UNVERIFIED",
+        };
+    }
+    if answer.insufficient_data {
+        return ValidatedAnswer::Refusal {
+            reason: "COPILOT_INSUFFICIENT_DATA",
+        };
+    }
+    if citations.is_empty() {
+        return ValidatedAnswer::Refusal {
+            reason: "COPILOT_UNCITED",
+        };
+    }
+    ValidatedAnswer::Answer {
+        answer_markdown: answer.answer_markdown.clone(),
+        figures,
+        citations,
+        unverified_citations,
+        unverified_figures,
+    }
+}
+
+/// Une lecture refusée, nommée, jamais exécutée.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RefusedRead {
+    pub reader: String,
+    pub reason: &'static str,
+}
+
+/// Date `YYYY-MM-DD` réelle.
+pub fn valid_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let part =
+        |range: std::ops::Range<usize>| value.get(range).and_then(|text| text.parse::<i64>().ok());
+    let (Some(year), Some(month), Some(day)) = (part(0..4), part(5..7), part(8..10)) else {
+        return false;
+    };
+    if !(1..=12).contains(&month) || day < 1 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= days
+}
+
+/// Mois `YYYY-MM` réel.
+pub fn valid_month(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 7
+        && bytes[4] == b'-'
+        && value[..4].bytes().all(|byte| byte.is_ascii_digit())
+        && value[5..]
+            .parse::<i64>()
+            .is_ok_and(|month| (1..=12).contains(&month))
+}
+
+fn param_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params.get(key).and_then(Value::as_str)
+}
+
+fn params_object(params: &Value) -> Option<&serde_json::Map<String, Value>> {
+    match params {
+        Value::Object(map) => Some(map),
+        Value::Null => None,
+        _ => None,
+    }
+}
+
+/// Paramètres bornés par lecteur. Toute clé inconnue, tout type
+/// inattendu et toute valeur hors bornes refusent la lecture :
+/// rien n'est ignoré en silence, aucun paramètre ne vient du
+/// texte du dossier.
+fn valid_params(reader: &str, params: &Value) -> bool {
+    let Some(map) = params_object(params) else {
+        return params.is_null() && reader == "exercices";
+    };
+    let keys: BTreeSet<&str> = map.keys().map(String::as_str).collect();
+    let only = |allowed: &[&str]| keys.iter().all(|key| allowed.contains(key));
+    let date_range = |from: Option<&str>, to: Option<&str>| match (from, to) {
+        (Some(from), Some(to)) => valid_date(from) && valid_date(to) && from <= to,
+        _ => false,
+    };
+    let short_id = |value: Option<&str>| {
+        value.is_some_and(|text| {
+            !text.trim().is_empty()
+                && text.chars().count() <= 128
+                && !text.contains(char::is_control)
+        })
+    };
+    match reader {
+        "balance" => {
+            only(&["from", "to"]) && date_range(param_str(params, "from"), param_str(params, "to"))
+        }
+        "etats" => {
+            only(&["fiscal_year_id", "from", "to"])
+                && match (
+                    param_str(params, "fiscal_year_id"),
+                    param_str(params, "from"),
+                    param_str(params, "to"),
+                ) {
+                    (Some(id), None, None) => short_id(Some(id)),
+                    (None, from, to) => date_range(from, to),
+                    _ => false,
+                }
+        }
+        "tva" => only(&["month"]) && param_str(params, "month").is_some_and(valid_month),
+        "ecritures" => {
+            only(&["from", "to", "account_code", "third_party_id", "status"])
+                && match (param_str(params, "from"), param_str(params, "to")) {
+                    (None, None) => true,
+                    (from, to) => date_range(from, to),
+                }
+                && param_str(params, "account_code").map_or(true, |code| {
+                    (1..=10).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                && param_str(params, "third_party_id").map_or(true, |id| short_id(Some(id)))
+                && param_str(params, "status").map_or(true, |status| {
+                    matches!(status, "DRAFT" | "PENDING_HITL" | "POSTED" | "REJECTED")
+                })
+        }
+        "hitl" => {
+            only(&["status"])
+                && param_str(params, "status")
+                    .map_or(true, |status| matches!(status, "OPEN" | "BLOCKED"))
+        }
+        "tiers" => {
+            only(&["third_party_id", "as_of"])
+                && short_id(param_str(params, "third_party_id"))
+                && param_str(params, "as_of").map_or(true, valid_date)
+        }
+        "exercices" => keys.is_empty(),
+        _ => false,
+    }
+}
+
+/// Valide les lectures demandées : liste fermée, paramètres
+/// bornés, trois au plus, doublons exacts refusés. L'ordre du
+/// modèle est conservé pour les lectures retenues ; les refus
+/// sont nommés et listés, jamais exécutés.
+pub fn validate_reads(requests: &[ReadRequest]) -> (Vec<ReadRequest>, Vec<RefusedRead>) {
+    let mut accepted: Vec<ReadRequest> = Vec::new();
+    let mut refused: Vec<RefusedRead> = Vec::new();
+    for request in requests {
+        let reader_label: String = request
+            .reader
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let reason = if !READERS.contains(&request.reader.as_str()) {
+            Some("unknown_reader")
+        } else if !valid_params(&request.reader, &request.params) {
+            Some("invalid_params")
+        } else if accepted.len() >= MAX_READS {
+            Some("too_many_reads")
+        } else if accepted
+            .iter()
+            .any(|kept| kept.reader == request.reader && kept.params == request.params)
+        {
+            Some("duplicate_read")
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => refused.push(RefusedRead {
+                reader: reader_label,
+                reason,
+            }),
+            None => accepted.push(request.clone()),
+        }
+    }
+    (accepted, refused)
+}
+
+/// Question et historique bornés (#221) : question non vide de
+/// 500 caractères au plus, trois tours au plus, chacun de 500
+/// caractères au plus, rôles fermés.
+pub fn valid_question(question: &str) -> bool {
+    let trimmed = question.trim();
+    !trimmed.is_empty() && trimmed.chars().count() <= MAX_QUESTION_CHARS
+}
+
+pub fn valid_history(turns: &[(String, String)]) -> bool {
+    turns.len() <= MAX_HISTORY_TURNS
+        && turns.iter().all(|(role, content)| {
+            matches!(role.as_str(), "user" | "assistant")
+                && content.chars().count() <= MAX_QUESTION_CHARS
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn source() -> SourcePayload {
+        SourcePayload {
+            source_id: "src-1".to_owned(),
+            reader: "balance".to_owned(),
+            payload: json!({
+                "accounts": [
+                    {"account_code": "4451", "balance_xof": "54000"},
+                    {"account_code": "701", "balance_xof": "-120000"}
+                ],
+                "total_debit_xof": "174000",
+                "open_count": 3
+            }),
+        }
+    }
+
+    fn answer(markdown: &str) -> ModelAnswer {
+        ModelAnswer {
+            answer_markdown: markdown.to_owned(),
+            figures: vec![],
+            citations: vec![Citation {
+                source_id: "src-1".to_owned(),
+                label: "Balance".to_owned(),
+            }],
+            next_reads: vec![],
+            insufficient_data: false,
+        }
+    }
+
+    #[test]
+    fn schema_is_gemini_style_without_uninlined_refs() {
+        let schema: Value = serde_json::from_str(COPILOT_SCHEMA).expect("schema json");
+        assert!(schema.get("$defs").is_some(), "inline_refs exige $defs");
+        let text = COPILOT_SCHEMA;
+        assert!(!text.contains("$ref"), "aucun $ref non inliné");
+        for field in [
+            "answer_markdown",
+            "figures",
+            "citations",
+            "next_reads",
+            "insufficient_data",
+        ] {
+            assert!(schema["properties"].get(field).is_some(), "{field}");
+        }
+    }
+
+    #[test]
+    fn schema_accepted_and_refused() {
+        let ok = parse_model_answer(
+            r#"{"answer_markdown":"x","figures":[],"citations":[],"next_reads":[],"insufficient_data":false}"#,
+        );
+        assert!(ok.is_ok());
+        // Champ manquant, champ inconnu, JSON invalide : refusés.
+        assert!(parse_model_answer(r#"{"answer_markdown":"x"}"#).is_err());
+        assert!(parse_model_answer(
+            r#"{"answer_markdown":"x","figures":[],"citations":[],"next_reads":[],"insufficient_data":false,"action_proposal":{}}"#
+        )
+        .is_err());
+        assert!(parse_model_answer("pas du json").is_err());
+    }
+
+    #[test]
+    fn unknown_citation_removed_and_marked() {
+        let mut model = answer("Réponse sourcée.");
+        model.citations.push(Citation {
+            source_id: "src-99".to_owned(),
+            label: "Inventée".to_owned(),
+        });
+        match validate_final_answer(&model, &[source()]) {
+            ValidatedAnswer::Answer {
+                citations,
+                unverified_citations,
+                ..
+            } => {
+                assert_eq!(citations.len(), 1);
+                assert!(unverified_citations);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_valid_citation_is_uncited_refusal() {
+        let mut model = answer("Réponse sans source.");
+        model.citations = vec![Citation {
+            source_id: "src-99".to_owned(),
+            label: "Inventée".to_owned(),
+        }];
+        assert_eq!(
+            validate_final_answer(&model, &[source()]),
+            ValidatedAnswer::Refusal {
+                reason: "COPILOT_UNCITED"
+            }
+        );
+        model.citations.clear();
+        assert_eq!(
+            validate_final_answer(&model, &[source()]),
+            ValidatedAnswer::Refusal {
+                reason: "COPILOT_UNCITED"
+            }
+        );
+    }
+
+    #[test]
+    fn invented_figure_removed_real_figure_kept() {
+        let mut model = answer("Voir le tableau des figures.");
+        model.figures = vec![
+            Figure {
+                label: "TVA récupérable".to_owned(),
+                value_xof: "54000".to_owned(),
+                source_id: "src-1".to_owned(),
+            },
+            Figure {
+                label: "Inventé".to_owned(),
+                value_xof: "99999".to_owned(),
+                source_id: "src-1".to_owned(),
+            },
+            // Un compteur de la charge n'est pas un montant.
+            Figure {
+                label: "Compteur déguisé".to_owned(),
+                value_xof: "3".to_owned(),
+                source_id: "src-1".to_owned(),
+            },
+        ];
+        match validate_final_answer(&model, &[source()]) {
+            ValidatedAnswer::Answer {
+                figures,
+                unverified_figures,
+                ..
+            } => {
+                assert_eq!(figures.len(), 1);
+                assert_eq!(figures[0].value_xof, "54000");
+                assert!(unverified_figures);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn free_amount_in_markdown_is_named_refusal() {
+        for markdown in [
+            "Le solde est de 54 000 XOF.",
+            "Le solde est de 54000 XOF.",
+            "Total : 174000.",
+            "Total : 1.000.000",
+            "Montant 99 999,00",
+        ] {
+            let model = answer(markdown);
+            assert_eq!(
+                validate_final_answer(&model, &[source()]),
+                ValidatedAnswer::Refusal {
+                    reason: "COPILOT_AMOUNT_UNVERIFIED"
+                },
+                "{markdown}"
+            );
+        }
+        // Le même montant, validé comme figure, peut être repris.
+        let mut model = answer("Le solde est de 54 000 XOF, voir figure.");
+        model.figures = vec![Figure {
+            label: "Solde".to_owned(),
+            value_xof: "54000".to_owned(),
+            source_id: "src-1".to_owned(),
+        }];
+        assert!(matches!(
+            validate_final_answer(&model, &[source()]),
+            ValidatedAnswer::Answer { .. }
+        ));
+        // Comptes, dates et compteurs ne sont pas des montants.
+        let model = answer("Compte 4451 au 2026-12-31 : 3 tâches ouvertes, TVA 18 %.");
+        assert!(matches!(
+            validate_final_answer(&model, &[source()]),
+            ValidatedAnswer::Answer { .. }
+        ));
+    }
+
+    #[test]
+    fn insufficient_data_is_named_refusal() {
+        let mut model = answer("Données insuffisantes.");
+        model.insufficient_data = true;
+        assert_eq!(
+            validate_final_answer(&model, &[source()]),
+            ValidatedAnswer::Refusal {
+                reason: "COPILOT_INSUFFICIENT_DATA"
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_reader_and_bad_params_refused_without_execution() {
+        let requests = vec![
+            ReadRequest {
+                reader: "sql".to_owned(),
+                params: json!({"query": "SELECT * FROM journal_entries"}),
+            },
+            ReadRequest {
+                reader: "balance".to_owned(),
+                params: json!({"from": "2026-13-01", "to": "2026-12-31"}),
+            },
+            ReadRequest {
+                reader: "balance".to_owned(),
+                params: json!({"from": "2026-01-01", "to": "2026-12-31", "tenant_id": "autre"}),
+            },
+            ReadRequest {
+                reader: "tva".to_owned(),
+                params: json!({"month": "2026-12"}),
+            },
+        ];
+        let (accepted, refused) = validate_reads(&requests);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].reader, "tva");
+        assert_eq!(
+            refused
+                .iter()
+                .map(|r| (r.reader.as_str(), r.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                ("sql", "unknown_reader"),
+                ("balance", "invalid_params"),
+                ("balance", "invalid_params"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_capped_at_three_and_duplicates_refused() {
+        let read = |month: &str| ReadRequest {
+            reader: "tva".to_owned(),
+            params: json!({"month": month}),
+        };
+        let (accepted, refused) = validate_reads(&[
+            read("2026-10"),
+            read("2026-11"),
+            read("2026-12"),
+            read("2026-09"),
+            read("2026-10"),
+        ]);
+        assert_eq!(accepted.len(), 3);
+        assert_eq!(refused.len(), 2);
+        assert_eq!(refused[0].reason, "too_many_reads");
+        assert_eq!(refused[1].reason, "too_many_reads");
+        let (accepted, refused) = validate_reads(&[read("2026-10"), read("2026-10")]);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(refused[0].reason, "duplicate_read");
+    }
+
+    #[test]
+    fn each_reader_params_bounded() {
+        let ok = |reader: &str, params: Value| {
+            validate_reads(&[ReadRequest {
+                reader: reader.to_owned(),
+                params,
+            }])
+            .0
+            .len()
+                == 1
+        };
+        assert!(ok(
+            "balance",
+            json!({"from": "2026-01-01", "to": "2026-12-31"})
+        ));
+        assert!(!ok(
+            "balance",
+            json!({"from": "2026-12-31", "to": "2026-01-01"})
+        ));
+        assert!(ok("etats", json!({"fiscal_year_id": "fy-1"})));
+        assert!(ok(
+            "etats",
+            json!({"from": "2026-01-01", "to": "2026-12-31"})
+        ));
+        assert!(!ok(
+            "etats",
+            json!({"fiscal_year_id": "fy-1", "from": "2026-01-01", "to": "2026-12-31"})
+        ));
+        assert!(ok(
+            "ecritures",
+            json!({"account_code": "4451", "status": "POSTED"})
+        ));
+        assert!(!ok("ecritures", json!({"account_code": "4451; DROP"})));
+        assert!(!ok("ecritures", json!({"status": "TOUT"})));
+        assert!(ok("hitl", json!({"status": "OPEN"})));
+        assert!(!ok("hitl", json!({"status": "APPROVED"})));
+        assert!(ok("tiers", json!({"third_party_id": "tp-1"})));
+        assert!(!ok("tiers", json!({})));
+        assert!(ok("exercices", json!({})));
+        assert!(!ok("exercices", json!({"tenant_id": "autre"})));
+    }
+
+    #[test]
+    fn question_and_history_bounds() {
+        assert!(valid_question("Quel est le solde TVA ?"));
+        assert!(!valid_question("   "));
+        assert!(!valid_question(&"x".repeat(501)));
+        assert!(valid_question(&"x".repeat(500)));
+        let turn = |role: &str, len: usize| (role.to_owned(), "x".repeat(len));
+        assert!(valid_history(&[turn("user", 10), turn("assistant", 500)]));
+        assert!(!valid_history(&[
+            turn("user", 1),
+            turn("assistant", 1),
+            turn("user", 1),
+            turn("assistant", 1),
+        ]));
+        assert!(!valid_history(&[turn("system", 1)]));
+        assert!(!valid_history(&[turn("user", 501)]));
+    }
+}

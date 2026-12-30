@@ -43,6 +43,7 @@ pub(crate) mod balance_sheet;
 mod cabinet;
 pub(crate) mod cash;
 pub(crate) mod cash_flow;
+pub mod copilot;
 pub(crate) mod files_settings;
 pub(crate) mod fiscal_identity;
 pub(crate) mod fiscal_years;
@@ -69,6 +70,7 @@ pub use auth::{
     parse_demo_auth_config, parse_google_auth_config, purge_demo_records_once, DemoAuthConfig,
     GoogleAuthConfig,
 };
+pub use copilot::{parse_copilot_config, CopilotConfig};
 pub use migrations::run_migrations;
 pub use whatsapp_intake::{parse_whatsapp_intake_config, WhatsAppIntakeConfig};
 pub use whatsapp_meta::{
@@ -122,6 +124,9 @@ pub struct AppState {
     /// Connexion Google / sessions navigateur (#163), désactivée par
     /// défaut : le cookie de session n'authentifie alors pas.
     browser_auth: auth::BrowserAuth,
+    /// Copilot en lecture (#221), fermé par défaut : flag, plafond
+    /// quotidien par dossier et client Gemini existant.
+    copilot: CopilotConfig,
 }
 
 /// Parse strict du flag SN (#112) : absent/`false`/`0` = fermé,
@@ -376,6 +381,7 @@ impl AppState {
             whatsapp_meta: WhatsAppMetaConfig::disabled(),
             whatsapp_meta_source: Arc::new(whatsapp_meta::MetaMediaSource::new()),
             browser_auth: auth::BrowserAuth::disabled(),
+            copilot: CopilotConfig::disabled(),
         })
     }
 
@@ -423,6 +429,17 @@ impl AppState {
 
     pub(crate) fn wave_config(&self) -> &WaveConfig {
         &self.wave
+    }
+
+    /// Configure le Copilot en lecture (#221) depuis
+    /// `parse_copilot_config` ; défaut fermé.
+    pub fn with_copilot_config(mut self, copilot: CopilotConfig) -> Self {
+        self.copilot = copilot;
+        self
+    }
+
+    pub(crate) fn copilot_config(&self) -> &CopilotConfig {
+        &self.copilot
     }
 
     /// Configure le canal WhatsApp (#176) depuis
@@ -1407,6 +1424,7 @@ pub const API_ROUTES: &[&str] = &[
     "/tenants/:tenant_id/cash-registers/:register_id/counts/:count_id/variance",
     "/tenants/:tenant_id/cash-registers/:register_id/counts/:count_id/variance/post",
     "/tenants/:tenant_id/cash-registers/:register_id/counts.csv",
+    "/tenants/:tenant_id/copilot/query",
 ];
 
 async fn openapi_spec() -> impl IntoResponse {
@@ -2762,6 +2780,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/tenants/:tenant_id/cash-registers/:register_id/counts.csv",
             get(cash::cash_counts_csv),
+        )
+        .route(
+            "/tenants/:tenant_id/copilot/query",
+            post(copilot::copilot_query),
         )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
