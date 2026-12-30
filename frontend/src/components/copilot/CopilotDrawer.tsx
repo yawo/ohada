@@ -21,6 +21,7 @@ import { cn } from "@/lib/utils"
 import {
   boundedHistory,
   buildCopilotContext,
+  clearCopilotPeriod,
   clearCopilotSelection,
   formatRefusedParams,
   readsSummary,
@@ -135,6 +136,7 @@ export function CopilotDrawer({ className }: { className?: string } = {}) {
       setQuota(null)
       setOpen(false)
       clearCopilotSelection()
+      clearCopilotPeriod()
     }
   }, [tenant.tenantId])
 
@@ -376,13 +378,19 @@ export function CopilotDrawer({ className }: { className?: string } = {}) {
                       <details className="text-xs text-[#5c6b64]">
                         <summary className="cursor-pointer">{summary}</summary>
                         <ul className="mt-1 space-y-0.5 pl-4">
-                          {response.sources.map((source) => (
-                            <li key={source.source_id}>
-                              {source.reader} — {source.row_count} ligne
-                              {source.row_count === 1 ? "" : "s"}
-                              {source.truncated ? " (tronqué)" : ""}
-                            </li>
-                          ))}
+                          {response.sources.map((source) => {
+                            const params = formatRefusedParams(
+                              source.params as Record<string, unknown>,
+                            )
+                            return (
+                              <li key={source.source_id} className="break-words">
+                                {source.reader} — {source.row_count} ligne
+                                {source.row_count === 1 ? "" : "s"}
+                                {params ? ` : ${params}` : ""}
+                                {source.truncated ? " (tronqué)" : ""}
+                              </li>
+                            )
+                          })}
                           {response.reads_refused.map((refused, i) => {
                             const params = formatRefusedParams(refused.params)
                             return (

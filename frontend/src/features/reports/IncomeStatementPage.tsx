@@ -7,7 +7,7 @@
 // affecté dans le résultat net) ; l'écran affiche la valeur
 // absolue avec le signe imprimé du modèle.
 
-import { useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "react-router-dom"
 import { Download } from "lucide-react"
@@ -18,6 +18,11 @@ import { getSessionVersion } from "@/api/config.ts"
 import { useTenant } from "@/api/tenant.ts"
 import { cn } from "@/lib/utils.ts"
 import { formatXof } from "@/lib/money.ts"
+import {
+  clearCopilotPeriod,
+  publishCopilotPeriod,
+  screenPeriodValue,
+} from "@/components/copilot/copilotContext.ts"
 import { loadFiscalYears, type FiscalYear } from "../fiscal-year/fiscalYear.ts"
 import { currentMonthPeriod, type ReportPeriod } from "./reports.ts"
 import {
@@ -201,6 +206,18 @@ export default function IncomeStatementPage() {
     /^\d{4}-\d{2}-\d{2}$/.test(period.from) &&
     /^\d{4}-\d{2}-\d{2}$/.test(period.to) &&
     period.from <= period.to
+  // Contexte Copilot (#231) : en période libre, le mois complet
+  // affiché est publié au tiroir ; en mode exercice, aucune
+  // période mensuelle n'est inventée. Purgé au démontage.
+  useEffect(() => {
+    publishCopilotPeriod(
+      mode === "period" && periodValid
+        ? screenPeriodValue(period.from, period.to)
+        : null,
+    )
+    return () => clearCopilotPeriod()
+  }, [mode, period, periodValid])
+
   const selection: IncomeStatementSelection | null =
     mode === "fiscal_year"
       ? selectedYear

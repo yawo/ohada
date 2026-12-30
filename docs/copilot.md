@@ -1,4 +1,4 @@
-# Copilot en lecture et cartes d'action HITL (#221, #222, #226, #228)
+# Copilot en lecture et cartes d'action HITL (#221, #222, #226, #228, #231)
 
 Le Copilot répond, en lecture seule, à des questions sur le dossier
 actif depuis un tiroir ouvert par **Cmd/Ctrl+K** ou **Cmd/Ctrl+I**
@@ -65,6 +65,30 @@ entrée de `reads_refused[]` porte les paramètres demandés,
 bornés (10 entrées, 512 octets sérialisés, sans caractère de
 contrôle), affichés par le tiroir : « balance (invalid_params) :
 period=2026-12 ».
+
+**Période de l'écran et complétion serveur (#231).** Le modèle
+réel demande `balance` avec `params: {}` : sans bornes, la
+lecture n'était jamais exécutée. Les écrans à période de
+travail (États, TVA, compte de résultat et notes/flux en
+période libre, bilan en date d'arrêté) publient leur période au
+tiroir (`context.period`, mois `YYYY-MM` complet ou date
+`YYYY-MM-DD` ; un intervalle partiel n'est jamais arrondi au
+mois, le mode exercice ne publie rien). Avant la même
+validation bornée, au tour 1 comme au tour de relance, le
+serveur complète `balance` — et `etats` sans `fiscal_year_id`,
+un exercice explicite n'est jamais remplacé — quand ni `from`,
+ni `to`, ni `period` ne sont présents : premier et dernier
+jour du mois de l'écran. Une borne seule garde la
+normalisation #228, `ecritures` sans dates reste inchangé, une
+clé inconnue reste refusée. Sans période d'écran, comportement
+#228 inchangé : relance puis refus nommé, jamais une lecture
+inventée. Les paramètres complétés sont ceux exécutés, visibles
+dans `sources[].params` et le résumé dépliable du tiroir ;
+l'audit marque `params_completed_from_context: true` et
+`readers_requested` conserve les paramètres du modèle. La
+consigne de relance nomme la période de l'écran et ses bornes.
+Prompt `copilot-v5` : une lecture `balance` porte toujours
+`from` et `to`, avec exemple concret.
 
 ## Ce qu'il ne peut pas faire
 
@@ -165,10 +189,11 @@ period=2026-12 ».
   (`unknown_source_before_reads`, `uncited_before_reads`,
   `insufficient_before_reads`, `reads_refused_before_reads` #228)
   ou refus final —, `reads_refused` enrichi des paramètres
-  demandés bornés (#228) et `readers_requested` bornés). Jamais
+  demandés bornés (#228), `readers_requested` bornés et
+  `params_completed_from_context` (#231)). Jamais
   le contexte complet, jamais
   un jeton, jamais un secret.
-- **Résumé des lectures dans le tiroir (#224, #228)** : sous
+- **Résumé des lectures dans le tiroir (#224, #228, #231)** : sous
   chaque réponse ou refus, un résumé discret dépliable quand il
   y a matière, par exemple « 1 lecture : balance (3 lignes) · 1
   lecture refusée : balance (invalid_params) : period=2026-12 » ;

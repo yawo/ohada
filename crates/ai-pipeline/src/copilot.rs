@@ -14,6 +14,11 @@
 //! `synthesized_answer`, deux appels au plus). Les formes
 //! usuelles de période sont normalisées avant validation
 //! (`normalize_period_params`, #228), sans relâcher aucune borne.
+//! Une lecture `balance`/`etats` sans bornes est complétée
+//! depuis la période de l'écran validée par le serveur
+//! (`complete_period_params`, #231) : le modèle réel demande
+//! `balance` avec `params: {}` et la lecture n'était jamais
+//! exécutée.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1049,6 +1054,72 @@ pub fn normalize_period_params(reader: &str, params: &Value) -> Option<Value> {
     }
 }
 
+/// Bornes `from`/`to` de la période de l'écran (#231) : mois
+/// `YYYY-MM` ou date réelle `YYYY-MM-DD` (mois complet de la
+/// date), les deux seules formes que le serveur valide dans
+/// `context.period`. Toute autre forme rend `None` : aucune
+/// complétion, le comportement #228 reste.
+pub fn screen_period_bounds(period: &str) -> Option<(String, String)> {
+    let period = period.trim();
+    if valid_month(period) {
+        return Some(month_bounds_of(&format!("{period}-01")));
+    }
+    if valid_date(period) {
+        return Some(month_bounds_of(period));
+    }
+    None
+}
+
+/// Complétion pure des paramètres d'une lecture à intervalle
+/// depuis la période de l'écran (#231), avant normalisation et
+/// validation bornée inchangées. Le modèle réel demande
+/// `balance` avec `params: {}` : sans bornes, la lecture était
+/// refusée `invalid_params` au tour 1 comme après relance.
+///
+/// Complète uniquement quand la lecture ne peut pas être
+/// exécutée sans : `balance`, et `etats` sans `fiscal_year_id`
+/// (un exercice demandé explicitement n'est jamais remplacé),
+/// quand ni `from`, ni `to`, ni `period` ne sont présents.
+/// Une borne seule est déjà exécutable après normalisation
+/// #228 (mois complet de la date fournie) : elle n'est jamais
+/// remplacée par la période de l'écran. `ecritures` est
+/// inchangé : `params` vide y est légitime (50 écritures les
+/// plus récentes) et compléter restreindrait la question sans
+/// le dire. Les autres clés sont conservées : la validation
+/// refuse ensuite toute clé inconnue (`account_code` sur
+/// `balance`), rien n'est filtré en silence. Sans période
+/// d'écran exploitable, `None` : aucune lecture inventée, la
+/// relance #228 puis le refus nommé s'appliquent.
+///
+/// Rend `Some(params complétés)` seulement si la complétion a
+/// eu lieu : l'appelant audite le marqueur
+/// `params_completed_from_context`.
+pub fn complete_period_params(
+    reader: &str,
+    params: &Value,
+    screen_period: Option<&str>,
+) -> Option<Value> {
+    if !matches!(reader, "balance" | "etats") {
+        return None;
+    }
+    let (from, to) = screen_period_bounds(screen_period?)?;
+    let mut completed = match params {
+        Value::Object(map) => map.clone(),
+        Value::Null => serde_json::Map::new(),
+        _ => return None,
+    };
+    if completed.contains_key("from")
+        || completed.contains_key("to")
+        || completed.contains_key("period")
+        || completed.contains_key("fiscal_year_id")
+    {
+        return None;
+    }
+    completed.insert("from".to_owned(), Value::String(from));
+    completed.insert("to".to_owned(), Value::String(to));
+    Some(Value::Object(completed))
+}
+
 /// Paramètres bornés par lecteur, appliqués aux paramètres
 /// normalisés (#228). Toute clé inconnue, tout type
 /// inattendu et toute valeur hors bornes refusent la lecture :
@@ -1797,6 +1868,111 @@ mod tests {
             refused[0].params,
             json!({"account_code": "401", "period": "2026-12"})
         );
+    }
+
+    #[test]
+    fn period_completed_from_screen_only_when_unexecutable() {
+        // #231, le cas réel : balance params {} + période d'écran
+        // mois ou date → mois complet exécutable et validé.
+        for period in ["2026-12", "2026-12-15", "2026-12-01"] {
+            assert_eq!(
+                complete_period_params("balance", &json!({}), Some(period)),
+                Some(json!({"from": "2026-12-01", "to": "2026-12-31"})),
+                "{period}"
+            );
+        }
+        // Février bissextile, params nul toléré comme vide.
+        assert_eq!(
+            complete_period_params("balance", &Value::Null, Some("2024-02")),
+            Some(json!({"from": "2024-02-01", "to": "2024-02-29"}))
+        );
+        // etats sans exercice : complété ; avec fiscal_year_id :
+        // jamais remplacé.
+        assert_eq!(
+            complete_period_params("etats", &json!({}), Some("2026-12")),
+            Some(json!({"from": "2026-12-01", "to": "2026-12-31"}))
+        );
+        assert_eq!(
+            complete_period_params(
+                "etats",
+                &json!({"fiscal_year_id": "fy-2026"}),
+                Some("2026-12")
+            ),
+            None
+        );
+        // Une borne seule ou period présente : déjà exécutable
+        // après normalisation #228, jamais remplacée.
+        for params in [
+            json!({"from": "2026-11-01"}),
+            json!({"to": "2026-11-30"}),
+            json!({"from": "2026-11-01", "to": "2026-11-30"}),
+            json!({"period": "2026-11"}),
+        ] {
+            assert_eq!(
+                complete_period_params("balance", &params, Some("2026-12")),
+                None,
+                "{params}"
+            );
+        }
+        // ecritures et autres lecteurs : inchangés.
+        for reader in ["ecritures", "tva", "hitl", "tiers", "exercices", "sql"] {
+            assert_eq!(
+                complete_period_params(reader, &json!({}), Some("2026-12")),
+                None,
+                "{reader}"
+            );
+        }
+        // Sans période, période invalide ou params non-objet :
+        // aucune complétion, aucune lecture inventée.
+        for period in [
+            None,
+            Some("décembre 2026"),
+            Some("2026-13"),
+            Some("2026-02-31"),
+            Some(""),
+        ] {
+            assert_eq!(
+                complete_period_params("balance", &json!({}), period),
+                None,
+                "{period:?}"
+            );
+        }
+        assert_eq!(
+            complete_period_params("balance", &json!("2026-12"), Some("2026-12")),
+            None
+        );
+        // Clé inconnue conservée : complété puis refusé par la
+        // validation, jamais filtré (compte 401 préprod).
+        let completed =
+            complete_period_params("balance", &json!({"account_code": "401"}), Some("2026-12"))
+                .expect("complété");
+        assert_eq!(completed["account_code"], "401");
+        let (accepted, refused) = validate_reads(&[ReadRequest {
+            reader: "balance".to_owned(),
+            params: completed,
+        }]);
+        assert!(accepted.is_empty());
+        assert_eq!(refused[0].reason, "invalid_params");
+        // Complété = borné, sans caractère de contrôle, accepté.
+        let completed =
+            complete_period_params("balance", &json!({}), Some("2026-12")).expect("complété");
+        assert!(!completed.to_string().contains(char::is_control));
+        let (accepted, refused) = validate_reads(&[ReadRequest {
+            reader: "balance".to_owned(),
+            params: completed,
+        }]);
+        assert_eq!(accepted.len(), 1);
+        assert!(refused.is_empty());
+        // Bornes d'écran nommées pour la consigne de relance.
+        assert_eq!(
+            screen_period_bounds("2026-12"),
+            Some(("2026-12-01".to_owned(), "2026-12-31".to_owned()))
+        );
+        assert_eq!(
+            screen_period_bounds("2026-12-15"),
+            screen_period_bounds("2026-12")
+        );
+        assert_eq!(screen_period_bounds("décembre 2026"), None);
     }
 
     #[test]

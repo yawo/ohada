@@ -3,11 +3,16 @@
 // protégé contre le double clic, montants et dates formatés sans
 // flottant. Le serveur calcule tout.
 
-import { useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { getSessionVersion } from "@/api/config.ts"
 import { useTenant } from "@/api/tenant.ts"
 import { formatXof } from "@/lib/money.ts"
+import {
+  clearCopilotPeriod,
+  publishCopilotPeriod,
+  screenPeriodValue,
+} from "@/components/copilot/copilotContext.ts"
 import { loadFiscalYears, type FiscalYear } from "../fiscal-year/fiscalYear.ts"
 import { currentMonthPeriod, type ReportPeriod } from "./reports.ts"
 import type { ReportSelection } from "./notesAnnexes.ts"
@@ -75,6 +80,18 @@ export function useReportSelection(
     /^\d{4}-\d{2}-\d{2}$/.test(period.from) &&
     /^\d{4}-\d{2}-\d{2}$/.test(period.to) &&
     period.from <= period.to
+  // Contexte Copilot (#231) : en période libre, le mois complet
+  // affiché est publié au tiroir ; en mode exercice, aucune
+  // période mensuelle n'est inventée. Purgé au démontage.
+  useEffect(() => {
+    publishCopilotPeriod(
+      mode === "period" && periodValid
+        ? screenPeriodValue(period.from, period.to)
+        : null,
+    )
+    return () => clearCopilotPeriod()
+  }, [mode, period, periodValid])
+
   const selection: ReportSelection | null =
     mode === "fiscal_year"
       ? selectedYear

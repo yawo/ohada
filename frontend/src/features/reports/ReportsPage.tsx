@@ -5,7 +5,7 @@
 // dossier) ; l'écran affiche, signale les mappings non vérifiés et
 // l'absence d'écriture d'ouverture, sans inventer de valeur.
 
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Link } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import { Download } from "lucide-react"
@@ -26,6 +26,11 @@ import {
   type TrialBalanceReport,
   type VatReport,
 } from "./reports.ts"
+import {
+  clearCopilotPeriod,
+  publishCopilotPeriod,
+  screenPeriodValue,
+} from "@/components/copilot/copilotContext.ts"
 import AgedBalanceTab from "../lettrage/AgedBalanceTab.tsx"
 import {
   downloadAgedBalanceCsv,
@@ -303,6 +308,21 @@ export default function ReportsPage() {
     /^\d{4}-\d{2}-\d{2}$/.test(period.from) &&
     /^\d{4}-\d{2}-\d{2}$/.test(period.to) &&
     period.from <= period.to
+
+  // Contexte Copilot (#231) : la période de travail de l'écran
+  // est publiée au tiroir (mois complet ou date d'arrêté de la
+  // balance âgée), purgée au démontage. Un intervalle partiel
+  // n'est pas arrondi au mois : rien n'est publié alors.
+  useEffect(() => {
+    publishCopilotPeriod(
+      tab === "aged"
+        ? screenPeriodValue(asOf, asOf)
+        : periodValid
+          ? screenPeriodValue(period.from, period.to)
+          : null,
+    )
+    return () => clearCopilotPeriod()
+  }, [tab, asOf, period, periodValid])
 
   const balance = useQuery({
     queryKey: ["reports", "trial-balance", tenantId, period.from, period.to],

@@ -5,7 +5,7 @@
 // (routage par le sens du solde, CJ calculé, CJ1, seaux inclus
 // dans les totaux) ; l'écran affiche sans agréger.
 
-import { useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "react-router-dom"
 import { Download } from "lucide-react"
@@ -16,6 +16,11 @@ import { getSessionVersion } from "@/api/config.ts"
 import { useTenant } from "@/api/tenant.ts"
 import { cn } from "@/lib/utils.ts"
 import { formatXof } from "@/lib/money.ts"
+import {
+  clearCopilotPeriod,
+  publishCopilotPeriod,
+  screenPeriodValue,
+} from "@/components/copilot/copilotContext.ts"
 import { loadFiscalYears, type FiscalYear } from "../fiscal-year/fiscalYear.ts"
 import {
   downloadBalanceSheetCsv,
@@ -235,6 +240,16 @@ export default function BalanceSheetPage() {
     years.find((year) => year.id === selectedYearId) ??
     defaultFiscalYear(years)
   const asOfValid = /^\d{4}-\d{2}-\d{2}$/.test(asOf)
+  // Contexte Copilot (#231) : la date d'arrêté est publiée au
+  // tiroir ; en mode exercice, aucune période n'est inventée.
+  // Purgé au démontage.
+  useEffect(() => {
+    publishCopilotPeriod(
+      mode === "as_of" && asOfValid ? screenPeriodValue(asOf, asOf) : null,
+    )
+    return () => clearCopilotPeriod()
+  }, [mode, asOf, asOfValid])
+
   const selection: BalanceSheetSelection | null =
     mode === "fiscal_year"
       ? selectedYear

@@ -4,7 +4,7 @@
 // crédit, page imprimable et enregistrement du dépôt manuel.
 // L'écran ne recalcule rien et ne transmet rien au portail.
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import {
   useInfiniteQuery,
@@ -19,6 +19,10 @@ import { isApiError } from "@/api/client.ts"
 import { useTenant } from "@/api/tenant.ts"
 import { cn } from "@/lib/utils.ts"
 import { formatXof } from "@/lib/money.ts"
+import {
+  clearCopilotPeriod,
+  publishCopilotPeriod,
+} from "@/components/copilot/copilotContext.ts"
 import { periodLabel } from "@/features/periods/periods.ts"
 import {
   currentPeriod,
@@ -210,6 +214,12 @@ export default function VatDeclarationPage() {
     periodParam && /^\d{4}-\d{2}$/.test(periodParam)
       ? periodParam
       : currentPeriod()
+  // Contexte Copilot (#231) : le mois de la déclaration est
+  // publié au tiroir, purgé au démontage.
+  useEffect(() => {
+    publishCopilotPeriod(period)
+    return () => clearCopilotPeriod()
+  }, [period])
   const [direction, setDirection] = useState<"" | "COLLECTED" | "DEDUCTIBLE">("")
   const [search, setSearch] = useState("")
   const [filedAt, setFiledAt] = useState(() =>
