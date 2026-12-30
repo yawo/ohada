@@ -235,7 +235,7 @@ pub struct MediaDownload {
     pub content_type: Option<String>,
     /// `mime_type` annoncé par `GET /{media_id}`.
     pub announced_mime_type: Option<String>,
-    /// `sha256` base64 annoncé par `GET /{media_id}`.
+    /// `sha256` annoncé par `GET /{media_id}` (hex 64 en réel).
     pub announced_sha256: Option<String>,
     /// `file_size` annoncé par `GET /{media_id}`.
     pub announced_file_size: Option<u64>,
@@ -657,20 +657,55 @@ fn log_message(
     );
 }
 
-/// Décodage base64 standard (sha256 annoncé par Meta), sans
-/// nouvelle dépendance. Alphabet strict, padding optionnel.
-fn decode_base64(value: &str) -> Option<Vec<u8>> {
+/// Décodage d'une empreinte annoncée selon sa forme (#236) :
+/// 64 caractères hexadécimaux (forme Graph) décodés en
+/// hexadécimal, base64 standard ou URL-safe (forme webhook,
+/// `-`/`_` tolérés, `=` final facultatif, blancs de bord
+/// ignorés) décodée en base64. Aucune autre heuristique : une
+/// valeur d'une autre forme, mixte, tronquée ou ne donnant pas
+/// exactement 32 octets est inexploitable (`None`), jamais
+/// devinée. Chemin de décision unique pour les deux valeurs
+/// annoncées ; la comparaison porte sur les 32 octets.
+fn decode_announced_digest(value: &str) -> Option<[u8; 32]> {
+    let value = value.trim();
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        fn nibble(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        }
+        let bytes = value.as_bytes();
+        let mut digest = [0u8; 32];
+        for (index, pair) in bytes.chunks_exact(2).enumerate() {
+            digest[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        }
+        return Some(digest);
+    }
+    // Base64 : un seul alphabet, standard ou URL-safe, jamais
+    // les deux mélangés.
+    let standard_only = value.bytes().any(|byte| matches!(byte, b'+' | b'/'));
+    let url_safe_only = value.bytes().any(|byte| matches!(byte, b'-' | b'_'));
+    if standard_only && url_safe_only {
+        return None;
+    }
     fn digit(byte: u8) -> Option<u32> {
         match byte {
             b'A'..=b'Z' => Some(u32::from(byte - b'A')),
             b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
             b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
             _ => None,
         }
     }
-    let bytes = value.trim().trim_end_matches('=').as_bytes();
+    let padding = value.len() - value.trim_end_matches('=').len();
+    if padding > 2 || (padding > 0 && value.len() % 4 != 0) {
+        return None;
+    }
+    let bytes = value.trim_end_matches('=').as_bytes();
     if bytes.is_empty() || bytes.len() % 4 == 1 {
         return None;
     }
@@ -688,81 +723,7 @@ fn decode_base64(value: &str) -> Option<Vec<u8>> {
             decoded.push(accumulator as u8);
         }
     }
-    Some(decoded)
-}
-
-/// Forme d'une empreinte annoncée, sans jamais porter sa valeur :
-/// longueur, alphabet, blancs, padding, résultat du décodage.
-/// temporaire, #233
-#[derive(Debug, PartialEq, Eq)]
-struct FingerprintShape {
-    len: usize,
-    alphabet: &'static str,
-    whitespace: bool,
-    padding: bool,
-    decoded_len: Option<usize>,
-}
-
-impl std::fmt::Display for FingerprintShape {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "len={},alphabet={},blancs={},padding={},decode=",
-            self.len, self.alphabet, self.whitespace, self.padding
-        )?;
-        match self.decoded_len {
-            Some(len) => write!(f, "ok:{len}"),
-            None => write!(f, "echec"),
-        }
-    }
-}
-
-/// temporaire, #233 : classer la forme annoncée pour trancher
-/// URL-safe/hexadécimal contre fichier réellement différent,
-/// sans journaliser l'empreinte elle-même.
-fn fingerprint_shape(value: &str) -> FingerprintShape {
-    let core = value.trim().trim_end_matches('=');
-    let standard_only = core.chars().any(|c| matches!(c, '+' | '/'));
-    let url_safe_only = core.chars().any(|c| matches!(c, '-' | '_'));
-    let base64_chars = |extra: &[char]| {
-        !core.is_empty()
-            && core
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
-    };
-    let alphabet = if core.len() == 64 && core.chars().all(|c| c.is_ascii_hexdigit()) {
-        "hex"
-    } else if standard_only && url_safe_only && base64_chars(&['+', '/', '-', '_']) {
-        "mixte"
-    } else if url_safe_only && base64_chars(&['-', '_']) {
-        "base64-url-safe"
-    } else if base64_chars(&['+', '/']) {
-        "base64-standard"
-    } else {
-        "inconnu"
-    };
-    FingerprintShape {
-        len: value.chars().count(),
-        alphabet,
-        whitespace: value.chars().any(char::is_whitespace),
-        padding: value.ends_with('='),
-        decoded_len: decode_base64(value).map(|decoded| decoded.len()),
-    }
-}
-
-/// temporaire, #233 : ligne de diagnostic du refus
-/// `SHA256_MISMATCH`, formes des deux empreintes annoncées et
-/// longueur de l'empreinte recalculée, jamais une valeur.
-fn sha256_diag_line(webhook: Option<&str>, graph: Option<&str>) -> String {
-    let shape = |value: Option<&str>| match value {
-        Some(value) => fingerprint_shape(value).to_string(),
-        None => "absent".to_owned(),
-    };
-    format!(
-        "whatsapp_meta sha256_diag webhook={} graph={} computed_len=32",
-        shape(webhook),
-        shape(graph)
-    )
+    decoded.try_into().ok()
 }
 
 /// `GET /webhooks/whatsapp` : vérification d'URL Meta. Flag fermé
@@ -977,6 +938,15 @@ async fn process_message(
         }
     }
     let computed = Sha256::digest(&download.bytes);
+    // Chaque empreinte annoncée est décodée selon sa forme
+    // (#236 : base64 côté webhook, hex 64 côté Graph) et
+    // comparée strictement aux 32 octets recalculés. Une valeur
+    // exploitable différente refuse ; une valeur absente ou
+    // d'une forme inconnue ne prouve rien et ne bloque pas si
+    // l'autre est exploitable et juste. Aucune exploitable :
+    // refus nommé SHA256_ABSENT, jamais d'acceptation sans
+    // contrôle d'intégrité.
+    let mut verified = false;
     for announced in [
         message.sha256.as_deref(),
         download.announced_sha256.as_deref(),
@@ -984,21 +954,14 @@ async fn process_message(
     .into_iter()
     .flatten()
     {
-        match decode_base64(announced) {
-            Some(expected) if expected.as_slice() == computed.as_slice() => {}
-            _ => {
-                // temporaire, #233 : formes annoncées seulement,
-                // refus et réponse inchangés.
-                eprintln!(
-                    "{}",
-                    sha256_diag_line(
-                        message.sha256.as_deref(),
-                        download.announced_sha256.as_deref()
-                    )
-                );
-                return refused("SHA256_MISMATCH", Some(&sender));
-            }
+        match decode_announced_digest(announced) {
+            Some(expected) if expected.as_slice() == computed.as_slice() => verified = true,
+            Some(_) => return refused("SHA256_MISMATCH", Some(&sender)),
+            None => {}
         }
+    }
+    if !verified {
+        return refused("SHA256_ABSENT", Some(&sender));
     }
     // Remise à l'intake #176 par la fonction partagée : quota,
     // déduplication sha256, audit et pipeline inchangés. Aucun
@@ -1307,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn sender_normalization_masking_and_base64() {
+    fn sender_normalization_and_masking() {
         assert_eq!(
             normalize_sender("22890000000").as_deref(),
             Some("+22890000000")
@@ -1326,71 +1289,86 @@ mod tests {
         assert_eq!(masked_sender(Some("+22890000000")), "***0000");
         assert_eq!(masked_sender(Some("+33612345678")), "***5678");
         assert_eq!(masked_sender(None), "***");
-        // sha256("") base64 connu.
-        let empty = Sha256::digest(b"");
-        assert_eq!(
-            decode_base64("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=").as_deref(),
-            Some(empty.as_slice())
-        );
-        assert_eq!(
-            decode_base64("aGVsbG8=").as_deref(),
-            Some(b"hello".as_slice())
-        );
-        for invalid in ["", "a", "aGVsbG8*", "===="] {
-            assert_eq!(decode_base64(invalid), None, "{invalid}");
-        }
     }
 
     #[test]
-    fn fingerprint_shape_classifies_without_leaking_value() {
-        // temporaire, #233
-        let standard = fingerprint_shape("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
+    fn decode_announced_digest_by_shape_236() {
+        // sha256("") : hex 64 et base64 connus, même empreinte.
+        let empty: [u8; 32] = Sha256::digest(b"").into();
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(decode_announced_digest(hex), Some(empty));
         assert_eq!(
-            standard,
-            FingerprintShape {
-                len: 44,
-                alphabet: "base64-standard",
-                whitespace: false,
-                padding: true,
-                decoded_len: Some(32),
-            }
+            decode_announced_digest(&hex.to_uppercase()),
+            Some(empty),
+            "hex majuscule"
+        );
+        let mixed: String = hex
+            .chars()
+            .enumerate()
+            .map(|(index, c)| {
+                if index % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        assert_eq!(decode_announced_digest(&mixed), Some(empty), "hex mixte");
+        assert_eq!(
+            decode_announced_digest(&format!("  {hex}\n")),
+            Some(empty),
+            "blancs de bord, hex"
+        );
+        let standard = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        assert_eq!(decode_announced_digest(standard), Some(empty));
+        assert_eq!(
+            decode_announced_digest(standard.trim_end_matches('=')),
+            Some(empty),
+            "base64 sans padding"
         );
         assert_eq!(
-            fingerprint_shape("U29tZVN0cmluZzMyQnl0ZXM=").alphabet,
-            "base64-standard"
+            decode_announced_digest("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU="),
+            Some(empty),
+            "base64 URL-safe"
         );
-        let url_safe = fingerprint_shape("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU=");
-        assert_eq!(url_safe.alphabet, "base64-url-safe");
-        assert_eq!(url_safe.decoded_len, None);
-        // Hexadécimal 64 : décodé comme base64 en 48 octets, la
-        // forme journalisée distingue les deux causes.
-        let hex =
-            fingerprint_shape("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(hex.alphabet, "hex");
-        assert_eq!(hex.len, 64);
-        assert_eq!(hex.decoded_len, Some(48));
-        assert_eq!(fingerprint_shape("").alphabet, "inconnu");
-        assert_eq!(fingerprint_shape("").decoded_len, None);
-        assert_eq!(fingerprint_shape("a").len, 1);
-        assert_eq!(fingerprint_shape("a").decoded_len, None);
-        let newline = fingerprint_shape("aGVsbG8=\n");
-        assert!(newline.whitespace);
-        assert!(!newline.padding);
-        let trailing = fingerprint_shape("aGVsbG8= ");
-        assert!(trailing.whitespace);
-        assert_eq!(trailing.decoded_len, Some(5));
-        assert_eq!(fingerprint_shape("aGVs+bG8-_").alphabet, "mixte");
-        assert_eq!(fingerprint_shape("empreinte-é").alphabet, "inconnu");
-        // La ligne ne porte aucune valeur annoncée.
-        let announced = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
-        let line = sha256_diag_line(Some(announced), None);
         assert_eq!(
-            line,
-            "whatsapp_meta sha256_diag webhook=len=44,alphabet=base64-standard,\
-             blancs=false,padding=true,decode=ok:32 graph=absent computed_len=32"
+            decode_announced_digest("47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"),
+            Some(empty),
+            "URL-safe sans padding"
         );
-        assert!(!line.contains(announced));
-        assert!(!line.contains("47DEQpj8"));
+        assert_eq!(
+            decode_announced_digest(&format!(" {standard} ")),
+            Some(empty),
+            "blancs de bord, base64"
+        );
+        // Une empreinte d'un autre fichier se décode, puis la
+        // comparaison refuse : ce n'est pas une forme inconnue.
+        assert_eq!(decode_announced_digest(&"0".repeat(64)), Some([0u8; 32]));
+        for invalid in [
+            "",
+            "   ",
+            "a",
+            // 48 caractères : 36 octets, pas une empreinte.
+            &"A".repeat(48),
+            // 64 caractères non hexadécimaux : 48 octets en
+            // base64, jamais acceptés.
+            &"G".repeat(64),
+            // Hex tronqué.
+            &hex[..63],
+            // Base64 tronquée (31 octets).
+            &standard[..42],
+            // Alphabets mélangés : ni standard ni URL-safe.
+            "47DEQpj8HBSa+-TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            // Blanc intérieur, caractère hors alphabet, non-ASCII.
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuF U=",
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU*",
+            "empreinte-é",
+            // Padding incohérent.
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU===",
+            "====",
+        ] {
+            assert_eq!(decode_announced_digest(invalid), None, "{invalid:?}");
+        }
     }
 
     #[test]

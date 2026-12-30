@@ -112,8 +112,18 @@ SPA ne répond jamais sous ce préfixe.
     `Content-Type` de la réponse qui divergent ;
   - `file_size` annoncé ou taille réelle supérieure à 20 Mio
     (`MAX_FILE_BYTES`), alors que Meta autorise jusqu'à 100 Mio ;
-  - sha256 recalculé différent du `sha256` base64 annoncé
-    (webhook ou Graph).
+  - sha256 recalculé différent d'une empreinte annoncée
+    exploitable (`SHA256_MISMATCH`). Chaque empreinte est
+    décodée selon sa forme (#236, envoi réel du 30/12/2026) :
+    base64 standard ou URL-safe côté webhook (44 caractères,
+    `=` final facultatif, blancs de bord ignorés),
+    hexadécimal 64 caractères côté Graph. Comparaison stricte
+    sur les 32 octets décodés, aucune tolérance ;
+  - aucune empreinte annoncée exploitable, absentes ou d'une
+    forme inconnue (`SHA256_ABSENT`) : refus journalisé,
+    acquitté `200`, aucune ingestion sans contrôle
+    d'intégrité. Une seule valeur exploitable suffit si elle
+    correspond au fichier.
 
 ## Remise à l'intake de #176
 
@@ -204,18 +214,6 @@ avant le premier envoi réel.
   dans l'audit de #176.
 - Aucun corps de payload, aucun en-tête de signature, aucun
   secret, aucun token, jamais.
-- Temporaire (#233) : sur un refus `SHA256_MISMATCH`, une ligne
-  `whatsapp_meta sha256_diag webhook=<forme> graph=<forme>
-  computed_len=32` précède la ligne du message. La forme porte
-  seulement longueur, alphabet (`base64-standard`,
-  `base64-url-safe`, `hex`, `mixte`, `inconnu`), présence de
-  blancs, padding final et résultat du décodage — jamais
-  l'empreinte. Raison : le premier envoi réel (30/12/2026) a été
-  refusé sur l'empreinte sans qu'on puisse distinguer une forme
-  URL-safe/hexadécimale d'un fichier réellement différent.
-  Retrait prévu dès le diagnostic du prochain envoi réel, dans
-  l'issue de correction qui suivra ; le refus et la réponse
-  `200` à Meta sont inchangés d'ici là.
 
 ## Hors périmètre
 

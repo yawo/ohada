@@ -30462,6 +30462,10 @@ rules:
         out
     }
 
+    fn meta_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     fn meta_download(bytes: &[u8], mime_type: &str) -> whatsapp_meta::MediaDownload {
         whatsapp_meta::MediaDownload {
             bytes: bytes.to_vec(),
@@ -31438,6 +31442,75 @@ rules:
             let (status, _, _) = meta_signed_post(app, payload()).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(meta_docs(&pool).await, 0);
+        }
+        let _ = std::fs::remove_dir_all(storage_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_meta_announced_digest_forms_236() -> Result<()> {
+        let storage_dir = test_storage_dir();
+        let bytes = b"%PDF-1.4 empreintes meta 236".to_vec();
+        let digest = <Sha256 as sha2::Digest>::digest(&bytes);
+        // (webhook, Graph, documents attendus) : le cas réel
+        // 30/12/2026 est base64 côté webhook, hex 64 côté Graph.
+        let cases: Vec<(Option<String>, Option<String>, i64)> = vec![
+            // (a) hexadécimale Graph correcte : ingestion.
+            (Some(meta_b64(&digest)), Some(meta_hex(&digest)), 1),
+            // (b) hexadécimale fausse : SHA256_MISMATCH, rien.
+            (Some(meta_b64(&digest)), Some(meta_hex(&[0u8; 32])), 0),
+            // (c) base64 des deux côtés : non-régression.
+            (Some(meta_b64(&digest)), Some(meta_b64(&digest)), 1),
+            // (d) aucune empreinte : SHA256_ABSENT, rien.
+            (None, None, 0),
+            // (d bis) formes inconnues des deux côtés : idem.
+            (
+                Some("pas-une-empreinte".to_owned()),
+                Some("G".repeat(64)),
+                0,
+            ),
+            // (e) une seule exploitable, elle est vérifiée.
+            (None, Some(meta_hex(&digest)), 1),
+            (Some(meta_b64(&digest)), None, 1),
+            // Une correcte et une exploitable fausse : refus.
+            (Some(meta_b64(&digest)), Some(meta_b64(&[0u8; 32])), 0),
+        ];
+        for (webhook_sha, graph_sha, expected_docs) in cases {
+            let mut message = meta_message(
+                "wamid.236",
+                Some("22890000000"),
+                "document",
+                "media-236",
+                "application/pdf",
+                &bytes,
+            );
+            match &webhook_sha {
+                Some(value) => message["document"]["sha256"] = json!(value),
+                None => {
+                    message["document"]
+                        .as_object_mut()
+                        .expect("document")
+                        .remove("sha256");
+                }
+            }
+            let mut download = meta_download(&bytes, "application/pdf");
+            download.announced_sha256 = graph_sha.clone();
+            let source = FakeMediaSource::new(vec![("media-236", vec![Ok(download)])]);
+            let (app, pool, _tokens) = meta_app(
+                Some(invoice_ingestion(storage_dir.clone())),
+                60,
+                Some(meta_config(None, None)),
+                source,
+            )
+            .await?;
+            let payload = meta_payload(vec![message], "123456789");
+            let (status, _, _) = meta_signed_post(app, payload).await;
+            assert_eq!(status, StatusCode::OK, "acquitté 200 dans tous les cas");
+            assert_eq!(
+                meta_docs(&pool).await,
+                expected_docs,
+                "webhook={webhook_sha:?} graph={graph_sha:?}"
+            );
         }
         let _ = std::fs::remove_dir_all(storage_dir);
         Ok(())
