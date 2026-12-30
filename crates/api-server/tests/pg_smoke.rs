@@ -7099,6 +7099,24 @@ async fn pg_smoke_copilot_query() -> Result<()> {
                     "next_reads": [], "insufficient_data": false
                 })
                 .to_string(),
+                // #224 : tour 1 citant src-1 sans lire, relance
+                // balance, réponse synthétisée sourcée (2 appels).
+                serde_json::json!({
+                    "answer_markdown": "Le total débit est dans les figures.",
+                    "figures": [{"label": "Total débit", "value_xof": "59000", "source_id": "src-1"}],
+                    "citations": [{"source_id": "src-1", "label": "Balance générale"}],
+                    "next_reads": [], "insufficient_data": false
+                })
+                .to_string(),
+                serde_json::json!({
+                    "answer_markdown": "",
+                    "figures": [], "citations": [],
+                    "next_reads": [
+                        {"reader": "balance", "params": {"from": "2026-12-01", "to": "2026-12-31"}}
+                    ],
+                    "insufficient_data": false
+                })
+                .to_string(),
                 serde_json::json!({
                     "answer_markdown": "Vous êtes sur l'écran du bilan.",
                     "figures": [],
@@ -7110,9 +7128,9 @@ async fn pg_smoke_copilot_query() -> Result<()> {
             .into(),
         ),
     });
-    // Plafond 2 : la troisième question du dossier est refusée 429.
+    // Plafond 3 : la quatrième question du dossier est refusée 429.
     let state = AppState::new(pool.clone(), Uuid::new_v4().to_string().into_bytes())?
-        .with_copilot_config(api_server::CopilotConfig::new(true, 2, Some(fake)));
+        .with_copilot_config(api_server::CopilotConfig::new(true, 3, Some(fake)));
     let token = Uuid::new_v4().simple().to_string();
     let other_token = Uuid::new_v4().simple().to_string();
     state
@@ -7153,7 +7171,7 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     assert_eq!(answer["answer"]["figures"][0]["value_xof"], "59000");
     assert_eq!(answer["sources"].as_array().map(Vec::len), Some(2));
     assert_eq!(answer["quota"]["used_today"], 1);
-    assert_eq!(answer["quota"]["limit_today"], 2);
+    assert_eq!(answer["quota"]["limit_today"], 3);
 
     // Refus inter-dossier, sans consommer le compteur.
     let (status, refused) = request(
@@ -7167,6 +7185,7 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     assert_eq!(refused["error"], "copilot_tenant_mismatch");
 
+    // #224 sur PostgreSQL : relance balance sourcée avec figure.
     let (status, answer) = request(
         app.clone(),
         &token,
@@ -7176,7 +7195,29 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["relaunched"], true);
+    assert_eq!(answer["answer"]["citations"][0]["reader"], "balance");
+    assert!(
+        answer["answer"]["figures"]
+            .as_array()
+            .is_some_and(|figures| figures.iter().any(|figure| {
+                figure["label"] == "Total débit de la période" && figure["value_xof"] == "59000"
+            })),
+        "{answer}"
+    );
     assert_eq!(answer["quota"]["used_today"], 2);
+
+    let (status, answer) = request(
+        app.clone(),
+        &token,
+        "POST",
+        &format!("/tenants/{tenant}/copilot/query"),
+        &body,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["relaunched"], false);
+    assert_eq!(answer["quota"]["used_today"], 3);
 
     let (status, capped) = request(
         app,
@@ -7188,9 +7229,9 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{capped}");
     assert_eq!(capped["error"], "copilot_daily_cap");
-    assert_eq!(capped["quota"]["used_today"], 2);
+    assert_eq!(capped["quota"]["used_today"], 3);
 
-    // Audit : une ligne par question traitée du dossier (2 réponses
+    // Audit : une ligne par question traitée du dossier (3 réponses
     // + 1 plafond), aucune pour le refus inter-dossier.
     let audits: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_log WHERE action = 'COPILOT_QUERY' AND tenant_id = $1",
@@ -7198,7 +7239,7 @@ async fn pg_smoke_copilot_query() -> Result<()> {
     .bind(&tenant)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(audits, 3);
+    assert_eq!(audits, 4);
     Ok(())
 }
 

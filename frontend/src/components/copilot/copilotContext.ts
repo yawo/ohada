@@ -104,3 +104,39 @@ export function boundedHistory(
     content: turn.content.slice(0, 500),
   }))
 }
+
+export type CopilotSourceSummary = { reader: string; row_count: number }
+export type CopilotRefusedRead = { reader: string; reason: string }
+
+/**
+ * Résumé discret des lectures (#224) : sources lues et lectures
+ * refusées avec leur motif, par exemple « 1 lecture : balance
+ * (3 lignes) · 1 lecture refusée : balance (invalid_params) ».
+ * Rien (`null`) quand les deux listes sont vides.
+ */
+export function readsSummary(
+  sources: CopilotSourceSummary[],
+  readsRefused: CopilotRefusedRead[],
+): string | null {
+  const parts: string[] = []
+  if (sources.length > 0) {
+    const list = sources
+      .map(
+        (source) =>
+          `${source.reader} (${source.row_count} ligne${source.row_count === 1 ? "" : "s"})`,
+      )
+      .join(", ")
+    parts.push(
+      `${sources.length} lecture${sources.length === 1 ? "" : "s"} : ${list}`,
+    )
+  }
+  if (readsRefused.length > 0) {
+    const list = readsRefused
+      .map((refused) => `${refused.reader} (${refused.reason})`)
+      .join(", ")
+    parts.push(
+      `${readsRefused.length} lecture${readsRefused.length === 1 ? "" : "s"} refusée${readsRefused.length === 1 ? "" : "s"} : ${list}`,
+    )
+  }
+  return parts.length > 0 ? parts.join(" · ") : null
+}
